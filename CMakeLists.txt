@@ -845,6 +845,9 @@ if(SDLop_BUILD_TESTS)
       target_include_directories(${t} PRIVATE src)
       target_compile_options(${t} PRIVATE -UNDEBUG)
       add_test(NAME ${t} COMMAND ${t})
+      # Input-injection tests return 77 when there is no visible desktop
+      # (e.g. an SSH/service session on Windows), like the Vulkan skip.
+      set_tests_properties(${t} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
     set_tests_properties(test_win32_scancodes PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
     # These two inject keyboard input through SendInput and assert exactly one
@@ -859,13 +862,13 @@ if(SDLop_BUILD_TESTS)
               test_win32_fileops
               test_win32_raw_keyboard_e2e test_win32_raw_mouse_e2e
               test_win32_gl test_win32_vulkan test_win32_clipboard
-              test_win32_ime test_win32_attention)
+              test_win32_ime test_win32_attention test_win32_dnd_exposed)
       add_executable(${t} tests/${t}.c)
       target_link_libraries(${t} PRIVATE sdlop)
       target_include_directories(${t} PRIVATE src)
       target_compile_options(${t} PRIVATE -UNDEBUG)
       add_test(NAME ${t} COMMAND ${t})
-      set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE)
+      set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()
     target_link_libraries(test_win32_shape PRIVATE gdi32)
     target_link_libraries(test_win32_gl PRIVATE opengl32)

@@ -21,6 +21,38 @@
 #include "internal/sdlop_win32_keymap.h"
 #include <stdio.h>
 #include <string.h>
+#include <windows.h>
+
+/* What Windows says the current layout produces for a scancode. The layout
+ * table is supposed to mirror this -- on a Russian layout the Y key is "н",
+ * not "y" -- so hardcoding US letters here made the test fail on a localized
+ * Windows even though the table was correct. */
+static Uint32 os_layout_char(UINT scan, bool shifted)
+{
+    BYTE state[256];
+    BYTE zero[256];
+    WCHAR chars[8] = { 0 };
+    WCHAR junk[8];
+    const UINT vk = MapVirtualKeyW(scan, MAPVK_VSC_TO_VK);
+    int produced;
+
+    if (!vk) {
+        return 0;
+    }
+    memset(state, 0, sizeof(state));
+    if (shifted) {
+        state[VK_SHIFT] = 0x80;
+    }
+    state[vk] = 0x80;
+    produced = ToUnicodeEx(vk, scan, state, chars, (int)SDL_arraysize(chars), 0, GetKeyboardLayout(0));
+    /* ToUnicodeEx leaves dead keys pending; clear them so probing is repeatable */
+    memset(zero, 0, sizeof(zero));
+    ToUnicodeEx(vk, scan, zero, junk, (int)SDL_arraysize(junk), 0, GetKeyboardLayout(0));
+    if (produced <= 0 || chars[0] < 0x20) {
+        return 0;
+    }
+    return (Uint32)chars[0];
+}
 
 static int failures = 0;
 
@@ -187,11 +219,32 @@ int main(void)
          * passed -- the scancode fallback hides an empty table on a US
          * layout, and that is precisely the bug this pins. */
         SDLOP_Win32UpdateKeyboardLayout();
-        /* the layout table itself: characters present, non-keys absent */
-        CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, false) == 'y',
-              "layout table has no character for Y");
-        CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, true) == 'Y',
-              "layout table has no shifted Y");
+        /* the layout table itself: characters present, non-keys absent.
+         * MapVirtualKeyW needs the *Windows* scan code; passing SDL's
+         * SDL_SCANCODE_Y (0x1C) would probe the Enter key instead. */
+        const UINT scan_y = (UINT)SDLOP_Win32ScanFromScancode(SDL_SCANCODE_Y);
+        const Uint32 want_plain = os_layout_char(scan_y, false);
+        const Uint32 want_shifted = os_layout_char(scan_y, true);
+        CHECK(scan_y == 0x15, "Windows scan code for Y is 0x%x, want 0x15", scan_y);
+        if (want_plain && want_shifted) {
+            CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, false) == want_plain,
+                  "layout table character for Y is 0x%x, Windows says 0x%x",
+                  SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, false), want_plain);
+            CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, true) == want_shifted,
+                  "layout table shifted character for Y is 0x%x, Windows says 0x%x",
+                  SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, true), want_shifted);
+            /* SDL_GetKeyFromScancode must follow the same levels: modstate
+             * selects the shifted char, a key event always the plain one. */
+            CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_SHIFT, false) == (SDL_Keycode)want_shifted,
+                  "shift+Y keycode is 0x%x, layout says 0x%x",
+                  (unsigned)SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_SHIFT, false), want_shifted);
+            CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_NONE, true) == (SDL_Keycode)want_plain,
+                  "Y key event keycode is 0x%x, layout says 0x%x",
+                  (unsigned)SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_NONE, true), want_plain);
+        } else {
+            printf("test_win32_keycodes: layout table character checks skipped "
+                   "(the current layout has no character for Y)\n");
+        }
         CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_F1, false) == 0,
               "F1 must not have a layout character");
         CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_LEFT, false) == 0,
@@ -207,18 +260,20 @@ int main(void)
         CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_BACKSPACE, SDL_KMOD_NONE, true) == SDLK_BACKSPACE, "BACKSPACE keycode");
         /* rebuilding is idempotent and must not lose the table */
         SDLOP_Win32UpdateKeyboardLayout();
-        CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, false) == 'y',
-              "the layout table was lost on rebuild");
-        /* After building the layout table: key_event=false must still apply
-         * modifiers while key_event=true stays unmodified. */
-        CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_A, SDL_KMOD_SHIFT, false) == 'A',
-              "post-layout shift+a (key_event=false) -> 'A'");
-        CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_2, SDL_KMOD_LSHIFT, false) == SDLK_AT,
-              "post-layout shift+2 (key_event=false) -> '@'");
-        CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_A, SDL_KMOD_SHIFT, true) == SDLK_A,
-              "post-layout shift+a (key_event=true) stays unmodified");
-        CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_A, SDL_KMOD_CAPS, false) == 'A',
-              "post-layout caps+a (key_event=false) -> 'A'");
+        if (want_plain) {
+            CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, false) == want_plain,
+                  "the layout table was lost on rebuild");
+            if (want_shifted) {
+                CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_SHIFT, false) == (SDL_Keycode)want_shifted,
+                      "post-rebuild shift+Y (key_event=false) mismatch");
+                CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_SHIFT, true) == (SDL_Keycode)want_plain,
+                      "post-rebuild shift+Y (key_event=true) stays unmodified");
+                if (want_plain == 'y') {
+                    CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_CAPS, false) == 'Y',
+                          "post-rebuild caps+Y (key_event=false) -> 'Y'");
+                }
+            }
+        }
     }
 
     SDL_StopTextInput(w);
