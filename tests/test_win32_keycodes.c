@@ -263,6 +263,16 @@ int main(void)
         if (want_plain) {
             CHECK(SDLOP_Win32LayoutCharForScancode(SDL_SCANCODE_Y, false) == want_plain,
                   "the layout table was lost on rebuild");
+            if (want_shifted) {
+                CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_SHIFT, false) == (SDL_Keycode)want_shifted,
+                      "post-rebuild shift+Y (key_event=false) mismatch");
+                CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_SHIFT, true) == (SDL_Keycode)want_plain,
+                      "post-rebuild shift+Y (key_event=true) stays unmodified");
+                if (want_plain == 'y') {
+                    CHECK(SDL_GetKeyFromScancode(SDL_SCANCODE_Y, SDL_KMOD_CAPS, false) == 'Y',
+                          "post-rebuild caps+Y (key_event=false) -> 'Y'");
+                }
+            }
         }
     }
 
