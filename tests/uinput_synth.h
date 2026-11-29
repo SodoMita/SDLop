@@ -20,6 +20,9 @@ UInputDevice *uinput_synth_create(const char *name);
 UInputDevice *uinput_synth_create_joystick(const char *name,
                                            const uint16_t *axes, int num_axes,
                                            const uint16_t *buttons, int num_buttons);
+/* Accelerometer/gyroscope-style evdev sensor (INPUT_PROP_ACCELEROMETER +
+   ABS_X/Y/Z, no keys/relative axes). NULL when /dev/uinput is unavailable. */
+UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro);
 void uinput_synth_destroy(UInputDevice *dev);
 
 /* True only when the complete native record was written. EINTR retries;

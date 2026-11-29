@@ -189,6 +189,11 @@ static bool subsystem_init(SDL_InitFlags flags)
             return false;
         }
     }
+    if (flags & SDL_INIT_SENSOR) {
+        /* never fails for lack of /dev/input: that just means no sensors,
+           like SDL3's dummy backend on Linux */
+        SDLOP_InitSensors();
+    }
     if (flags & (SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
         if (!SDLOP_InitJoysticks()) {
             return false;
@@ -233,6 +238,9 @@ static void subsystem_quit(SDL_InitFlags flags)
     }
     if (flags & SDL_INIT_HAPTIC) {
         SDLOP_QuitHaptics();
+    }
+    if (flags & SDL_INIT_SENSOR) {
+        SDLOP_QuitSensors();
     }
     if (flags & SDL_INIT_VIDEO) {
         /* the evdev worker on Linux, the Raw Input worker on Windows; a no-op

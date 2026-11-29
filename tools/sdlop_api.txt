@@ -742,6 +742,22 @@ SDL_UnlockJoysticks
 SDL_UpdateGamepads
 SDL_UpdateJoysticks
 
+# Sensors (SDL_sensor.h; Linux evdev source + dummy backend)
+SDL_GetSensors
+SDL_GetSensorNameForID
+SDL_GetSensorTypeForID
+SDL_GetSensorNonPortableTypeForID
+SDL_GetSensorProperties
+SDL_GetSensorFromID
+SDL_GetSensorID
+SDL_OpenSensor
+SDL_CloseSensor
+SDL_GetSensorName
+SDL_GetSensorType
+SDL_GetSensorNonPortableType
+SDL_GetSensorData
+SDL_UpdateSensors
+
 # Linux thread priority (SDL_system.h)
 SDL_SetLinuxThreadPriority
 SDL_SetLinuxThreadPriorityAndPolicy

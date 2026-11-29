@@ -20,6 +20,18 @@
 #include "internal/sdlop_ring.h"
 #include "internal/scancode_evdev.h"
 
+#include <SDL3/SDL_sensor.h>
+
+/* Ring marker: worker -> main thread "sensor report published".
+   EV_* codes live in 0x00..0x1F; this value never collides. */
+#define SDLOP_EV_SENSOR 0xFFFD
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SDLOP_PREDICT_FALSE(x) __builtin_expect(!!(x), 0)
+#else
+#define SDLOP_PREDICT_FALSE(x) (x)
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -58,6 +70,19 @@ typedef struct SDLOP_RawDevice
     bool is_pointer;
     bool clock_monotonic; /* EVIOCSCLOCKID succeeded for this fd */
     bool has_abs;
+    _Atomic bool is_sensor; /* main publishes before epoll_ctl ADD; worker acquires */
+    SDL_SensorType sensor_type;
+    int sensor_non_portable;
+    int sensor_axes;          /* ABS_* bitmask (worker reads after acquire) */
+    int sensor_axis_count;
+    char *sensor_name;        /* main-owned, worker never touches */
+    float sensor_accum[6];    /* worker-only: current report accumulation */
+    float sensor_data[16];    /* worker writes, main reads after ring acquire */
+    Uint64 sensor_timestamp_ns;
+    Uint64 sensor_last_ns;    /* worker-only rate estimate */
+    float sensor_rate_hz;
+    Uint32 sensor_instance_id;
+    dev_t devnum;             /* st_rdev; duplicate skip on re-scan */
     bool wheel_highres_x, wheel_highres_y; /* immutable capabilities */
     bool dead_fd; /* worker only; fd kept open until join */
     atomic_bool disconnected; /* worker release -> main acquire */
@@ -108,6 +133,7 @@ static struct
     int num_devices;
     bool have_keyboard;
     bool have_pointer;
+    bool sensors_on; /* main-thread: SDL_INIT_SENSOR requested the sensor source */
     bool fallback_pending, source_lost; /* main-thread only, all-or-nothing */
     Uint16 alias_head[SDL_SCANCODE_COUNT], alias_next[SDLOP_EVDEV_KEY_MAX + 1];
     Uint16 delivered_code[SDL_SCANCODE_COUNT]; /* native code owning logical down */
@@ -153,7 +179,7 @@ static bool test_bit(const unsigned long *bits, unsigned int bit)
     return (bits[bit / (8 * sizeof(unsigned long))] >> (bit % (8 * sizeof(unsigned long)))) & 1ul;
 }
 
-static int open_input_devices(void)
+static int open_input_devices(bool sensors_on)
 {
     DIR *dir = opendir("/dev/input");
     if (!dir) {
@@ -172,6 +198,25 @@ static int open_input_devices(void)
             continue; /* no permission or busy */
         }
 
+        /* Re-scan (late SDL_INIT_SENSOR while the worker already runs):
+         * skip devices the worker already owns, by device number. */
+        struct stat st;
+        dev_t devnum = 0;
+        if (fstat(fd, &st) == 0) {
+            devnum = st.st_rdev;
+        }
+        bool already_open = false;
+        for (int i = 0; i < raw.num_devices; ++i) {
+            if (raw.devices[i].devnum == devnum) {
+                already_open = true;
+                break;
+            }
+        }
+        if (already_open) {
+            close(fd);
+            continue;
+        }
+
         /* Select the evdev clock before the first read. Older/non-evdev
          * sources may reject this; only those retain timestamp guessing. */
         int clock_id = CLOCK_MONOTONIC;
@@ -188,9 +233,11 @@ static int open_input_devices(void)
         memset(dev, 0, sizeof(*dev)); /* a previous rejected fd may have used this slot */
         atomic_init(&dev->disconnected, false);
         atomic_init(&dev->snapshot_ready, false);
+        atomic_store_explicit(&dev->is_sensor, false, memory_order_relaxed);
         dev->fd = fd;
         dev->index = (Uint32)raw.num_devices;
         dev->clock_monotonic = clock_monotonic;
+        dev->devnum = devnum;
         dev->is_keyboard = dev->is_pointer = false;
 
         bool pointer_button = false, touchpad = false, has_btn_left = false;
@@ -248,7 +295,54 @@ static int open_input_devices(void)
             }
         }
 
-        if (!dev->is_keyboard && !dev->is_pointer) {
+        /* Sensor classification (only when the sensor source is on, and
+         * only on the cold open path: one cheap ioctl set per device, no
+         * hot-path cost. A device that is neither keyboard, pointer nor
+         * sensor is still rejected below - exactly as before. */
+        bool is_sensor = false;
+        SDL_SensorType sensor_type = SDL_SENSOR_UNKNOWN;
+        int sensor_axes = 0, sensor_axis_count = 0;
+        char sensor_name[256] = "evdev sensor";
+        if (sensors_on && test_bit(evbits, EV_ABS)) {
+            unsigned long props[INPUT_PROP_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
+            (void)ioctl(fd, EVIOCGPROP(sizeof(props)), props);
+            unsigned long absbits[ABS_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
+            if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) >= 0) {
+                bool accel = test_bit(props, INPUT_PROP_ACCELEROMETER) ||
+                             (test_bit(absbits, ABS_X) && test_bit(absbits, ABS_Y) && test_bit(absbits, ABS_Z) &&
+                              !pointer_button && !touchpad && !test_bit(absbits, ABS_MT_POSITION_X) &&
+                              !test_bit(evbits, EV_KEY));
+                bool gyro = !accel && test_bit(absbits, ABS_RX) && test_bit(absbits, ABS_RY) && test_bit(absbits, ABS_RZ);
+                if (accel || gyro) {
+                    is_sensor = true;
+                    sensor_type = accel ? SDL_SENSOR_ACCEL : SDL_SENSOR_GYRO;
+                    for (int axis = 0; axis < 6; ++axis) {
+                        if (test_bit(absbits, (unsigned int)(ABS_X + axis))) {
+                            sensor_axes |= 1 << axis;
+                            sensor_axis_count++;
+                        }
+                    }
+                    struct input_absinfo info;
+                    if (ioctl(fd, EVIOCGABS(ABS_X), &info) >= 0) {
+                        /* keep the evdev range for future scaling; not needed yet */
+                    }
+                    (void)ioctl(fd, EVIOCGNAME(sizeof(sensor_name)), sensor_name);
+                }
+            }
+        }
+        if (is_sensor) {
+            dev->sensor_type = sensor_type;
+            dev->sensor_axes = sensor_axes;
+            dev->sensor_axis_count = sensor_axis_count;
+            dev->sensor_instance_id = 0; /* assigned by the main thread below */
+            dev->sensor_name = SDL_strdup(sensor_name);
+            if (!dev->sensor_name) {
+                close(fd);
+                continue;
+            }
+        }
+
+        if (!dev->is_keyboard && !dev->is_pointer && !is_sensor) {
             close(fd);
             continue; /* not interesting for windowing+input core */
         }
@@ -258,7 +352,17 @@ static int open_input_devices(void)
         ev.data.u32 = dev->index;
         if (epoll_ctl(raw.epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
             close(fd);
+            if (is_sensor && dev->sensor_name) {
+                SDL_free(dev->sensor_name);
+                dev->sensor_name = NULL;
+            }
             continue;
+        }
+        if (is_sensor) {
+            /* Publish the sensor slot before the worker can see the fd.
+             * Cold path (once per device); the hot path stays lock-free. */
+            atomic_thread_fence(memory_order_release);
+            atomic_store_explicit(&dev->is_sensor, true, memory_order_release);
         }
         raw.have_keyboard |= dev->is_keyboard;
         raw.have_pointer |= dev->is_pointer;
@@ -268,6 +372,212 @@ static int open_input_devices(void)
     closedir(dir);
     return count;
 }
+
+/* ------------------------------------------------------------------ */
+/* Sensor source (evdev worker -> SDL sensor API)                      */
+/* ------------------------------------------------------------------ */
+
+/* SDL_EVENT_SENSOR_UPDATE enable flag mirrored for the worker (main
+ * thread writes via SDLOP_SetSensorEventsEnabled in SDL_sensor.c; the
+ * worker reads SDLOP_SensorEventsEnabled() relaxed - a stale value only
+ * drops or spills one ring marker, never a callback). */
+typedef struct SDLop_SensorCallbackSet
+{
+    struct SDLop_SensorCallbackSet *previous; /* RCU: retired after grace */
+    int count;
+    struct
+    {
+        SDL_SensorID id; /* 0 = all sensors */
+        SDLop_SensorCallback cb;
+        void *userdata;
+    } entries[4];
+} SDLop_SensorCallbackSet;
+
+static SDLop_SensorCallbackSet * _Atomic sdlop_sensor_callbacks;
+
+static void sdlop_sensor_dispatch(const SDLOP_RawDevice *dev)
+{
+    int n = dev->sensor_axis_count > 6 ? 6 : dev->sensor_axis_count;
+    SDLop_SensorCallbackSet *set = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_acquire);
+    if (!set || set->count == 0) {
+        return;
+    }
+    for (int i = 0; i < set->count; ++i) {
+        if (set->entries[i].id == 0 || set->entries[i].id == dev->sensor_instance_id) {
+            set->entries[i].cb(dev->sensor_instance_id, dev->sensor_type, dev->sensor_data, n,
+                               dev->sensor_timestamp_ns, set->entries[i].userdata);
+        }
+    }
+}
+
+static bool raw_input_init(bool sensors_on);
+
+static void sdlop_sensor_record(SDLOP_RawDevice *dev, const struct input_event *ie)
+{
+    if (ie->type == EV_ABS) {
+        int axis = ie->code - ABS_X;
+        if (axis >= 0 && axis < 6 && (dev->sensor_axes & (1 << axis))) {
+            dev->sensor_accum[axis] = (float)ie->value;
+        }
+        return;
+    }
+    if (ie->type != EV_SYN || ie->code != SYN_REPORT) {
+        return;
+    }
+    int n = dev->sensor_axis_count > 6 ? 6 : dev->sensor_axis_count;
+    for (int i = 0; i < n; ++i) {
+        dev->sensor_data[i] = dev->sensor_accum[i];
+    }
+    Uint64 sec = (Uint64)ie->input_event_sec;
+    Uint64 usec = (Uint64)ie->input_event_usec;
+    dev->sensor_timestamp_ns = sec * 1000000000ull + usec * 1000ull;
+
+    /* Rate estimate: one interval sample per report (worker-only fields). */
+    Uint64 now = SDLOP_MonotonicNS();
+    if (dev->sensor_last_ns != 0) {
+        float dt = (float)(now - dev->sensor_last_ns) * 1e-9f;
+        if (dt > 0.0001f) {
+            dev->sensor_rate_hz = 1.0f / dt;
+        }
+    }
+    dev->sensor_last_ns = now;
+
+    /* 1. user callbacks on this thread - the read thread, lowest latency. */
+    sdlop_sensor_dispatch(dev);
+
+    /* 2. SDL event path: one cheap marker into the existing ring (the same
+     * release store every raw record already uses). Main thread converts. */
+    if (SDLOP_SensorEventsEnabled()) {
+        SDLop_RawEvent ev2;
+        ev2.device = dev->index;
+        ev2.type = SDLOP_EV_SENSOR;
+        ev2.code = 0;
+        ev2.value = 0;
+        ev2.timestamp_ns = dev->sensor_timestamp_ns;
+        SDLOP_RingPush(&raw.sdl_ring, &ev2);
+        SDLOP_RingPush(&raw.poll_ring, &ev2);
+        atomic_store_explicit(&raw.event_count,
+                              atomic_load_explicit(&raw.event_count, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
+    }
+}
+
+/* Main thread: convert a worker sensor marker into SDL_Sensor data + event.
+ * The worker owns dev->sensor_data (published through the ring acquire);
+ * the SDL_Sensor list is main-thread only. */
+static void sdlop_pump_sensor(const SDLop_RawEvent *ev)
+{
+    if (ev->device >= (Uint32)raw.num_devices) {
+        return;
+    }
+    SDLOP_RawDevice *dev = &raw.devices[ev->device];
+    if (!atomic_load_explicit(&dev->is_sensor, memory_order_acquire)) {
+        return;
+    }
+    SDL_Sensor *sensor = SDLOP_FindSensorByDeviceIndex((int)ev->device);
+    if (sensor) {
+        int n = dev->sensor_axis_count > 6 ? 6 : dev->sensor_axis_count;
+        SDLOP_SendSensorUpdate(SDLOP_MonoToSDLTicks(ev->timestamp_ns), sensor, ev->timestamp_ns,
+                               dev->sensor_data, n);
+    }
+}
+
+/* Main thread: describe the worker's sensor devices for the SDL_Sensor list. */
+int SDLOP_EvdevSensorCount(void)
+{
+    int count = 0;
+    for (int i = 0; i < raw.num_devices; ++i) {
+        if (atomic_load_explicit(&raw.devices[i].is_sensor, memory_order_acquire)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static SDLOP_RawDevice *sdlop_sensor_device(int device_index)
+{
+    int seen = 0;
+    for (int i = 0; i < raw.num_devices; ++i) {
+        if (atomic_load_explicit(&raw.devices[i].is_sensor, memory_order_acquire)) {
+            if (seen == device_index) {
+                return &raw.devices[i];
+            }
+            seen++;
+        }
+    }
+    return NULL;
+}
+
+const char *SDLOP_EvdevSensorName(int device_index)
+{
+    SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
+    return dev ? dev->sensor_name : NULL;
+}
+
+SDL_SensorType SDLOP_EvdevSensorType(int device_index)
+{
+    SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
+    return dev ? dev->sensor_type : SDL_SENSOR_INVALID;
+}
+
+int SDLOP_EvdevSensorNonPortableType(int device_index)
+{
+    SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
+    return dev ? dev->sensor_non_portable : -1;
+}
+
+SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index)
+{
+    SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
+    return dev ? dev->sensor_instance_id : 0;
+}
+
+/* Main thread. Open sensor devices in the worker (start it if it is not
+ * running yet - a headless SDL_INIT_SENSOR works) and build the SDL_Sensor
+ * list from what the worker owns. Never fails for lack of /dev/input: that
+ * just means no sensors, like SDL3's dummy backend on Linux. */
+void SDLOP_EvdevSensorsInit(void)
+{
+    if (!raw.running) {
+        if (!raw_input_init(true)) {
+            /* no readable /dev/input (or no keyboard+pointer for winsys
+             * policy): sensors are simply absent, not an init failure */
+            SDL_ClearError();
+        }
+    } else if (!raw.sensors_on) {
+        SDLOP_RawInputAddSensors();
+    }
+    raw.sensors_on = true;
+    for (int i = 0; i < raw.num_devices; ++i) {
+        SDLOP_RawDevice *dev = &raw.devices[i];
+        if (atomic_load_explicit(&dev->is_sensor, memory_order_acquire) && dev->sensor_instance_id == 0) {
+            dev->sensor_instance_id = SDLOP_AddSensor(dev->sensor_name ? dev->sensor_name : "evdev sensor",
+                                                     dev->sensor_type, dev->sensor_non_portable, i);
+        }
+    }
+}
+
+void SDLOP_EvdevSensorsQuit(void)
+{
+    pthread_mutex_lock(&raw.cb_mutex);
+    SDLop_SensorCallbackSet *set = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_relaxed);
+    while (set) {
+        SDLop_SensorCallbackSet *previous = set->previous;
+        SDL_free(set);
+        set = previous;
+    }
+    atomic_store_explicit(&sdlop_sensor_callbacks, NULL, memory_order_relaxed);
+    pthread_mutex_unlock(&raw.cb_mutex);
+}
+
+void SDLOP_RawInputAddSensors(void)
+{
+    if (!raw.running) {
+        return;
+    }
+    open_input_devices(true);
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Worker thread                                                       */
@@ -326,6 +636,16 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
             const struct input_event *ie = &batch[j];
             if (ie->type == EV_MSC && ie->code == MSC_SCAN) {
                 continue; /* redundant */
+            }
+            /* Sensor devices are handled entirely on this thread (the read
+             * thread): callbacks run here, readings go to the ring as a
+             * one-word marker. Zero cost for non-sensor devices - a
+             * predicted-not-taken branch on a field already in the cache
+             * line `dev` lives in - and sensor devices are never opened
+             * unless SDL_INIT_SENSOR asked for them. */
+            if (SDLOP_PREDICT_FALSE(atomic_load_explicit(&dev->is_sensor, memory_order_acquire))) {
+                sdlop_sensor_record(dev, ie);
+                continue;
             }
             SDLop_RawEvent ev2;
             ev2.device = dev->index;
@@ -512,7 +832,7 @@ static bool raw_input_wanted(bool winsys)
     return true;
 }
 
-bool SDLOP_RawInputInit(void)
+static bool raw_input_init(bool sensors_on)
 {
     const bool winsys = video_has_window_system_input();
     if (raw.running) {
@@ -527,6 +847,7 @@ bool SDLOP_RawInputInit(void)
         return false;
     }
     memset(&raw, 0, sizeof(raw));
+    raw.sensors_on = sensors_on;
     atomic_init(&raw.running, false);
     atomic_init(&raw.callbacks, NULL);
     atomic_init(&raw.event_count, 0);
@@ -576,7 +897,7 @@ bool SDLOP_RawInputInit(void)
         }
     }
 
-    if (open_input_devices() == 0) {
+    if (open_input_devices(sensors_on) == 0) {
         close(raw.control_fd);
         close(raw.epoll_fd);
         raw.control_fd = raw.epoll_fd = -1;
@@ -621,6 +942,11 @@ bool SDLOP_RawInputInit(void)
                 raw.have_pointer ? " [pointer]" : "",
                 winsys ? ", replacing window-system keyboard and mouse" : "");
     return true;
+}
+
+bool SDLOP_RawInputInit(void)
+{
+    return raw_input_init(raw.sensors_on);
 }
 
 void SDLOP_RawInputQuit(void)
@@ -688,7 +1014,7 @@ void SDLOP_RawInputDetachConsole(void)
    The driver's VT signal mask is already installed and inherited by it. */
 bool SDLOP_RawInputHasKeyboard(void)
 {
-    if (!raw.running && !SDLOP_RawInputInit()) {
+    if (!raw.running && !raw_input_init(raw.sensors_on)) {
         SDL_ClearError(); /* optional: leave the console keyboard usable */
         return false;
     }
@@ -1313,6 +1639,8 @@ void SDLOP_RawInputPump(void)
             /* Native callbacks/poll ring stay global; no SDL source mixing. */
         } else if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
             begin_sync(dev, true);
+        } else if (ev.type == SDLOP_EV_SENSOR) {
+                sdlop_pump_sensor(&ev);
         } else if (dev->syncing) {
             if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
                 dev->wait_report = false;
@@ -1391,6 +1719,67 @@ void SDLop_UnregisterRawEventCallback(SDLop_RawEventCallback cb)
     }
     set->previous = old;
     atomic_store_explicit(&raw.callbacks, set, memory_order_release);
+    pthread_mutex_unlock(&raw.cb_mutex);
+}
+
+bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata)
+{
+    if (!cb) {
+        return SDL_SetError("NULL callback");
+    }
+    pthread_mutex_lock(&raw.cb_mutex);
+    SDLop_SensorCallbackSet *old = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_relaxed);
+    int count = old ? old->count : 0;
+    if (count >= 4) {
+        pthread_mutex_unlock(&raw.cb_mutex);
+        return SDL_SetError("Too many sensor callbacks (max 4)");
+    }
+    SDLop_SensorCallbackSet *set = (SDLop_SensorCallbackSet *)calloc(1, sizeof(*set));
+    if (!set) {
+        pthread_mutex_unlock(&raw.cb_mutex);
+        return SDL_OutOfMemory();
+    }
+    if (old) {
+        *set = *old;
+    }
+    set->entries[count].id = instance_id;
+    set->entries[count].cb = cb;
+    set->entries[count].userdata = userdata;
+    set->count = count + 1;
+    set->previous = old;
+    atomic_store_explicit(&sdlop_sensor_callbacks, set, memory_order_release);
+    pthread_mutex_unlock(&raw.cb_mutex);
+    return true;
+}
+
+void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb)
+{
+    pthread_mutex_lock(&raw.cb_mutex);
+    SDLop_SensorCallbackSet *old = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_relaxed);
+    bool found = false;
+    for (int i = 0; old && i < old->count; i++) {
+        if (old->entries[i].cb == cb) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        pthread_mutex_unlock(&raw.cb_mutex);
+        return;
+    }
+    SDLop_SensorCallbackSet *set = (SDLop_SensorCallbackSet *)calloc(1, sizeof(*set));
+    if (!set) {
+        pthread_mutex_unlock(&raw.cb_mutex);
+        return;
+    }
+    set->count = 0;
+    for (int i = 0; i < old->count; i++) {
+        if (old->entries[i].cb != cb) {
+            set->entries[set->count++] = old->entries[i];
+        }
+    }
+    set->previous = old;
+    atomic_store_explicit(&sdlop_sensor_callbacks, set, memory_order_release);
     pthread_mutex_unlock(&raw.cb_mutex);
 }
 

@@ -740,4 +740,52 @@ bool SDLOP_ProgramInPath(const char *prog);
 int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char **output, bool wait_for_exit);
 bool SDLOP_ZenityVersion(int *major, int *minor);
 
+/* Sensors (SDL_sensor.h core + evdev source). The SDL_Sensor list and
+   sensor->data are main-thread only; the evdev worker writes raw device
+   slots and publishes readings through the lock-free ring (no lock on
+   the hot path - one acquire load of a bool already in the device cache
+   line, no atomics in the callback path beyond the snapshot pointer load
+   the raw-event callbacks already use). */
+bool SDLOP_SensorValid(SDL_Sensor *sensor);
+SDL_Sensor *SDLOP_FindSensorByID(SDL_SensorID instance_id);
+SDL_Sensor *SDLOP_FindSensorByDeviceIndex(int device_index);
+void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_timestamp, const float *data, int num_values);
+bool SDLOP_InitSensors(void);
+void SDLOP_QuitSensors(void);
+void SDLOP_SetSensorEventsEnabled(bool enabled);
+bool SDLOP_SensorEventsEnabled(void);
+/* SDLop extension: worker-thread sensor callbacks (SDLop.h has the typedef) */
+#ifdef __linux__
+SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
+SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
+#else
+static inline bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata) { (void)instance_id; (void)cb; (void)userdata; return false; }
+static inline void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb) { (void)cb; }
+#endif
+#ifdef __linux__
+SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index);
+void SDLOP_RemoveSensor(SDL_SensorID instance_id);
+void SDLOP_RemoveAllSensors(void);
+int SDLOP_EvdevSensorCount(void);
+const char *SDLOP_EvdevSensorName(int device_index);
+SDL_SensorType SDLOP_EvdevSensorType(int device_index);
+int SDLOP_EvdevSensorNonPortableType(int device_index);
+SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index);
+void SDLOP_EvdevSensorsInit(void);
+void SDLOP_EvdevSensorsQuit(void);
+void SDLOP_RawInputAddSensors(void);
+#else
+static inline SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index) { (void)name; (void)type; (void)non_portable_type; (void)device_index; return 0; }
+static inline void SDLOP_RemoveSensor(SDL_SensorID instance_id) { (void)instance_id; }
+static inline void SDLOP_RemoveAllSensors(void) {}
+static inline int SDLOP_EvdevSensorCount(void) { return 0; }
+static inline const char *SDLOP_EvdevSensorName(int device_index) { (void)device_index; return NULL; }
+static inline SDL_SensorType SDLOP_EvdevSensorType(int device_index) { (void)device_index; return SDL_SENSOR_INVALID; }
+static inline int SDLOP_EvdevSensorNonPortableType(int device_index) { (void)device_index; return -1; }
+static inline SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index) { (void)device_index; return 0; }
+static inline void SDLOP_EvdevSensorsInit(void) {}
+static inline void SDLOP_EvdevSensorsQuit(void) {}
+static inline void SDLOP_RawInputAddSensors(void) {}
+#endif
+
 #endif /* sdlop_internal_h_ */

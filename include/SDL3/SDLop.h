@@ -268,6 +268,42 @@ extern SDL_DECLSPEC bool SDLop_RegisterRawEventCallback(SDLop_RawEventCallback c
 extern SDL_DECLSPEC void SDLop_UnregisterRawEventCallback(SDLop_RawEventCallback cb);
 
 /**
+ * A sensor reading delivered on the input worker thread - the same thread
+ * that reads the device. Lowest-latency sensor path; no lock, no ring, no
+ * atomics on the hot path (the callback list snapshot is published with a
+ * release store when registered, the worker loads it with acquire).
+ *
+ * \param instance_id the SDL_SensorID the reading belongs to (0 never used).
+ * \param type accelerometer / gyroscope / ...
+ * \param data the axis values of this report (up to 6 for evdev sensors).
+ * \param num_values how many entries of data are valid.
+ * \param sensor_timestamp_ns the kernel timestamp of the report, nanoseconds.
+ * \param userdata the pointer passed to SDLop_SetSensorCallback().
+ */
+typedef void (*SDLop_SensorCallback)(SDL_SensorID instance_id, SDL_SensorType type, const float *data, int num_values, Uint64 sensor_timestamp_ns, void *userdata);
+
+/**
+ * Register a per-sensor worker-thread callback (asyncinput-style).
+ *
+ * The callback is invoked on the input worker thread, right after the
+ * device read - the lowest latency path. `instance_id` selects a sensor
+ * (SDL_SensorID from SDL_GetSensors()), or 0 for all sensors. NULL cb
+ * unregisters (same semantics as SDLop_UnregisterRawEventCallback).
+ *
+ * \returns true on success, false for a full callback list or an allocation
+ *          failure (SDL error set).
+ */
+extern SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
+
+/**
+ * Unregister a previously registered sensor callback.
+ *
+ * Safe to call from any thread; the worker keeps the previous list alive
+ * until the next snapshot swap. Absent callbacks are a no-op.
+ */
+extern SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
+
+/**
  * Poll raw events (asyncinput-style ni_poll equivalent).
  *
  * Non-blocking. Drains up to max_events raw events from the lock-free

@@ -48,6 +48,8 @@ if(EMSCRIPTEN)
     src/SDL_joystick_dummy_backend.c
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
+    src/sensor/SDL_sensor.c
+    src/sensor/dummy/SDL_dummysensor.c
     src/SDL_filesystem.c
     src/SDL_main.c
     src/SDL_rect.c
@@ -378,6 +380,8 @@ set(SDLop_SOURCES
   src/SDL_joystick.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
+  src/sensor/SDL_sensor.c
+  src/sensor/dummy/SDL_dummysensor.c
   src/SDL_filesystem.c
   src/SDL_main.c
   src/SDL_rect.c
@@ -755,6 +759,12 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_evdev_uinput PRIVATE src tests)
     target_compile_options(test_evdev_uinput PRIVATE -UNDEBUG)
     add_test(NAME test_evdev_uinput COMMAND test_evdev_uinput)
+
+    add_executable(test_sensor_evdev tests/test_sensor_evdev.c tests/uinput_synth.c)
+    target_link_libraries(test_sensor_evdev PRIVATE sdlop)
+    target_include_directories(test_sensor_evdev PRIVATE src tests)
+    target_compile_options(test_sensor_evdev PRIVATE -UNDEBUG)
+    add_test(NAME test_sensor_evdev COMMAND test_sensor_evdev)
 
     # End-to-end evdev joystick/gamepad backend through uinput.
     add_executable(test_evdev_joystick tests/test_evdev_joystick.c tests/uinput_synth.c)
