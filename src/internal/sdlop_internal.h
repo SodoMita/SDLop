@@ -358,10 +358,7 @@ typedef struct SDLop_Globals
     Uint32 next_user_event;
 
     /* event queue wakeup (raw input worker -> main thread) */
-    int wake_fd;                /* eventfd on Linux, pipe read end elsewhere */
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && (!defined(SDLOP_HAVE_EVENTFD) || !SDLOP_HAVE_EVENTFD)
-    int wake_write_fd;          /* self-pipe write end when eventfd is absent */
-#endif
+    int wake_fd;                /* eventfd, read to reset */
     void *wake_handle;          /* Win32: auto-reset event, waited on and set */
 
     /* KMSDRM VT-switch signals owned by the driver's signalfd; helper
@@ -520,7 +517,6 @@ void SDLOP_RawInputSetRepeatInfo(Uint32 delay_ms, Uint32 interval_ms);
 void SDLOP_RawInputTestFeed(const SDLop_RawEvent *ev, bool winsys); /* tests only */
 int SDLOP_RawInputTestAddDevice(bool keyboard, bool pointer, bool absolute, int min_x, int max_x, int min_y, int max_y,
                                 bool touch_is_left); /* tests only */
-void SDLOP_RawInputTestSetWheelHighRes(int index, bool x, bool y); /* tests only */
 
 /* Video core helpers (SDL_video.c) */
 bool SDLOP_VideoInit(void);
@@ -623,8 +619,7 @@ bool SDLOP_HintFlag(const char *name, bool default_value);
  * global one */
 const char *SDLOP_HintFirst(const char *const *names);
 void SDLOP_SendSimpleEvent(SDL_EventType type);  /* type + timestamp only */
-const char *SDLOP_GetExeName(void);  /* basename of executable or NULL */
-char *SDLOP_ReadExePath(void);       /* heap-allocated executable path or NULL */
+const char *SDLOP_GetExeName(void);  /* basename of /proc/self/exe or NULL */
 const char *SDLOP_GetAppID(void);    /* SDL3 SDL_GetAppID() for WM_CLASS / xdg app_id */
 
 /* SDL3 "temporary memory": freed at the next SDL_PumpEvents() on this
@@ -744,5 +739,54 @@ bool SDLOP_ProgramInPath(const char *prog);
  * output, capture stdout (malloc'ed). Exit status, or -1 */
 int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char **output, bool wait_for_exit);
 bool SDLOP_ZenityVersion(int *major, int *minor);
+
+/* Sensors (SDL_sensor.h core + platform backends). The SDL_Sensor list and
+   sensor->data are protected by SDLOP_LockSensors/SDLOP_UnlockSensors:
+   evdev worker and Windows COM callbacks may update sensor data off the
+   main thread. */
+void SDLOP_LockSensors(void);
+void SDLOP_UnlockSensors(void);
+bool SDLOP_SensorValid(SDL_Sensor *sensor);
+SDL_Sensor *SDLOP_FindSensorByID(SDL_SensorID instance_id);
+SDL_Sensor *SDLOP_FindSensorByDeviceIndex(int device_index);
+void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_timestamp, const float *data, int num_values);
+bool SDLOP_InitSensors(void);
+void SDLOP_QuitSensors(void);
+/* Free retired worker callback snapshots; must run after the worker joined. */
+void SDLOP_SensorCallbacksQuit(void);
+void SDLOP_SetSensorEventsEnabled(bool enabled);
+bool SDLOP_SensorEventsEnabled(void);
+/* SDLop extension: worker-thread sensor callbacks (SDLop.h has the typedef) */
+/* Implemented in sdlop_evdev.c (compiled on all platforms; no-op when the
+ * evdev worker/sensor source is unavailable). Declared in SDL3/SDLop.h. */
+SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
+SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
+#ifdef __linux__
+SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index);
+void SDLOP_RemoveSensor(SDL_SensorID instance_id);
+void SDLOP_RemoveAllSensors(void);
+int SDLOP_EvdevSensorCount(void);
+const char *SDLOP_EvdevSensorName(int device_index);
+SDL_SensorType SDLOP_EvdevSensorType(int device_index);
+int SDLOP_EvdevSensorNonPortableType(int device_index);
+SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index);
+int SDLOP_EvdevSensorDeviceIndex(int device_index);
+void SDLOP_EvdevSensorsInit(void);
+void SDLOP_EvdevSensorsQuit(void);
+void SDLOP_RawInputAddSensors(void);
+#else
+static inline SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index) { (void)name; (void)type; (void)non_portable_type; (void)device_index; return 0; }
+static inline void SDLOP_RemoveSensor(SDL_SensorID instance_id) { (void)instance_id; }
+static inline void SDLOP_RemoveAllSensors(void) {}
+static inline int SDLOP_EvdevSensorCount(void) { return 0; }
+static inline const char *SDLOP_EvdevSensorName(int device_index) { (void)device_index; return NULL; }
+static inline SDL_SensorType SDLOP_EvdevSensorType(int device_index) { (void)device_index; return SDL_SENSOR_INVALID; }
+static inline int SDLOP_EvdevSensorNonPortableType(int device_index) { (void)device_index; return -1; }
+static inline SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index) { (void)device_index; return 0; }
+static inline int SDLOP_EvdevSensorDeviceIndex(int device_index) { (void)device_index; return -1; }
+static inline void SDLOP_EvdevSensorsInit(void) {}
+static inline void SDLOP_EvdevSensorsQuit(void) {}
+static inline void SDLOP_RawInputAddSensors(void) {}
+#endif
 
 #endif /* sdlop_internal_h_ */

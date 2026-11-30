@@ -21,6 +21,8 @@ SDL3_0.0.0 {
     SDLop_GetRawEventCount;
     SDLop_GetRawInputStats;
     SDLop_SetWindowClearColor;
+    SDLop_SetSensorCallback;
+    SDLop_UnsetSensorCallback;
   local:
     *;
 };

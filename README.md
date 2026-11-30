@@ -305,7 +305,7 @@ do not clear the current callback performance gate.
 
 ## API surface (SDL3-compatible)
 
-770 SDL3 functions; every one is declared in `include/SDL3/` (generated from
+788 SDL3 functions; every one is declared in `include/SDL3/` (generated from
 the SDL 3.4.20 headers by `tools/gen_headers.py`), exported by `libSDLop.so`
 with the same signature as SDL3, and checked by the `api_exports` test.
 
@@ -321,11 +321,12 @@ with the same signature as SDL3, and checked by the `api_exports` test.
 | OpenGL / Vulkan | GLX (X11 desktop GL) and EGL contexts (`SDL_GL_*`, `SDL_GL_ExtensionSupported`), `SDL_EGL_*` (current display/config/surface, attribute callbacks; NULL for GLX contexts, as stock), Vulkan WSI (`SDL_Vulkan_*`) |
 | Filesystem | `SDL_GetBasePath`, `SDL_GetPrefPath`, `SDL_GetUserFolder` (XDG), `SDL_CreateDirectory`, `SDL_EnumerateDirectory`, `SDL_GetPathInfo`, `SDL_CopyFile`, `SDL_RenamePath`, `SDL_RemovePath`, `SDL_GetCurrentDirectory` (no `SDL_GlobDirectory`) |
 | Joystick / gamepad | Linux evdev backend (`SDL_joystick_evdev.c`): `/dev/input/event*` enumeration + hotplug (inotify with an mtime-gated fallback, like SDL3), axes/buttons/hats, device events and a generic gamepad mapping; no new dependencies. On Windows the dummy backend is used. With no controller attached the whole `SDL_joystick.h` / `SDL_gamepad.h` API behaves like stock SDL3: empty lists, failing opens, harmless NULL handles, working string/label helpers (`tests/test_evdev_joystick.c` uses uinput) |
+| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput |
 | Misc | assertions (`SDL_assert` handler/report, `SDL_ASSERT` hint), message boxes (zenity, like SDL3 on Wayland), `SDL_OpenURL` (xdg-open), `SDL_GetPowerInfo` (sysfs), GUID strings, system theme (settings portal, `SDL_EVENT_SYSTEM_THEME_CHANGED`) and window progress (Unity launcher API) over a built-in D-Bus client (no libdbus; `SDLOP_NO_DBUS=1` turns it off), file dialogs (`SDL_Show*FileDialog`, `SDL_ShowOpenFolderDialog`: xdg-desktop-portal, else zenity; `SDL_HINT_FILE_DIALOG_DRIVER`; modal to the parent window on X11 and, through xdg-foreign, on Wayland). D-Bus, portals and the zenity dialogs are POSIX-only; Windows builds neither |
 
 Unsupported with an SDL error (like a stock SDL3 build without that feature):
 FOURCC/YUV surfaces, RLE acceleration, BMP/PNG I/O (needs `SDL_IOStream`).
-Out of scope by design: audio, renderer, GPU, sensors, camera and iostream.
+Out of scope by design: audio, renderer, GPU, camera and iostream.
 
 `struct`/enum/constant ABI is byte-identical to SDL3 3.4.20 (verified by an
 offset/value harness compiled against both header sets), and SDLop's exported
@@ -378,7 +379,12 @@ ctest --test-dir build-abi -R abi_check --output-on-failure
 Build switches: `SDLop_BUILD_TESTS`, `SDLop_BUILD_EXAMPLES`,
 `SDLop_BUILD_BENCHMARKS` (all ON by default) and `SDLop_BUILD_TOOLS` (default:
 same as `SDLop_BUILD_TESTS`). The tools are `wl_injector` and the behaviour
-probes. The Wayland input injectors are skipped, with a configure message,
+probes. On Linux, `SDLop_INPUT_BACKEND=epoll` (default) selects the single
+multiplexing input worker; `SDLop_INPUT_BACKEND=threads` selects one
+blocking-`read()` thread per device instead, supervised by a small control
+thread that cancels the readers at shutdown. Both backends feed the same
+SPSC rings and callback API; the threads backend serializes ring publication
+because several device threads can publish concurrently. The Wayland input injectors are skipped, with a configure message,
 when wayland-client, libxkbcommon or the vendored virtual-input protocol
 XMLs (`tests/protocols/`) are missing.
 

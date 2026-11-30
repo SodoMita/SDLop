@@ -150,6 +150,67 @@ UInputDevice *uinput_synth_create_joystick(const char *name,
     return dev;
 }
 
+UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro)
+{
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) {
+        fd = open("/dev/input/uinput", O_WRONLY | O_NONBLOCK);
+    }
+    if (fd < 0) {
+        return NULL;
+    }
+
+    if (ioctl(fd, UI_SET_EVBIT, EV_SYN) < 0 ||
+        ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0) {
+        close(fd);
+        return NULL;
+    }
+    /* A gyro exposes only ABS_RX/RY/RZ: the worker's accel fallback also
+     * matches ABS_X/Y/Z, which would misclassify a device carrying both
+     * ranges as an accelerometer. */
+    uint16_t axes[] = { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ };
+    const int base = gyro ? 3 : 0;
+    for (int i = base; i < base + 3; i++) {
+        struct uinput_abs_setup abs;
+        memset(&abs, 0, sizeof(abs));
+        abs.code = axes[i];
+        abs.absinfo.minimum = -32768;
+        abs.absinfo.maximum = 32767;
+        if (ioctl(fd, UI_SET_ABSBIT, axes[i]) < 0 ||
+            ioctl(fd, UI_ABS_SETUP, &abs) < 0) {
+            close(fd);
+            return NULL;
+        }
+    }
+    if (!gyro && ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_ACCELEROMETER) < 0) {
+        /* not fatal: the ABS_X/Y/Z fallback classification still applies */
+    }
+    /* A gyro must NOT advertise INPUT_PROP_ACCELEROMETER: the worker checks
+     * that property first and would classify it as an accelerometer. */
+
+    struct uinput_setup setup;
+    memset(&setup, 0, sizeof(setup));
+    snprintf(setup.name, UINPUT_MAX_NAME_SIZE, "%s", name ? name : "sdlop-sensor");
+    setup.id.bustype = BUS_USB;
+    setup.id.vendor = 0x1234;
+    setup.id.product = gyro ? 0x5679 : 0x5678;
+    setup.id.version = 0x0100;
+    if (ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        close(fd);
+        return NULL;
+    }
+
+    UInputDevice *dev = calloc(1, sizeof(*dev));
+    if (!dev) {
+        ioctl(fd, UI_DEV_DESTROY);
+        close(fd);
+        return NULL;
+    }
+    dev->fd = fd;
+    usleep(200 * 1000);
+    return dev;
+}
+
 void uinput_synth_destroy(UInputDevice *dev)
 {
     if (!dev) {

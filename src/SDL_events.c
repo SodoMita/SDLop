@@ -236,13 +236,11 @@ static _Atomic int side_pending;
 
 static void wake_main_thread(void)
 {
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-#if defined(SDLOP_HAVE_EVENTFD) && SDLOP_HAVE_EVENTFD
-    SDLOP_WakeFdSignal(sdlop.wake_fd, -1);
-#else
-    SDLOP_WakeFdSignal(sdlop.wake_fd, sdlop.wake_write_fd);
-#endif
-#elif defined(_WIN32)
+    if (sdlop.wake_fd >= 0) {
+        uint64_t one = 1;
+        (void)!write(sdlop.wake_fd, &one, sizeof(one));
+    }
+#ifdef _WIN32
     if (sdlop.wake_handle) {
         SetEvent((HANDLE)sdlop.wake_handle);
     }
@@ -486,6 +484,18 @@ void SDL_SetEventEnabled(Uint32 type, bool enabled)
 {
     Uint8 hi = (Uint8)((type >> 8) & 0xff);
     Uint8 lo = (Uint8)(type & 0xff);
+    /* internal toggles must fire even when the public disabled mask is
+     * already in the requested state (SDL_EVENT_SENSOR_UPDATE is enabled
+     * by default, so the first call would otherwise early-return) */
+    if (type == SDL_EVENT_TEXT_INPUT || type == SDL_EVENT_TEXT_EDITING) {
+        /* nothing else to toggle: SDLop has no IME to switch off */
+    }
+    if (type == SDL_EVENT_DROP_FILE || type == SDL_EVENT_DROP_TEXT) {
+        SDLOP_ToggleDragAndDropSupport();
+    }
+    if (type == SDL_EVENT_SENSOR_UPDATE) {
+        SDLOP_SetSensorEventsEnabled(enabled);
+    }
     bool current = SDL_EventEnabled(type);
     if (enabled == current) {
         return;
@@ -500,12 +510,6 @@ void SDL_SetEventEnabled(Uint32 type, bool enabled)
             disabled_events[hi]->bits[lo / 32] |= (1u << (lo & 31));
             SDL_FlushEvent(type);
         }
-    }
-    if (type == SDL_EVENT_TEXT_INPUT || type == SDL_EVENT_TEXT_EDITING) {
-        /* nothing else to toggle: SDLop has no IME to switch off */
-    }
-    if (type == SDL_EVENT_DROP_FILE || type == SDL_EVENT_DROP_TEXT) {
-        SDLOP_ToggleDragAndDropSupport();
     }
 }
 
@@ -1053,7 +1057,8 @@ bool SDL_WaitEventTimeout(SDL_Event *event, Sint32 timeoutMS)
         if (nfds > 0) {
             poll(pfds, (nfds_t)nfds, wait_ms);
             if (wake_index >= 0 && (pfds[wake_index].revents & POLLIN)) {
-                SDLOP_WakeFdReset(sdlop.wake_fd);
+                uint64_t val;
+                (void)!read(sdlop.wake_fd, &val, sizeof(val)); /* reset */
             }
         } else {
             SDL_Delay((Uint32)wait_ms);

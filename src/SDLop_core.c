@@ -7,18 +7,17 @@
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_joystick_internal.h"
-#include "internal/sdlop_portable.h"
+#ifndef __EMSCRIPTEN__
+#ifndef _WIN32
+#include <sys/eventfd.h>
+#endif
+#endif
 #include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
 
-SDLop_Globals sdlop = {
-    .wake_fd = -1,
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && (!defined(SDLOP_HAVE_EVENTFD) || !SDLOP_HAVE_EVENTFD)
-    .wake_write_fd = -1,
-#endif
-};
+SDLop_Globals sdlop;
 bool sdlop_quitting;
 
 /* ------------------------------------------------------------------ */
@@ -72,44 +71,12 @@ const char *SDL_GetRevision(void)
 
 const char *SDL_GetPlatform(void)
 {
-#if defined(SDL_PLATFORM_AIX)
-    return "AIX";
-#elif defined(SDL_PLATFORM_ANDROID)
-    return "Android";
-#elif defined(SDL_PLATFORM_BSDI)
-    return "BSDI";
-#elif defined(SDL_PLATFORM_EMSCRIPTEN)
-    return "Emscripten";
-#elif defined(SDL_PLATFORM_FREEBSD)
-    return "FreeBSD";
-#elif defined(SDL_PLATFORM_HAIKU)
-    return "Haiku";
-#elif defined(SDL_PLATFORM_LINUX)
-    return "Linux";
-#elif defined(SDL_PLATFORM_MACOS)
-    return "macOS";
-#elif defined(SDL_PLATFORM_NETBSD)
-    return "NetBSD";
-#elif defined(SDL_PLATFORM_OPENBSD)
-    return "OpenBSD";
-#elif defined(SDL_PLATFORM_QNXNTO)
-    return "QNX Neutrino";
-#elif defined(SDL_PLATFORM_SOLARIS)
-    return "Solaris";
-#elif defined(SDL_PLATFORM_WIN32)
+#if defined(_WIN32)
     return "Windows";
-#elif defined(SDL_PLATFORM_VISIONOS)
-    return "visionOS";
-#elif defined(SDL_PLATFORM_IOS)
-    return "iOS";
-#elif defined(SDL_PLATFORM_TVOS)
-    return "tvOS";
-#elif defined(SDL_PLATFORM_HURD)
-    return "GNU/Hurd";
-#elif defined(__DragonFly__)
-    return "DragonFly";
+#elif defined(__EMSCRIPTEN__)
+    return "Emscripten";
 #else
-    return "Unknown (see SDL_platform.h)";
+    return "Linux";
 #endif
 }
 
@@ -151,20 +118,21 @@ const char *SDLOP_GetExeName(void)
 {
     static char name[256];
     if (!name[0]) {
-#if !defined(__EMSCRIPTEN__)
-        char *path = SDLOP_ReadExePath();
-        if (path) {
-            const char *base = strrchr(path, '/');
-#ifdef _WIN32
-            const char *bslash = strrchr(path, '\\');
-            if (bslash && (!base || bslash > base)) {
-                base = bslash;
-            }
-#endif
+#if defined(_WIN32)
+        wchar_t wpath[1024];
+        char path[1024];
+        if (GetModuleFileNameW(NULL, wpath, (DWORD)SDL_arraysize(wpath)) > 0 &&
+            WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path, (int)sizeof(path), NULL, NULL) > 0) {
+            const char *base = strrchr(path, '\\');
             SDL_strlcpy(name, base ? base + 1 : path, sizeof(name));
-            SDL_free(path);
-        } else {
-            SDL_ClearError();
+        }
+#elif !defined(__EMSCRIPTEN__)
+        char path[1024];
+        ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (n > 0) {
+            path[n] = '\0';
+            const char *base = strrchr(path, '/');
+            SDL_strlcpy(name, base ? base + 1 : path, sizeof(name));
         }
 #endif
     }
@@ -221,6 +189,11 @@ static bool subsystem_init(SDL_InitFlags flags)
             return false;
         }
     }
+    if (flags & SDL_INIT_SENSOR) {
+        /* never fails for lack of /dev/input: that just means no sensors,
+           like SDL3's dummy backend on Linux */
+        SDLOP_InitSensors();
+    }
     if (flags & (SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
         if (!SDLOP_InitJoysticks()) {
             return false;
@@ -266,13 +239,32 @@ static void subsystem_quit(SDL_InitFlags flags)
     if (flags & SDL_INIT_HAPTIC) {
         SDLOP_QuitHaptics();
     }
+    const bool quit_sensors = (flags & SDL_INIT_SENSOR) != 0;
+    if (quit_sensors) {
+        /* Disables callbacks and clears the sensor list. Retired callback
+         * snapshots are reclaimed below, only after the worker is joined. */
+        SDLOP_QuitSensors();
+    }
+    bool worker_stopped = false;
     if (flags & SDL_INIT_VIDEO) {
         /* the evdev worker on Linux, the Raw Input worker on Windows; a no-op
          * when neither was started */
         SDLOP_RawInputQuit();
+        worker_stopped = true;
         SDLOP_VideoQuit();
         SDLOP_KeyboardQuit();
         SDLOP_DevicesQuit();
+    } else if (quit_sensors && !SDL_WasInit(SDL_INIT_VIDEO)) {
+        /* A sensor-only init may have started the worker by itself. If video
+         * is still initialized the worker belongs to it and keeps running. */
+        SDLOP_RawInputQuit();
+        worker_stopped = true;
+    }
+    /* Reclaim snapshots only when no worker can be holding one. Quitting
+     * the sensor subsystem alone while video is alive leaves them allocated
+     * until the worker is finally joined by SDL_Quit(). */
+    if (quit_sensors && worker_stopped) {
+        SDLOP_SensorCallbacksQuit();
     }
 }
 
@@ -294,11 +286,10 @@ bool SDL_Init(SDL_InitFlags flags)
         sdlop.wake_handle = CreateEventW(NULL, FALSE, FALSE, NULL);
 #endif
 #else
-#if defined(SDLOP_HAVE_EVENTFD) && SDLOP_HAVE_EVENTFD
-        SDLOP_WakeFdCreate(&sdlop.wake_fd, NULL);
-#else
-        SDLOP_WakeFdCreate(&sdlop.wake_fd, &sdlop.wake_write_fd);
-#endif
+        sdlop.wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (sdlop.wake_fd < 0) {
+            sdlop.wake_fd = -1;
+        }
 #endif
         sdlop.init_done = true;
     }
@@ -351,17 +342,21 @@ void SDL_Quit(void)
         subsystem_quit(sdlop.init_flags);
         sdlop.init_flags = 0;
     }
+    /* The app may have quit the sensor subsystem earlier while video was
+     * still active (subsystem_quit then kept the worker and skipped
+     * SDLOP_SensorCallbacksQuit()). No later subsystem_quit will run, so
+     * reclaim pending snapshots here. Both calls are no-ops when their
+     * subsystem was never started. */
+    SDLOP_RawInputQuit(); /* guarantee the worker is joined first */
+    SDLOP_SensorCallbacksQuit();
     SDLOP_QuitTimers();
     SDLOP_QuitEvents();
     SDLOP_QuitClipboard();
     SDLOP_QuitFilesystem();
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-#if defined(SDLOP_HAVE_EVENTFD) && SDLOP_HAVE_EVENTFD
-    SDLOP_WakeFdClose(&sdlop.wake_fd, NULL);
-#else
-    SDLOP_WakeFdClose(&sdlop.wake_fd, &sdlop.wake_write_fd);
-#endif
-#endif
+    if (sdlop.wake_fd >= 0) {
+        close(sdlop.wake_fd);
+        sdlop.wake_fd = -1;
+    }
 #if defined(_WIN32)
     if (sdlop.wake_handle) {
         CloseHandle((HANDLE)sdlop.wake_handle);
@@ -373,9 +368,6 @@ void SDL_Quit(void)
     SDLOP_ReleaseTimerHandles();
     memset(&sdlop, 0, sizeof(sdlop));
     sdlop.wake_fd = -1;
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && (!defined(SDLOP_HAVE_EVENTFD) || !SDLOP_HAVE_EVENTFD)
-    sdlop.wake_write_fd = -1;
-#endif
     SDLOP_ResetTouchMouse();
     SDLOP_AssertionsQuit(); /* report uses the log */
     SDLOP_QuitLog();
