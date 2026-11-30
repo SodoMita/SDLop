@@ -752,16 +752,15 @@ SDL_Sensor *SDLOP_FindSensorByDeviceIndex(int device_index);
 void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_timestamp, const float *data, int num_values);
 bool SDLOP_InitSensors(void);
 void SDLOP_QuitSensors(void);
+/* Free retired worker callback snapshots; must run after the worker joined. */
+void SDLOP_SensorCallbacksQuit(void);
 void SDLOP_SetSensorEventsEnabled(bool enabled);
 bool SDLOP_SensorEventsEnabled(void);
 /* SDLop extension: worker-thread sensor callbacks (SDLop.h has the typedef) */
-#ifdef __linux__
+/* Implemented in sdlop_evdev.c (compiled on all platforms; no-op when the
+ * evdev worker/sensor source is unavailable). Declared in SDL3/SDLop.h. */
 SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
 SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
-#else
-static inline bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata) { (void)instance_id; (void)cb; (void)userdata; return false; }
-static inline void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb) { (void)cb; }
-#endif
 #ifdef __linux__
 SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index);
 void SDLOP_RemoveSensor(SDL_SensorID instance_id);
@@ -771,6 +770,7 @@ const char *SDLOP_EvdevSensorName(int device_index);
 SDL_SensorType SDLOP_EvdevSensorType(int device_index);
 int SDLOP_EvdevSensorNonPortableType(int device_index);
 SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index);
+int SDLOP_EvdevSensorDeviceIndex(int device_index);
 void SDLOP_EvdevSensorsInit(void);
 void SDLOP_EvdevSensorsQuit(void);
 void SDLOP_RawInputAddSensors(void);
@@ -783,6 +783,7 @@ static inline const char *SDLOP_EvdevSensorName(int device_index) { (void)device
 static inline SDL_SensorType SDLOP_EvdevSensorType(int device_index) { (void)device_index; return SDL_SENSOR_INVALID; }
 static inline int SDLOP_EvdevSensorNonPortableType(int device_index) { (void)device_index; return -1; }
 static inline SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index) { (void)device_index; return 0; }
+static inline int SDLOP_EvdevSensorDeviceIndex(int device_index) { (void)device_index; return -1; }
 static inline void SDLOP_EvdevSensorsInit(void) {}
 static inline void SDLOP_EvdevSensorsQuit(void) {}
 static inline void SDLOP_RawInputAddSensors(void) {}

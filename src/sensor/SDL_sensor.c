@@ -113,11 +113,12 @@ static SDL_SensorID SDL_EVDEV_SensorGetDeviceInstanceID(int device_index) { retu
 
 static bool SDL_EVDEV_SensorOpen(struct SDL_Sensor *sensor, int device_index)
 {
-    /* The device is already open in the worker; nothing to do here. */
+    /* The device is already open in the worker. The driver index is an
+     * ordinal among sensors; SDL_Sensors are keyed by the raw device slot,
+     * so map it back or GetSensorData/events will look up the wrong sensor. */
     if (sensor) {
-        sensor->device_index = device_index;
+        sensor->device_index = SDLOP_EvdevSensorDeviceIndex(device_index);
     }
-    (void)device_index;
     return true;
 }
 
@@ -156,14 +157,18 @@ static SDL_SensorDriver *SDL_sensor_drivers[] = {
 
 static SDL_Sensor *SDL_sensors = NULL;
 static bool SDL_sensors_initialized = false;
+#ifdef __linux__
 static SDL_SensorID SDL_next_sensor_instance_id = 1;
+#endif
 
 /* Mirrors SDL_SetEventEnabled(SDL_EVENT_SENSOR_UPDATE) for the evdev
    worker (main thread writes via SDLOP_SetSensorEventsEnabled, the worker
    reads relaxed - a stale value only drops or spills one ring marker,
    never a callback). Defined here (core) so the flag exists on every
-   platform; the worker only exists on Linux. */
-static _Atomic bool sdlop_sensor_events_enabled = false;
+   platform; the worker only exists on Linux. SDL_EVENT_SENSOR_UPDATE is
+   enabled by default, so the worker must arm its marker path at sensor
+   init even if the application never calls SDL_SetEventEnabled(). */
+static _Atomic bool sdlop_sensor_events_enabled = true;
 
 void SDLOP_SetSensorEventsEnabled(bool enabled)
 {
@@ -184,8 +189,6 @@ bool SDLOP_SensorEventsEnabled(void)
 /* ------------------------------------------------------------------ */
 /* Internal helpers (main thread owns the list)                        */
 /* ------------------------------------------------------------------ */
-
-#ifdef __linux__
 
 #ifdef __linux__
 
@@ -248,8 +251,6 @@ void SDLOP_RemoveAllSensors(void)
 
 #endif /* __linux__ */
 
-#endif /* __linux__ */
-
 SDL_Sensor *SDLOP_FindSensorByID(SDL_SensorID instance_id)
 {
     SDL_Sensor *sensor = SDL_sensors;
@@ -286,6 +287,10 @@ bool SDLOP_InitSensors(void)
     if (SDL_sensors_initialized) {
         return true;
     }
+    /* Sync the worker's marker flag with the public event mask: sensor
+       events are enabled by default, and an app may also have disabled
+       them before this (late) subsystem init. */
+    SDLOP_SetSensorEventsEnabled(SDL_EventEnabled(SDL_EVENT_SENSOR_UPDATE));
     for (int i = 0; i < (int)SDL_arraysize(SDL_sensor_drivers); ++i) {
         if (SDL_sensor_drivers[i] && SDL_sensor_drivers[i]->Init()) {
             SDL_sensor_driver_enabled[i] = true;
@@ -312,6 +317,9 @@ void SDLOP_QuitSensors(void)
             SDL_sensor_driver_enabled[i] = false;
         }
     }
+    /* The list is rebuilt from the worker's slots on the next init. Without
+     * this, stale sensors survive SDL_Quit/SDL_Init cycles and leak. */
+    SDLOP_RemoveAllSensors();
     SDL_sensors_initialized = false;
 }
 
@@ -319,26 +327,10 @@ void SDLOP_QuitSensors(void)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-
-bool SDL_SensorsInitialized(void)
-{
-    return SDL_sensors_initialized;
-}
-
-void SDL_QuitSensors(void)
-{
-    if (!SDL_sensors_initialized) {
-        return;
-    }
-    while (SDL_sensors) {
-        SDL_sensors->ref_count = 1;
-        SDL_CloseSensor(SDL_sensors);
-    }
-    for (int i = 0; i < (int)SDL_arraysize(SDL_sensor_drivers); ++i) {
-        SDL_sensor_drivers[i]->Quit();
-    }
-    SDL_sensors_initialized = false;
-}
+/* SDL 3.4.20's SDL_SensorsInitialized()/SDL_QuitSensors() are internal
+ * globals, not part of the public headers: exporting them would make the
+ * api_exports_check gate fail. SDLop's subsystem teardown is handled by
+ * SDLOP_QuitSensors() above, so they are intentionally absent here. */
 
 SDL_SensorID *SDL_GetSensors(int *count)
 {
@@ -580,7 +572,9 @@ void SDL_CloseSensor(SDL_Sensor *sensor)
     SDL_free(sensor);
 }
 
-void SDL_UpdateSensor(SDL_Sensor *sensor)
+/* Not a public SDL 3.4.20 API; keep it internal so no undeclared symbol is
+ * exported by the shared library (see tools/api_exports_check.sh). */
+static void update_sensor(SDL_Sensor *sensor)
 {
     if (!SDLOP_SensorValid(sensor)) {
         SDL_InvalidParamError("sensor");
@@ -595,7 +589,7 @@ void SDL_UpdateSensors(void)
         return;
     }
     for (SDL_Sensor *sensor = SDL_sensors; sensor; sensor = sensor->next) {
-        sensor->driver->Update(sensor);
+        update_sensor(sensor);
     }
     for (int i = 0; i < (int)SDL_arraysize(SDL_sensor_drivers); ++i) {
         SDL_sensor_drivers[i]->Detect();
@@ -625,3 +619,24 @@ void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_
         SDLOP_PushEventInternal(&event);
     }
 }
+
+#ifndef __linux__
+bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata)
+{
+    (void)instance_id;
+    (void)userdata;
+    if (!cb) {
+        return SDL_SetError("NULL callback");
+    }
+    return SDL_SetError("Sensor callbacks are not supported on this platform");
+}
+
+void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb)
+{
+    (void)cb;
+}
+
+void SDLOP_SensorCallbacksQuit(void)
+{
+}
+#endif
