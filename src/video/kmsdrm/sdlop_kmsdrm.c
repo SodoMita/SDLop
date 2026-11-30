@@ -69,7 +69,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <sys/signalfd.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -88,6 +88,7 @@
 static KMSDRM_DeviceData kmsdrm;
 
 static void kmsdrm_destroy_dumb(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata);
+static void kmsdrm_flip_reap(KMSDRM_DeviceData *vid);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -150,7 +151,7 @@ static bool kmsdrm_keep_master(void)
 }
 
 /* Re-acquire DRM master after a VT switch or Vulkan handover. */
-static bool kmsdrm_ensure_master(KMSDRM_DeviceData *vid)
+bool kmsdrm_ensure_master(KMSDRM_DeviceData *vid)
 {
     if (vid->drm_fd < 0) {
         vid->drm_fd = open(vid->devpath, O_RDWR | O_CLOEXEC);
@@ -159,7 +160,11 @@ static bool kmsdrm_ensure_master(KMSDRM_DeviceData *vid)
         }
     }
     if (SDLOP_DRM_drmSetMaster) {
-        SDLOP_DRM_drmSetMaster(vid->drm_fd);
+        /* EINVAL means "this fd is already master"; any other failure means
+         * we do not own the device and must not touch the CRTC. */
+        if (SDLOP_DRM_drmSetMaster(vid->drm_fd) != 0 && errno != EINVAL) {
+            return false;
+        }
     }
     if (SDLOP_DRM_drmAuthMagic && SDLOP_DRM_drmAuthMagic(vid->drm_fd, 0) == -EACCES) {
         return false;
@@ -339,35 +344,55 @@ static int kmsdrm_vt_release_sig = 0;
 static int kmsdrm_vt_acquire_sig = 0;
 static struct sigaction kmsdrm_vt_old_release;
 static struct sigaction kmsdrm_vt_old_acquire;
-static sigset_t kmsdrm_vt_saved_mask;   /* main-thread mask before we blocked */
-static bool kmsdrm_vt_mask_saved;
-static int kmsdrm_vt_signal_fd = -1;    /* signalfd owning the VT signals (swa) */
+static int kmsdrm_vt_pipe[2] = { -1, -1 }; /* signal handler -> event loop */
 static bool kmsdrm_vt_kb_off = false;   /* K_OFF is ours (a raw keyboard exists) */
 static bool kmsdrm_vt_raw_attached = false; /* raw input delivers our key events */
+static bool kmsdrm_vt_refused = false;  /* console already owned by another program */
+/* Backup for a full self-pipe: the kernel waits for VT_RELDISP, so a dropped
+ * byte must never lose a release/acquire request. */
+static volatile sig_atomic_t kmsdrm_vt_release_pending = 0;
+static volatile sig_atomic_t kmsdrm_vt_acquire_pending_sig = 0;
 
-/* VT signals are consumed through a non-blocking signalfd polled by the
- * event loop (swa behavior) instead of sigaction handlers + a flag: the
- * driver can report VT switch requests as readable on an fd. A do-nothing
- * parachute handler is installed on the two signals so a thread we do not
- * control (e.g. an application thread created before init) never takes the
- * default disposition (SIGUSR1/RT-signal default is process termination).
- * The release/acquire signals themselves are blocked in the main thread and
- * in the raw-input worker thread (published via sdlop.vt_signals); they are
- * never delivered as signals, only read from the fd. */
-static void kmsdrm_vt_noop(int signum)
+/* VT signals are delivered to whichever thread happens to be unblocked -
+ * with several threads in the process this is not predictable, so a signalfd
+ * alone could silently miss them (the kernel then waits forever for VT_RELDISP).
+ * A self-pipe handler makes delivery thread-independent: every request is
+ * written to a pipe that the event loop already polls, regardless of which
+ * thread receives the signal. The signals are still published in
+ * sdlop.vt_signals so SDLop's input threads can leave them to this handler. */
+static void kmsdrm_vt_signal_handler(int signum)
 {
-    (void)signum;
+    uint8_t byte = (uint8_t)signum;
+    ssize_t r;
+    /* Order matters: set the backup flag first, so a full pipe cannot lose
+     * the request even if the write fails. */
+    if (signum == kmsdrm_vt_release_sig) {
+        kmsdrm_vt_release_pending = 1;
+    } else if (signum == kmsdrm_vt_acquire_sig) {
+        kmsdrm_vt_acquire_pending_sig = 1;
+    }
+    do {
+        r = write(kmsdrm_vt_pipe[1], &byte, sizeof(byte));
+    } while (r < 0 && errno == EINTR);
+    (void)r;
 }
 
 static bool kmsdrm_vt_signal_free(int signum, struct sigaction *old_out)
 {
     struct sigaction old;
+    sigset_t blocked;
     memset(&old, 0, sizeof(old));
     if (sigaction(signum, NULL, &old) != 0) {
         return false;
     }
     if (old.sa_handler != SIG_DFL) {
         return false; /* someone owns it */
+    }
+    /* An app that blocks this signal for sigwait() would never run our
+     * handler, leaving the kernel waiting forever for VT_RELDISP. */
+    if (pthread_sigmask(SIG_SETMASK, NULL, &blocked) == 0 &&
+        sigismember(&blocked, signum) == 1) {
+        return false;
     }
     *old_out = old;
     return true;
@@ -394,45 +419,32 @@ static int kmsdrm_vt_find_free_signal(struct sigaction *old_out, int exclude)
     return 0;
 }
 
-/* install the parachute handler + block both signals in the calling thread,
- * then create the signalfd. Returns false (state cleaned up) on any error. */
+/* Install a self-pipe handler for both VT signals. No signal mask changes:
+ * whichever thread receives the signal writes to the pipe polled by the
+ * event loop, so a request can never be lost to another thread. */
 static bool kmsdrm_vt_take_signals(int release_sig, int acquire_sig)
 {
-    struct sigaction noop;
-    memset(&noop, 0, sizeof(noop));
-    noop.sa_handler = kmsdrm_vt_noop;
-    noop.sa_flags = SA_RESTART;
-    sigemptyset(&noop.sa_mask);
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = kmsdrm_vt_signal_handler;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
 
-    if (sigaction(release_sig, &noop, &kmsdrm_vt_old_release) != 0) {
+    if (pipe2(kmsdrm_vt_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        kmsdrm_vt_pipe[0] = kmsdrm_vt_pipe[1] = -1;
         return false;
     }
-    if (sigaction(acquire_sig, &noop, &kmsdrm_vt_old_acquire) != 0) {
-        sigaction(release_sig, &kmsdrm_vt_old_release, NULL);
+    if (sigaction(release_sig, &action, &kmsdrm_vt_old_release) != 0) {
+        close(kmsdrm_vt_pipe[0]);
+        close(kmsdrm_vt_pipe[1]);
+        kmsdrm_vt_pipe[0] = kmsdrm_vt_pipe[1] = -1;
         return false;
     }
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, release_sig);
-    sigaddset(&mask, acquire_sig);
-    if (pthread_sigmask(SIG_BLOCK, &mask, &kmsdrm_vt_saved_mask) != 0) {
-        kmsdrm_vt_mask_saved = false;
-    } else {
-        kmsdrm_vt_mask_saved = true;
-    }
-    if (!kmsdrm_vt_mask_saved) {
+    if (sigaction(acquire_sig, &action, &kmsdrm_vt_old_acquire) != 0) {
         sigaction(release_sig, &kmsdrm_vt_old_release, NULL);
-        sigaction(acquire_sig, &kmsdrm_vt_old_acquire, NULL);
-        kmsdrm_log("KMSDRM: could not block VT signals; leaving VT_AUTO");
-        return false; /* caller falls back to VT_AUTO */
-    }
-    kmsdrm_vt_signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (kmsdrm_vt_signal_fd < 0) {
-        SDLOP_VTRestoreSignalMask(&kmsdrm_vt_saved_mask, release_sig, acquire_sig);
-        kmsdrm_vt_mask_saved = false;
-        sigaction(release_sig, &kmsdrm_vt_old_release, NULL);
-        sigaction(acquire_sig, &kmsdrm_vt_old_acquire, NULL);
-        kmsdrm_log("KMSDRM: signalfd failed (%s); leaving VT_AUTO", strerror(errno));
+        close(kmsdrm_vt_pipe[0]);
+        close(kmsdrm_vt_pipe[1]);
+        kmsdrm_vt_pipe[0] = kmsdrm_vt_pipe[1] = -1;
         return false;
     }
     sdlop.vt_signals[0] = release_sig;
@@ -442,16 +454,15 @@ static bool kmsdrm_vt_take_signals(int release_sig, int acquire_sig)
 
 static void kmsdrm_vt_shutdown(void)
 {
-    if (kmsdrm_vt_signal_fd >= 0) {
-        close(kmsdrm_vt_signal_fd);
-        kmsdrm_vt_signal_fd = -1;
+    kmsdrm_vt_release_pending = 0;
+    kmsdrm_vt_acquire_pending_sig = 0;
+    if (kmsdrm_vt_pipe[0] >= 0) {
+        close(kmsdrm_vt_pipe[0]);
+        close(kmsdrm_vt_pipe[1]);
+        kmsdrm_vt_pipe[0] = kmsdrm_vt_pipe[1] = -1;
     }
     sdlop.vt_signals[0] = 0;
     sdlop.vt_signals[1] = 0;
-    if (kmsdrm_vt_mask_saved) {
-        SDLOP_VTRestoreSignalMask(&kmsdrm_vt_saved_mask, kmsdrm_vt_release_sig, kmsdrm_vt_acquire_sig);
-        kmsdrm_vt_mask_saved = false;
-    }
     if (kmsdrm_vt_release_sig) {
         sigaction(kmsdrm_vt_release_sig, &kmsdrm_vt_old_release, NULL);
         kmsdrm_vt_release_sig = 0;
@@ -480,8 +491,9 @@ static void kmsdrm_vt_shutdown(void)
     kmsdrm_vt_kb_off = false;
 }
 
-static void kmsdrm_vt_init(void)
+static bool kmsdrm_vt_init(void)
 {
+    kmsdrm_vt_refused = false;
     /* VT selection:
      *   1. $TTYNO explicitly requests /dev/tty<N>;
      *   2. otherwise the controlling VT;
@@ -585,13 +597,13 @@ static void kmsdrm_vt_init(void)
     }
     if (fd < 0) {
         kmsdrm_log("KMSDRM: no VT console available; VT switching left to the kernel");
-        return;
+        return false;
     }
     char kbtype = 0;
     if (ioctl(fd, KDGKBTYPE, &kbtype) != 0 || (kbtype != KB_101 && kbtype != KB_84)) {
         close(fd);
         kmsdrm_log("KMSDRM: /dev/tty is not a keyboard console; VT switching left to the kernel");
-        return;
+        return false;
     }
 
     /* A graphics-mode VT or one driven in VT_PROCESS belongs to another
@@ -604,9 +616,10 @@ static void kmsdrm_vt_init(void)
         if ((ioctl(fd, KDGETMODE, &mode) == 0 && mode == KD_GRAPHICS) ||
             (ioctl(fd, VT_GETMODE, &existing) == 0 && existing.mode == VT_PROCESS)) {
             close(fd);
+            kmsdrm_vt_refused = true;
             kmsdrm_log("KMSDRM: VT is already owned by another program (mode=%d vt_mode=%d); "
                        "leaving the console alone", mode, (int)existing.mode);
-            return;
+            return false;
         }
     }
 
@@ -614,13 +627,15 @@ static void kmsdrm_vt_init(void)
     kmsdrm_vt_acquire_sig = kmsdrm_vt_find_free_signal(&kmsdrm_vt_old_acquire,
                                                        kmsdrm_vt_release_sig);
     if (!kmsdrm_vt_release_sig || !kmsdrm_vt_acquire_sig) {
+        close(fd); /* kmsdrm_vt_shutdown() only knows the installed console fd */
         kmsdrm_vt_shutdown();
         kmsdrm_log("KMSDRM: could not claim signals for VT switching; leaving VT_AUTO");
-        return;
+        return false;
     }
     if (!kmsdrm_vt_take_signals(kmsdrm_vt_release_sig, kmsdrm_vt_acquire_sig)) {
+        close(fd);
         kmsdrm_vt_shutdown();
-        return;
+        return false;
     }
 
     struct vt_mode mode;
@@ -630,9 +645,10 @@ static void kmsdrm_vt_init(void)
     mode.acqsig = (short)kmsdrm_vt_acquire_sig;
     mode.frsig = SIGIO;
     if (ioctl(fd, VT_SETMODE, &mode) < 0) {
+        close(fd);
         kmsdrm_vt_shutdown();
         kmsdrm_log("KMSDRM: VT_SETMODE failed (%s); leaving VT_AUTO", strerror(errno));
-        return;
+        return false;
     }
     /* full graphics takeover (swa behavior): disable the kernel keyboard
      * handler so Ctrl-C etc. don't kill us, and switch the VT to graphics
@@ -675,7 +691,7 @@ static void kmsdrm_vt_init(void)
         /* VT_WAITACTIVE cannot be used here: the switch only completes once
            this process acknowledges it from the event loop, i.e. after
            SDL_PumpEvents(), so waiting now would deadlock. VT_ACTIVATE is
-           asynchronous; the acquire request arrives on the signalfd. */
+           asynchronous; the acquire request arrives on the signal pipe. */
         if (ioctl(fd, VT_ACTIVATE, vt_num) != 0) {
             kmsdrm_log("KMSDRM: could not switch to VT %d: %s", vt_num, strerror(errno));
         } else {
@@ -686,6 +702,7 @@ static void kmsdrm_vt_init(void)
     }
     kmsdrm_log("KMSDRM: VT switching handled (relsig=%d acqsig=%d)",
                kmsdrm_vt_release_sig, kmsdrm_vt_acquire_sig);
+    return true;
 }
 
 /* release the current VT: free GL scanouts (GBM/EGL does not know we lost
@@ -712,9 +729,17 @@ static void kmsdrm_vt_console_release(void)
     }
 }
 
+/* Give the console back. The kernel is blocked in VT_RELDISP until this
+ * returns, so nothing here may wait for a page flip, an app frame, or a GBM
+ * teardown: that is the wlroots/libseat difference that caused the freezes.
+ * GBM/EGL scanouts are left intact and reused on switch-back; present paths
+ * check vt_active, so they cannot touch the CRTC while another VT is active. */
 static void kmsdrm_vt_release(void)
 {
     KMSDRM_DeviceData *vid = &kmsdrm;
+    vid->vt_active = false;
+    vid->vt_acquire_pending = false;
+
     /* detach every HW cursor (best effort; DRM master is still ours here) */
     for (int i = 0; i < vid->num_displays; i++) {
         KMSDRM_DisplayData *dd = &vid->displays[i];
@@ -727,20 +752,13 @@ static void kmsdrm_vt_release(void)
         if (!windata) {
             continue;
         }
-        if (windata->waiting_for_flip) {
-            KMSDRM_WaitPageflip(vid, windata, 500);
-        }
-        if (windata->gl_active) {
-            KMSDRM_DestroyGLSurfaces(windata);
-        }
+        /* A flip still in flight keeps its cookie and buffers alive; it is
+         * reaped by the event loop or waited for by the next present. */
         windata->crtc_programmed = false;
         windata->sw_front = -1;
         windata->sw_cursor_blended = false;
-        /* Do not let a present between RELDISP and the acquire signal call
-         * drmSetMaster and program our framebuffer onto the other VT. */
         windata->lost_master = true;
     }
-    vid->vt_active = false;
     if (SDLOP_DRM_drmDropMaster) {
         SDLOP_DRM_drmDropMaster(vid->drm_fd);
     }
@@ -748,6 +766,7 @@ static void kmsdrm_vt_release(void)
     if (kmsdrm_vt_console_fd >= 0 && ioctl(kmsdrm_vt_console_fd, VT_RELDISP, 1) != 0) {
         kmsdrm_log("KMSDRM: VT_RELDISP(1) failed: %s", strerror(errno));
     }
+    kmsdrm_flip_reap(vid);
 }
 
 /* acquire the VT: take DRM master back; windows reprogram their CRTC on the
@@ -773,12 +792,12 @@ static void kmsdrm_vt_console_take(void)
     }
 }
 
-static void kmsdrm_vt_acquire(void)
+/* Finish a successful VT acquire. Called from the signal handler path and
+ * from PumpEvents when a master handover could not be completed immediately. */
+static void kmsdrm_vt_finish_acquire(KMSDRM_DeviceData *vid)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
-    kmsdrm_vt_console_take();
-    kmsdrm_ensure_master(vid);
     vid->vt_active = true;
+    vid->vt_acquire_pending = false;
     /* the cursor plane was taken down on switch-away: put the sprite back
        (kmsdrm_refresh_cursors re-uploads the image and shows it when the
        pointer belongs to us again) */
@@ -786,12 +805,28 @@ static void kmsdrm_vt_acquire(void)
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
         KMSDRM_WindowData *windata = (KMSDRM_WindowData *)w->driverdata;
         if (windata) {
+            windata->lost_master = false;
             windata->crtc_programmed = false;
             /* swa: defer a draw request for every window after re-acquiring
              * the VT; we have no draw callback, so arm EXPOSED instead -
              * apps repaint on it instead of showing a stale/blank CRTC */
             KMSDRM_DeferEvent(w, KMSDRM_DEFER_DRAW);
         }
+    }
+}
+
+static void kmsdrm_vt_acquire(void)
+{
+    KMSDRM_DeviceData *vid = &kmsdrm;
+    kmsdrm_vt_console_take();
+    if (!kmsdrm_ensure_master(vid)) {
+        /* The VT is ours but the DRM device is not: stay inactive and retry
+         * from PumpEvents. Never present over another master's screen. */
+        kmsdrm_log("KMSDRM: VT acquired but DRM master could not be taken; retrying");
+        vid->vt_active = false;
+        vid->vt_acquire_pending = true;
+    } else {
+        kmsdrm_vt_finish_acquire(vid);
     }
     if (kmsdrm_vt_console_fd >= 0) {
         ioctl(kmsdrm_vt_console_fd, VT_RELDISP, VT_ACKACQ);
@@ -800,30 +835,33 @@ static void kmsdrm_vt_acquire(void)
 
 static void kmsdrm_vt_check(void)
 {
-    if (kmsdrm_vt_signal_fd < 0) {
+    if (kmsdrm_vt_pipe[0] < 0) {
         return;
     }
+    /* The pipe is only a wakeup: the handler sets the sig_atomic_t flags
+     * before writing, so a full pipe can never drop a request. */
     for (;;) {
-        struct signalfd_siginfo signal_info;
-        ssize_t len = read(kmsdrm_vt_signal_fd, &signal_info, sizeof(signal_info));
-        if (len < 0) {
-            if (errno == EAGAIN) {
-                break;
+        uint8_t byte = 0;
+        ssize_t len = read(kmsdrm_vt_pipe[0], &byte, sizeof(byte));
+        if (len <= 0) {
+            if (len < 0 && errno != EAGAIN && errno != EINTR) {
+                kmsdrm_log("KMSDRM: read from VT signal pipe failed: %s", strerror(errno));
             }
-            kmsdrm_log("KMSDRM: read from VT signalfd failed: %s", strerror(errno));
             break;
         }
-        if (len != sizeof(signal_info)) {
-            kmsdrm_log("KMSDRM: short read from VT signalfd (%zd)", len);
-            break;
-        }
-        if (signal_info.ssi_signo == (uint32_t)kmsdrm_vt_release_sig) {
-            kmsdrm_log("KMSDRM: VT release requested");
-            kmsdrm_vt_release();
-        } else if (signal_info.ssi_signo == (uint32_t)kmsdrm_vt_acquire_sig) {
-            kmsdrm_log("KMSDRM: VT acquire requested");
-            kmsdrm_vt_acquire();
-        }
+    }
+    const bool release = kmsdrm_vt_release_pending != 0;
+    const bool acquire = kmsdrm_vt_acquire_pending_sig != 0;
+    kmsdrm_vt_release_pending = 0;
+    kmsdrm_vt_acquire_pending_sig = 0;
+    /* Release must be acknowledged before the acquire can arrive. */
+    if (release) {
+        kmsdrm_log("KMSDRM: VT release requested");
+        kmsdrm_vt_release();
+    }
+    if (acquire) {
+        kmsdrm_log("KMSDRM: VT acquire requested");
+        kmsdrm_vt_acquire();
     }
 }
 
@@ -1430,6 +1468,19 @@ static void kmsdrm_teardown_display(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *
             dd->cursor_bo = NULL;
         }
     }
+    /* Detach live windows before the connector/CRTC go away. Reusing this
+     * slot for a new connector must never silently retarget a window with
+     * buffers sized for the old mode. */
+    for (SDL_Window *w = sdlop.windows; w; w = w->next) {
+        KMSDRM_WindowData *wd = (KMSDRM_WindowData *)w->driverdata;
+        if (wd && wd->display == dd) {
+            wd->display = NULL;
+            wd->crtc_programmed = false;
+            wd->egl_surface_dirty = true;
+            KMSDRM_DeferEvent(w, KMSDRM_DEFER_DRAW);
+        }
+    }
+
     if (dd->connector) {
         SDLOP_DRM_drmModeFreeConnector(dd->connector);
         dd->connector = NULL;
@@ -1532,7 +1583,20 @@ static void kmsdrm_hotplug_rescan(KMSDRM_DeviceData *vid)
         }
         int slot = -1;
         for (int i = 0; i < vid->num_displays; i++) {
-            if (!vid->displays[i].connected) {
+            if (vid->displays[i].connected) {
+                continue;
+            }
+            /* A retired slot still referenced by a live window must not be
+             * reused: its buffers were sized for the old connector's mode. */
+            bool in_use = false;
+            for (SDL_Window *w = sdlop.windows; w; w = w->next) {
+                KMSDRM_WindowData *wd = (KMSDRM_WindowData *)w->driverdata;
+                if (wd && wd->display == &vid->displays[i]) {
+                    in_use = true;
+                    break;
+                }
+            }
+            if (!in_use) {
                 slot = i;
                 break;
             }
@@ -1567,7 +1631,7 @@ static void kmsdrm_hotplug_rescan(KMSDRM_DeviceData *vid)
 
 void KMSDRM_HotplugCheck(KMSDRM_DeviceData *vid)
 {
-    if (vid->hotplug_fd < 0) {
+    if (vid->hotplug_fd < 0 || !vid->vt_active) {
         return;
     }
     char buf[4096];
@@ -1820,17 +1884,149 @@ KMSDRM_FBInfo *KMSDRM_FBFromBO(int drm_fd, struct gbm_bo *bo)
     return fb_info;
 }
 
+/* ------------------------------------------------------------------ */
+/* Page flips                                                          */
+/*                                                                     */
+/* The kernel keeps the flip cookie until the event arrives. A bool in
+ * the window is not enough: a late event would clear a newer flip, and
+ * a timeout would leave the kernel holding a pointer to freed memory.
+ * Every flip gets its own heap object, matched by the kernel cookie.  */
+/* ------------------------------------------------------------------ */
+
+static KMSDRM_Flip *kmsdrm_flip_alloc(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata)
+{
+    KMSDRM_DisplayData *dd = windata->display;
+    if (windata->flip) {
+        errno = EBUSY; /* wlroots-style guard: never queue a second flip */
+        return NULL;
+    }
+    if (!dd || !dd->crtc) {
+        errno = ENODEV;
+        return NULL;
+    }
+    KMSDRM_Flip *flip = (KMSDRM_Flip *)calloc(1, sizeof(*flip));
+    if (!flip) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    flip->crtc_id = dd->crtc->crtc_id;
+    flip->window = windata;
+    flip->next = vid->flips;
+    vid->flips = flip;
+    windata->flip = flip;
+    return flip;
+}
+
+static void kmsdrm_flip_unlink(KMSDRM_DeviceData *vid, KMSDRM_Flip *flip)
+{
+    KMSDRM_Flip **link = &vid->flips;
+    while (*link) {
+        if (*link == flip) {
+            *link = flip->next;
+            flip->next = NULL;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+static void kmsdrm_flip_free(KMSDRM_DeviceData *vid, KMSDRM_Flip *flip)
+{
+    if (!flip) {
+        return;
+    }
+    kmsdrm_flip_unlink(vid, flip);
+    if (flip->window && flip->window->flip == flip) {
+        flip->window->flip = NULL;
+    }
+    free(flip);
+}
+
+/* Free resources of windows that were destroyed while their flip was still
+ * in flight. This runs only after the kernel has signalled the cookie. */
+static void kmsdrm_flip_reap(KMSDRM_DeviceData *vid)
+{
+    KMSDRM_Flip **link = &vid->flips;
+    while (*link) {
+        KMSDRM_Flip *flip = *link;
+        if (!flip->abandoned || !flip->done) {
+            link = &flip->next;
+            continue;
+        }
+        *link = flip->next;
+        KMSDRM_WindowData *windata = flip->window;
+        free(flip);
+        if (windata) {
+            KMSDRM_DestroyGLSurfaces(windata);
+            kmsdrm_destroy_dumb(vid, windata);
+            free(windata);
+        }
+    }
+}
+
+/* Free all flip cookies at shutdown: the DRM fd is about to close, so no
+ * further events can arrive to reap abandoned ones. */
+static void kmsdrm_flip_drain(KMSDRM_DeviceData *vid)
+{
+    KMSDRM_Flip *flip = vid->flips;
+    while (flip) {
+        KMSDRM_Flip *next = flip->next;
+        KMSDRM_WindowData *windata = flip->window;
+        bool abandoned = flip->abandoned;
+        free(flip);
+        if (windata && abandoned) {
+            KMSDRM_DestroyGLSurfaces(windata);
+            kmsdrm_destroy_dumb(vid, windata);
+            free(windata);
+        }
+        flip = next;
+    }
+    vid->flips = NULL;
+    for (SDL_Window *w = sdlop.windows; w; w = w->next) {
+        KMSDRM_WindowData *windata = (KMSDRM_WindowData *)w->driverdata;
+        if (windata && windata->flip) {
+            windata->flip = NULL;
+        }
+    }
+}
+
+int KMSDRM_QueueFlip(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata,
+                     uint32_t fb_id, bool use_atomic, uint32_t page_flip_flags)
+{
+    KMSDRM_Flip *flip = kmsdrm_flip_alloc(vid, windata);
+    if (!flip) {
+        return -1; /* errno set by kmsdrm_flip_alloc */
+    }
+    int ret;
+    if (use_atomic) {
+        ret = KMSDRM_AtomicFlip(vid, windata->display, fb_id, flip);
+    } else {
+        ret = SDLOP_DRM_drmModePageFlip(vid->drm_fd, flip->crtc_id, fb_id,
+                                        page_flip_flags, flip);
+    }
+    if (ret != 0) {
+        int err = errno;
+        kmsdrm_flip_free(vid, flip);
+        errno = err;
+    }
+    return ret;
+}
+
 void KMSDRM_FlipHandler(int fd, unsigned int frame, unsigned int sec, unsigned int usec,
                         unsigned int crtc_id, void *data)
 {
     (void)fd; (void)frame; (void)sec; (void)usec; (void)crtc_id;
     if (data) {
-        *((bool *)data) = false;
+        ((KMSDRM_Flip *)data)->done = true;
     }
 }
 
 bool KMSDRM_WaitPageflip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata, int timeout_ms)
 {
+    KMSDRM_Flip *flip = windata->flip;
+    if (!flip) {
+        return true;
+    }
     drmEventContext ev = { 0 };
     struct pollfd pfd = { 0 };
     int elapsed = 0;
@@ -1842,7 +2038,7 @@ bool KMSDRM_WaitPageflip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata,
     pfd.fd = viddata->drm_fd;
     pfd.events = POLLIN;
 
-    while (windata->waiting_for_flip) {
+    while (!flip->done) {
         pfd.revents = 0;
         int ret = poll(&pfd, 1, timeout_ms < 0 ? -1 : step_ms);
 
@@ -1851,16 +2047,17 @@ bool KMSDRM_WaitPageflip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata,
                 continue;
             }
             SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: poll error waiting for page flip");
-            return false;
+            return false; /* keep the cookie: the kernel may still signal it */
         }
-        if (timeout_ms < 0) {
-            /* infinite wait: only EINTR above applies */
-        } else if (ret == 0) {
+        if (timeout_ms >= 0 && ret == 0) {
             elapsed += step_ms;
             if (elapsed >= timeout_ms) {
-                SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
-                             "KMSDRM: page flip did not complete within %d ms", timeout_ms);
-                windata->waiting_for_flip = false; /* assume lost; recover on next present */
+                if (!flip->timed_out) {
+                    SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
+                                 "KMSDRM: page flip did not complete within %d ms; "
+                                 "keeping the cookie until its event arrives", timeout_ms);
+                    flip->timed_out = true;
+                }
                 return false;
             }
         }
@@ -1868,13 +2065,15 @@ bool KMSDRM_WaitPageflip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata,
             SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
                          "KMSDRM: DRM fd hung up or invalid (revents=0x%x) while waiting for page flip",
                          pfd.revents);
-            windata->waiting_for_flip = false;
             return false;
         }
         if (pfd.revents & POLLIN) {
             SDLOP_DRM_drmHandleEvent(viddata->drm_fd, &ev);
         }
     }
+
+    kmsdrm_flip_free(viddata, flip);
+    kmsdrm_flip_reap(viddata);
     return true;
 }
 
@@ -2081,95 +2280,58 @@ static bool kmsdrm_present_sw(KMSDRM_DeviceData *vid, SDL_Window *window)
 
     /* If we lost master earlier, try to get it back before programming */
     if (windata->lost_master) {
-        if (SDLOP_DRM_drmSetMaster && SDLOP_DRM_drmSetMaster(vid->drm_fd) == 0) {
-            windata->lost_master = false;
-            windata->crtc_programmed = false; /* CRTC state unknown: reprogram */
+        if (!kmsdrm_ensure_master(vid)) {
+            return SDL_SetError("KMSDRM: no DRM master on %s", vid->devpath);
         }
+        windata->lost_master = false;
+        windata->crtc_programmed = false; /* CRTC state unknown: reprogram */
     }
 
-    /* Drain any flip that is somehow still pending */
-    if (windata->waiting_for_flip) {
-        KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms());
+    /* Never reuse a buffer while the kernel can still flip to it. */
+    if (windata->flip && !KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
+        return SDL_SetError("KMSDRM: previous page flip did not complete");
     }
 
-    bool ok;
+    bool ok = false;
     const bool use_atomic = windata->display->atomic.available;
     if (!windata->crtc_programmed || vid->no_flip) {
         ok = kmsdrm_crtc_set(vid, windata, fb_id);
-    } else if (use_atomic) {
-        int ret = KMSDRM_AtomicFlip(vid, windata->display, fb_id, &windata->waiting_for_flip);
-        if (ret == 0) {
-            windata->waiting_for_flip = true;
-            ok = true;
-        } else {
-            int err = errno;
-            if (err == EBUSY && KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
-                /* a flip was pending; retry once */
-                ret = KMSDRM_AtomicFlip(vid, windata->display, fb_id, &windata->waiting_for_flip);
-                if (ret == 0) {
-                    windata->waiting_for_flip = true;
-                    ok = true;
-                } else {
-                    ok = kmsdrm_crtc_set(vid, windata, fb_id);
-                }
-            } else if (is_permission_error(err)) {
-                windata->lost_master = true;
-                ok = SDL_SetError("atomic flip: no DRM master (%s)", strerror(err));
-            } else {
-                /* atomic not usable for this CRTC after all: fall back to a
-                 * modeset for this present; latch no_flip on hard errors so
-                 * we stop asking for flips the driver rejected outright */
-                if (err == EINVAL || err == ENOSYS) {
-                    vid->no_flip = true;
-                    windata->display->atomic.available = false;
-                }
-                SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
-                            "KMSDRM: atomic flip failed (%s); falling back to modeset",
-                            strerror(err));
-                ok = kmsdrm_crtc_set(vid, windata, fb_id);
-            }
-        }
     } else {
-        int ret = SDLOP_DRM_drmModePageFlip(vid->drm_fd, windata->display->crtc->crtc_id,
-                                            fb_id, DRM_MODE_PAGE_FLIP_EVENT,
-                                            &windata->waiting_for_flip);
+        int ret = KMSDRM_QueueFlip(vid, windata, fb_id, use_atomic,
+                                   DRM_MODE_PAGE_FLIP_EVENT);
+        int err = errno;
+        if (ret != 0 && err == EBUSY &&
+            KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
+            ret = KMSDRM_QueueFlip(vid, windata, fb_id, use_atomic,
+                                   DRM_MODE_PAGE_FLIP_EVENT);
+            err = errno;
+        }
         if (ret == 0) {
-            windata->waiting_for_flip = true;
             ok = true;
+        } else if (is_permission_error(err)) {
+            windata->lost_master = true;
+            ok = SDL_SetError("KMSDRM: flip failed: no DRM master (%s)", strerror(err));
         } else {
-            int err = errno;
-            if (err == EBUSY && KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
-                /* a flip was pending; retry once */
-                ret = SDLOP_DRM_drmModePageFlip(vid->drm_fd, windata->display->crtc->crtc_id,
-                                                fb_id, DRM_MODE_PAGE_FLIP_EVENT,
-                                                &windata->waiting_for_flip);
-                if (ret == 0) {
-                    windata->waiting_for_flip = true;
-                    ok = true;
-                } else {
-                    ok = kmsdrm_crtc_set(vid, windata, fb_id);
-                }
-            } else if (is_permission_error(err)) {
-                windata->lost_master = true;
-                ok = SDL_SetError("drmModePageFlip: no DRM master (%s)", strerror(err));
-            } else {
-                /* flip unsupported by this driver/CRTC: fall back to modeset */
-                if (err == EINVAL || err == ENOSYS) {
-                    vid->no_flip = true;
-                    SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
-                                "KMSDRM: page flip failed (%s); falling back to drmModeSetCrtc",
-                                strerror(err));
-                }
-                ok = kmsdrm_crtc_set(vid, windata, fb_id);
+            /* EINVAL after a VT switch/hotplug means the CRTC state changed.
+             * Recover with a full modeset; do not latch atomic off for a
+             * transient failure. */
+            if (!use_atomic && (err == EINVAL || err == ENOSYS)) {
+                vid->no_flip = true;
             }
+            SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
+                        "KMSDRM: flip failed (%s); falling back to modeset", strerror(err));
+            /* A pending kernel flip must be reaped before a blocking modeset. */
+            ok = windata->flip
+                     ? SDL_SetError("KMSDRM: page flip still pending")
+                     : kmsdrm_crtc_set(vid, windata, fb_id);
         }
     }
 
     /* Wait for the flip to land, then make the previously displayed buffer
      * the draw buffer. Synchronous vsync, same trade as GL swap with
      * swap interval 1. */
-    if (ok && windata->waiting_for_flip) {
-        KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms());
+    if (ok && windata->flip && !KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
+        ok = false;
     }
 
     if (ok) {
@@ -2211,8 +2373,12 @@ static void kmsdrm_destroy_surfaces(KMSDRM_DeviceData *vid, SDL_Window *window)
         return;
     }
 
-    if (windata->waiting_for_flip) {
-        KMSDRM_WaitPageflip(vid, windata, 500);
+    /* A timed-out flip is still scanned out: keep the buffers alive until
+     * its event arrives rather than freeing memory under the kernel. */
+    if (windata->flip && !KMSDRM_WaitPageflip(vid, windata, 500)) {
+        windata->egl_surface_dirty = true;
+        windata->crtc_programmed = false;
+        return;
     }
 
     /* GL side */
@@ -2245,8 +2411,8 @@ bool KMSDRM_RecreateScanout(SDLop_VideoDevice *device, SDL_Window *window,
         return SDL_SetError("KMSDRM: display disconnected (window has no live output)");
     }
 
-    if (windata->waiting_for_flip) {
-        KMSDRM_WaitPageflip(vid, windata, 500);
+    if (windata->flip && !KMSDRM_WaitPageflip(vid, windata, 500)) {
+        return SDL_SetError("KMSDRM: cannot change mode while a page flip is pending");
     }
 
     uint32_t w = mode->hdisplay, h = mode->vdisplay;
@@ -2284,9 +2450,6 @@ bool KMSDRM_RecreateScanout(SDLop_VideoDevice *device, SDL_Window *window,
         }
         /* mode-sized GBM/EGL scanout is stale; drop it and let the GL
          * swap path recreate it at the new size */
-        if (windata->waiting_for_flip) {
-            KMSDRM_WaitPageflip(vid, windata, 500);
-        }
         KMSDRM_DestroyGLSurfaces(windata);
         windata->gl_active = true;
         return true;
@@ -2331,8 +2494,10 @@ static bool kmsdrm_ensure_gbm(void)
     if (!SDLOP_GBM_LoadSymbols()) {
         return false; /* software path still works; no cursor */
     }
-    if (SDLOP_DRM_drmSetMaster) {
-        SDLOP_DRM_drmSetMaster(vid->drm_fd);
+    /* GBM device creation is harmless without master, but never re-take
+     * master just to allocate a cursor while another VT is active. */
+    if (vid->vt_active) {
+        kmsdrm_ensure_master(vid);
     }
     vid->gbm_dev = SDLOP_GBM_gbm_create_device(vid->drm_fd);
     if (!vid->gbm_dev) {
@@ -2603,6 +2768,11 @@ static void kmsdrm_show_cursor(KMSDRM_DisplayData *dd)
 {
     KMSDRM_DeviceData *vid = &kmsdrm;
 
+    /* A cursor plane ioctl is a DRM commit too: don't put our sprite over
+     * the console while switched away. */
+    if (!vid->vt_active) {
+        return;
+    }
     if (dd->cursor_visible || kmsdrm_cursor_hidden) {
         return;
     }
@@ -2662,7 +2832,7 @@ static void kmsdrm_move_cursor(KMSDRM_DisplayData *dd, float x, float y)
 {
     KMSDRM_DeviceData *vid = &kmsdrm;
 
-    if (!dd->cursor_visible) {
+    if (!vid->vt_active || !dd->cursor_visible) {
         return;
     }
     int ix = (int)(x - (float)dd->cursor_hot_x), iy = (int)(y - (float)dd->cursor_hot_y);
@@ -2800,10 +2970,17 @@ static bool kmsdrm_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
     KMSDRM_DeviceData *vid = &kmsdrm;
-    if (vid->num_displays == 0) {
-        return SDL_SetError("KMSDRM: no displays");
+    /* Pick the first live display; slot 0 may be retired after a hotplug. */
+    KMSDRM_DisplayData *dd = NULL;
+    for (int i = 0; i < vid->num_displays; i++) {
+        if (vid->displays[i].connected) {
+            dd = &vid->displays[i];
+            break;
+        }
     }
-    KMSDRM_DisplayData *dd = &vid->displays[0]; /* primary display by default */
+    if (!dd) {
+        return SDL_SetError("KMSDRM: no connected displays");
+    }
 
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)calloc(1, sizeof(*windata));
     if (!windata) {
@@ -2919,8 +3096,18 @@ static void kmsdrm_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
     }
     (void)vid;
 
-    if (windata->waiting_for_flip) {
-        KMSDRM_WaitPageflip(vid, windata, 500);
+    if (windata->flip && !KMSDRM_WaitPageflip(vid, windata, 500)) {
+        /* The kernel still holds windata->flip's cookie. Keep the window data
+         * (and its scanout buffers) alive; kmsdrm_flip_reap() frees all of it
+         * when the event finally arrives. A late event can never write into
+         * freed memory this way. */
+        if (windata->display && windata->display->cursor_visible) {
+            kmsdrm_hide_cursor(windata->display);
+        }
+        windata->flip->abandoned = true;
+        windata->flip = NULL;
+        window->driverdata = NULL;
+        return;
     }
     if (windata->display && windata->display->cursor_visible) {
         kmsdrm_hide_cursor(windata->display);
@@ -2956,7 +3143,9 @@ static void kmsdrm_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window)
     if (!windata->crtc_programmed) {
         kmsdrm_present_sw(vid, window);
     }
-    kmsdrm_show_cursor(windata->display);
+    if (windata->display) {
+        kmsdrm_show_cursor(windata->display);
+    }
 }
 
 static void kmsdrm_HideWindow(SDLop_VideoDevice *device, SDL_Window *window)
@@ -2995,12 +3184,20 @@ static bool kmsdrm_SetWindowPosition(SDLop_VideoDevice *device, SDL_Window *wind
      * when the window center lands exactly on a display boundary) */
     SDL_Rect want = { window->x, window->y, window->w, window->h };
     SDL_DisplayID target_id = SDL_GetDisplayForRect(&want);
-    int target_index = SDLOP_GetDisplayIndexById(target_id);
-    if (target_index < 0) {
-        target_index = 0;
+    /* Map by display id, not core display index: hotplug removal can make
+     * the two lists diverge. */
+    int target_index = -1;
+    for (int i = 0; i < vid->num_displays; i++) {
+        if (vid->displays[i].display_id == target_id) {
+            target_index = i;
+            break;
+        }
     }
     if (vid->num_displays == 0) {
         return SDL_SetError("KMSDRM: no displays");
+    }
+    if (target_index < 0) {
+        target_index = 0;
     }
 
     KMSDRM_DisplayData *old_dd = windata->display;
@@ -3089,8 +3286,8 @@ static bool kmsdrm_SetWindowPosition(SDLop_VideoDevice *device, SDL_Window *wind
 static bool kmsdrm_mode_change(SDLop_VideoDevice *device, SDL_Window *window)
 {
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
-    KMSDRM_DisplayData *dd = windata->display;
-    if (!dd->connected) {
+    KMSDRM_DisplayData *dd = windata ? windata->display : NULL;
+    if (!dd || !dd->connected) {
         return SDL_SetError("KMSDRM: display disconnected (window has no live output)");
     }
 
@@ -3222,18 +3419,66 @@ static bool kmsdrm_SetWindowRelativeMouseMode(SDLop_VideoDevice *device, SDL_Win
 /* Events                                                              */
 /* ------------------------------------------------------------------ */
 
+/* Expose both wait sources through one pollable fd. SDL's event loop only
+ * takes a single video fd, and previously saw the VT pipe but not the DRM fd,
+ * so a pageflip completion could not wake SDL_WaitEventTimeout() until the
+ * next 10 ms polling tick. epoll is level-triggered: once PumpEvents drains
+ * the pipe and drmHandleEvent(), the epoll fd stops being readable. */
+static void kmsdrm_event_wake_init(KMSDRM_DeviceData *vid)
+{
+    vid->event_fd = -1;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) {
+        return;
+    }
+    struct epoll_event event;
+    memset(&event, 0, sizeof(event));
+    event.events = EPOLLIN;
+    int added = 0;
+    if (kmsdrm_vt_pipe[0] >= 0 &&
+        epoll_ctl(ep, EPOLL_CTL_ADD, kmsdrm_vt_pipe[0], &event) == 0) {
+        added++;
+    }
+    if (vid->drm_fd >= 0 &&
+        epoll_ctl(ep, EPOLL_CTL_ADD, vid->drm_fd, &event) == 0) {
+        added++;
+    }
+    if (!added) {
+        close(ep);
+        return;
+    }
+    vid->event_fd = ep;
+}
+
+static void kmsdrm_event_wake_quit(KMSDRM_DeviceData *vid)
+{
+    if (vid->event_fd >= 0) {
+        close(vid->event_fd);
+        vid->event_fd = -1;
+    }
+}
+
 static void kmsdrm_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 {
     (void)device;
     (void)timeout_ms;
     KMSDRM_DeviceData *vid = &kmsdrm;
 
-    /* connector hotplug (netlink uevents); no-op when nothing changed */
-    KMSDRM_HotplugCheck(vid);
+    /* connector hotplug (netlink uevents); no-op when nothing changed.
+     * Never reconfigure CRTCs while another VT owns the screen. */
+    if (vid->vt_active) {
+        KMSDRM_HotplugCheck(vid);
+    }
 
-    /* handle VT switch requests (signalfd; release: drop master,
+    /* handle VT switch requests (self-pipe; release: drop master,
      * acquire: re-take) */
     kmsdrm_vt_check();
+
+    /* A VT acquire that could not take DRM master immediately is retried
+     * here; present paths stay gated until it succeeds. */
+    if (vid->vt_acquire_pending && !vid->vt_active && kmsdrm_ensure_master(vid)) {
+        kmsdrm_vt_finish_acquire(vid);
+    }
 
     /* drain pending DRM events (page flip completions), non-blocking */
     if (vid->drm_fd >= 0) {
@@ -3246,6 +3491,7 @@ static void kmsdrm_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
             SDLOP_DRM_drmHandleEvent(vid->drm_fd, &ev);
         }
     }
+    kmsdrm_flip_reap(vid);
 
     SDLOP_KeyboardProcessRepeats();
 
@@ -3272,12 +3518,9 @@ static void kmsdrm_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 static int kmsdrm_GetEventFD(SDLop_VideoDevice *device)
 {
     (void)device;
-    /* the DRM fd only signals flip/vblank events which we drain ourselves;
-     * input arrives via the evdev worker's wake fd. When VT switching is in
-     * VT_PROCESS mode, the VT signalfd is the fd that matters here: the
-     * kernel signals VT release/acquire requests on it (polled with the
-     * other wait fds by SDL_WaitEventTimeout). */
-    return kmsdrm_vt_signal_fd;
+    /* VT requests and DRM flip completions are both registered on this epoll
+     * fd; input arrives via the evdev worker's wake fd. */
+    return kmsdrm.event_fd >= 0 ? kmsdrm.event_fd : kmsdrm_vt_pipe[0];
 }
 
 /* ------------------------------------------------------------------ */
@@ -3370,8 +3613,12 @@ static bool kmsdrm_Init(SDLop_VideoDevice *device)
     vid->drm_fd = -1;
     vid->devindex = -1;
     vid->hotplug_fd = -1;
+    vid->event_fd = -1;
     vid->num_displays = 0;
-    vid->vt_active = true;
+    /* Determined after VT setup: claiming success before kmsdrm_vt_init()
+     * left presents enabled even when the console was owned by someone else
+     * or the requested VT had not been acquired yet. */
+    vid->vt_active = false;
 
     if (!SDLOP_KMSDRM_LoadSymbols()) {
         return false; /* error set by the loader */
@@ -3443,12 +3690,28 @@ static bool kmsdrm_Init(SDLop_VideoDevice *device)
         vid->async_pageflip_support = async_flip != 0;
     }
 
-    kmsdrm_vt_init();
-
     /* Master is kept: it is what the modesets, the dumb-buffer scanout and the
      * hardware cursor need (dropping it turns every later ioctl into ENXIO and
      * the cursor silently disappears). A Vulkan window needs it handed over at
      * the moment it is created, not during init - see kmsdrm_CreateWindow(). */
+    if (kmsdrm_vt_init()) {
+        /* With VT_PROCESS installed, only present when our VT is actually on
+         * screen; otherwise wait for the acquire signal. */
+        vid->vt_active = kmsdrm_vt_num <= 0 ||
+                         kmsdrm_vt_active_number(kmsdrm_vt_console_fd) == kmsdrm_vt_num;
+        if (!vid->vt_active) {
+            kmsdrm_log("KMSDRM: VT %d is not active yet; waiting for the acquire signal",
+                       kmsdrm_vt_num);
+        }
+    } else if (kmsdrm_vt_refused) {
+        /* Another program owns the console: leave its pixels alone, like the
+         * fbdev driver does. */
+        vid->vt_active = false;
+    } else {
+        /* No VT layer (e.g. ssh/no console): direct KMS output is fine. */
+        vid->vt_active = true;
+    }
+    kmsdrm_event_wake_init(vid);
 
     vid->video_init = true;
     return true;
@@ -3474,7 +3737,11 @@ static void kmsdrm_Quit(SDLop_VideoDevice *device)
         close(vid->hotplug_fd);
         vid->hotplug_fd = -1;
     }
-    /* windows are destroyed by the core before this runs */
+    /* windows are destroyed by the core before this runs; abandon any flip
+     * whose event never arrived so its cookie and buffers are not leaked */
+    kmsdrm_flip_drain(vid);
+    kmsdrm_event_wake_quit(vid);
+    vid->vt_active = false;
     kmsdrm_deinit_displays();      /* restores the CRTC, destroys cursor bo */
     KMSDRM_XCursorQuit();          /* drop the cached XCursor theme */
     kmsdrm_cursor_state_reset();

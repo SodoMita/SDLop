@@ -119,7 +119,23 @@ typedef struct KMSDRM_DisplayData
     } atomic_cursor;
 } KMSDRM_DisplayData;
 
-typedef struct KMSDRM_WindowData
+typedef struct KMSDRM_WindowData KMSDRM_WindowData;
+
+/* One in-flight page flip. The kernel keeps this pointer as the flip cookie,
+ * so it must outlive the window if the wait times out: `abandoned` flips stay
+ * on the device list until their event arrives, then their window resources
+ * are released by kmsdrm_flip_reap(). */
+typedef struct KMSDRM_Flip
+{
+    bool done;                      /* DRM flip event arrived */
+    bool abandoned;                 /* window is gone; free resources on event */
+    bool timed_out;                 /* a wait already logged the timeout */
+    uint32_t crtc_id;
+    KMSDRM_WindowData *window;      /* NULL only after the event was reaped */
+    struct KMSDRM_Flip *next;
+} KMSDRM_Flip;
+
+struct KMSDRM_WindowData
 {
     KMSDRM_DisplayData *display;
 
@@ -150,13 +166,13 @@ typedef struct KMSDRM_WindowData
 
     /* ---- shared ---- */
     uint32_t defer_events;          /* KMSDRM_DEFER_* bits, flushed one-shot from PumpEvents */
-    bool waiting_for_flip;          /* a pageflip was issued; flip event pending */
+    KMSDRM_Flip *flip;              /* pageflip in flight, or NULL */
     bool crtc_programmed;           /* SetCrtc has been called at least once */
     bool lost_master;               /* last modeset/flip failed with EPERM/EACCES */
     Uint32 clear_color;
     float cursor_x, cursor_y;       /* last cursor position applied (window coords) */
     bool cursor_pos_valid;
-} KMSDRM_WindowData;
+};
 
 typedef struct KMSDRM_FBInfo
 {
@@ -175,17 +191,30 @@ typedef struct KMSDRM_DeviceData
 
     /* netlink socket for connector hotplug uevents (non-blocking, -1 = off) */
     int hotplug_fd;
+    /* epoll fd exposing both the VT signal pipe and the DRM fd to SDL's
+     * event wait, so flip completions wake SDL_WaitEventTimeout() immediately */
+    int event_fd;
 
     struct gbm_device *gbm_dev;
     bool gbm_init;
     bool video_init;
     bool vt_active;                 /* false between VT_RELDISP and the acquire signal */
+    bool vt_acquire_pending;        /* VT is ours but DRM master could not be taken yet */
     bool async_pageflip_support;
     bool no_flip;                   /* SDLOP_KMSDRM_NOFLIP=1: always modeset instead of page flip */
+    KMSDRM_Flip *flips;             /* all page flips the kernel may still signal */
 } KMSDRM_DeviceData;
+
+/* DRM master helper shared by the GL path */
+bool kmsdrm_ensure_master(KMSDRM_DeviceData *vid);
 
 /* fb lifetime helper shared by the GL path */
 KMSDRM_FBInfo *KMSDRM_FBFromBO(int drm_fd, struct gbm_bo *bo);
+/* Queue a page flip for `windata` and install a per-flip cookie. Refuses with
+ * EBUSY while the previous flip is still pending. `use_atomic` selects the
+ * atomic plane update; `page_flip_flags` applies to the legacy ioctl. */
+int KMSDRM_QueueFlip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata,
+                     uint32_t fb_id, bool use_atomic, uint32_t page_flip_flags);
 bool KMSDRM_WaitPageflip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata, int timeout_ms);
 void KMSDRM_FlipHandler(int fd, unsigned int frame, unsigned int sec, unsigned int usec,
                         unsigned int crtc_id, void *data);

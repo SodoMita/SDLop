@@ -547,11 +547,46 @@ bool SDLOP_KMSDRM_Vulkan_CreateSurface(SDLop_VideoDevice *device, SDL_Window *wi
     }
     vkGetPhysicalDeviceDisplayPropertiesKHR(gpu, &display_count, display_props);
 
-    /* SDLop drives a single display per DRM device: the Vulkan display list
-     * is also single-entry in practice. Use index 0. */
-    VkDisplayKHR_ display = display_props[0].display;
+    /* Pick the Vulkan display belonging to the window's KMS connector.
+     * Mesa names VK displays after the DRM connector (e.g. "DP-1"); fall
+     * back to the display index when the driver uses a different name. */
+    KMSDRM_DisplayData *vdd = NULL;
+    uint32_t preferred_display = 0;
+    {
+        KMSDRM_DeviceData *vid = KMSDRM_GetDevice();
+        if (window->driverdata) {
+            KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
+            vdd = windata->display;
+        }
+        if (!vdd && vid && vid->num_displays > 0) {
+            vdd = &vid->displays[0];
+        }
+        if (vdd && vid) {
+            for (int i = 0; i < vid->num_displays; i++) {
+                if (&vid->displays[i] == vdd) {
+                    preferred_display = (uint32_t)i;
+                    break;
+                }
+            }
+        }
+        if (vdd && vdd->name[0]) {
+            for (uint32_t i = 0; i < display_count; i++) {
+                const char *name = display_props[i].displayName;
+                if (name && (strcmp(name, vdd->name) == 0 ||
+                             strstr(name, vdd->name) != NULL)) {
+                    preferred_display = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (preferred_display >= display_count) {
+        preferred_display = 0;
+    }
+    VkDisplayKHR_ display = display_props[preferred_display].display;
     SDL_LogInfo(SDL_LOG_CATEGORY_VIDEO, "SDLop KMS/Vulkan: using display '%s'",
-                display_props[0].displayName ? display_props[0].displayName : "?");
+                display_props[preferred_display].displayName
+                    ? display_props[preferred_display].displayName : "?");
 
     uint32_t mode_count = 0;
     vkGetDisplayModePropertiesKHR(gpu, display, &mode_count, NULL);
@@ -578,15 +613,6 @@ bool SDLOP_KMSDRM_Vulkan_CreateSurface(SDLop_VideoDevice *device, SDL_Window *wi
     }
 
     if (!display_mode) {
-        KMSDRM_DeviceData *vid = KMSDRM_GetDevice();
-        KMSDRM_DisplayData *vdd = NULL;
-        if (window && window->driverdata) {
-            KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
-            vdd = windata->display;
-        }
-        if (!vdd && vid && vid->num_displays > 0) {
-            vdd = &vid->displays[0];
-        }
         uint32_t refresh_mhz = 60000; /* fallback: 60 Hz */
         if (vdd && vdd->mode.clock != 0) {
             int mhz = KMSDRM_ModeRefreshMHz(&vdd->mode);

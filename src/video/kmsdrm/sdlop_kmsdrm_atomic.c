@@ -393,10 +393,13 @@ bool KMSDRM_AtomicModeset(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *dd, uint32
     return true;
 }
 
-/* Non-blocking page flip: reuses the cached mode blob; completion is
- * signalled with DRM_EVENT_FLIP_COMPLETE into flip_cookie (a bool*,
- * cleared by KMSDRM_FlipHandler). Returns 0 when queued, -1 on error
- * with errno set (EBUSY = a flip is still pending). */
+/* Non-blocking page flip: update only the primary plane's FB and geometry.
+ * Re-sending CRTC_ID / MODE_ID / ACTIVE on every flip makes the commit a
+ * reprogramming request; after a VT switch or a hotplug the kernel rejects it
+ * without ALLOW_MODESET (EINVAL), which used to latch atomic off forever.
+ * Modesets go through KMSDRM_AtomicModeset() with ALLOW_MODESET instead.
+ * Completion is signalled with DRM_EVENT_FLIP_COMPLETE into flip_cookie (a
+ * KMSDRM_Flip*). Returns 0 when queued, -1 on error with errno set. */
 int KMSDRM_AtomicFlip(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *dd, uint32_t fb_id,
                       void *flip_cookie)
 {
@@ -415,9 +418,6 @@ int KMSDRM_AtomicFlip(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *dd, uint32_t f
     }
     struct atomic_req a = { req, false };
 
-    atomic_add(&a, dd->connector->connector_id, dd->atomic.conn_prop_crtc_id, dd->crtc->crtc_id);
-    atomic_add(&a, dd->crtc->crtc_id, dd->atomic.crtc_prop_mode_id, dd->atomic.mode_blob);
-    atomic_add(&a, dd->crtc->crtc_id, dd->atomic.crtc_prop_active, 1);
     atomic_add_plane(&a, dd, fb_id);
 
     if (a.failed) {

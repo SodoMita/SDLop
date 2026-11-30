@@ -563,6 +563,14 @@ static bool kmsdrm_gl_create_surfaces(SDLop_VideoDevice *device, SDL_Window *win
     KMSDRM_DisplayData *dd = windata->display;
     uint32_t w = dd->mode.hdisplay, h = dd->mode.vdisplay;
 
+    /* A previous teardown (e.g. the app dropping its last GL context during a
+     * VT switch) may have destroyed gbm_dev and the EGL display. Lazy surface
+     * recreation from KMSDRM_GL_SwapBuffers() must restore both before using
+     * them: gbm_device_is_format_supported(NULL, ...) segfaults. */
+    if (!ensure_gbm(dev) || (!egl_initialized && !ensure_egl_display())) {
+        return false;
+    }
+
     const uint32_t scanout_flags = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
 
     /* Prefer the plane-aware pick (see ensure_gbm), then fall back down a
@@ -977,6 +985,17 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
     int ret = 0;
     const bool use_atomic = dd->atomic.available;
 
+    /* GL previously never recovered DRM master after a Vulkan handover or a
+     * failed VT acquire; only the software path retried. */
+    if (windata->lost_master) {
+        if (!kmsdrm_ensure_master(dev)) {
+            windata->lost_master = true;
+            return SDL_SetError("KMSDRM: GL present: no DRM master on %s", dev->devpath);
+        }
+        windata->lost_master = false;
+        windata->crtc_programmed = false;
+    }
+
     if (need_modeset) {
         /* first swap: the CRTC must be told what to scan out */
         if (use_atomic) {
@@ -1008,19 +1027,17 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
          * atomic flip below is vsync'd (NONBLOCK without ASYNC), which is
          * the conservative behavior for the GL path here */
         (void)flip_flags;
-        ret = KMSDRM_AtomicFlip(dev, dd, fb_id, &windata->waiting_for_flip);
+        ret = KMSDRM_QueueFlip(dev, windata, fb_id, true, 0);
         if (ret == 0) {
-            windata->waiting_for_flip = true;
-            if (kmsdrm_double_buffer()) {
-                KMSDRM_WaitPageflip(dev, windata, 1500);
+            /* immediate wait (SDL_HINT_VIDEO_DOUBLE_BUFFER) */
+            if (kmsdrm_double_buffer() && !KMSDRM_WaitPageflip(dev, windata, 1500)) {
+                present_ok = false;
             }
         } else {
             int err = errno;
             if (err == EBUSY && KMSDRM_WaitPageflip(dev, windata, 1500)) {
-                ret = KMSDRM_AtomicFlip(dev, dd, fb_id, &windata->waiting_for_flip);
-                if (ret == 0) {
-                    windata->waiting_for_flip = true;
-                }
+                ret = KMSDRM_QueueFlip(dev, windata, fb_id, true, 0);
+                err = errno;
             }
             if (ret != 0) {
                 if (is_permission_error(err)) {
@@ -1031,18 +1048,22 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                     SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
                                 "KMSDRM: atomic flip failed (%s); using modeset for GL present",
                                 strerror(err));
-                    if (err == EINVAL || err == ENOSYS) {
-                        dd->atomic.available = false; /* stop trying atomic every frame */
-                    }
-                    ret = SDLOP_DRM_drmModeSetCrtc(dev->drm_fd, dd->crtc->crtc_id, fb_id,
-                                                   0, 0, &dd->connector->connector_id, 1, &dd->mode);
-                    if (ret == 0) {
-                        windata->crtc_programmed = true;
+                    /* Do NOT latch atomic.available=false on EINVAL: after a
+                     * VT switch/hotplug it is transient and the modeset below
+                     * restores the CRTC state. */
+                    if (windata->flip) {
+                        present_ok = false; /* a kernel flip is still pending */
                     } else {
-                        SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
-                                     "KMSDRM: atomic flip failed and modeset fallback failed: %s",
-                                     strerror(errno));
-                        present_ok = false;
+                        ret = SDLOP_DRM_drmModeSetCrtc(dev->drm_fd, dd->crtc->crtc_id, fb_id,
+                                                       0, 0, &dd->connector->connector_id, 1, &dd->mode);
+                        if (ret == 0) {
+                            windata->crtc_programmed = true;
+                        } else {
+                            SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
+                                         "KMSDRM: atomic flip failed and modeset fallback failed: %s",
+                                         strerror(errno));
+                            present_ok = false;
+                        }
                     }
                 }
             }
@@ -1051,13 +1072,11 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
         if (swap_interval == 0 && dev->async_pageflip_support) {
             flip_flags |= DRM_MODE_PAGE_FLIP_ASYNC;
         }
-        ret = SDLOP_DRM_drmModePageFlip(dev->drm_fd, dd->crtc->crtc_id, fb_id,
-                                        flip_flags, &windata->waiting_for_flip);
+        ret = KMSDRM_QueueFlip(dev, windata, fb_id, false, flip_flags);
         if (ret == 0) {
-            windata->waiting_for_flip = true;
             /* immediate wait (SDL_HINT_VIDEO_DOUBLE_BUFFER) */
-            if (kmsdrm_double_buffer()) {
-                KMSDRM_WaitPageflip(dev, windata, 1500);
+            if (kmsdrm_double_buffer() && !KMSDRM_WaitPageflip(dev, windata, 1500)) {
+                present_ok = false;
             }
         } else {
             int err = errno;
@@ -1066,22 +1085,19 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                  * intermittently): retry synchronously without the async
                  * flag (SDL3 commit 69dd29e) */
                 flip_flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
-                ret = SDLOP_DRM_drmModePageFlip(dev->drm_fd, dd->crtc->crtc_id, fb_id,
-                                                flip_flags, &windata->waiting_for_flip);
+                ret = KMSDRM_QueueFlip(dev, windata, fb_id, false, flip_flags);
                 err = errno;
-                if (ret == 0) {
-                    windata->waiting_for_flip = true;
-                    if (kmsdrm_double_buffer()) {
-                        KMSDRM_WaitPageflip(dev, windata, 1500);
-                    }
+                if (ret == 0 && kmsdrm_double_buffer() &&
+                    !KMSDRM_WaitPageflip(dev, windata, 1500)) {
+                    present_ok = false;
                 }
             }
             if (ret != 0 && err == EBUSY && KMSDRM_WaitPageflip(dev, windata, 1500)) {
-                ret = SDLOP_DRM_drmModePageFlip(dev->drm_fd, dd->crtc->crtc_id, fb_id,
-                                                flip_flags, &windata->waiting_for_flip);
-                if (ret == 0) {
-                    windata->waiting_for_flip = true;
-                    ret = 0;
+                ret = KMSDRM_QueueFlip(dev, windata, fb_id, false, flip_flags);
+                err = errno;
+                if (ret == 0 && kmsdrm_double_buffer() &&
+                    !KMSDRM_WaitPageflip(dev, windata, 1500)) {
+                    present_ok = false;
                 }
             }
             if (ret != 0) {
@@ -1101,15 +1117,19 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                                     "KMSDRM: pageflip unsupported (%s); using modeset for GL present",
                                     strerror(err));
                     }
-                    ret = SDLOP_DRM_drmModeSetCrtc(dev->drm_fd, dd->crtc->crtc_id, fb_id,
-                                                   0, 0, &dd->connector->connector_id, 1, &dd->mode);
-                    if (ret == 0) {
-                        windata->crtc_programmed = true;
-                    } else {
-                        SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
-                                     "KMSDRM: pageflip failed and modeset fallback failed: %s",
-                                     strerror(errno));
+                    if (windata->flip) {
                         present_ok = false;
+                    } else {
+                        ret = SDLOP_DRM_drmModeSetCrtc(dev->drm_fd, dd->crtc->crtc_id, fb_id,
+                                                       0, 0, &dd->connector->connector_id, 1, &dd->mode);
+                        if (ret == 0) {
+                            windata->crtc_programmed = true;
+                        } else {
+                            SDL_LogError(SDL_LOG_CATEGORY_VIDEO,
+                                         "KMSDRM: pageflip failed and modeset fallback failed: %s",
+                                         strerror(errno));
+                            present_ok = false;
+                        }
                     }
                 } else {
                     SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: pageflip failed: %s", strerror(err));
@@ -1223,18 +1243,19 @@ bool KMSDRM_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *
     EGLSurface surface = EGL_NO_SURFACE;
     if (window) {
         KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
-        if (!windata) {
-            return SDL_SetError("Invalid window");
+        KMSDRM_DeviceData *dev = vid();
+        if (!windata || !windata->display || !windata->display->connected) {
+            return SDL_SetError("KMSDRM: window has no live display");
         }
-        if (windata->egl_surface_dirty || !windata->gs) {
+        if (windata->egl_surface_dirty || !windata->gs ||
+            windata->egl_surface == EGL_NO_SURFACE) {
+            /* Destroying a GBM surface releases its BOs; never do that while
+             * the kernel may still flip to one of them (VT switch/hotplug). */
+            if (!KMSDRM_WaitPageflip(dev, windata, 1500)) {
+                return SDL_SetError("KMSDRM: wait for previous pageflip failed");
+            }
             KMSDRM_DestroyGLSurfaces(windata);
             windata->gl_active = true;
-            if (!kmsdrm_gl_create_surfaces(device, window)) {
-                return false;
-            }
-        }
-        if (windata->egl_surface == EGL_NO_SURFACE) {
-            /* surface was destroyed elsewhere; recreate lazily */
             if (!kmsdrm_gl_create_surfaces(device, window)) {
                 return false;
             }
@@ -1260,6 +1281,12 @@ bool KMSDRM_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
     if (!dd->connected) {
         return SDL_SetError("KMSDRM: display disconnected (window has no live output)");
     }
+    /* While switched away, do not swap EGL buffers or lock/release GBM BOs:
+     * the kernel/fbcon owns the CRTC and a pending flip may still reference
+     * our front buffer. The VT acquire arms an EXPOSED event for a redraw. */
+    if (!dev->vt_active) {
+        return true;
+    }
 
     if (windata->gl_offload_active) {
         KMSDRMGLContext *cur = (KMSDRMGLContext *)SDLOP_GL_CurrentContext();
@@ -1280,7 +1307,7 @@ bool KMSDRM_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
                 }
             }
             if (windata->gl_offload_prime) {
-                if (windata->waiting_for_flip && !KMSDRM_WaitPageflip(dev, windata, 1500)) {
+                if (!KMSDRM_WaitPageflip(dev, windata, 1500)) {
                     return SDL_SetError("Wait for previous pageflip failed");
                 }
                 if (windata->prime_bo) {
@@ -1355,7 +1382,7 @@ bool KMSDRM_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
             }
             windata->egl_surface_dirty = false;
         }
-        if (windata->waiting_for_flip && !KMSDRM_WaitPageflip(dev, windata, 1500)) {
+        if (!KMSDRM_WaitPageflip(dev, windata, 1500)) {
             return SDL_SetError("Wait for previous pageflip failed");
         }
         if (!SDLOP_GLOffload_ReadToXRGB8888(octx,
@@ -1381,6 +1408,12 @@ bool KMSDRM_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
         return true;
     }
 
+    /* Wait for a previously issued flip before destroying or reusing any
+     * GBM buffer it may still be scanning out. */
+    if (!KMSDRM_WaitPageflip(dev, windata, 1500)) {
+        return SDL_SetError("Wait for previous pageflip failed");
+    }
+
     /* switched away from this VT, or the mode changed: (re)create the
      * GBM/EGL scanout surfaces for the current mode */
     if (windata->egl_surface_dirty || !windata->gs || windata->egl_surface == EGL_NO_SURFACE) {
@@ -1394,11 +1427,6 @@ bool KMSDRM_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
         if (cur && !KMSDRM_GL_MakeCurrent(device, window, cur)) {
             return false;
         }
-    }
-
-    /* wait for the previously issued flip before touching front buffers */
-    if (!KMSDRM_WaitPageflip(dev, windata, 1500)) {
-        return SDL_SetError("Wait for previous pageflip failed");
     }
 
     /* release the previous front buffer: it can now be reused as back buffer */
