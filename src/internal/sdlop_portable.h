@@ -26,6 +26,12 @@
 #if defined(SDL_PLATFORM_LINUX) || defined(__linux__) || defined(__linux)
 #define SDLOP_PLATFORM_LINUX 1
 #endif
+/* Android is Linux-kernel but not Linux userspace: bionic lacks a handful of
+ * the glibc calls the Linux fast paths below use. It must be detected before
+ * those paths are chosen, because __linux__ is defined there too. */
+#if defined(__ANDROID__) || defined(SDL_PLATFORM_ANDROID)
+#define SDLOP_PLATFORM_ANDROID 1
+#endif
 #if defined(SDL_PLATFORM_FREEBSD) || defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || \
     defined(__DragonFly__)
 #define SDLOP_PLATFORM_FREEBSD 1
@@ -68,6 +74,33 @@
 #ifndef SDLOP_HAVE_MEMFD_CREATE
 #define SDLOP_HAVE_MEMFD_CREATE 1
 #endif
+/* Bionic is not glibc. Everything below was measured by compiling the core
+ * with NDK r27c for x86_64-linux-android24, not read from documentation:
+ *   - memfd_create:   API 30+. Below that the shm_open() path is used.
+ *   - posix_spawn*:   the *_file_actions_* family is API 28+, and even
+ *                     posix_spawnp itself is API 28+. At API 24 nothing in
+ *                     spawn.h is available, so process launching falls back to
+ *                     fork()+execvp(). (Measured: spawn.h marks posix_spawnp
+ *                     __INTRODUCED_IN(28).)
+ *   - iconv:          libc from API 28; earlier it was in libandroid_support,
+ *                     which the NDK no longer ships.
+ *   - qsort_r:        bionic's is the BSD form (base, nmemb, size, arg, cmp),
+ *                     the opposite argument order from glibc's. A direct call
+ *                     fails to compile at API 24 because the symbol is newer,
+ *                     so SDL_qsort_r uses its own insertion/merge sort there.
+ *   - pthread_setcancel*: absent entirely; thread cancellation has no
+ *                     non-GNU equivalent, so those calls are compiled out.
+ */
+#ifdef SDLOP_PLATFORM_ANDROID
+#undef SDLOP_HAVE_MEMFD_CREATE
+#define SDLOP_HAVE_MEMFD_CREATE 0
+#undef SDLOP_HAVE_ICONV
+#define SDLOP_HAVE_ICONV 0
+#undef SDLOP_HAVE_POSIX_SPAWN
+#define SDLOP_HAVE_POSIX_SPAWN 0
+#undef SDLOP_HAVE_QSORT_R
+#define SDLOP_HAVE_QSORT_R 0
+#endif
 #ifndef SDLOP_HAVE_PTHREAD_CONDATTR_SETCLOCK
 #define SDLOP_HAVE_PTHREAD_CONDATTR_SETCLOCK 1
 #endif
@@ -85,6 +118,12 @@
 #endif
 #ifndef SDLOP_HAVE_PTHREAD_SETNAME_NP
 #define SDLOP_HAVE_PTHREAD_SETNAME_NP 1
+#endif
+#ifndef SDLOP_HAVE_POSIX_SPAWN
+#define SDLOP_HAVE_POSIX_SPAWN 1
+#endif
+#ifndef SDLOP_HAVE_QSORT_R
+#define SDLOP_HAVE_QSORT_R 1
 #endif
 #if !defined(SDLOP_HAVE_SEM_CLOCKWAIT) && !defined(SDLOP_HAVE_SEM_TIMEDWAIT)
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))

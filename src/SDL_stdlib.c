@@ -1052,11 +1052,66 @@ static int qsort_r_tramp(const void *a, const void *b, void *arg)
     return ctx->compare(ctx->userdata, a, b);
 }
 
+#if !SDLOP_HAVE_QSORT_R
+/* No usable qsort_r. Bionic has one from API 28, but its argument order is the
+ * BSD form (base, nmemb, size, arg, cmp) while glibc's is (base, nmemb, size,
+ * cmp, arg) -- so a #define shim is not just wrong for the missing symbols, it
+ * would pass the comparator and context in each other's place on a target
+ * where the symbol does exist. A local merge sort avoids the question, is
+ * stable (qsort is not, but SDL only asks for a sort), and costs an O(n)
+ * buffer that this path can live with. */
+static void sdlop_msort(char *base, char *tmp, size_t nmemb, size_t size,
+                        SDL_CompareCallback_r compare, void *userdata)
+{
+    if (nmemb < 2) {
+        return;
+    }
+    {
+        const size_t half = nmemb / 2;
+        char *tmp_base = tmp;
+        sdlop_msort(base, tmp_base, half, size, compare, userdata);
+        sdlop_msort(base + half * size, tmp_base, nmemb - half, size, compare, userdata);
+        {
+            size_t i = 0, j = half, k = 0;
+            while (i < half && j < nmemb) {
+                if (compare(userdata, base + j * size, base + i * size) < 0) {
+                    SDL_memcpy(tmp + k * size, base + j * size, size);
+                    j++;
+                } else {
+                    SDL_memcpy(tmp + k * size, base + i * size, size);
+                    i++;
+                }
+                k++;
+            }
+            while (i < half) {
+                SDL_memcpy(tmp + k * size, base + i * size, size);
+                i++;
+                k++;
+            }
+            while (j < nmemb) {
+                SDL_memcpy(tmp + k * size, base + j * size, size);
+                j++;
+                k++;
+            }
+            SDL_memcpy(base, tmp, nmemb * size);
+        }
+    }
+}
+#endif
+
 void SDL_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
 {
     if (base && compare && size) {
+#if SDLOP_HAVE_QSORT_R
         QsortCtx ctx = { compare, userdata };
         qsort_r(base, nmemb, size, qsort_r_tramp, &ctx);
+#else
+        char *tmp = (char *)SDL_malloc(nmemb * size);
+        if (tmp) {
+            sdlop_msort((char *)base, tmp, nmemb, size, compare, userdata);
+            SDL_free(tmp);
+        }
+#endif
     }
 }
 

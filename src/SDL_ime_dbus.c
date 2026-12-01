@@ -38,8 +38,9 @@
 
 #include "internal/sdlop_internal.h"
 
-#ifdef _WIN32
-/* no session bus on Windows (sdlop_dbus_stub_win32.c): Windows has IMM */
+#if defined(_WIN32) || defined(SDLOP_PLATFORM_ANDROID)
+/* no session bus on Windows or Android (sdlop_dbus_stub.c): Windows has IMM,
+ * Android has InputConnection, neither needs a D-Bus input-method protocol */
 void SDLOP_IME_DBus_Update(void) {}
 void SDLOP_IME_DBus_UpdateArea(SDL_Window *window) { (void)window; }
 void SDLOP_IME_DBus_Reset(void) {}

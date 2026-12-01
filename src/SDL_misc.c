@@ -177,10 +177,17 @@ static char **child_environment(const char *const *extra)
 int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char **output, bool wait_for_exit)
 {
     int pipefd[2] = { -1, -1 };
+    char **env = NULL;
+    pid_t pid = -1;
+    int rc = 0;
+
+    if (output) {
+        *output = NULL;
+    }
+#if SDLOP_HAVE_POSIX_SPAWN
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     if (output) {
-        *output = NULL;
         if (SDLOP_PipeCreate(pipefd, true, false) != 0) {
             posix_spawn_file_actions_destroy(&fa);
             SDL_SetError("pipe() failed: %s", strerror(errno));
@@ -192,11 +199,58 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
     }
     posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
 
-    char **env = child_environment(extra_env);
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &fa, NULL, (char *const *)argv, env ? env : environ);
+    env = child_environment(extra_env);
+    rc = posix_spawnp(&pid, argv[0], &fa, NULL, (char *const *)argv, env ? env : environ);
     free(env);
     posix_spawn_file_actions_destroy(&fa);
+#else
+    /* No posix_spawn (Android below API 28): fork()+execvp(). This is what
+     * posix_spawn does internally on Linux anyway; it only differs in that the
+     * exec runs after a fork rather than in a vfork child. */
+    if (output) {
+        if (SDLOP_PipeCreate(pipefd, true, false) != 0) {
+            SDL_SetError("pipe() failed: %s", strerror(errno));
+            return -1;
+        }
+    }
+    env = child_environment(extra_env);
+    pid = fork();
+    if (pid == 0) {
+        /* child: rewire stdio, then exec. Nothing here may return. */
+        if (output) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[0]);
+            close(pipefd[1]);
+        } else {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                close(devnull);
+            }
+        }
+        {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
+        }
+        if (env) {
+            execvpe(argv[0], (char *const *)argv, env);
+        } else {
+            execvp(argv[0], (char *const *)argv);
+        }
+        _exit(127);
+    }
+    free(env);
+    if (pid < 0) {
+        rc = errno;
+        if (output) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+    }
+#endif
     if (output) {
         close(pipefd[1]);
     }

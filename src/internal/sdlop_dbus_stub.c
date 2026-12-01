@@ -1,10 +1,10 @@
 /*
-  SDLop: Win32 stubs for the D-Bus session-bus layer.
+  SDLop: stubs for the D-Bus session-bus layer on platforms without one.
 
   D-Bus is how a Linux desktop exposes the system theme, portal file
-  choosers and progress reporting. Windows has no session bus and none of
-  those consumers exist there, so every entry point reports "not connected"
-  and the callers fall back to their non-portal paths.
+  choosers and progress reporting. Windows and Android have no session bus
+  and none of those consumers exist there, so every entry point reports
+  "not connected" and the callers fall back to their non-portal paths.
 
   The message encoder/decoder half of SDL_dbus.c is portable C, but it is
   only reachable through a live connection, so it is not compiled here.
@@ -16,7 +16,7 @@
 */
 #include "internal/sdlop_internal.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(SDLOP_PLATFORM_ANDROID)
 
 /* --- connection ------------------------------------------------------ */
 

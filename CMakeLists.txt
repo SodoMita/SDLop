@@ -17,6 +17,11 @@ option(SDLop_BUILD_EXAMPLES "Build SDLop examples" ON)
 option(SDLop_BUILD_TESTS "Build SDLop tests" ON)
 option(SDLop_BUILD_BENCHMARKS "Build SDLop benchmarks (incl. SDL3 comparison)" ON)
 option(SDLop_BUILD_TOOLS "Build developer tools (wl_injector, behaviour probes)" ${SDLop_BUILD_TESTS})
+# Android only: link the tests statically. A dynamic Android binary needs
+# bionic's /system/bin/linker64, which exists only on a device; a static one is
+# a normal ELF executable that runs on any x86_64 Linux host, which is how the
+# Android test suite is exercised in this workspace (there is no emulator).
+option(SDLop_ANDROID_STATIC_TESTS "Link Android test binaries statically so they run on the build host" OFF)
 
 # Linux input worker backend. epoll (default) multiplexes all device fds on
 # one thread; threads uses one poll/blocking-read thread per device instead.
@@ -141,9 +146,11 @@ endif()
 # benchmarks; those targets are skipped (with a message) when absent - see
 # below.
 # ---------------------------------------------------------------------------
-if(NOT WIN32)
+if(NOT WIN32 AND NOT ANDROID)
   # Everything in this block needs pkg-config and POSIX system libraries; the
   # Windows build links only Win32 system libraries (see the WIN32 block below).
+  # Android has none of these libraries: its drivers do not exist yet, and the
+  # NDK sysroot supplies everything the core needs.
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(WAYLAND_CLIENT REQUIRED wayland-client)
 pkg_check_modules(XKBCOMMON REQUIRED xkbcommon)
@@ -367,7 +374,7 @@ add_custom_target(sdlop_wayland_protocols
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
-endif()  # NOT WIN32: POSIX dependencies
+endif()  # NOT WIN32 and NOT ANDROID: POSIX dependencies
 
 set(SDLop_SOURCES
   src/SDLop_core.c
@@ -431,9 +438,11 @@ set(SDLop_SOURCES
   src/video/fbdev/sdlop_fbdev.c
   src/video/dummy/sdlop_dummy.c
 )
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
   list(APPEND SDLop_SOURCES src/SDL_joystick_evdev.c)
 else()
+  # Android qualifies here: evdev is not readable by apps on a normal device,
+  # and the Android joystick backend does not exist yet.
   list(APPEND SDLop_SOURCES src/SDL_joystick_dummy_backend.c)
 endif()
 
@@ -452,6 +461,40 @@ if(SDLOP_VIDEO_X11)
   list(APPEND SDLop_VIDEO_DEFS SDLop_VIDEO_X11=1)
 endif()
 
+if(ANDROID)
+  # Phase 0: the Android build exists so the core can be compiled and its tests
+  # run against bionic; the Android video driver comes in phase 3. Everything
+  # that needs X11/Wayland/KMSDRM/fbdev headers or Linux-only syscalls is
+  # dropped, leaving the dummy driver.
+  list(REMOVE_ITEM SDLop_SOURCES
+    src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_dyn.c
+    src/video/wayland/sdlop_wayland_protos.c
+    src/video/wayland/sdlop_wayland_gl.c
+    src/video/wayland/sdlop_wayland_vulkan.c
+    src/video/wayland/sdlop_wayland_clipboard.c
+    src/video/wayland/sdlop_wayland_tablet.c
+    src/video/wayland/sdlop_wayland_textinput.c
+    src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_atomic.c
+    src/video/kmsdrm/sdlop_kmsdrm_dyn.c
+    src/video/kmsdrm/sdlop_kmsdrm_gl.c
+    src/video/kmsdrm/sdlop_kmsdrm_vulkan.c
+    src/video/fbdev/sdlop_fbdev.c
+    src/video/sdlop_evdev.c
+    src/video/sdlop_xcursor.c
+    src/internal/sdlop_evdev.c
+    src/sdlop_xkb_dyn.c
+    src/SDL_dbus.c)
+  set(SDLop_VIDEO_DEFS SDLop_VIDEO_DUMMY=1)
+  # The raw-input and sensor entry points are declared unconditionally and the
+  # version script requires them, but their implementations live in the evdev
+  # and Win32 files removed above.
+  list(APPEND SDLop_SOURCES
+    src/internal/sdlop_android_stubs.c
+    src/internal/sdlop_dbus_stub.c)
+endif()
+
 if(WIN32)
   # The Win32 driver, the POSIX-name shims it needs, and the VK -> SDL3 keycode
   # table. Everything above is POSIX-only and is removed here.
@@ -465,7 +508,7 @@ if(WIN32)
     src/video/windows/sdlop_windows_vulkan.c
     src/video/sdlop_gl_offload_win32.c
     src/video/sdlop_vk_offload_win32.c
-    src/internal/sdlop_dbus_stub_win32.c)
+    src/internal/sdlop_dbus_stub.c)
   list(REMOVE_ITEM SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
     src/video/wayland/sdlop_wayland_dyn.c
@@ -521,6 +564,13 @@ if(WIN32)
     dwmapi
     setupapi
     sensorsapi)
+elseif(ANDROID)
+  # Bionic folds the dynamic loader and pthreads into libc, so -ldl/-lpthread
+  # are meaningless here. Nothing in this tree calls __android_log_*, so liblog
+  # is not linked either: doing so would be a dependency with no user, and it
+  # has no static archive, which breaks the static test binaries the host runs.
+  set(SDLop_LIB_DEPS
+    m)
 else()
   set(SDLop_LIB_DEPS
     pthread
@@ -539,7 +589,7 @@ set(SDLop_LIB_INCS
 
 add_library(sdlop STATIC ${SDLop_SOURCES})
 add_library(SDLop::SDLop ALIAS sdlop)
-if(NOT WIN32)
+if(NOT WIN32 AND NOT ANDROID)
   add_dependencies(sdlop sdlop_wayland_protocols)
 endif()
 
@@ -555,7 +605,7 @@ target_link_libraries(sdlop PUBLIC ${SDLop_LIB_DEPS})
 target_compile_definitions(sdlop PUBLIC ${SDLop_VIDEO_DEFS})
 
 add_library(sdlop_shared SHARED ${SDLop_SOURCES})
-if(NOT WIN32)
+if(NOT WIN32 AND NOT ANDROID)
   add_dependencies(sdlop_shared sdlop_wayland_protocols)
 endif()
 set_target_properties(sdlop_shared PROPERTIES OUTPUT_NAME SDLop)
@@ -675,6 +725,31 @@ if(SDLop_BUILD_TESTS)
   if(WIN32)
     set(SDLOP_PORTABLE_TESTS test_ring test_events test_layouts
         test_core test_main_callbacks test_threads test_iconv)
+  elseif(ANDROID)
+    # These eight pass on Android. Every exclusion below was checked by
+    # building and running it, not assumed:
+    #
+    #   test_main_callbacks  defines no main() and relies on SDL_main_impl.h to
+    #                        emit one; Android suppresses that by design
+    #                        (SDL_MAIN_EXPORTED -- the entry point is in Java),
+    #                        so it cannot link.
+    #   test_misc            spawns processes and reads /proc; both are
+    #                        restricted for apps.
+    #   test_events          drives key repeat through SDLOP_RawInputTestFeed,
+    #                        which is inert on Android until the raw-input
+    #                        backend exists (phase 4).
+    #   test_keycodes        same: it types keys through the raw-input test
+    #                        hooks, so it has no input path to measure.
+    #   test_raw_translate   same: it builds fake evdev devices with
+    #                        SDLOP_RawInputTestAddDevice, which Android has no
+    #                        worker for.
+    #   test_surface         requests a deliberate 4 GiB row to check overflow
+    #                        handling; bionic's Scudo aborts on the failed map
+    #                        instead of returning NULL, so the process dies
+    #                        before the assertion can be made. Allocator
+    #                        behaviour, not an SDLop bug.
+    set(SDLOP_PORTABLE_TESTS test_ring test_scancode test_web test_layouts
+        test_core test_threads test_vt_mask test_iconv)
   else()
     set(SDLOP_PORTABLE_TESTS test_ring test_scancode test_events test_surface
         test_web test_keycodes test_layouts test_core test_main_callbacks
@@ -686,10 +761,22 @@ if(SDLop_BUILD_TESTS)
     target_link_libraries(${t} PRIVATE sdlop)
     target_include_directories(${t} PRIVATE src)
     target_compile_options(${t} PRIVATE -UNDEBUG)
+    if(ANDROID AND SDLop_ANDROID_STATIC_TESTS)
+      # No linker64 outside a device; a static binary runs on the build host.
+      # bionic's libdl.a is a stub that cannot resolve dl*, so the four TUs that
+      # call it get a host shim -- see src/internal/sdlop_host_dl.c for what it
+      # does and does not claim.
+      target_sources(${t} PRIVATE src/internal/sdlop_host_dl.c)
+      target_link_options(${t} PRIVATE -static
+        "-Wl,--defsym=dlopen=SDLOP_HostDlopen"
+        "-Wl,--defsym=dlsym=SDLOP_HostDlsym"
+        "-Wl,--defsym=dlclose=SDLOP_HostDlclose"
+        "-Wl,--defsym=dlerror=SDLOP_HostDlerror")
+    endif()
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   set_tests_properties(test_core PROPERTIES RUN_SERIAL TRUE)
-  if(NOT WIN32)
+  if(NOT WIN32 AND NOT ANDROID)
     target_link_options(test_fbdev_device PRIVATE -Wl,--wrap=ioctl)
   endif()
 
@@ -735,7 +822,7 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_win32_gl test_win32_vulkan PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 
-  if(NOT WIN32)  # POSIX-only tests: dummy+xcb/wayland/egl integrations
+  if(NOT WIN32 AND NOT ANDROID)  # POSIX-only tests: dummy+xcb/wayland/egl integrations
     # SDL 3.4 window/cursor/grab/device API on the dummy driver (and on X11
     # below, verified from a second xcb connection)
     add_executable(test_window_api tests/test_window_api.c)
@@ -1311,6 +1398,15 @@ if(SDLop_BUILD_TESTS)
   if (SDLop_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT WIN32)
     add_executable(surface_diff tests/surface_diff.c)
     target_link_libraries(surface_diff PRIVATE sdlop)
+    if(ANDROID AND SDLop_ANDROID_STATIC_TESTS)
+      # Same treatment as the other tests: run on the build host, dl* shimmed.
+      target_sources(surface_diff PRIVATE src/internal/sdlop_host_dl.c)
+      target_link_options(surface_diff PRIVATE -static
+        "-Wl,--defsym=dlopen=SDLOP_HostDlopen"
+        "-Wl,--defsym=dlsym=SDLOP_HostDlsym"
+        "-Wl,--defsym=dlclose=SDLOP_HostDlclose"
+        "-Wl,--defsym=dlerror=SDLOP_HostDlerror")
+    endif()
     if (SDL3_REFERENCE_INCLUDE AND SDL3_REFERENCE_LIB)
       add_executable(surface_diff_ref tests/surface_diff.c)
       target_include_directories(surface_diff_ref BEFORE PRIVATE ${SDL3_REFERENCE_INCLUDE})

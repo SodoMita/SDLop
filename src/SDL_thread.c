@@ -914,7 +914,14 @@ run_thread(void *arg)
     sigaddset(&mask, SIGVTALRM);
     sigaddset(&mask, SIGPROF);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
+#if !defined(SDLOP_PLATFORM_ANDROID)
+    /* Bionic has no pthread cancellation at all: there is no
+     * pthread_setcanceltype and no PTHREAD_CANCEL_ASYNCHRONOUS. Nothing in
+     * this tree cancels a thread, so the call is simply absent there rather
+     * than emulated. (The signal-mask part above still applies: Android
+     * delivers signals to a thread just like other POSIX systems.) */
     pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+#endif
 #else
     /* Windows has no signal mask to inherit; SDL3 sets the thread
      * description so debuggers and the debugger's thread list show it. */
