@@ -694,7 +694,10 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
                                   sdlop_glattrs.stencil_size > 0,
                                   sdlop_glattrs.multisamplebuffers > 0);
     if (gl <= 0) {
-        SDL_SetError("WebGL context creation failed");
+        /* the runtime only ever creates the context that was asked for: no
+         * silent ES 2 fallback for an ES 3 request */
+        SDL_SetError(want_es3 ? "No WebGL 2 (OpenGL ES 3.0) context available in this browser"
+                              : "WebGL context creation failed");
         return NULL;
     }
     if (!sdlop_host_gl_make_current(gl)) {

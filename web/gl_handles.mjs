@@ -91,3 +91,142 @@ export class GLHandles {
         return this.byName.size;
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* deferred deletion                                                   */
+/* ------------------------------------------------------------------ */
+
+/* glDeleteShader()/glDeleteProgram() do not destroy the object on the spot:
+ * a shader stays alive while it is attached to a program, and a program stays
+ * alive while it is the current program. Until then the name still names a
+ * working object - Chromium answers true to isShader()/isProgram(), keeps
+ * listing the shader in glGetAttachedShaders(), and renders with the deleted
+ * program - so the registry entry has to survive the delete and only go away
+ * when the object really does:
+ *
+ *   shader   destroyed when it is detached from its last program, or when that
+ *            program is destroyed
+ *   program  destroyed when it is no longer the current program
+ *
+ * Releasing the name at glDelete* time instead would make every later call
+ * with it a silent no-op (deref() -> null), which is exactly the kind of
+ * failure that is impossible to see from the application side.
+ */
+export class GLLifecycle {
+    constructor(handles) {
+        this.handles = handles;
+        this.shadersOf = new Map(); /* program name -> Set<shader name> */
+        this.programsOf = new Map(); /* shader name -> Set<program name> */
+        this.pending = new Set(); /* deleted, but still alive */
+        this.currentProgram = 0;
+    }
+
+    attachShader(program, shader) {
+        if (!program || !shader) {
+            return;
+        }
+        this.#setAdd(this.shadersOf, program, shader);
+        this.#setAdd(this.programsOf, shader, program);
+    }
+
+    detachShader(program, shader) {
+        if (!program || !shader) {
+            return;
+        }
+        this.#dropPair(program, shader);
+        this.collect(shader); /* a pending shader may be gone now */
+    }
+
+    useProgram(program) {
+        const previous = this.currentProgram;
+        this.currentProgram = program || 0;
+        if (previous && previous !== this.currentProgram) {
+            this.collect(previous); /* a deleted program stops being current */
+        }
+    }
+
+    deleteShader(shader) {
+        if (!shader) {
+            return;
+        }
+        if (this.isAlive(shader)) {
+            this.pending.add(shader);
+        } else {
+            this.handles.release(shader);
+        }
+    }
+
+    deleteProgram(program) {
+        if (!program) {
+            return;
+        }
+        if (this.isAlive(program)) {
+            this.pending.add(program); /* still current: destroyed later */
+        } else {
+            this.destroyProgram(program);
+        }
+    }
+
+    isAlive(name) {
+        const programs = this.programsOf.get(name);
+        if (programs && programs.size) {
+            return true; /* an attached shader */
+        }
+        return name === this.currentProgram; /* the current program */
+    }
+
+    /* Release a pending object whose last reason to live is gone. */
+    collect(name) {
+        if (!this.pending.has(name) || this.isAlive(name)) {
+            return;
+        }
+        this.pending.delete(name);
+        if (this.shadersOf.has(name)) {
+            this.destroyProgram(name);
+        } else {
+            this.handles.release(name);
+        }
+    }
+
+    /* The program is going away for good: its shaders lose their last
+     * reference with it. */
+    destroyProgram(program) {
+        const shaders = this.shadersOf.get(program);
+        this.shadersOf.delete(program);
+        this.pending.delete(program);
+        this.handles.release(program);
+        if (!shaders) {
+            return;
+        }
+        for (const shader of Array.from(shaders)) {
+            this.#dropPair(program, shader);
+            this.collect(shader);
+        }
+    }
+
+    #setAdd(map, key, value) {
+        let set = map.get(key);
+        if (!set) {
+            set = new Set();
+            map.set(key, set);
+        }
+        set.add(value);
+    }
+
+    #dropPair(program, shader) {
+        const shaders = this.shadersOf.get(program);
+        if (shaders) {
+            shaders.delete(shader);
+            if (!shaders.size) {
+                this.shadersOf.delete(program);
+            }
+        }
+        const programs = this.programsOf.get(shader);
+        if (programs) {
+            programs.delete(program);
+            if (!programs.size) {
+                this.programsOf.delete(shader);
+            }
+        }
+    }
+}

@@ -423,6 +423,52 @@ static void test_browser_driver(void)
         SDL_DestroyWindow(gw);
     }
 
+    /* An ES 3 request means WebGL 2 - or nothing. Falling back to a WebGL 1
+     * context would hand the app a context without the API level it asked for,
+     * and it would have no way to notice. */
+    {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_Window *es3_win = SDL_CreateWindow("webgl2", 32, 32, SDL_WINDOW_OPENGL);
+        SDL_GLContext es3 = es3_win ? SDL_GL_CreateContext(es3_win) : NULL;
+        CHECK(es3 != NULL, "ES 3 / WebGL 2 context: %s", SDL_GetError());
+        if (es3) {
+            SDL_GL_MakeCurrent(es3_win, es3);
+            typedef const unsigned char *(*PFN_glGetString2)(unsigned int);
+            PFN_glGetString2 gls2 = (PFN_glGetString2)SDL_GL_GetProcAddress("glGetString");
+            const char *ver2 = gls2 ? (const char *)gls2(0x1F02 /*GL_VERSION*/) : NULL;
+            CHECK(ver2 && strstr(ver2, "WebGL 2") != NULL,
+                  "an ES 3 request gives a WebGL 2 context ('%s'), not a WebGL 1 one",
+                  ver2 ? ver2 : "(null)");
+            SDL_GL_DestroyContext(es3);
+        }
+        if (es3_win) {
+            SDL_DestroyWindow(es3_win);
+        }
+
+        /* a page without WebGL 2: the same request must fail */
+        dispatch_js("window.__sdlopGetContext = HTMLCanvasElement.prototype.getContext;"
+                    "HTMLCanvasElement.prototype.getContext = function(type, attrs) {"
+                    "  if (type === 'webgl2') { return null; }"
+                    "  return window.__sdlopGetContext.call(this, type, attrs); };");
+        SDL_Window *plain_win = SDL_CreateWindow("no webgl2", 32, 32, SDL_WINDOW_OPENGL);
+        SDL_GLContext plain_ctx = plain_win ? SDL_GL_CreateContext(plain_win) : NULL;
+        CHECK(plain_ctx == NULL,
+              "an ES 3 request without WebGL 2 fails instead of downgrading to WebGL 1");
+        if (plain_ctx) {
+            SDL_GL_DestroyContext(plain_ctx);
+        }
+        if (plain_win) {
+            SDL_DestroyWindow(plain_win);
+        }
+        dispatch_js("HTMLCanvasElement.prototype.getContext = window.__sdlopGetContext;"
+                    "delete window.__sdlopGetContext;");
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
+    }
+
     /* software surface path: blit through the internal WebGL context */
     SDL_Surface *s = SDL_GetWindowSurface(w);
     CHECK(s != NULL, "window surface: %s", SDL_GetError());

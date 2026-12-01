@@ -529,8 +529,18 @@ Notes:
   rows are padded to 4 bytes by default, so a 1x2 RGB image is 8 bytes of
   memory, and `glPixelStorei(..., 1)` means tightly packed rows;
 * the state queries (`glGetIntegerv`/`glGetFloatv`/`glGetBooleanv`) go through
-  `getParameter()`, and the binding queries answer with the GL name of the bound
-  object (`GL_ARRAY_BUFFER_BINDING` -> the name `glGenBuffers` handed out);
+  `getParameter()`, and any result that is an object - a binding, a framebuffer
+  attachment, `GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING` - comes back as the GL
+  name (`GL_ARRAY_BUFFER_BINDING` -> the name `glGenBuffers` handed out);
+* GLES spellings whose WebGL method is named differently are mapped
+  (`glClearDepthf` -> `clearDepth`, `glDepthRangef` -> `depthRange`) instead of
+  becoming silent no-ops;
+* deleting a shader or a program does not free its name while GL keeps the
+  object alive: an attached shader and the current program stay valid (and keep
+  rendering) until they are detached / no longer current, exactly as in
+  Chromium. Buffers, textures, framebuffers and renderbuffers die on the spot;
+* an ES 3 request needs WebGL 2. The runtime creates the context that was asked
+  for or fails - it never hands out a WebGL 1 context as a stand-in;
 * file dialogs, D-Bus theme/progress and the session bus are stubbed out: a
   browser has none of them.
 
@@ -546,8 +556,8 @@ read back to prove the pixels arrived (the clear color is read back too, so a
 dispatcher that drops a call cannot pass on `glGetError` alone) - while
 `test_web_gl` drives a whole
 resource workflow (shaders, program, scalar and matrix uniforms, VBO, texture,
-FBO + renderbuffer, draw, `glReadPixels`, state queries, row alignment,
-deletes) and `test_web_frames` / `test_web_rate` prove the
+FBO + renderbuffer, draw, `glReadPixels`, state queries incl. object-valued
+ones, row alignment, the GLES spellings, deferred deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
 `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
 `SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
 still dispatches events immediately.

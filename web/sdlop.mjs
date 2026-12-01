@@ -28,7 +28,7 @@
 */
 
 import { glEntryPoints } from "./webgl_glue.mjs";
-import { GLHandles } from "./gl_handles.mjs";
+import { GLHandles, GLLifecycle } from "./gl_handles.mjs";
 
 const WASI_ESUCCESS = 0;
 const WASI_EBADF = 8;
@@ -44,6 +44,17 @@ const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
 const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
 const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
+
+/* GLES entry points whose WebGL method is named differently. Deriving the
+ * method from the C name (drop "gl", lowercase the next letter) gets these
+ * wrong: glClearDepthf would look for ctx.clearDepthf, which does not exist, so
+ * the call would be a warned no-op and the app would keep the default depth
+ * state. glGetString is special for a different reason (see dispatchGLInner).
+ */
+const GL_METHOD_ALIASES = {
+    glClearDepthf: "clearDepth",
+    glDepthRangef: "depthRange",
+};
 
 /* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
 function pixelSize(format, type) {
@@ -584,14 +595,18 @@ export class SDLopHost {
                 };
                 let ctx = null;
                 try {
+                    /* Ask for exactly what the caller requested. Falling back
+                     * from webgl2 to webgl would hand an app that asked for an
+                     * ES 3 context one that only has the ES 2 API, with no way
+                     * to notice: failing here is the honest answer. */
                     ctx = canvas.getContext(major >= 2 ? "webgl2" : "webgl", attributes);
-                    if (!ctx && major >= 2) {
-                        ctx = canvas.getContext("webgl", attributes);
-                    }
                 } catch (error) {
                     ctx = null;
                 }
                 if (!ctx) {
+                    if (major >= 2) {
+                        console.warn("sdlop: this page cannot create a WebGL 2 context");
+                    }
                     return 0;
                 }
                 const id = ++host.nextContext;
@@ -606,6 +621,8 @@ export class SDLopHost {
                     pack: 4,
                     unpack: 4,
                 });
+                host.contexts.get(id).lifecycle =
+                    new GLLifecycle(host.contexts.get(id).handles);
                 /* a fresh context becomes current, like emscripten/EGL do */
                 host.currentContext = id;
                 return id;
@@ -720,6 +737,7 @@ export class SDLopHost {
         }
         const ctx = rendering.ctx;
         const registry = rendering.handles;
+        const lifecycle = rendering.lifecycle;
         const mem = this.memory;
         /* Translate the object names first, so that every handler below -
          * plain, plainstr, uniform*, getlog, getattached, ... - sees the WebGL
@@ -736,7 +754,8 @@ export class SDLopHost {
          * with the corresponding enum (GL_VERSION, GL_VENDOR, ...) */
         /* the C entry points are glXxx(), the WebGL methods are xxx(): the
          * dispatcher works on the stripped name */
-        const method = name.startsWith("gl") ? name.charAt(2).toLowerCase() + name.slice(3) : name;
+        const method = GL_METHOD_ALIASES[name] ||
+            (name.startsWith("gl") ? name.charAt(2).toLowerCase() + name.slice(3) : name);
         const fn = name === "glGetString" ? ctx.getParameter : ctx[method];
         /* Kinds with their own marshalling (gen, getobjiv, teximage2d, ...) do
          * not go through `call`, so a missing method must not abort them: it
@@ -747,6 +766,17 @@ export class SDLopHost {
                 this.warnMissingGL(name, "the WebGL context has no such method");
                 return 0;
             };
+        /* A query can answer with a WebGL object (a binding, an attachment):
+         * the C side must get the GL name it handed out, not 0. */
+        const numeric = (value) => {
+            if (value && typeof value === "object" && typeof value.length !== "number") {
+                return registry.intern(value);
+            }
+            if (typeof value === "boolean") {
+                return value ? 1 : 0;
+            }
+            return typeof value === "number" ? value : 0;
+        };
         const [kindName, kindArg] = kind.split(":");
         switch (kindName) {
         case "plain": {
@@ -762,12 +792,30 @@ export class SDLopHost {
                 }
             }
             const result = call(...args);
-            if (rawNames && name.startsWith("glDelete")) {
-                /* glDeleteProgram/glDeleteShader: the object is gone, so is
-                 * its name */
-                for (const index of handles) {
-                    registry.release(rawNames[index]);
-                }
+            /* Object lifetimes GL does not end at glDelete* time: an attached
+             * shader and the current program outlive their delete, so their
+             * names have to keep working until the object really goes away
+             * (web/gl_handles.mjs, GLLifecycle). Everything else - buffers,
+             * textures, framebuffers, renderbuffers - dies on the spot in the
+             * "deleten" case. */
+            switch (name) {
+            case "glAttachShader":
+                lifecycle.attachShader(rawNames[0], rawNames[1]);
+                break;
+            case "glDetachShader":
+                lifecycle.detachShader(rawNames[0], rawNames[1]);
+                break;
+            case "glUseProgram":
+                lifecycle.useProgram(rawNames[0]);
+                break;
+            case "glDeleteShader":
+                lifecycle.deleteShader(rawNames[0]);
+                break;
+            case "glDeleteProgram":
+                lifecycle.deleteProgram(rawNames[0]);
+                break;
+            default:
+                break;
             }
             return result;
         }
@@ -931,8 +979,11 @@ export class SDLopHost {
             return 0;
         }
         case "getfbattachiv": {
+            /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME answers with the attached
+             * renderbuffer/texture, the other parameters with numbers or
+             * booleans */
             const value = ctx.getFramebufferAttachmentParameter(args[0], args[1], args[2]);
-            mem.i32(args[3])[0] = typeof value === "number" ? value : 0;
+            mem.i32(args[3])[0] = numeric(value);
             return 0;
         }
         case "getprecision": {
@@ -946,13 +997,15 @@ export class SDLopHost {
         case "getattribfv":
         case "getattribiv": {
             const value = ctx.getVertexAttrib(args[0], args[1]);
-            if (value && value.length !== undefined) {
+            if (value && typeof value.length === "number") {
                 const view = kindName === "getattribfv" ? mem.f32(args[2], value.length) : mem.i32(args[2], value.length);
                 for (let i = 0; i < value.length; i++) {
                     view[i] = value[i];
                 }
-            } else if (typeof value === "number") {
-                mem.i32(args[2])[0] = value;
+            } else {
+                /* a number, or the bound buffer of
+                 * GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */
+                mem.i32(args[2])[0] = numeric(value);
             }
             return 0;
         }

@@ -78,6 +78,10 @@ typedef char GLchar;
 #define GL_ALIASED_LINE_WIDTH_RANGE 0x846E
 #define GL_PACK_ALIGNMENT 0x0D05
 #define GL_RGB 0x1907
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
+#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#define GL_DEPTH_CLEAR_VALUE 0x0B73
+#define GL_DEPTH_RANGE 0x0B70
 
 static int failures;
 
@@ -152,6 +156,11 @@ typedef void (*PFN_glGetBooleanv)(GLenum, GLboolean *);
 typedef void (*PFN_glGetFloatv)(GLenum, GLfloat *);
 typedef unsigned char (*PFN_glGetError)(void);
 typedef void (*PFN_glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *);
+typedef void (*PFN_glDetachShader)(GLuint, GLuint);
+typedef void (*PFN_glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint *);
+typedef void (*PFN_glGetVertexAttribiv)(GLuint, GLenum, GLint *);
+typedef void (*PFN_glClearDepthf)(GLfloat);
+typedef void (*PFN_glDepthRangef)(GLfloat, GLfloat);
 typedef void (*PFN_glClearColor)(GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void (*PFN_glClear)(unsigned int);
 typedef void (*PFN_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
@@ -211,6 +220,11 @@ typedef struct
     PFN_glGetFloatv GetFloatv;
     PFN_glGetError GetError;
     PFN_glUniformMatrix4fv UniformMatrix4fv;
+    PFN_glDetachShader DetachShader;
+    PFN_glGetFramebufferAttachmentParameteriv GetFramebufferAttachmentParameteriv;
+    PFN_glGetVertexAttribiv GetVertexAttribiv;
+    PFN_glClearDepthf ClearDepthf;
+    PFN_glDepthRangef DepthRangef;
     PFN_glClearColor ClearColor;
     PFN_glClear Clear;
     PFN_glReadPixels ReadPixels;
@@ -275,6 +289,11 @@ static bool resolve_gl(GL *gl)
         { "glGetFloatv", (void **)&gl->GetFloatv },
         { "glGetError", (void **)&gl->GetError },
         { "glUniformMatrix4fv", (void **)&gl->UniformMatrix4fv },
+        { "glDetachShader", (void **)&gl->DetachShader },
+        { "glGetFramebufferAttachmentParameteriv", (void **)&gl->GetFramebufferAttachmentParameteriv },
+        { "glGetVertexAttribiv", (void **)&gl->GetVertexAttribiv },
+        { "glClearDepthf", (void **)&gl->ClearDepthf },
+        { "glDepthRangef", (void **)&gl->DepthRangef },
         { "glClearColor", (void **)&gl->ClearColor },
         { "glClear", (void **)&gl->Clear },
         { "glReadPixels", (void **)&gl->ReadPixels },
@@ -454,6 +473,22 @@ int main(void)
         gl.GetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, line_range);
         CHECK(line_range[0] > 0.0f && line_range[1] >= line_range[0],
               "glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE) = %g..%g", line_range[0], line_range[1]);
+        /* glClearDepthf/glDepthRangef are ES spellings: WebGL calls them
+         * clearDepth/depthRange, and guessing the method from the C name made
+         * these a no-op */
+        gl.ClearDepthf(0.25f);
+        gl.DepthRangef(0.1f, 0.9f);
+        GLfloat depth_clear = -1.0f;
+        gl.GetFloatv(GL_DEPTH_CLEAR_VALUE, &depth_clear);
+        CHECK(depth_clear > 0.24f && depth_clear < 0.26f,
+              "glClearDepthf(0.25) -> depth clear value %g", depth_clear);
+        GLfloat depth_range[2] = { 0.0f, 0.0f };
+        gl.GetFloatv(GL_DEPTH_RANGE, depth_range);
+        CHECK(depth_range[0] > 0.09f && depth_range[0] < 0.11f && depth_range[1] > 0.89f && depth_range[1] < 0.91f,
+              "glDepthRangef(0.1, 0.9) -> %g..%g", depth_range[0], depth_range[1]);
+        gl.ClearDepthf(1.0f); /* back to the default: the FBO has no depth */
+        gl.DepthRangef(0.0f, 1.0f);
+
         CHECK(gl.GetError() == GL_NO_ERROR, "the state queries leave no GL error behind");
     }
 
@@ -465,6 +500,15 @@ int main(void)
     gl.EnableVertexAttribArray((GLuint)pos_loc);
     gl.VertexAttribPointer((GLuint)uv_loc, 2, GL_FLOAT, GL_FALSE, 16, (const void *)(2 * sizeof(GLfloat)));
     gl.EnableVertexAttribArray((GLuint)uv_loc);
+    {
+        /* the attribute's buffer is a WebGL object: the query has to answer with
+         * the name glGenBuffers handed out */
+        GLint attrib_buffer = 0;
+        gl.GetVertexAttribiv((GLuint)pos_loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &attrib_buffer);
+        CHECK(attrib_buffer == (GLint)vbo,
+              "glGetVertexAttribiv(GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) = %d (want %u)",
+              (int)attrib_buffer, (unsigned)vbo);
+    }
 
     /* --- texture ------------------------------------------------------- */
     static const unsigned char pixels[4 * 4] = {
@@ -523,6 +567,16 @@ int main(void)
     CHECK(gl.IsFramebuffer(fbo), "glIsFramebuffer(name %u)", (unsigned)fbo);
     CHECK(gl.IsRenderbuffer(rbo), "glIsRenderbuffer(name %u)", (unsigned)rbo);
     gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+    {
+        /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME answers with the attached
+         * object: the C side must get the renderbuffer's name back */
+        GLint attached_object = 0;
+        gl.GetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                               GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attached_object);
+        CHECK(attached_object == (GLint)rbo,
+              "GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = %d (want the renderbuffer %u)",
+              (int)attached_object, (unsigned)rbo);
+    }
     const GLenum complete = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
     CHECK(complete == GL_FRAMEBUFFER_COMPLETE, "framebuffer status 0x%04X", (unsigned)complete);
 
@@ -556,17 +610,74 @@ int main(void)
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     gl.BindRenderbuffer(GL_RENDERBUFFER, 0);
 
-    /* --- deletes drop the names ---------------------------------------- */
+    /* --- deferred deletion ---------------------------------------------
+     * GL does not destroy a shader or a program at glDelete* time: an attached
+     * shader and the current program stay alive (Chromium keeps answering true
+     * to isShader()/isProgram() and renders with them), so their names have to
+     * keep working until the object is really gone. Releasing the name at
+     * delete time turned every later call with it into a silent no-op. */
     gl.DeleteShader(vsh);
     gl.DeleteShader(fsh);
-    CHECK(!gl.IsShader(vsh), "deleted shader %u still answers glIsShader", (unsigned)vsh);
+    CHECK(gl.IsShader(vsh) && gl.IsShader(fsh),
+          "a deleted-but-attached shader is still alive (isShader %d/%d)",
+          (int)gl.IsShader(vsh), (int)gl.IsShader(fsh));
+    {
+        GLuint still[4] = { 0, 0, 0, 0 };
+        GLsizei count = 0;
+        gl.GetAttachedShaders(program, 4, &count, still);
+        CHECK(count == 2, "the program still lists its deleted shaders (%d)", (int)count);
+        bool seen_v = false, seen_f = false;
+        for (GLsizei i = 0; i < count; i++) {
+            CHECK(gl.IsShader(still[i]), "attached name %u still resolves", (unsigned)still[i]);
+            seen_v |= still[i] == vsh;
+            seen_f |= still[i] == fsh;
+        }
+        CHECK(seen_v && seen_f, "the deleted shaders keep the names they were created with");
+    }
+
+    /* and the program renders with them */
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    {
+        unsigned char after_delete[4 * 4];
+        memset(after_delete, 0, sizeof(after_delete));
+        gl.ReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, after_delete);
+        CHECK(after_delete[0] > 200, "the program still renders after its shaders were deleted (red = %u)",
+              (unsigned)after_delete[0]);
+    }
+
+    /* detaching them is what completes the deletion */
+    gl.DetachShader(program, vsh);
+    gl.DetachShader(program, fsh);
+    CHECK(!gl.IsShader(vsh) && !gl.IsShader(fsh),
+          "detaching completes the deletion (isShader %d/%d)",
+          (int)gl.IsShader(vsh), (int)gl.IsShader(fsh));
+
+    /* a deleted program that is still current lives on, and so do draws */
+    gl.DeleteProgram(program);
+    CHECK(gl.IsProgram(program), "a deleted-but-current program is still alive (isProgram %d)",
+          (int)gl.IsProgram(program));
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    {
+        unsigned char after_program_delete[4 * 4];
+        memset(after_program_delete, 0, sizeof(after_program_delete));
+        gl.ReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, after_program_delete);
+        CHECK(after_program_delete[0] > 200,
+              "the deleted program still renders while it is current (red = %u)",
+              (unsigned)after_program_delete[0]);
+    }
+    gl.UseProgram(0); /* nothing is current any more: the deletion completes */
+    CHECK(!gl.IsProgram(program), "binding another program completes the deletion (isProgram %d)",
+          (int)gl.IsProgram(program));
+
+    /* --- deletes that do drop the name ---------------------------------- */
     gl.DeleteBuffers(1, &vbo);
     CHECK(!gl.IsBuffer(vbo), "deleted buffer %u still answers glIsBuffer", (unsigned)vbo);
     gl.DeleteTextures(1, &texture);
     CHECK(!gl.IsTexture(texture), "deleted texture %u still answers glIsTexture", (unsigned)texture);
     gl.DeleteFramebuffers(1, &fbo);
     gl.DeleteRenderbuffers(1, &rbo);
-    gl.DeleteProgram(program);
 
     SDL_GL_DestroyContext(context);
     SDL_DestroyWindow(window);
