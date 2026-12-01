@@ -1040,17 +1040,21 @@ void SDL_qsort(void *base, size_t nmemb, size_t size, SDL_CompareCallback compar
     }
 }
 
+#if SDLOP_HAVE_QSORT_R
 typedef struct
 {
     SDL_CompareCallback_r compare;
     void *userdata;
 } QsortCtx;
+#endif
 
+#if SDLOP_HAVE_QSORT_R
 static int qsort_r_tramp(const void *a, const void *b, void *arg)
 {
     QsortCtx *ctx = (QsortCtx *)arg;
     return ctx->compare(ctx->userdata, a, b);
 }
+#endif
 
 #if !SDLOP_HAVE_QSORT_R
 /* No usable qsort_r. Bionic has one from API 28, but its argument order is the

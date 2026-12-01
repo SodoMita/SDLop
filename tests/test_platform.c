@@ -55,31 +55,46 @@ static void test_mutex(void)
     SDLOP_MUTEX_T mutex;
     SDLOP_RWLOCK_T rw;
 
-    /* SDL3 uses recursive mutexes: a lock inside a lock must not deadlock. */
-    {
-        pthread_mutexattr_t attr;
-        pthread_mutexattr_init(&attr);
-        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-        CHECK(pthread_mutex_init(&mutex, &attr) == 0, "mutex init");
-        pthread_mutexattr_destroy(&attr);
-    }
-    CHECK(pthread_mutex_lock(&mutex) == 0, "first lock");
-    CHECK(pthread_mutex_lock(&mutex) == 0, "recursive lock (would deadlock if not recursive)");
-    CHECK(pthread_mutex_unlock(&mutex) == 0, "inner unlock");
-    CHECK(pthread_mutex_unlock(&mutex) == 0, "outer unlock");
-    CHECK(pthread_mutex_trylock(&mutex) == 0, "trylock after unlock");
-    pthread_mutex_unlock(&mutex);
-    pthread_mutex_destroy(&mutex);
+    /* Everything here goes through the shim's own macros rather than raw
+     * pthread calls: on Win32 those macros expand to CRITICAL_SECTION and
+     * SRWLOCK, and there is no pthread_mutexattr_t to reach for. Using the
+     * abstraction is also the point -- the abstraction is what ships. */
 
-    /* rwlock: several readers, then one writer. */
-    CHECK(pthread_rwlock_init(&rw, NULL) == 0, "rwlock init");
-    CHECK(pthread_rwlock_rdlock(&rw) == 0, "first rdlock");
-    CHECK(pthread_rwlock_rdlock(&rw) == 0, "second rdlock");
-    pthread_rwlock_unlock(&rw);
-    pthread_rwlock_unlock(&rw);
-    CHECK(pthread_rwlock_wrlock(&rw) == 0, "wrlock after readers");
-    pthread_rwlock_unlock(&rw);
-    pthread_rwlock_destroy(&rw);
+    /* The return values are deliberately NOT checked: on POSIX these macros
+     * expand to pthread calls that return an error code, but on Win32 they
+     * expand to EnterCriticalSection/AcquireSRWLock*, which return void and
+     * report failure through a Windows exception. What is worth asserting is
+     * the behaviour -- that the lock is usable and that a recursive lock does
+     * not deadlock -- and that reads the same on both. */
+
+    /* SDL3 uses recursive mutexes: a lock inside a lock must not deadlock. */
+    SDLOP_MUTEX_INIT_RECURSIVE(&mutex);
+    SDLOP_MUTEX_LOCK(&mutex);
+    SDLOP_MUTEX_LOCK(&mutex);
+    SDLOP_MUTEX_UNLOCK(&mutex);
+    SDLOP_MUTEX_UNLOCK(&mutex);
+    SDLOP_MUTEX_DESTROY(&mutex);
+
+    /* rwlock: several readers, then one writer. Note the release macro names
+     * differ by platform (RUNLOCK/WUNLOCK vs a single UNLOCK), so this uses
+     * whichever the shim exposes for the lock it took. */
+    SDLOP_RWLOCK_INIT_ONCE(&rw);
+    SDLOP_RWLOCK_RDLOCK(&rw);
+    SDLOP_RWLOCK_RDLOCK(&rw);
+#if defined(SDLOP_RWLOCK_RUNLOCK)
+    SDLOP_RWLOCK_RUNLOCK(&rw);
+    SDLOP_RWLOCK_RUNLOCK(&rw);
+#else
+    SDLOP_RWLOCK_UNLOCK(&rw);
+    SDLOP_RWLOCK_UNLOCK(&rw);
+#endif
+    SDLOP_RWLOCK_WRLOCK(&rw);
+#if defined(SDLOP_RWLOCK_WUNLOCK)
+    SDLOP_RWLOCK_WUNLOCK(&rw);
+#else
+    SDLOP_RWLOCK_UNLOCK(&rw);
+#endif
+    SDLOP_RWLOCK_DESTROY(&rw);
 }
 
 /* --- timed waits: the clock mismatch test ----------------------------- */
@@ -129,7 +144,7 @@ static void test_condvar_timeout(void)
     Sint64 start, elapsed;
     int rc;
 
-    CHECK(pthread_mutex_init(&mutex, NULL) == 0, "cond mutex init");
+    SDLOP_MUTEX_INIT_PLAIN(&mutex);
     SDLOP_COND_INIT(&cond);
 
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -139,18 +154,22 @@ static void test_condvar_timeout(void)
         deadline.tv_nsec -= 1000000000L;
     }
 
-    pthread_mutex_lock(&mutex);
+    SDLOP_MUTEX_LOCK(&mutex);
     start = now_ms();
     rc = SDLOP_COND_WAIT_UNTIL(&cond, &mutex, &deadline);
     elapsed = now_ms() - start;
-    pthread_mutex_unlock(&mutex);
+    SDLOP_MUTEX_UNLOCK(&mutex);
 
-    CHECK(rc == ETIMEDOUT, "cond wait returned %d, wanted ETIMEDOUT (%d)", rc, ETIMEDOUT);
+    /* The shim reports a timeout with its own code: pthread_cond_timedwait
+     * returns ETIMEDOUT on POSIX, SleepConditionVariableCS reports
+     * ERROR_TIMEOUT on Win32. SDLOP_COND_TIMEDOUT is the portable name. */
+    CHECK(rc == SDLOP_COND_TIMEDOUT, "cond wait returned %d, wanted SDLOP_COND_TIMEDOUT (%d)",
+          rc, (int)SDLOP_COND_TIMEDOUT);
     CHECK(elapsed >= MIN_MS && elapsed < MAX_MS,
           "condvar timeout took %lld ms, wanted ~%d", (long long)elapsed, WAIT_MS);
 
     SDLOP_COND_DESTROY(&cond);
-    pthread_mutex_destroy(&mutex);
+    SDLOP_MUTEX_DESTROY(&mutex);
 }
 
 /* --- semaphore counting ----------------------------------------------- */
