@@ -724,7 +724,7 @@ if(SDLop_BUILD_TESTS)
   # registered further down.
   if(WIN32)
     set(SDLOP_PORTABLE_TESTS test_ring test_events test_layouts
-        test_core test_main_callbacks test_threads test_iconv)
+        test_core test_main_callbacks test_threads test_iconv test_platform)
   elseif(ANDROID)
     # These eight pass on Android. Every exclusion below was checked by
     # building and running it, not assumed:
@@ -749,11 +749,11 @@ if(SDLop_BUILD_TESTS)
     #                        before the assertion can be made. Allocator
     #                        behaviour, not an SDLop bug.
     set(SDLOP_PORTABLE_TESTS test_ring test_scancode test_web test_layouts
-        test_core test_threads test_vt_mask test_iconv)
+        test_core test_threads test_vt_mask test_iconv test_platform)
   else()
     set(SDLOP_PORTABLE_TESTS test_ring test_scancode test_events test_surface
         test_web test_keycodes test_layouts test_core test_main_callbacks
-        test_misc test_threads test_vt_mask test_fbdev_device test_options
+        test_misc test_threads test_vt_mask test_platform test_fbdev_device test_options
         test_dropin_compat test_iconv test_raw_translate test_dbus test_ime_dbus test_ime_txn)
   endif()
   foreach(t ${SDLOP_PORTABLE_TESTS})
