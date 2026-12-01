@@ -166,7 +166,7 @@ if(SDLOP_WEB_BUILD)
       message(WARNING "SDLop: node was not found, the web tests cannot run")
       set(SDLOP_NODE_EXECUTABLE node)
     endif()
-    foreach(t test_ring test_events test_surface test_web test_web_frames)
+    foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl test_web_rate)
       add_executable(${t} tests/${t}.c)
       set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${t} PRIVATE sdlop)
@@ -192,7 +192,17 @@ if(SDLOP_WEB_BUILD)
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                      --module test_web_frames.wasm)
-    set_tests_properties(test_web_browser test_web_frames_browser PROPERTIES TIMEOUT 180)
+    # the GL object names only exist where there is a WebGL context
+    add_test(NAME test_web_gl_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_gl.wasm)
+    add_test(NAME test_web_rate_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_rate.wasm)
+    set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
+                         test_web_rate_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)

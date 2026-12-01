@@ -315,6 +315,23 @@ static void test_browser_driver(void)
     if (s) {
         SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGB(s, 255, 0, 255));
         CHECK(SDL_UpdateWindowSurface(w), "UpdateWindowSurface: %s", SDL_GetError());
+        /* ... and the pixels really reach the canvas: the presenter is a real
+         * shader + VBO + texture now, not a no-op. Read the canvas back in the
+         * same JS task, while the drawing buffer is still there. */
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " var canvas = document.getElementById('canvas');"
+            " var gl = canvas && (canvas.getContext('webgl') || canvas.getContext('webgl2'));"
+            " if (!gl) { log.push('FAIL presenter: the canvas has no WebGL context'); return; }"
+            " var px = new Uint8Array(4);"
+            " gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+            " if (px[0] > 200 && px[1] < 60 && px[2] > 200) {"
+            "  log.push('test_web: presenter drew the blitted magenta');"
+            " } else {"
+            "  log.push('FAIL presenter: canvas centre is ' + px[0] + ',' + px[1] + ',' + px[2] + ', want 255,0,255');"
+            " }"
+            "})()");
     }
 
     /* the page shows the title */

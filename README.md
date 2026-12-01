@@ -496,6 +496,7 @@ reactor** and talks to the page through a small, explicit ABI:
 | C <-> JS contract | `src/video/web/sdlop_web_host.h` | 15 host imports (`sdlop_host_*`) and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
+| GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
 | JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL wiring and DOM input |
 | static keymap | `src/SDL_keyboard_web.c` | US layout table; no xkbcommon on the web |
 
@@ -509,7 +510,12 @@ Notes:
   unsupported and standard SDL events come from the DOM;
 * a blocking `while (!done) { SDL_PollEvent(&e); }` loop freezes the page; the
   callback entry point is driven from `requestAnimationFrame`
-  (`sdlop_web_frame()` once per frame);
+  (`sdlop_web_frame()` once per frame). Events are pumped on every frame, but
+  `SDL_HINT_MAIN_CALLBACK_RATE` still caps `SDL_AppIterate` ("20" runs it 20
+  times a second, "waitevent" only when there is input);
+* WebGL has no client-side vertex/index arrays: bind a buffer with
+  `glBufferData` and pass byte offsets to `glVertexAttribPointer` /
+  `glDrawElements` (the software-framebuffer presenter does exactly that);
 * file dialogs, D-Bus theme/progress and the session bus are stubbed out: a
   browser has none of them.
 
@@ -520,9 +526,12 @@ through puppeteer-core). `test_web` covers both environments - node: dummy
 driver + keymap table; browser: window on `#canvas`, synthetic
 `KeyboardEvent`/`MouseEvent`/`WheelEvent` injected with `sdlop_host_eval()`
 flowing through the DOM listeners into the SDL queue, `beforeunload` close
-request, WebGL context + `glGetString`, software-surface blit - and
-`test_web_frames` proves the `SDL_MAIN_USE_CALLBACKS` loop (one blit per
-animation frame, clean shutdown) in both.
+request, WebGL context + `glGetString`, software-surface blit with the canvas
+read back to prove the pixels arrived - while `test_web_gl` drives a whole
+resource workflow (shaders, program, uniforms, VBO, texture, FBO +
+renderbuffer, draw, `glReadPixels`, deletes) and `test_web_frames` /
+`test_web_rate` prove the `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame,
+clean shutdown) and `SDL_HINT_MAIN_CALLBACK_RATE` in both environments.
 
 The suite is verified against two compositors (13/13 on both):
 

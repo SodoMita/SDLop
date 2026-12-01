@@ -28,6 +28,7 @@
 */
 
 import { glEntryPoints } from "./webgl_glue.mjs";
+import { GLHandles } from "./gl_handles.mjs";
 
 const WASI_ESUCCESS = 0;
 const WASI_EBADF = 8;
@@ -187,7 +188,7 @@ export class SDLopHost {
 
         this.canvases = new Map(); /* handle -> { canvas, listening, locked } */
         this.nextCanvas = 0;
-        this.contexts = new Map(); /* handle -> { ctx, canvas } */
+        this.contexts = new Map(); /* handle -> { ctx, canvas, handles } */
         this.nextContext = 0;
         this.currentContext = 0;
 
@@ -568,7 +569,9 @@ export class SDLopHost {
                     return 0;
                 }
                 const id = ++host.nextContext;
-                host.contexts.set(id, { ctx, canvas });
+                /* each context owns its object names: WebGL objects cannot be
+                 * shared with another context */
+                host.contexts.set(id, { ctx, canvas, handles: new GLHandles() });
                 /* a fresh context becomes current, like emscripten/EGL do */
                 host.currentContext = id;
                 return id;
@@ -626,37 +629,109 @@ export class SDLopHost {
 
     /* ---------- WebGL imports ---------- */
 
+    /* A GL entry point the WebGL context does not have would otherwise be a
+     * silent no-op (returning 0), which is very hard to debug from the app: say
+     * it once per name. */
+    warnMissingGL(name, why) {
+        if (!this.missingGL) {
+            this.missingGL = new Set();
+        }
+        if (this.missingGL.has(name)) {
+            return;
+        }
+        this.missingGL.add(name);
+        console.warn("sdlop: " + name + " is not available: " + why);
+    }
+
+    /* the current rendering context: { ctx, canvas, handles } (null when the
+     * C side has not made one current) */
+    glEntry() {
+        return this.contexts.get(this.currentContext) || null;
+    }
+
     glContext() {
-        const entry = this.contexts.get(this.currentContext);
+        const entry = this.glEntry();
         return entry ? entry.ctx : null;
     }
 
     makeGLModule() {
         const host = this;
         const module = {};
-        for (const { name, kind } of glEntryPoints) {
-            module[name] = (...args) => host.dispatchGL(name, kind, args);
+        for (const entry of glEntryPoints) {
+            module[entry.name] = (...args) => host.dispatchGL(entry, args);
         }
         return module;
     }
 
-    dispatchGL(name, kind, args) {
-        const ctx = this.glContext();
-        if (!ctx) {
-            return kind === "getstring" ? 0 : 0;
+    dispatchGL(entry, args) {
+        const { name, kind, handles } = entry;
+        const rendering = this.glEntry();
+        if (!rendering) {
+            /* no context made current: GL calls are no-ops, object names cannot
+             * be created (so every create returns 0) and glGetUniformLocation
+             * keeps GL's -1 for "no such uniform" */
+            return kind.startsWith("location") ? -1 : 0;
         }
+        const ctx = rendering.ctx;
+        const registry = rendering.handles;
         const mem = this.memory;
+        /* Translate the object names first, so that every handler below -
+         * plain, plainstr, uniform*, getlog, getattached, ... - sees the WebGL
+         * object where the C side passed the GLuint. `rawNames` keeps the
+         * numbers for glDelete* (the registry entry has to go as well). */
+        let rawNames = null;
+        if (handles) {
+            rawNames = args.slice();
+            for (const index of handles) {
+                args[index] = registry.deref(args[index]);
+            }
+        }
         /* WebGL has no glGetString: the string entry points are getParameter()
          * with the corresponding enum (GL_VERSION, GL_VENDOR, ...) */
-        const fn = name === "glGetString" ? ctx.getParameter : ctx[name];
-        const call = typeof fn === "function" ? (...a) => fn.apply(ctx, a) : null;
-        if (!call) {
-            return 0;
-        }
+        /* the C entry points are glXxx(), the WebGL methods are xxx(): the
+         * dispatcher works on the stripped name */
+        const method = name.startsWith("gl") ? name.charAt(2).toLowerCase() + name.slice(3) : name;
+        const fn = name === "glGetString" ? ctx.getParameter : ctx[method];
+        /* Kinds with their own marshalling (gen, getobjiv, teximage2d, ...) do
+         * not go through `call`, so a missing method must not abort them: it
+         * turns into a warned no-op instead. */
+        const call = typeof fn === "function"
+            ? (...a) => fn.apply(ctx, a)
+            : () => {
+                this.warnMissingGL(name, "the WebGL context has no such method");
+                return 0;
+            };
         const [kindName, kindArg] = kind.split(":");
         switch (kindName) {
-        case "plain":
-            return call(...args);
+        case "plain": {
+            const result = call(...args);
+            if (rawNames && name.startsWith("glDelete")) {
+                /* glDeleteProgram/glDeleteShader: the object is gone, so is
+                 * its name */
+                for (const index of handles) {
+                    registry.release(rawNames[index]);
+                }
+            }
+            return result;
+        }
+        case "create": {
+            /* ctx.createShader()/createProgram()/...: hand out a name */
+            const creator = ctx["create" + kindArg];
+            if (typeof creator !== "function") {
+                this.warnMissingGL(name, "the WebGL context cannot create " + kindArg);
+                return 0;
+            }
+            return registry.intern(creator.apply(ctx, args));
+        }
+        case "location": {
+            /* glGetUniformLocation: the last argument is a C string, the
+             * result is a WebGLUniformLocation (or null -> -1, like GL) */
+            const last = args.length - 1;
+            const copy = args.slice();
+            copy[last] = mem.string(args[last]);
+            const location = ctx.getUniformLocation(copy[0], copy[1]);
+            return location ? registry.intern(location) : -1;
+        }
         case "plainstr": {
             const last = args.length - 1;
             const copy = args.slice();
@@ -710,7 +785,7 @@ export class SDLopHost {
                         ? "createBuffer"
                         : "createTexture";
             for (let i = 0; i < count; i++) {
-                view[i] = ctx[creator]();
+                view[i] = registry.intern(ctx[creator]());
             }
             return 0;
         }
@@ -725,10 +800,12 @@ export class SDLopHost {
                     : name.includes("Buffer")
                         ? "deleteBuffer"
                         : "deleteTexture";
-            for (const object of names) {
+            for (const objectName of names) {
+                const object = registry.deref(objectName);
                 if (object) {
                     ctx[deleter](object);
                 }
+                registry.release(objectName);
             }
             return 0;
         }
@@ -766,7 +843,7 @@ export class SDLopHost {
             const n = Math.min(list.length, maxCount);
             const view = mem.u32(shadersPtr, n);
             for (let i = 0; i < n; i++) {
-                view[i] = list[i];
+                view[i] = registry.intern(list[i]);
             }
             if (countPtr) {
                 mem.i32(countPtr)[0] = n;
@@ -863,10 +940,10 @@ export class SDLopHost {
         }
         case "drawelements": {
             const [mode, count, type, indicesPtr] = args;
-            const view = type === GL_UNSIGNED_SHORT ? mem.u16(indicesPtr, count)
-                : type === GL_UNSIGNED_INT ? mem.u32(indicesPtr, count)
-                    : mem.bytes(indicesPtr, count);
-            ctx.drawElements(mode, count, type, view);
+            /* WebGL has no client-side arrays: the pointer is a byte offset
+             * into the bound GL_ELEMENT_ARRAY_BUFFER (upload the indices with
+             * glBufferData first, like any WebGL app). */
+            ctx.drawElements(mode, count, type, indicesPtr >>> 0);
             return 0;
         }
         case "uniformv": {

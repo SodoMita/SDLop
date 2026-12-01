@@ -187,22 +187,64 @@ static void SDLCALL main_callback_rate_changed(void *userdata, const char *name,
 /* ------------------------------------------------------------------ */
 
 static bool web_loop_active;
+static Uint64 web_next_iteration;   /* when the next iteration is due, 0 = now */
+static Uint64 web_rate_increment;   /* the increment web_next_iteration was set for */
+
+/* SDL_HINT_MAIN_CALLBACK_RATE for the browser loop.
+ *
+ * The desktop loop can sleep between iterations; the page cannot, because the
+ * browser owns the clock. So the frames keep coming at the display rate and
+ * this decides per frame whether the app's iteration is due:
+ *
+ *   0 / unset     every frame, i.e. as fast as the page can draw
+ *   "30" (Hz)     an iteration every ~33ms of wall clock, phase-preserving
+ *   "waitevent"   only when there are events to dispatch
+ *
+ * Events are pumped on every frame either way, so input latency does not
+ * depend on the rate the app asked for. */
+static bool web_iteration_due(void)
+{
+    SDL_PumpEvents();
+    if (callback_rate_increment == 0) {
+        web_next_iteration = 0;
+        web_rate_increment = 0;
+        return iterate_after_waitevent ? SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST) : true;
+    }
+    const Uint64 now = SDL_GetTicksNS();
+    if (web_rate_increment != callback_rate_increment) {
+        /* the hint changed: restart the cadence instead of dragging the old
+         * one along */
+        web_rate_increment = callback_rate_increment;
+        web_next_iteration = now;
+    }
+    if (web_next_iteration == 0) {
+        web_next_iteration = now;
+    }
+    if (now < web_next_iteration) {
+        return false;
+    }
+    /* keep the phase, but never let a stall (a backgrounded tab, a long
+     * iteration) queue up iterations that then run back to back */
+    do {
+        web_next_iteration += web_rate_increment;
+    } while (web_next_iteration <= now);
+    return true;
+}
 
 void SDLOP_MainFrame(void)
 {
     if (!web_loop_active) {
         return;
     }
-    /* One iteration per animation frame. SDL_HINT_MAIN_CALLBACK_RATE can only
-     * *cap* the rate here: the page must never block, so "waitevent" means
-     * "once per frame" too (frames are already event driven). */
-    const SDL_AppResult rc = iterate_main_callbacks(true);
-    if (rc != SDL_APP_CONTINUE) {
-        web_loop_active = false;
-        SDL_RemoveHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
-        quit_main_callbacks(rc);
-        sdlop_host_exit(rc == SDL_APP_FAILURE ? 1 : 0);
-        return;
+    if (web_iteration_due()) {
+        const SDL_AppResult rc = iterate_main_callbacks(false);
+        if (rc != SDL_APP_CONTINUE) {
+            web_loop_active = false;
+            SDL_RemoveHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
+            quit_main_callbacks(rc);
+            sdlop_host_exit(rc == SDL_APP_FAILURE ? 1 : 0);
+            return;
+        }
     }
     sdlop_host_request_frame();
 }

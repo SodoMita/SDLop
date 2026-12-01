@@ -33,6 +33,7 @@ typedef struct WebWindowData
     bool sw_gl_ready;  /* shader/attribs uploaded */
     GLuint sw_tex;
     GLuint sw_prog;
+    GLuint sw_vbo;     /* the presenter's quad: WebGL has no client arrays */
     GLint sw_pos_loc, sw_uv_loc;
     bool pointer_locked;
 } WebWindowData;
@@ -593,6 +594,16 @@ static bool sw_ensure_gl(SDL_Window *window)
         glDeleteShader(f);
         d->sw_pos_loc = glGetAttribLocation(d->sw_prog, "p");
         d->sw_uv_loc = glGetAttribLocation(d->sw_prog, "uv");
+        if (d->sw_pos_loc < 0 || d->sw_uv_loc < 0) {
+            return SDL_SetError("web: the presenter's shader lost its attributes");
+        }
+        /* the quad lives in a buffer object: glVertexAttribPointer takes an
+         * offset into the bound GL_ARRAY_BUFFER, never a client-side array */
+        static const float quad[16] = { -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0 };
+        glGenBuffers(1, &d->sw_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, d->sw_vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(quad), quad, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
         glGenTextures(1, &d->sw_tex);
         glBindTexture(GL_TEXTURE_2D, d->sw_tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -624,15 +635,16 @@ static bool web_UpdateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *w
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s->w, s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, s->pixels);
     glViewport(0, 0, window->w, window->h);
     glUseProgram(d->sw_prog);
-    /* fullscreen quad, v flipped (surface row 0 = top) */
-    static const float verts[16] = { -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0 };
-    glVertexAttribPointer((GLuint)d->sw_pos_loc, 2, GL_FLOAT, GL_FALSE, 16, verts);
+    /* fullscreen quad from the VBO, v flipped (surface row 0 = top) */
+    glBindBuffer(GL_ARRAY_BUFFER, d->sw_vbo);
+    glVertexAttribPointer((GLuint)d->sw_pos_loc, 2, GL_FLOAT, GL_FALSE, 16, (const void *)0);
     glEnableVertexAttribArray((GLuint)d->sw_pos_loc);
-    glVertexAttribPointer((GLuint)d->sw_uv_loc, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
+    glVertexAttribPointer((GLuint)d->sw_uv_loc, 2, GL_FLOAT, GL_FALSE, 16, (const void *)(2 * sizeof(float)));
     glEnableVertexAttribArray((GLuint)d->sw_uv_loc);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray((GLuint)d->sw_pos_loc);
     glDisableVertexAttribArray((GLuint)d->sw_uv_loc);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     return true;
 }
 
@@ -643,6 +655,7 @@ static void web_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *
     if (d && d->sw_gl_ready && d->sw_context) {
         sdlop_host_gl_make_current(d->sw_context);
         glDeleteTextures(1, &d->sw_tex);
+        glDeleteBuffers(1, &d->sw_vbo);
         glDeleteProgram(d->sw_prog);
         d->sw_gl_ready = false;
     }

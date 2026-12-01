@@ -17,8 +17,23 @@
 # that knows how wasm pointers map onto WebGL calls; the C side only needs the
 # signature.
 #
+# Object names: WebGL returns and takes JavaScript objects, the C API uses
+# GLuints. The generator marks every argument whose name is an object name
+# (program, shader, buffer, texture, framebuffer, renderbuffer, location, ...)
+# and the JS dispatcher translates it through a registry, so a GLuint the app
+# got from glCreate*/glGen* is the one that goes back into glBind*/glUse*/...
+# The kinds below that say so also translate their *result*.
+#
+# WebGL has one more gap that no translation can close: there are no
+# client-side arrays. glVertexAttribPointer()/glDrawElements() take a byte
+# offset into the currently bound buffer, so the caller has to upload the data
+# with glBufferData() first (the software-framebuffer presenter does).
+#
 # Kinds:
 #   plain            scalars only, return value passed through
+#   create:X         no arguments (or an enum): ctx.createX() -> object name
+#   location         (program, const char *name) -> uniform location name,
+#                    -1 like GL when the name is not a uniform
 #   plainstr         like plain, but the last argument is a C string
 #   getstring        name -> string (copied into wasm memory)
 #   intparam         (pname, GLint *)          <- gl.getParameter()
@@ -120,8 +135,8 @@ glIsBuffer|GLboolean|GLuint buffer|plain
 glAttachShader|void|GLuint program, GLuint shader|plain
 glBindAttribLocation|void|GLuint program, GLuint index, const GLchar *name|plainstr
 glCompileShader|void|GLuint shader|plain
-glCreateProgram|GLuint||plain
-glCreateShader|GLuint|GLenum type|plain
+glCreateProgram|GLuint||create:Program
+glCreateShader|GLuint|GLenum type|create:Shader
 glDeleteProgram|void|GLuint program|plain
 glDeleteShader|void|GLuint shader|plain
 glDetachShader|void|GLuint program, GLuint shader|plain
@@ -133,7 +148,7 @@ glGetShaderInfoLog|void|GLuint shader, GLsizei bufSize, GLsizei *length, GLchar 
 glGetShaderSource|void|GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *source|getsource
 glGetShaderiv|void|GLuint shader, GLenum pname, GLint *params|getobjiv
 glGetShaderPrecisionFormat|void|GLenum shadertype, GLenum precisiontype, GLint *range, GLint *precision|getprecision
-glGetUniformLocation|GLint|GLuint program, const GLchar *name|plainstr
+glGetUniformLocation|GLint|GLuint program, const GLchar *name|location
 glIsProgram|GLboolean|GLuint program|plain
 glIsShader|GLboolean|GLuint shader|plain
 glLinkProgram|void|GLuint program|plain

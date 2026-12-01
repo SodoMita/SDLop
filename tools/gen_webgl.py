@@ -17,8 +17,10 @@ Three files are written to OUTPUT_DIR:
   webgl_glue.h    GL typedefs, import declarations, trampoline prototypes
   webgl_glue.c    trampolines + the name -> trampoline table used by
                   SDLOP_WebGL_GetProcAddress()
-  webgl_glue.mjs  [{ name, kind }] describing each entry point to the JS
-                  dispatcher (the kind selects the pointer-marshalling rule)
+  webgl_glue.mjs  [{ name, kind, handles }] describing each entry point to
+                  the JS dispatcher: the kind selects the pointer-marshalling
+                  rule and `handles` lists the argument positions that carry a
+                  GL object name (see HANDLE_ARG_NAMES below)
 
 --check reports whether the outputs are already up to date without writing
 anything (used by CI so a stale generated file cannot be committed).
@@ -113,6 +115,42 @@ HEADER_COMMENT = """\
 */
 
 """
+
+
+# WebGL resource names (shaders, programs, buffers, textures, framebuffers,
+# renderbuffers, uniform locations, ...) are JavaScript objects, while the C
+# API passes GLuints around. The JS dispatcher keeps a registry that maps one
+# to the other (web/gl_handles.mjs); these parameter *names* are the ones that
+# carry such a name, so the generated table can tell it which arguments to
+# translate. Names are unambiguous in the GLES2/WebGL1 API: `target`, `index`,
+# `pname`, `count`, ... are never object names, and `texture`/`buffer`/... are
+# never anything else.
+HANDLE_ARG_NAMES = {
+    "program",
+    "shader",
+    "buffer",
+    "texture",
+    "framebuffer",
+    "renderbuffer",
+    "location",
+    "vertexarray",
+    "sync",
+    "transformfeedback",
+}
+
+# Entry points whose *return value* is an object name. `glCreateX()` returns a
+# fresh WebGL object (0 on failure) and glGetUniformLocation() returns a
+# WebGLUniformLocation object (-1 when the name is not a uniform).
+HANDLE_RETURNING_KINDS = ("create", "location")
+
+
+def handle_args(fn):
+    """Argument positions that carry a GL object name."""
+    return [i for i, name in enumerate(arg_names(fn)) if name in HANDLE_ARG_NAMES]
+
+
+def kind_name(kind):
+    return kind.split(":", 1)[0]
 
 
 def parse(path):
@@ -221,12 +259,20 @@ def gen_source(fns):
 
 def gen_module(fns):
     out = [HEADER_COMMENT]
-    out.append("// [{ name, kind }] - the JS dispatcher (web/sdlop.mjs) forwards each\n")
-    out.append("// entry point to the current WebGL context using the marshalling rule\n")
-    out.append("// named by `kind`.\n")
+    out.append("// [{ name, kind, handles, ret }] - the JS dispatcher (web/sdlop.mjs)\n")
+    out.append("// forwards each entry point to the current WebGL context: `kind` names the\n")
+    out.append("// pointer-marshalling rule, `handles` lists the arguments that carry a GL\n")
+    out.append("// object name (translated to the WebGL object by web/gl_handles.mjs) and\n")
+    out.append("// `ret: \"handle\"` means the result is such a name too.\n")
     out.append("export const glEntryPoints = [\n")
     for fn in fns:
-        out.append('  { name: "%s", kind: "%s" },\n' % (fn["name"], fn["kind"]))
+        handles = handle_args(fn)
+        extra = ""
+        if handles:
+            extra += ", handles: [%s]" % ", ".join(str(i) for i in handles)
+        if kind_name(fn["kind"]) in HANDLE_RETURNING_KINDS:
+            extra += ", ret: \"handle\""
+        out.append('  { name: "%s", kind: "%s"%s },\n' % (fn["name"], fn["kind"], extra))
     out.append("];\n")
     return "".join(out)
 
