@@ -142,6 +142,14 @@ static void insert_sorted(SDLOP_Timer *t)
  * SDL_PumpEvents() instead (a single-threaded wasm module has no threads). */
 static void run_due_timers(void)
 {
+    /* One pass must be finite: a repeating timer whose callback takes longer
+     * than its interval is rescheduled at "now", which is already past, so a
+     * plain "while something is due" loop would run it over and over and never
+     * return (which, on the web build, locks the page: the pump is the frame).
+     * The pass therefore only fires timers that were already due when it
+     * started; anything rescheduled during the pass waits for the next one
+     * (1000/frame ms later), which keeps the browser responsive. */
+    const Uint64 pass_start_ns = SDL_GetPerformanceCounter();
     SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
     if (timer_quit) {
         SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
@@ -153,6 +161,11 @@ static void run_due_timers(void)
         Uint64 now = SDL_GetPerformanceCounter();
         SDLOP_Timer *t = timers;
         if (!t || t->deadline_ns > now || timer_quit) {
+            SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+            return;
+        }
+        if (t->deadline_ns > pass_start_ns) {
+            /* rescheduled while this pass was running: next pump */
             SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
             return;
         }

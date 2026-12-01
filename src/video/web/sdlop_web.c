@@ -233,8 +233,14 @@ void SDLOP_WebOnKey(int down, int repeat, int keycode, int location, int mods, c
     if (mods & 8) { /* meta */
         state |= SDL_KMOD_LGUI;
     }
-    if (mods & 16) { /* caps lock: a toggle, so it comes from the page */ 
+    if (mods & 16) { /* caps lock: a toggle, so it comes from the page */
         state |= SDL_KMOD_CAPS;
+    }
+    if (mods & 32) { /* num lock */
+        state |= SDL_KMOD_NUM;
+    }
+    if (mods & 64) { /* scroll lock */
+        state |= SDL_KMOD_SCROLL;
     }
     if (location == 2 /* DOM_KEY_LOCATION_RIGHT */) {
         state &= ~(SDL_KMOD_LSHIFT | SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LGUI);
@@ -251,9 +257,12 @@ void SDLOP_WebOnKey(int down, int repeat, int keycode, int location, int mods, c
             state |= SDL_KMOD_RGUI;
         }
     }
-    /* the DOM does not report caps lock as a key state, so keep what the
-     * CapsLock toggle in SDLOP_SendKeyboardKey() decided */
-    state |= sdlop.modstate & SDL_KMOD_CAPS;
+    /* The DOM's modifier mask is the whole truth, including the locks: it is
+     * already updated when the event arrives, so the CapsLock keydown that
+     * turns the lock on arrives with the lock on. Assign it (no "keep the old
+     * bits") and let SDLOP_SendKeyboardKey() leave the locks alone
+     * (sdlop.locks_from_driver) - toggling there as well would flip Caps Lock
+     * a second time and report it off. */
     sdlop.modstate = state;
     SDLOP_SendKeyboardKey(down != 0, repeat != 0, sc, (Uint16)keycode, SDLOP_MonotonicNS());
 }
@@ -351,6 +360,9 @@ void SDLOP_WebOnResize(int win, int width, int height)
 static bool web_Init(SDLop_VideoDevice *device)
 {
     (void)device;
+    /* the DOM reports the modifier mask (including the lock keys) with every
+     * key event, so it decides the locks - see SDLOP_WebOnKey() */
+    sdlop.locks_from_driver = true;
     /* #canvas must exist (the test page and the examples provide it); in node
      * there is no DOM at all and SDL_VIDEODRIVER=dummy is used instead */
     if (!sdlop_host_available()) {

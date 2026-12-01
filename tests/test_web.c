@@ -20,9 +20,11 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDLop.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(SDLOP_WEB)
 #include "internal/sdlop_internal.h"
@@ -101,6 +103,69 @@ static void test_keymap_table(void)
     CHECK(SDL_GetKeyFromName("W") == SDLK_W && SDL_GetKeyFromName("w") == SDLK_W, "key from name 'W'");
     CHECK(SDL_GetKeyFromName("Space") == SDLK_SPACE, "key from name 'Space'");
     CHECK(strcmp(SDL_GetKeyName(SDLK_ESCAPE), "Escape") == 0, "name of ESCAPE");
+}
+
+/* A repeating timer with a callback that takes longer than its interval must
+ * not keep the pump busy: on the web build the pump *is* the frame, so a timer
+ * that re-arms itself at "now" would lock the page. One pump pass may fire a
+ * given timer once, then return. */
+static Uint64 timer_last_ns;
+
+static Uint32 SDLCALL slow_timer_cb(void *userdata, SDL_TimerID id, Uint32 interval)
+{
+    (void)id;
+    (void)interval;
+    *(int *)userdata += 1;
+    timer_last_ns = SDL_GetTicksNS();
+    SDL_Delay(20); /* longer than the 1ms interval below */
+    return 1;
+}
+
+static void test_timers_do_not_starve(void)
+{
+    if (!SDL_Init(SDL_INIT_EVENTS)) {
+        CHECK(false, "timer test SDL_Init: %s", SDL_GetError());
+        return;
+    }
+    int fires = 0;
+    timer_last_ns = SDL_GetTicksNS();
+    SDL_TimerID timer = SDL_AddTimer(1, slow_timer_cb, &fires);
+    CHECK(timer != 0, "SDL_AddTimer: %s", SDL_GetError());
+    if (!timer) {
+        SDL_Quit();
+        return;
+    }
+    /* let the deadline pass, then pump once: this must come back */
+    SDL_Delay(5);
+    const Uint64 before = SDL_GetTicksNS();
+    for (int i = 0; i < 5; i++) {
+        SDL_PumpEvents();
+    }
+    const Uint64 pumped_ns = SDL_GetTicksNS() - before;
+    CHECK(pumped_ns < (Uint64)400 * SDL_NS_PER_MS,
+          "5 pumps took %llu ms with a 1ms/20ms timer: the pump is looping",
+          (unsigned long long)(pumped_ns / SDL_NS_PER_MS));
+    CHECK(fires > 0, "a due timer did fire");
+    /* one fire per pump at most: 5 pumps cannot have produced a burst of them
+     * (a lock-up would never get here at all, so this is the secondary check) */
+    CHECK(fires <= 10, "a 1ms timer fired %d times in 5 pumps", fires);
+    CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer");
+    LOGF("test_web: timers: %d fires in 5 pumps (%.1f ms)", fires,
+         (double)pumped_ns / (double)SDL_NS_PER_MS);
+    SDL_Quit();
+}
+
+/* The WASI side of the runtime has no files: fd_seek must say so instead of
+ * reporting success (a wrong answer here used to write at memory offset 0). */
+static void test_wasi_seek_is_rejected(void)
+{
+    errno = 0;
+    const off_t rc = lseek(STDIN_FILENO, 0, SEEK_SET);
+    CHECK(rc == (off_t)-1, "lseek(stdin) = %lld, want -1", (long long)rc);
+    CHECK(errno == ESPIPE || errno == EBADF || errno == EINVAL,
+          "lseek(stdin) errno = %d (want ESPIPE)", errno);
+    errno = 0;
+    CHECK(lseek(STDOUT_FILENO, 0, SEEK_CUR) == (off_t)-1, "lseek(stdout) = -1");
 }
 
 /* Drain the queue looking for a key event (and the text that follows it). */
@@ -230,6 +295,45 @@ static void test_browser_driver(void)
     SDL_PumpEvents();
     CHECK(poll_key(SDL_SCANCODE_W, false, NULL), "KEY_UP W after text input stops");
 
+    /* Caps Lock is a toggle the page owns: the DOM modifier state of the key
+     * event already carries the new state, so the keydown that turns the lock
+     * on arrives with it on. Toggling it again inside the library flipped it
+     * straight back off. */
+    {
+        SDL_FlushEvents(SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP);
+        dispatch_js("const on = new KeyboardEvent('keydown', {code:'CapsLock', key:'CapsLock', bubbles:true});"
+                    "Object.defineProperty(on, 'getModifierState', {value: (k) => k === 'CapsLock'});"
+                    "window.dispatchEvent(on);");
+        SDL_PumpEvents();
+        bool seen_caps = false;
+        SDL_Event ce;
+        while (SDL_PollEvent(&ce)) {
+            if (ce.type == SDL_EVENT_KEY_DOWN && ce.key.scancode == SDL_SCANCODE_CAPSLOCK) {
+                seen_caps = true;
+                CHECK((ce.key.mod & SDL_KMOD_CAPS) != 0,
+                      "the CapsLock keydown reports CAPS in its modifier mask (0x%x)", (unsigned)ce.key.mod);
+            }
+        }
+        CHECK(seen_caps, "CapsLock keydown reached the queue");
+        CHECK((SDL_GetModState() & SDL_KMOD_CAPS) != 0,
+              "caps lock on after a press the DOM reports as on (0x%x)", (unsigned)SDL_GetModState());
+
+        dispatch_js("const up = new KeyboardEvent('keyup', {code:'CapsLock', key:'CapsLock', bubbles:true});"
+                    "Object.defineProperty(up, 'getModifierState', {value: (k) => k === 'CapsLock'});"
+                    "window.dispatchEvent(up);");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&ce)) { }
+        CHECK((SDL_GetModState() & SDL_KMOD_CAPS) != 0, "caps lock still on after the key-up");
+
+        dispatch_js("const off = new KeyboardEvent('keydown', {code:'CapsLock', key:'CapsLock', bubbles:true});"
+                    "Object.defineProperty(off, 'getModifierState', {value: () => false});"
+                    "window.dispatchEvent(off);");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&ce)) { }
+        CHECK((SDL_GetModState() & SDL_KMOD_CAPS) == 0,
+              "caps lock off after a press the DOM reports as off (0x%x)", (unsigned)SDL_GetModState());
+    }
+
     /* mouse: synthetic events on #canvas */
     dispatch_js("const c = document.getElementById('canvas');"
                 "c.dispatchEvent(new MouseEvent('mousemove', {clientX:100, clientY:50, bubbles:true}));"
@@ -297,11 +401,21 @@ static void test_browser_driver(void)
         PFN_glFinish finish = (PFN_glFinish)SDL_GL_GetProcAddress("glFinish");
         PFN_glGetError get_error = (PFN_glGetError)SDL_GL_GetProcAddress("glGetError");
         CHECK(clear_color && clear && finish && get_error, "clear/glGetError procs");
-        if (clear_color && clear && finish && get_error) {
+        typedef void (*PFN_glReadPixels)(int, int, int, int, unsigned int, unsigned int, void *);
+        PFN_glReadPixels read_pixels = (PFN_glReadPixels)SDL_GL_GetProcAddress("glReadPixels");
+        CHECK(read_pixels != NULL, "glReadPixels proc");
+        if (clear_color && clear && finish && get_error && read_pixels) {
             clear_color(0.0f, 0.0f, 1.0f, 1.0f);
             clear(0x4000 /*GL_COLOR_BUFFER_BIT*/);
             finish();
             CHECK(get_error() == 0, "no GL error after a clear");
+            /* glGetError() alone would not catch a dispatcher that drops the
+             * call: ask the framebuffer what color it is */
+            unsigned char px[4] = { 9, 9, 9, 9 };
+            read_pixels(0, 0, 1, 1, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, px);
+            CHECK(px[0] < 40 && px[1] < 40 && px[2] > 200,
+                  "glClearColor(0,0,1,1) + glClear left (%u,%u,%u)",
+                  (unsigned)px[0], (unsigned)px[1], (unsigned)px[2]);
         }
         SDL_GL_DestroyContext(ctx);
     }
@@ -363,6 +477,8 @@ int main(void)
     LOGF("test_web: environment = %s", in_browser ? "browser" : "node");
 
     test_keymap_table();
+    test_timers_do_not_starve();
+    test_wasi_seek_is_rejected();
 
     if (!in_browser) {
         /* no DOM: core through the dummy driver */

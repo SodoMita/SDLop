@@ -71,6 +71,13 @@ typedef char GLchar;
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_VIEWPORT 0x0BA2
 #define GL_NO_ERROR 0
+#define GL_MAX_TEXTURE_SIZE 0x0D33
+#define GL_ARRAY_BUFFER_BINDING 0x8894
+#define GL_TEXTURE_BINDING_2D 0x8069
+#define GL_DEPTH_WRITEMASK 0x0B72
+#define GL_ALIASED_LINE_WIDTH_RANGE 0x846E
+#define GL_PACK_ALIGNMENT 0x0D05
+#define GL_RGB 0x1907
 
 static int failures;
 
@@ -141,6 +148,10 @@ typedef GLboolean (*PFN_glIsRenderbuffer)(GLuint);
 
 typedef void (*PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
 typedef void (*PFN_glGetIntegerv)(GLenum, GLint *);
+typedef void (*PFN_glGetBooleanv)(GLenum, GLboolean *);
+typedef void (*PFN_glGetFloatv)(GLenum, GLfloat *);
+typedef unsigned char (*PFN_glGetError)(void);
+typedef void (*PFN_glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *);
 typedef void (*PFN_glClearColor)(GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void (*PFN_glClear)(unsigned int);
 typedef void (*PFN_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
@@ -196,6 +207,10 @@ typedef struct
     PFN_glIsRenderbuffer IsRenderbuffer;
     PFN_glViewport Viewport;
     PFN_glGetIntegerv GetIntegerv;
+    PFN_glGetBooleanv GetBooleanv;
+    PFN_glGetFloatv GetFloatv;
+    PFN_glGetError GetError;
+    PFN_glUniformMatrix4fv UniformMatrix4fv;
     PFN_glClearColor ClearColor;
     PFN_glClear Clear;
     PFN_glReadPixels ReadPixels;
@@ -256,6 +271,10 @@ static bool resolve_gl(GL *gl)
         { "glIsRenderbuffer", (void **)&gl->IsRenderbuffer },
         { "glViewport", (void **)&gl->Viewport },
         { "glGetIntegerv", (void **)&gl->GetIntegerv },
+        { "glGetBooleanv", (void **)&gl->GetBooleanv },
+        { "glGetFloatv", (void **)&gl->GetFloatv },
+        { "glGetError", (void **)&gl->GetError },
+        { "glUniformMatrix4fv", (void **)&gl->UniformMatrix4fv },
         { "glClearColor", (void **)&gl->ClearColor },
         { "glClear", (void **)&gl->Clear },
         { "glReadPixels", (void **)&gl->ReadPixels },
@@ -302,8 +321,8 @@ static GLuint compile(GL *gl, GLenum type, const char *source)
 int main(void)
 {
     static const char *vs =
-        "attribute vec2 p; attribute vec2 uv; varying vec2 vuv;"
-        "void main() { vuv = uv; gl_Position = vec4(p, 0.0, 1.0); }";
+        "attribute vec2 p; attribute vec2 uv; varying vec2 vuv; uniform mat4 mvp;"
+        "void main() { vuv = uv; gl_Position = mvp * vec4(p, 0.0, 1.0); }";
     static const char *fs =
         "precision mediump float; varying vec2 vuv; uniform sampler2D t;"
         "uniform float tint;"
@@ -384,6 +403,17 @@ int main(void)
     CHECK(missing == -1, "unknown uniform gives -1 (got %d)", (int)missing);
     gl.Uniform1f(tint, 1.0f); /* a location name that is not a plain 0 */
 
+    /* matrices: C is glUniformMatrix4fv(location, count, transpose, value),
+     * WebGL wants (location, transpose, value) - the order used to be wrong and
+     * the call threw */
+    const GLint mvp = gl.GetUniformLocation(program, "mvp");
+    CHECK(mvp >= 0, "glGetUniformLocation(\"mvp\") = %d", (int)mvp);
+    static const GLfloat identity[16] = {
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+    };
+    gl.UniformMatrix4fv(mvp, 1, GL_FALSE, identity);
+    CHECK(gl.GetError() == GL_NO_ERROR, "glUniformMatrix4fv(identity) is accepted");
+
     const GLint pos_loc = gl.GetAttribLocation(program, "p");
     const GLint uv_loc = gl.GetAttribLocation(program, "uv");
     CHECK(pos_loc >= 0 && uv_loc >= 0, "attribute locations %d/%d", (int)pos_loc, (int)uv_loc);
@@ -405,6 +435,28 @@ int main(void)
         gl.GetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
         CHECK(size == (GLint)sizeof(quad), "buffer size %d (want %d)", (int)size, (int)sizeof(quad));
     }
+    /* state queries: there is no getIntegerv()/getBooleanv()/getFloatv() on a
+     * WebGL context, all three are getParameter(), and the binding queries
+     * return objects that have to come back as GL names */
+    {
+        GLint max_texture = 0;
+        gl.GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture);
+        CHECK(max_texture >= 64, "glGetIntegerv(GL_MAX_TEXTURE_SIZE) = %d", (int)max_texture);
+        GLint bound_buffer = 0;
+        gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound_buffer);
+        CHECK(bound_buffer == (GLint)vbo, "glGetIntegerv(GL_ARRAY_BUFFER_BINDING) = %d (want %u)",
+              (int)bound_buffer, (unsigned)vbo);
+        GLboolean depth_mask = 0xA5;
+        gl.GetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+        CHECK(depth_mask == GL_TRUE || depth_mask == GL_FALSE,
+              "glGetBooleanv(GL_DEPTH_WRITEMASK) = %u", (unsigned)depth_mask);
+        GLfloat line_range[2] = { 0.0f, 0.0f };
+        gl.GetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, line_range);
+        CHECK(line_range[0] > 0.0f && line_range[1] >= line_range[0],
+              "glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE) = %g..%g", line_range[0], line_range[1]);
+        CHECK(gl.GetError() == GL_NO_ERROR, "the state queries leave no GL error behind");
+    }
+
     /* a name has to name *the* buffer: ask once the object is realized (WebGL
      * creates the backend object on first use, so a fresh name is not "a
      * buffer" yet even in the browser) */
@@ -431,6 +483,33 @@ int main(void)
     /* binding 0 unbinds: name 0 must mean "no object", not "object zero" */
     gl.BindTexture(GL_TEXTURE_2D, 0);
     gl.BindTexture(GL_TEXTURE_2D, texture);
+    {
+        /* the binding query answers with the texture it was given */
+        GLint bound_texture = 0;
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &bound_texture);
+        CHECK(bound_texture == (GLint)texture, "GL_TEXTURE_BINDING_2D = %d (want %u)",
+              (int)bound_texture, (unsigned)texture);
+    }
+
+    /* Row alignment: GL pads rows to GL_UNPACK_ALIGNMENT (4 by default), so a
+     * 1x2 RGB image is 8 bytes of memory, not 6. Sizing the upload as
+     * width*height*pixelSize under-reads and WebGL rejects it. */
+    {
+        static const unsigned char padded_rows[8] = { 255, 0, 0, 0, 0, 255, 0, 0 };
+        static const unsigned char tight_rows[6] = { 255, 0, 0, 0, 255, 0 };
+        GLuint align_tex = 0;
+        gl.GenTextures(1, &align_tex);
+        gl.BindTexture(GL_TEXTURE_2D, align_tex);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 2, 0, GL_RGB, GL_UNSIGNED_BYTE, padded_rows);
+        CHECK(gl.GetError() == GL_NO_ERROR, "1x2 RGB upload with the default unpack alignment (padded rows)");
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 2, 0, GL_RGB, GL_UNSIGNED_BYTE, tight_rows);
+        CHECK(gl.GetError() == GL_NO_ERROR, "1x2 RGB upload after glPixelStorei(GL_UNPACK_ALIGNMENT, 1)");
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl.BindTexture(GL_TEXTURE_2D, texture); /* back to the quad's texture */
+        gl.DeleteTextures(1, &align_tex);
+    }
 
     /* --- framebuffer + renderbuffer, drawn into and read back ---------- */
     GLuint fbo = 0, rbo = 0;
@@ -461,6 +540,17 @@ int main(void)
         const unsigned char *center = readback + (2 * 4 + 2) * 4;
         CHECK(center[0] > 200, "drawn pixel red = %u", (unsigned)center[0]);
         CHECK(center[2] < 60, "drawn pixel blue = %u (quad covered the clear)", (unsigned)center[2]);
+
+        /* Read-back shares the sizing rule. WebGL1 only reads back
+         * RGBA/UNSIGNED_BYTE, where a row is always 4-byte clean, so what is
+         * testable here is that an odd width still sizes the view correctly. */
+        unsigned char wide[3 * 2 * 4];
+        memset(wide, 0xAA, sizeof(wide));
+        gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+        gl.ReadPixels(0, 0, 3, 2, GL_RGBA, GL_UNSIGNED_BYTE, wide);
+        CHECK(gl.GetError() == GL_NO_ERROR, "3x2 RGBA read-back with the default pack alignment");
+        CHECK(wide[0] > 200, "read-back row 0 red = %u", (unsigned)wide[0]);
+        CHECK(wide[3 * 4] > 200, "read-back row 1 red = %u", (unsigned)wide[3 * 4]);
     }
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);

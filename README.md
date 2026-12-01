@@ -510,12 +510,27 @@ Notes:
   unsupported and standard SDL events come from the DOM;
 * a blocking `while (!done) { SDL_PollEvent(&e); }` loop freezes the page; the
   callback entry point is driven from `requestAnimationFrame`
-  (`sdlop_web_frame()` once per frame). Events are pumped on every frame, but
-  `SDL_HINT_MAIN_CALLBACK_RATE` still caps `SDL_AppIterate` ("20" runs it 20
-  times a second, "waitevent" only when there is input);
+  (`sdlop_web_frame()` once per frame). Events are pumped *and dispatched* on
+  every frame, so `SDL_AppEvent` never waits; `SDL_HINT_MAIN_CALLBACK_RATE` caps
+  `SDL_AppIterate` only ("20" runs it 20 times a second, "waitevent" only when
+  there is input - a 1 Hz app still sees input one frame after it happens);
+* a pump pass runs each due timer at most once: a repeating timer whose callback
+  takes longer than its interval is re-armed for the next frame instead of
+  running again inside the same pump (which would freeze the page);
+* the page owns the lock keys. The DOM modifier mask in a key event already
+  carries the new Caps/Num/Scroll Lock state, so `SDL_GetModState()` reports it
+  and the library does not toggle it a second time;
+* there are no files, so `fd_seek` answers `ESPIPE` for stdin/stdout/stderr
+  rather than pretending to have seeked;
 * WebGL has no client-side vertex/index arrays: bind a buffer with
   `glBufferData` and pass byte offsets to `glVertexAttribPointer` /
   `glDrawElements` (the software-framebuffer presenter does exactly that);
+* pixel transfers honour `GL_UNPACK_ALIGNMENT` / `GL_PACK_ALIGNMENT` like GL:
+  rows are padded to 4 bytes by default, so a 1x2 RGB image is 8 bytes of
+  memory, and `glPixelStorei(..., 1)` means tightly packed rows;
+* the state queries (`glGetIntegerv`/`glGetFloatv`/`glGetBooleanv`) go through
+  `getParameter()`, and the binding queries answer with the GL name of the bound
+  object (`GL_ARRAY_BUFFER_BINDING` -> the name `glGenBuffers` handed out);
 * file dialogs, D-Bus theme/progress and the session bus are stubbed out: a
   browser has none of them.
 
@@ -527,11 +542,15 @@ driver + keymap table; browser: window on `#canvas`, synthetic
 `KeyboardEvent`/`MouseEvent`/`WheelEvent` injected with `sdlop_host_eval()`
 flowing through the DOM listeners into the SDL queue, `beforeunload` close
 request, WebGL context + `glGetString`, software-surface blit with the canvas
-read back to prove the pixels arrived - while `test_web_gl` drives a whole
-resource workflow (shaders, program, uniforms, VBO, texture, FBO +
-renderbuffer, draw, `glReadPixels`, deletes) and `test_web_frames` /
-`test_web_rate` prove the `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame,
-clean shutdown) and `SDL_HINT_MAIN_CALLBACK_RATE` in both environments.
+read back to prove the pixels arrived (the clear color is read back too, so a
+dispatcher that drops a call cannot pass on `glGetError` alone) - while
+`test_web_gl` drives a whole
+resource workflow (shaders, program, scalar and matrix uniforms, VBO, texture,
+FBO + renderbuffer, draw, `glReadPixels`, state queries, row alignment,
+deletes) and `test_web_frames` / `test_web_rate` prove the
+`SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
+`SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
+still dispatches events immediately.
 
 The suite is verified against two compositors (13/13 on both):
 

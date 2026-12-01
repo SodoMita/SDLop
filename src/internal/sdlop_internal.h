@@ -328,6 +328,10 @@ typedef struct SDLop_Globals
     /* keyboard state (SDL_GetKeyboardState) */
     bool keystate[SDL_SCANCODE_COUNT];
     SDL_Keymod modstate;
+    /* the driver reports the absolute lock state (Caps Lock, Num Lock, ...)
+     * with every key event, so SDLop must not toggle the locks itself: doing
+     * both flips Caps Lock twice on the press that changes it (web driver) */
+    bool locks_from_driver;
 
     /* focus */
     SDL_Window *keyboard_focus;

@@ -193,22 +193,22 @@ static Uint64 web_rate_increment;   /* the increment web_next_iteration was set 
 /* SDL_HINT_MAIN_CALLBACK_RATE for the browser loop.
  *
  * The desktop loop can sleep between iterations; the page cannot, because the
- * browser owns the clock. So the frames keep coming at the display rate and
- * this decides per frame whether the app's iteration is due:
+ * browser owns the clock. So frames keep coming at the display rate and this
+ * decides per frame whether the app's *iteration* is due:
  *
  *   0 / unset     every frame, i.e. as fast as the page can draw
  *   "30" (Hz)     an iteration every ~33ms of wall clock, phase-preserving
- *   "waitevent"   only when there are events to dispatch
+ *   "waitevent"   only when events arrived since the last iteration
  *
- * Events are pumped on every frame either way, so input latency does not
- * depend on the rate the app asked for. */
-static bool web_iteration_due(void)
+ * Note what is *not* rate limited: events. They are pumped and dispatched (i.e.
+ * SDL_AppEvent is called) on every frame, so a 1 Hz app still sees input one
+ * frame after it happens instead of up to a second later. */
+static bool web_iteration_due(bool had_events)
 {
-    SDL_PumpEvents();
     if (callback_rate_increment == 0) {
         web_next_iteration = 0;
         web_rate_increment = 0;
-        return iterate_after_waitevent ? SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST) : true;
+        return iterate_after_waitevent ? had_events : true;
     }
     const Uint64 now = SDL_GetTicksNS();
     if (web_rate_increment != callback_rate_increment) {
@@ -236,15 +236,23 @@ void SDLOP_MainFrame(void)
     if (!web_loop_active) {
         return;
     }
-    if (web_iteration_due()) {
-        const SDL_AppResult rc = iterate_main_callbacks(false);
-        if (rc != SDL_APP_CONTINUE) {
-            web_loop_active = false;
-            SDL_RemoveHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
-            quit_main_callbacks(rc);
-            sdlop_host_exit(rc == SDL_APP_FAILURE ? 1 : 0);
-            return;
-        }
+    /* input first, every frame: DOM listeners have filled the queue and the
+     * app's event callback must not wait for the next iteration slot */
+    SDL_PumpEvents();
+    const bool had_events = SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    dispatch_queued_events();
+
+    SDL_AppResult rc = (SDL_AppResult)SDL_GetAtomicInt(&apprc);
+    if (rc == SDL_APP_CONTINUE && web_iteration_due(had_events)) {
+        rc = iterate_main_callbacks(false); /* events were already dispatched */
+    }
+
+    if (rc != SDL_APP_CONTINUE) {
+        web_loop_active = false;
+        SDL_RemoveHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
+        quit_main_callbacks(rc);
+        sdlop_host_exit(rc == SDL_APP_FAILURE ? 1 : 0);
+        return;
     }
     sdlop_host_request_frame();
 }

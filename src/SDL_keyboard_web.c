@@ -221,8 +221,11 @@ void SDLOP_SendKeyboardKey(bool down, bool repeat, SDL_Scancode scancode, Uint16
         sdlop.keystate[scancode] = true;
         if (modbit) {
             mod |= modbit;
-        } else if (scancode == SDL_SCANCODE_CAPSLOCK) {
-            mod ^= SDL_KMOD_CAPS; /* locked modifier: toggles on press */
+        } else if (scancode == SDL_SCANCODE_CAPSLOCK && !sdlop.locks_from_driver) {
+            /* locked modifier: toggles on press - but the web driver is told
+             * the new state by the page (its DOM modifier mask already has it),
+             * so toggling here as well would flip it twice */
+            mod ^= SDL_KMOD_CAPS;
         }
     } else {
         sdlop.keystate[scancode] = false;

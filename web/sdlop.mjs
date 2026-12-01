@@ -34,6 +34,7 @@ const WASI_ESUCCESS = 0;
 const WASI_EBADF = 8;
 const WASI_ENOSYS = 52;
 const WASI_ENOTSUP = 58;
+const WASI_ESPIPE = 70;
 
 const GL_BYTE = 0x1400, GL_UNSIGNED_BYTE = 0x1401, GL_SHORT = 0x1402;
 const GL_UNSIGNED_SHORT = 0x1403, GL_INT = 0x1404, GL_UNSIGNED_INT = 0x1405;
@@ -42,6 +43,7 @@ const GL_RED = 0x1903, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
 const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
 const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
+const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
 
 /* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
 function pixelSize(format, type) {
@@ -83,6 +85,21 @@ function pixelSize(format, type) {
     default:
         return components;
     }
+}
+
+/* Bytes a width x height image of `pixelBytes`-sized pixels occupies in memory.
+ * GL rows are padded to GL_UNPACK_ALIGNMENT / GL_PACK_ALIGNMENT (4 by default),
+ * which is why a 1x2 RGB image is 8 bytes and not 6: sizing the view as
+ * width * height * pixelSize under-reads and the upload is rejected with
+ * GL_INVALID_OPERATION. */
+function paddedImageSize(width, height, pixelBytes, alignment) {
+    if (width <= 0 || height <= 0 || pixelBytes <= 0) {
+        return 0;
+    }
+    const rowBytes = width * pixelBytes;
+    const align = alignment > 0 ? alignment : 1;
+    const stride = Math.ceil(rowBytes / align) * align;
+    return stride * height;
 }
 
 export class SDLopExit extends Error {
@@ -309,9 +326,18 @@ export class SDLopHost {
             fd_close() {
                 return WASI_ESUCCESS;
             },
-            fd_seek(fd, offsetLo, offsetHi, whence, outPtr) {
-                host.memory.u64(outPtr, 0);
-                return WASI_ESUCCESS;
+            fd_seek(fd, offset, whence, outPtr) {
+                /* WASM passes the i64 offset as ONE BigInt argument, so the
+                 * signature is (fd, offset: i64, whence: i32, outPtr: i32).
+                 * Nothing here is a file: stdin/stdout/stderr are character
+                 * devices, so the honest answer is ESPIPE - seeking a
+                 * character device. (The old five-argument version took the
+                 * offset halves, got `undefined` for outPtr and cheerfully
+                 * wrote a zero-length result at memory offset 0.) */
+                if (!outPtr) {
+                    return WASI_EBADF;
+                }
+                return fd <= 2 ? WASI_ESPIPE : WASI_EBADF;
             },
             fd_fdstat_get(fd, outPtr) {
                 const view = host.memory.bytes(outPtr, 24);
@@ -571,7 +597,15 @@ export class SDLopHost {
                 const id = ++host.nextContext;
                 /* each context owns its object names: WebGL objects cannot be
                  * shared with another context */
-                host.contexts.set(id, { ctx, canvas, handles: new GLHandles() });
+                host.contexts.set(id, {
+                    ctx,
+                    canvas,
+                    handles: new GLHandles(),
+                    /* glPixelStorei state: rows of uploaded and read-back
+                     * images are padded to these (GL's defaults are 4) */
+                    pack: 4,
+                    unpack: 4,
+                });
                 /* a fresh context becomes current, like emscripten/EGL do */
                 host.currentContext = id;
                 return id;
@@ -664,6 +698,18 @@ export class SDLopHost {
     }
 
     dispatchGL(entry, args) {
+        /* A JS exception from a WebGL call (a wrong argument, a lost context)
+         * would otherwise abort the module with no clue which entry point blew
+         * up: name it, then let the exception do its thing. */
+        try {
+            return this.dispatchGLInner(entry, args);
+        } catch (error) {
+            console.error("sdlop: " + entry.name + " failed: " + (error && error.message ? error.message : error));
+            throw error;
+        }
+    }
+
+    dispatchGLInner(entry, args) {
         const { name, kind, handles } = entry;
         const rendering = this.glEntry();
         if (!rendering) {
@@ -704,6 +750,17 @@ export class SDLopHost {
         const [kindName, kindArg] = kind.split(":");
         switch (kindName) {
         case "plain": {
+            if (name === "glPixelStorei") {
+                /* the alignment decides how the pixel transfers below are
+                 * sized: glPixelStorei(GL_UNPACK_ALIGNMENT, 1) means "rows are
+                 * tightly packed", the default 4 means they are not */
+                const value = args[1] > 0 ? args[1] : 1;
+                if (args[0] === GL_UNPACK_ALIGNMENT) {
+                    rendering.unpack = value;
+                } else if (args[0] === GL_PACK_ALIGNMENT) {
+                    rendering.pack = value;
+                }
+            }
             const result = call(...args);
             if (rawNames && name.startsWith("glDelete")) {
                 /* glDeleteProgram/glDeleteShader: the object is gone, so is
@@ -748,27 +805,32 @@ export class SDLopHost {
         case "intparam":
         case "floatparam":
         case "boolparam": {
-            const value = call(args[0]);
+            /* There is no getIntegerv/getFloatv/getBooleanv on a WebGL
+             * context: all three are getParameter(). The result is a number, an
+             * array (ranges, viewport, ...) or - for the binding queries such
+             * as GL_ARRAY_BUFFER_BINDING or GL_TEXTURE_BINDING_2D - a WebGL
+             * object, which has to come back as its GL name. */
             const out = args[1];
-            if (kindName === "floatparam") {
-                const view = mem.f32(out, 1);
-                if (typeof value === "number") {
-                    view[0] = value;
-                } else if (value && value.length !== undefined) {
-                    const target = mem.f32(out, value.length);
-                    for (let i = 0; i < value.length; i++) {
-                        target[i] = value[i];
-                    }
+            let value = ctx.getParameter(args[0]);
+            if (value && typeof value === "object" && typeof value.length !== "number") {
+                value = registry.intern(value);
+            }
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            if (kindName === "boolparam") {
+                /* GLboolean is one byte, not a Uint32 */
+                const view = mem.bytes(out, values.length);
+                for (let i = 0; i < values.length; i++) {
+                    view[i] = values[i] ? 1 : 0;
+                }
+            } else if (kindName === "floatparam") {
+                const view = mem.f32(out, values.length);
+                for (let i = 0; i < values.length; i++) {
+                    view[i] = Number(values[i]);
                 }
             } else {
-                const view = kindName === "boolparam" ? mem.u8(out) : mem.i32(out);
-                if (typeof value === "number") {
-                    view[0] = value;
-                } else if (value && value.length !== undefined) {
-                    const target = kindName === "boolparam" ? mem.bytes(out, value.length) : mem.i32(out, value.length);
-                    for (let i = 0; i < value.length; i++) {
-                        target[i] = value[i];
-                    }
+                const view = mem.i32(out, values.length);
+                for (let i = 0; i < values.length; i++) {
+                    view[i] = Number(values[i]) | 0;
                 }
             }
             return 0;
@@ -919,7 +981,9 @@ export class SDLopHost {
             const height = args[kindName === "teximage2d" ? 4 : 5];
             const format = args[last - 2];
             const type = args[last - 1];
-            const bytes = pixelsPtr ? width * height * pixelSize(format, type) : 0;
+            const bytes = pixelsPtr
+                ? paddedImageSize(width, height, pixelSize(format, type), rendering.unpack)
+                : 0;
             copy[last] = pixelsPtr && bytes > 0 ? mem.bytes(pixelsPtr, bytes) : null;
             return call(...copy);
         }
@@ -934,8 +998,8 @@ export class SDLopHost {
         }
         case "readpixels": {
             const [x, y, width, height, format, type, pixelsPtr] = args;
-            const bytes = width * height * pixelSize(format, type);
-            ctx.readPixels(x, y, width, height, format, type, mem.bytes(pixelsPtr, bytes));
+            const bytes = paddedImageSize(width, height, pixelSize(format, type), rendering.pack);
+            ctx.readPixels(x, y, width, height, format, type, bytes > 0 ? mem.bytes(pixelsPtr, bytes) : null);
             return 0;
         }
         case "drawelements": {
@@ -956,10 +1020,13 @@ export class SDLopHost {
             return call(args[0], view);
         }
         case "uniformm": {
+            /* C: (location, count, transpose, value)
+             * WebGL: uniformMatrixNfv(location, transpose, value) */
             const size = parseInt(kindArg, 10); /* 2..4 */
             const count = args[1];
             const view = mem.f32(args[3], count * size * size);
-            return call(args[0], view, !!args[2]);
+            args[3] = view;
+            return call(args[0], !!args[2], args[3]);
         }
         case "attribv": {
             const components = parseInt(kindArg, 10);
@@ -1117,13 +1184,17 @@ export class SDLopHost {
         }
         const exportsOf = () => this.instance.exports;
         const key = (down) => (event) => {
-            /* 1 shift, 2 ctrl, 4 alt, 8 meta, 16 caps lock (the last is a
-             * toggle: the page knows it, a wasm module cannot) */
-            const caps = typeof event.getModifierState === "function" &&
-                event.getModifierState("CapsLock");
+            /* 1 shift, 2 ctrl, 4 alt, 8 meta, 16 caps lock, 32 num lock,
+             * 64 scroll lock. The locks are toggles the page keeps for us: its
+             * modifier state is already updated when the event arrives, so it
+             * is the absolute truth and the library must not toggle them
+             * again (see SDLOP_WebOnKey). */
+            const lock = (name) => typeof event.getModifierState === "function" &&
+                event.getModifierState(name);
             const mods = (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) |
                 (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0) |
-                (caps ? 16 : 0);
+                (lock("CapsLock") ? 16 : 0) | (lock("NumLock") ? 32 : 0) |
+                (lock("ScrollLock") ? 64 : 0);
             const encoded = new TextEncoder().encode(event.code || "");
             const ptr = exportsOf().sdlop_web_scratch(encoded.length);
             this.memory.u8.set(encoded, ptr);
