@@ -178,17 +178,103 @@ char *SDLOP_WebScratch(int len)
     return arena;
 }
 
-char *SDLOP_WebGLString(int len)
+int SDLOP_WebScratchSize(void)
 {
-    static char arena[SDLOP_WEB_GL_STRING_SIZE];
+    return SDLOP_WEB_SCRATCH_SIZE;
+}
+
+char *SDLOP_WebCopyString(const char *text)
+{
+    size_t len = text ? SDL_strlen(text) : 0;
+    if (len >= SDLOP_WEB_SCRATCH_SIZE) {
+        len = SDLOP_WEB_SCRATCH_SIZE - 1; /* the arena cannot hold more */
+    }
+    char *scratch = SDLOP_WebScratch((int)len);
+    if (len > 0) {
+        SDL_memcpy(scratch, text, len);
+    }
+    scratch[len] = '\0';
+    return scratch;
+}
+
+/* ---------------------------------------------------------------- */
+/* GL strings: one grow-only slot per queried name                  */
+/* ---------------------------------------------------------------- */
+
+typedef struct
+{
+    GLenum name;   /* 0 = unused (GL_INVALID_ENUM is not a string name) */
+    char *text;
+    size_t capacity; /* bytes, terminator included */
+} WebGLStringSlot;
+
+static WebGLStringSlot gl_strings[8];
+
+#define SDLOP_WEB_GL_STRING_MAX 65535 /* GL strings are tiny; refuse nonsense */
+
+char *SDLOP_WebGLString(int name, int len)
+{
+    int i;
+    size_t need;
+    WebGLStringSlot *slot;
+    WebGLStringSlot *free_slot = NULL;
+
     if (len < 0) {
         len = 0;
     }
-    if (len >= (int)sizeof(arena)) {
-        len = (int)sizeof(arena) - 1;
+    if (len > SDLOP_WEB_GL_STRING_MAX) {
+        return NULL;
     }
-    arena[len] = '\0';
-    return arena;
+    need = (size_t)len + 1;
+
+    for (i = 0; i < (int)SDL_arraysize(gl_strings); i++) {
+        if (gl_strings[i].text && gl_strings[i].name == (GLenum)name) {
+            slot = &gl_strings[i];
+            break;
+        }
+    }
+    if (i == (int)SDL_arraysize(gl_strings)) {
+        for (i = 0; i < (int)SDL_arraysize(gl_strings); i++) {
+            if (!gl_strings[i].text) {
+                free_slot = &gl_strings[i];
+                break;
+            }
+        }
+        if (!free_slot) {
+            /* every slot is taken by a name that was already queried: reuse
+             * the first one rather than fail, a context only has a handful */
+            free_slot = &gl_strings[0];
+            SDL_free(free_slot->text);
+            free_slot->text = NULL;
+            free_slot->capacity = 0;
+        }
+        slot = free_slot;
+        slot->name = (GLenum)name;
+    }
+    if (!slot->text || slot->capacity < need) {
+        /* grow in fixed steps so the pointer stays put for the usual case
+         * (the same string queried repeatedly) */
+        size_t capacity = (need + 63u) & ~(size_t)63u;
+        char *text = (char *)SDL_realloc(slot->text, capacity);
+        if (!text) {
+            return NULL;
+        }
+        slot->text = text;
+        slot->capacity = capacity;
+    }
+    slot->text[0] = '\0';
+    return slot->text;
+}
+
+void SDLOP_WebGLStringReset(void)
+{
+    int i;
+    for (i = 0; i < (int)SDL_arraysize(gl_strings); i++) {
+        SDL_free(gl_strings[i].text);
+        gl_strings[i].text = NULL;
+        gl_strings[i].capacity = 0;
+        gl_strings[i].name = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -402,9 +488,8 @@ static bool web_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
     sdlop_host_win_set_size(host, window->w, window->h);
     sdlop_host_win_listen(host);
     if (window->title) {
-        char *scratch = SDLOP_WebScratch((int)strlen(window->title));
-        strcpy(scratch, window->title);
-        sdlop_host_set_title(scratch);
+        /* copy, do not strcpy(): a title can be longer than the arena */
+        sdlop_host_set_title(SDLOP_WebCopyString(window->title));
     }
     return true;
 }
@@ -450,10 +535,7 @@ static void web_HideWindow(SDLop_VideoDevice *device, SDL_Window *window)
 static bool web_SetWindowTitle(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    const char *title = window->title ? window->title : "";
-    char *scratch = SDLOP_WebScratch((int)strlen(title));
-    strcpy(scratch, title);
-    sdlop_host_set_title(scratch);
+    sdlop_host_set_title(SDLOP_WebCopyString(window->title));
     return true;
 }
 
@@ -685,19 +767,29 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("No window data");
         return NULL;
     }
-    int major = sdlop_glattrs.major_version;
-    bool want_es3 = (sdlop_glattrs.profile_mask == SDL_GL_CONTEXT_PROFILE_ES && major >= 3) ||
-                    (sdlop_glattrs.profile_mask == 0 && major >= 3);
-    int gl = sdlop_host_gl_create(d->host, want_es3 ? 2 : 1,
+    const int major = sdlop_glattrs.major_version;
+    const bool want_es3 = (sdlop_glattrs.profile_mask == SDL_GL_CONTEXT_PROFILE_ES && major >= 3) ||
+                          (sdlop_glattrs.profile_mask == 0 && major >= 3);
+    /* The entry-point table this build links against is OpenGL ES 2.0
+     * (src/video/web/webgl_api.def generates all of it). A WebGL 2 context
+     * would answer glGetString(GL_VERSION) with "WebGL 2" while
+     * glGenVertexArrays(), glTexImage3D() and the rest of the ES 3 API are
+     * missing: the app would fail to link, or get NULL back from
+     * SDL_GL_GetProcAddress() for the very calls it asked ES 3 for. An ES 3
+     * request therefore fails here, saying why, instead of advertising an API
+     * level the build cannot deliver. */
+    if (want_es3) {
+        SDL_SetError("OpenGL ES 3 is not supported by the web build: it provides the OpenGL ES 2.0 (WebGL 1) entry points only");
+        return NULL;
+    }
+    int gl = sdlop_host_gl_create(d->host, 1,
                                   sdlop_glattrs.alpha_size > 0,
                                   sdlop_glattrs.depth_size > 0,
                                   sdlop_glattrs.stencil_size > 0,
                                   sdlop_glattrs.multisamplebuffers > 0);
     if (gl <= 0) {
-        /* the runtime only ever creates the context that was asked for: no
-         * silent ES 2 fallback for an ES 3 request */
-        SDL_SetError(want_es3 ? "No WebGL 2 (OpenGL ES 3.0) context available in this browser"
-                              : "WebGL context creation failed");
+        /* the runtime creates exactly the context it was asked for, or none */
+        SDL_SetError("WebGL context creation failed");
         return NULL;
     }
     if (!sdlop_host_gl_make_current(gl)) {
@@ -705,6 +797,8 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("WebGL make-current failed");
         return NULL;
     }
+    /* GL strings belong to the context that produced them */
+    SDLOP_WebGLStringReset();
     d->gl_context = gl;
     return (void *)(intptr_t)gl;
 }
@@ -731,6 +825,8 @@ static void web_GL_DeleteContext(SDLop_VideoDevice *device, void *context)
     (void)device;
     int gl = (int)(intptr_t)context;
     sdlop_host_gl_destroy(gl);
+    /* the strings of a destroyed context are not valid any more */
+    SDLOP_WebGLStringReset();
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
         WebWindowData *d = (WebWindowData *)w->driverdata;
         if (d && d->gl_context == gl) {

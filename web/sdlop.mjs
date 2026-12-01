@@ -43,6 +43,9 @@ const GL_RED = 0x1903, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
 const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
 const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
+const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
+const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
+const GL_HALF_FLOAT = 0x140B;
 const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
 
 /* GLES entry points whose WebGL method is named differently. Deriving the
@@ -113,6 +116,41 @@ function paddedImageSize(width, height, pixelBytes, alignment) {
     return stride * height;
 }
 
+/* The view GL wants for a pixel transfer of `type`. WebGL checks the array
+ * class, not just the bytes: a GL_UNSIGNED_SHORT_5_6_5 upload has to be a
+ * Uint16Array, and handing over a Uint8Array view of the same memory is
+ * rejected with GL_INVALID_OPERATION even though the bytes are right. */
+function pixelViewClass(type) {
+    switch (type) {
+    case GL_UNSIGNED_SHORT:
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+    case GL_HALF_FLOAT:
+        return "u16";
+    case GL_UNSIGNED_INT:
+    case GL_UNSIGNED_INT_24_8:
+    case GL_UNSIGNED_INT_2_10_10_10_REV:
+    case GL_UNSIGNED_INT_10F_11F_11F_REV:
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
+        return "u32";
+    case GL_FLOAT:
+        return "f32";
+    default:
+        return "u8";
+    }
+}
+
+/* Byte length -> element count for that view, or an error the dispatcher
+ * turns into a named failure when the pointer cannot be viewed that way. */
+function pixelViewCount(kind, bytes) {
+    const unit = kind === "u8" ? 1 : kind === "u16" ? 2 : 4;
+    if (bytes % unit !== 0) {
+        throw new Error(`pixel transfer of ${bytes} bytes is not a whole number of ${kind} elements`);
+    }
+    return bytes / unit;
+}
+
 export class SDLopExit extends Error {
     constructor(code) {
         super(`SDLop exited with code ${code}`);
@@ -148,6 +186,24 @@ class Memory {
 
     bytes(ptr, len) {
         return this.u8.subarray(ptr, ptr + len);
+    }
+
+    /* The view a pixel transfer of `bytes` bytes needs for a GL type: GL
+     * rejects a Uint8Array where it expects a Uint16Array (RGB565) and so on. */
+    pixels(ptr, bytes, type) {
+        const kind = pixelViewClass(type);
+        const count = pixelViewCount(kind, bytes);
+        if (kind === "u8") {
+            return this.u8.subarray(ptr, ptr + bytes);
+        }
+        const size = kind === "u16" ? 2 : 4;
+        if (ptr % size !== 0) {
+            throw new Error(`pixel data at ${ptr} is not ${size}-byte aligned for its GL type`);
+        }
+        if (kind === "u16") {
+            return this.u16(ptr, count);
+        }
+        return kind === "u32" ? this.u32(ptr, count) : this.f32(ptr, count);
     }
 
     u32(ptr, count = 1) {
@@ -846,7 +902,14 @@ export class SDLopHost {
         case "getstring": {
             const value = call(...args);
             const text = value === null || value === undefined ? "" : String(value);
-            const ptr = this.instance.exports.sdlop_web_gl_string(text.length);
+            /* One slot per name: an application keeps the pointer it got from
+             * glGetString(GL_VERSION), and a later GL_VENDOR query must not
+             * write over it. The slot has room for the string and its
+             * terminator, so nothing is truncated and nothing overruns. */
+            const ptr = this.instance.exports.sdlop_web_gl_string(args[0], text.length);
+            if (!ptr) {
+                return 0;
+            }
             mem.writeString(ptr, text, text.length + 1);
             return ptr;
         }
@@ -1002,6 +1065,11 @@ export class SDLopHost {
                 for (let i = 0; i < value.length; i++) {
                     view[i] = value[i];
                 }
+            } else if (kindName === "getattribfv") {
+                /* a scalar answer to a glGetVertexAttribfv query: the caller
+                 * reads it back as a float, so it has to be stored as one
+                 * (writing 4 through an integer view reads back 5.6e-45) */
+                mem.f32(args[2])[0] = numeric(value);
             } else {
                 /* a number, or the bound buffer of
                  * GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */
@@ -1037,7 +1105,7 @@ export class SDLopHost {
             const bytes = pixelsPtr
                 ? paddedImageSize(width, height, pixelSize(format, type), rendering.unpack)
                 : 0;
-            copy[last] = pixelsPtr && bytes > 0 ? mem.bytes(pixelsPtr, bytes) : null;
+            copy[last] = pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null;
             return call(...copy);
         }
         case "cteximage2d":
@@ -1052,7 +1120,8 @@ export class SDLopHost {
         case "readpixels": {
             const [x, y, width, height, format, type, pixelsPtr] = args;
             const bytes = paddedImageSize(width, height, pixelSize(format, type), rendering.pack);
-            ctx.readPixels(x, y, width, height, format, type, bytes > 0 ? mem.bytes(pixelsPtr, bytes) : null);
+            ctx.readPixels(x, y, width, height, format, type,
+                pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null);
             return 0;
         }
         case "drawelements": {
@@ -1248,7 +1317,8 @@ export class SDLopHost {
                 (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0) |
                 (lock("CapsLock") ? 16 : 0) | (lock("NumLock") ? 32 : 0) |
                 (lock("ScrollLock") ? 64 : 0);
-            const encoded = new TextEncoder().encode(event.code || "");
+            const capacity = exportsOf().sdlop_web_scratch_size();
+            const encoded = new TextEncoder().encode(event.code || "").subarray(0, capacity - 1);
             const ptr = exportsOf().sdlop_web_scratch(encoded.length);
             this.memory.u8.set(encoded, ptr);
             this.memory.u8[ptr + encoded.length] = 0;

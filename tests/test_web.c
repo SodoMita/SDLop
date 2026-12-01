@@ -105,6 +105,89 @@ static void test_keymap_table(void)
     CHECK(strcmp(SDL_GetKeyName(SDLK_ESCAPE), "Escape") == 0, "name of ESCAPE");
 }
 
+/* Sorting must not go quadratic on equal keys. The comparator counts its
+ * calls, so the bound is exact instead of a timing threshold: a three-way
+ * partition sorts 10k identical values in one pass (~n comparisons), while a
+ * two-way partition puts every one of them on the same side of the pivot and
+ * needs ~n^2/2 (~50M here). */
+static int qsort_int_calls;
+
+static int SDLCALL qsort_int_cb(void *userdata, const void *a, const void *b)
+{
+    (void)userdata;
+    qsort_int_calls++;
+    const int lhs = *(const int *)a;
+    const int rhs = *(const int *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+static int SDLCALL qsort_int_cb_plain(const void *a, const void *b)
+{
+    return qsort_int_cb(NULL, a, b);
+}
+
+static void test_qsort_equal_keys(void)
+{
+    const int n = 10000;
+    int *values = (int *)SDL_malloc((size_t)n * sizeof(int));
+    CHECK(values != NULL, "qsort input buffer");
+    if (!values) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        values[i] = 7; /* every key equal: the worst case for a 2-way partition */
+    }
+    qsort_int_calls = 0;
+    SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    CHECK(qsort_int_calls <= 4 * n, "sorting %d equal ints took %d comparisons (want <= %d)",
+          n, qsort_int_calls, 4 * n);
+    bool all_seven = true;
+    for (int i = 0; i < n; i++) {
+        all_seven = all_seven && values[i] == 7;
+    }
+    CHECK(all_seven, "the equal keys are still there after the sort");
+
+    /* the same for a three-valued input (equal runs, not one run) and for a
+     * reversed one: still n log n, still sorted */
+    for (int i = 0; i < n; i++) {
+        values[i] = (i * 7919) % 3; /* 0,1,2 in a scattered order */
+    }
+    qsort_int_calls = 0;
+    SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    CHECK(qsort_int_calls <= 200 * n, "sorting %d values from 3 distinct keys took %d comparisons",
+          n, qsort_int_calls);
+    bool sorted = true;
+    for (int i = 1; i < n; i++) {
+        sorted = sorted && values[i - 1] <= values[i];
+    }
+    CHECK(sorted, "the 3-valued input comes out sorted");
+
+    for (int i = 0; i < n; i++) {
+        values[i] = n - i; /* reversed: median-of-three keeps this out of trouble */
+    }
+    qsort_int_calls = 0;
+    SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    CHECK(qsort_int_calls <= 200 * n, "sorting %d reversed values took %d comparisons",
+          n, qsort_int_calls);
+    sorted = true;
+    for (int i = 1; i < n; i++) {
+        sorted = sorted && values[i - 1] <= values[i];
+    }
+    CHECK(sorted && values[0] == 1 && values[n - 1] == n, "the reversed input comes out sorted");
+
+    /* SDL_qsort() shares the comparator contract (no userdata) */
+    for (int i = 0; i < 64; i++) {
+        values[i] = (i * 37) % 11;
+    }
+    SDL_qsort(values, 64, sizeof(int), qsort_int_cb_plain);
+    sorted = true;
+    for (int i = 1; i < 64; i++) {
+        sorted = sorted && values[i - 1] <= values[i];
+    }
+    CHECK(sorted, "SDL_qsort sorts a small array");
+    SDL_free(values);
+}
+
 /* A repeating timer with a callback that takes longer than its interval must
  * not keep the pump busy: on the web build the pump *is* the frame, so a timer
  * that re-arms itself at "now" would lock the page. One pump pass may fire a
@@ -423,45 +506,48 @@ static void test_browser_driver(void)
         SDL_DestroyWindow(gw);
     }
 
-    /* An ES 3 request means WebGL 2 - or nothing. Falling back to a WebGL 1
-     * context would hand the app a context without the API level it asked for,
-     * and it would have no way to notice. */
+    /* An ES 3 request must not succeed: the entry-point table this build
+     * links against is OpenGL ES 2.0 (src/video/web/webgl_api.def), so a
+     * "WebGL 2" context would answer glGetString(GL_VERSION) with a version
+     * whose API - glGenVertexArrays(), glTexImage3D(), ... - is not there.
+     * The driver refuses instead, and does not even ask the page for a
+     * webgl2 context. */
     {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-        SDL_Window *es3_win = SDL_CreateWindow("webgl2", 32, 32, SDL_WINDOW_OPENGL);
+        /* count what the driver asks the page for */
+        dispatch_js("window.__sdlopWebgl2Requests = 0;"
+                    "window.__sdlopGetContext = HTMLCanvasElement.prototype.getContext;"
+                    "HTMLCanvasElement.prototype.getContext = function(type, attrs) {"
+                    "  if (type === 'webgl2') { window.__sdlopWebgl2Requests++; }"
+                    "  return window.__sdlopGetContext.call(this, type, attrs); };");
+        SDL_Window *es3_win = SDL_CreateWindow("es3", 32, 32, SDL_WINDOW_OPENGL);
         SDL_GLContext es3 = es3_win ? SDL_GL_CreateContext(es3_win) : NULL;
-        CHECK(es3 != NULL, "ES 3 / WebGL 2 context: %s", SDL_GetError());
+        const char *es3_error = SDL_GetError();
+        CHECK(es3 == NULL, "an ES 3 request fails: it has no ES 3 entry points");
+        CHECK(es3_error && strstr(es3_error, "ES 3") != NULL,
+              "the failure names the missing API level ('%s')", es3_error ? es3_error : "");
+        CHECK(strstr(es3_error, "WebGL 2") == NULL || strstr(es3_error, "not supported") != NULL,
+              "the failure is not worded as an available WebGL 2 context");
         if (es3) {
-            SDL_GL_MakeCurrent(es3_win, es3);
-            typedef const unsigned char *(*PFN_glGetString2)(unsigned int);
-            PFN_glGetString2 gls2 = (PFN_glGetString2)SDL_GL_GetProcAddress("glGetString");
-            const char *ver2 = gls2 ? (const char *)gls2(0x1F02 /*GL_VERSION*/) : NULL;
-            CHECK(ver2 && strstr(ver2, "WebGL 2") != NULL,
-                  "an ES 3 request gives a WebGL 2 context ('%s'), not a WebGL 1 one",
-                  ver2 ? ver2 : "(null)");
             SDL_GL_DestroyContext(es3);
         }
         if (es3_win) {
             SDL_DestroyWindow(es3_win);
         }
-
-        /* a page without WebGL 2: the same request must fail */
-        dispatch_js("window.__sdlopGetContext = HTMLCanvasElement.prototype.getContext;"
-                    "HTMLCanvasElement.prototype.getContext = function(type, attrs) {"
-                    "  if (type === 'webgl2') { return null; }"
-                    "  return window.__sdlopGetContext.call(this, type, attrs); };");
-        SDL_Window *plain_win = SDL_CreateWindow("no webgl2", 32, 32, SDL_WINDOW_OPENGL);
-        SDL_GLContext plain_ctx = plain_win ? SDL_GL_CreateContext(plain_win) : NULL;
-        CHECK(plain_ctx == NULL,
-              "an ES 3 request without WebGL 2 fails instead of downgrading to WebGL 1");
-        if (plain_ctx) {
-            SDL_GL_DestroyContext(plain_ctx);
-        }
-        if (plain_win) {
-            SDL_DestroyWindow(plain_win);
-        }
+        /* and the page was never asked for a webgl2 context either: the
+         * driver does not advertise the level it cannot serve */
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " if (window.__sdlopWebgl2Requests === 0) {"
+            "  log.push('test_web: an ES 3 request never asks the page for a webgl2 context');"
+            " } else {"
+            "  log.push('FAIL es3: the driver asked the page for ' +"
+            "           window.__sdlopWebgl2Requests + ' webgl2 context(s)');"
+            " }"
+            "})()");
         dispatch_js("HTMLCanvasElement.prototype.getContext = window.__sdlopGetContext;"
                     "delete window.__sdlopGetContext;");
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 0);
@@ -494,6 +580,54 @@ static void test_browser_driver(void)
             "})()");
     }
 
+    /* A title longer than the runtime's string arena (4096 bytes, shared by
+     * every string the library hands the page) must be truncated: copying it
+     * whole walked off the end of the arena. */
+    {
+        const int len = 9000;
+        char *long_title = (char *)SDL_malloc((size_t)len + 1);
+        CHECK(long_title != NULL, "long title buffer");
+        if (long_title) {
+            memset(long_title, 'T', (size_t)len);
+            long_title[len] = '\0';
+            CHECK(SDL_SetWindowTitle(w, long_title),
+                  "SetWindowTitle with %d characters: %s", len, SDL_GetError());
+            dispatch_js(
+                "(function () {"
+                " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+                " var t = document.title || '';"
+                " var all_t = t.length > 0 && /^T+$/.test(t);"
+                " if (t.length === 4095 && all_t) {"
+                "  log.push('test_web: a 9000 character title arrives truncated to 4095');"
+                " } else {"
+                "  log.push('FAIL title: document.title holds ' + t.length +"
+                "           ' characters (all T:' + all_t + '), want 4095');"
+                " }"
+                "})()");
+
+            /* the same on the window-creation path, and the window still
+             * tears down cleanly afterwards */
+            SDL_Window *long_win = SDL_CreateWindow(long_title, 32, 32, 0);
+            CHECK(long_win != NULL, "CreateWindow with a %d character title: %s",
+                  len, SDL_GetError());
+            if (long_win) {
+                dispatch_js(
+                    "(function () {"
+                    " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+                    " var t = document.title || '';"
+                    " if (t.length === 4095 && /^T+$/.test(t)) {"
+                    "  log.push('test_web: a long title at window creation is truncated too');"
+                    " } else {"
+                    "  log.push('FAIL title: created window left ' + t.length +"
+                    "           ' characters of title, want 4095');"
+                    " }"
+                    "})()");
+                SDL_DestroyWindow(long_win);
+            }
+            SDL_free(long_title);
+        }
+    }
+
     /* the page shows the title */
     CHECK(SDL_SetWindowTitle(w, "SDLop web test"), "SetWindowTitle: %s", SDL_GetError());
 
@@ -523,6 +657,7 @@ int main(void)
     LOGF("test_web: environment = %s", in_browser ? "browser" : "node");
 
     test_keymap_table();
+    test_qsort_equal_keys();
     test_timers_do_not_starve();
     test_wasi_seek_is_rejected();
 

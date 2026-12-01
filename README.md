@@ -527,11 +527,20 @@ Notes:
   `glDrawElements` (the software-framebuffer presenter does exactly that);
 * pixel transfers honour `GL_UNPACK_ALIGNMENT` / `GL_PACK_ALIGNMENT` like GL:
   rows are padded to 4 bytes by default, so a 1x2 RGB image is 8 bytes of
-  memory, and `glPixelStorei(..., 1)` means tightly packed rows;
+  memory, and `glPixelStorei(..., 1)` means tightly packed rows. The transfer
+  view is the one the type asks for, because WebGL checks the array class and
+  not the bytes: `GL_UNSIGNED_SHORT_5_6_5` goes in as a `Uint16Array`,
+  `GL_FLOAT` as a `Float32Array`, `GL_UNSIGNED_INT_24_8` as a `Uint32Array` -
+  a `Uint8Array` of the same memory is rejected with `GL_INVALID_OPERATION`;
 * the state queries (`glGetIntegerv`/`glGetFloatv`/`glGetBooleanv`) go through
   `getParameter()`, and any result that is an object - a binding, a framebuffer
   attachment, `GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING` - comes back as the GL
   name (`GL_ARRAY_BUFFER_BINDING` -> the name `glGenBuffers` handed out);
+* `glGetString` gives every queried name its own storage, like GL does: the
+  pointer an app keeps from `glGetString(GL_VERSION)` still reads as a version
+  after `GL_VENDOR`/`GL_RENDERER` were queried;
+* a scalar answer to `glGetVertexAttribfv` is written as the `GLfloat` it is
+  (an integer view read back as a float is a denormal such as 5.6e-45);
 * GLES spellings whose WebGL method is named differently are mapped
   (`glClearDepthf` -> `clearDepth`, `glDepthRangef` -> `depthRange`) instead of
   becoming silent no-ops;
@@ -539,8 +548,17 @@ Notes:
   object alive: an attached shader and the current program stay valid (and keep
   rendering) until they are detached / no longer current, exactly as in
   Chromium. Buffers, textures, framebuffers and renderbuffers die on the spot;
-* an ES 3 request needs WebGL 2. The runtime creates the context that was asked
-  for or fails - it never hands out a WebGL 1 context as a stand-in;
+* an ES 3 request fails. The generated entry-point table is OpenGL ES 2.0, so
+  a WebGL 2 context would report a version whose API (`glGenVertexArrays`,
+  `glTexImage3D`, ...) the build does not have: the driver says so and never
+  asks the page for a `webgl2` context, rather than advertising a level it
+  cannot serve;
+* strings the library hands the page - window titles, `SDL_OpenURL` - are
+  copied into the runtime's fixed 4096-byte arena with a bound, so a long title
+  is truncated instead of running off the end of it;
+* the web build carries its own `SDL_qsort_r` (wasi-libc has no `qsort_r`):
+  the partition is three-way, so 10k equal keys cost ~10k comparisons instead
+  of the ~50M a two-way partition needs;
 * file dialogs, D-Bus theme/progress and the session bus are stubbed out: a
   browser has none of them.
 
@@ -557,7 +575,9 @@ dispatcher that drops a call cannot pass on `glGetError` alone) - while
 `test_web_gl` drives a whole
 resource workflow (shaders, program, scalar and matrix uniforms, VBO, texture,
 FBO + renderbuffer, draw, `glReadPixels`, state queries incl. object-valued
-ones, row alignment, the GLES spellings, deferred deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
+ones, row alignment, packed 16-bit uploads, independent `glGetString` results,
+scalar `glGetVertexAttribfv` answers, the GLES spellings, deferred deletion,
+deletes) and `test_web_frames` / `test_web_rate` prove the
 `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
 `SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
 still dispatches events immediately.

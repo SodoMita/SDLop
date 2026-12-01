@@ -538,9 +538,9 @@ bool SDL_OpenURL(const char *url)
         return SDL_SetError("Parameter '%s' is invalid", "url");
     }
 #if defined(SDLOP_WEB)
-    char *scratch = SDLOP_WebScratch((int)strlen(url));
-    strcpy(scratch, url);
-    sdlop_host_open_url(scratch);
+    /* an over-long URL is truncated rather than allowed to run off the end
+     * of the shared scratch arena */
+    sdlop_host_open_url(SDLOP_WebCopyString(url));
     return true;
 #elif defined(_WIN32)
     wchar_t wurl[2048];

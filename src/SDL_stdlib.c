@@ -1053,73 +1053,105 @@ static int qsort_r_tramp(const void *a, const void *b, void *arg)
 }
 
 #if defined(SDLOP_WEB)
-/* wasi-libc has no qsort_r(): a plain in-place quicksort does the same job
- * (SDL3 carries a fallback for the same reason) */
-static void web_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
+/* wasi-libc has no qsort_r(): an in-place quicksort does the same job (SDL3
+ * carries a fallback for the same reason).
+ *
+ * The partition is three-way - smaller than, equal to and greater than the
+ * pivot - and the pivot is a copy of an element rather than one of the
+ * elements being moved. A two-way partition cannot get past a run of equal
+ * keys: every element lands on the same side of the pivot and the recursion
+ * shrinks by one element per pass, so sorting 10k copies of the same int does
+ * ~50M comparisons instead of ~10k. */
+static void web_qsort_swap(char *a, char *b, size_t size)
 {
-    char *a = (char *)base;
+    size_t i;
+    for (i = 0; i < size; i++) {
+        const char t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+    }
+}
+
+static void web_qsort_r_rec(char *a, size_t nmemb, size_t size,
+                            SDL_CompareCallback_r compare, void *userdata, char *pivot)
+{
     while (nmemb > 1) {
-        /* median-of-three pivot into the middle slot */
         char *lo = a;
-        char *hi = a + (nmemb - 1) * size;
         char *mid = a + (nmemb / 2) * size;
+        char *hi = a + (nmemb - 1) * size;
+        /* median of three, so a sorted or reversed run does not hand the
+         * extreme element to the partition */
         if (compare(userdata, lo, mid) > 0) {
-            for (size_t i = 0; i < size; i++) {
-                char t = lo[i];
-                lo[i] = mid[i];
-                mid[i] = t;
-            }
+            web_qsort_swap(lo, mid, size);
         }
         if (compare(userdata, mid, hi) > 0) {
-            for (size_t i = 0; i < size; i++) {
-                char t = mid[i];
-                mid[i] = hi[i];
-                hi[i] = t;
-            }
+            web_qsort_swap(mid, hi, size);
             if (compare(userdata, lo, mid) > 0) {
-                for (size_t i = 0; i < size; i++) {
-                    char t = lo[i];
-                    lo[i] = mid[i];
-                    mid[i] = t;
-                }
+                web_qsort_swap(lo, mid, size);
             }
         }
-        /* hoare partition around the pivot (moved to the last slot) */
-        for (size_t i = 0; i < size; i++) {
-            char t = mid[i];
-            mid[i] = a[(nmemb - 1) * size + i];
-            a[(nmemb - 1) * size + i] = t;
-        }
-        char *pivot = a + (nmemb - 1) * size;
-        size_t left = 0;
-        for (size_t i = 0; i + 1 < nmemb; i++) {
-            if (compare(userdata, a + i * size, pivot) < 0) {
-                if (left != i) {
-                    for (size_t k = 0; k < size; k++) {
-                        char t = a[i * size + k];
-                        a[i * size + k] = a[left * size + k];
-                        a[left * size + k] = t;
-                    }
+        SDL_memcpy(pivot, mid, size);
+
+        size_t lt = 0;      /* [0, lt)   smaller than the pivot */
+        size_t i = 0;       /* [lt, i)   equal to the pivot */
+        size_t gt = nmemb;  /* [gt, n)   greater than the pivot */
+        while (i < gt) {
+            char *elem = a + i * size;
+            const int c = compare(userdata, elem, pivot);
+            if (c < 0) {
+                if (i != lt) {
+                    web_qsort_swap(elem, a + lt * size, size);
                 }
-                left++;
+                lt++;
+                i++;
+            } else if (c > 0) {
+                gt--;
+                if (i != gt) {
+                    web_qsort_swap(elem, a + gt * size, size);
+                }
+            } else {
+                i++;
             }
         }
-        for (size_t k = 0; k < size; k++) {
-            char t = a[left * size + k];
-            a[left * size + k] = pivot[k];
-            pivot[k] = t;
-        }
-        /* recurse into the smaller half, loop on the larger one */
-        const size_t left_count = left;
-        const size_t right_count = nmemb - left - 1;
+        /* [lt, gt) are all equal to the pivot and are in place already */
+        const size_t left_count = lt;
+        const size_t right_count = nmemb - gt;
         if (left_count < right_count) {
-            web_qsort_r(a, left_count, size, compare, userdata);
-            a += (left + 1) * size;
+            web_qsort_r_rec(a, left_count, size, compare, userdata, pivot);
+            a += gt * size;
             nmemb = right_count;
         } else {
-            web_qsort_r(a + (left + 1) * size, right_count, size, compare, userdata);
+            web_qsort_r_rec(a + gt * size, right_count, size, compare, userdata, pivot);
             nmemb = left_count;
         }
+    }
+}
+
+static void web_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
+{
+    char stack_pivot[64];
+    char *pivot = stack_pivot;
+
+    if (nmemb < 2) {
+        return;
+    }
+    if (size > sizeof(stack_pivot)) {
+        pivot = (char *)SDL_malloc(size);
+        if (!pivot) {
+            /* no room for a pivot copy: an insertion sort is still correct,
+             * just slow, and it only happens when memory is gone */
+            char *a = (char *)base;
+            for (size_t i = 1; i < nmemb; i++) {
+                for (size_t j = i; j > 0 && compare(userdata, a + (j - 1) * size, a + j * size) > 0; j--) {
+                    web_qsort_swap(a + (j - 1) * size, a + j * size, size);
+                }
+            }
+            return;
+        }
+    }
+    web_qsort_r_rec((char *)base, nmemb, size, compare, userdata, pivot);
+    if (pivot != stack_pivot) {
+        SDL_free(pivot);
     }
 }
 #endif

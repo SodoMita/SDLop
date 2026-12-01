@@ -109,11 +109,25 @@ void SDLOP_WebOnResize(int win, int w, int h);
 #define SDLOP_WEB_SCRATCH_SIZE 4096
 SDLOP_WEB_EXPORT(sdlop_web_scratch)
 char *SDLOP_WebScratch(int len);
-/* Static buffer for GL string results (glGetString and friends). Those stay
- * valid until the next call, like the GL specification says. */
-#define SDLOP_WEB_GL_STRING_SIZE 512
+/* Capacity of the arena (bytes, terminator included), so the runtime can
+ * bound what it writes without hard-coding the number. */
+SDLOP_WEB_EXPORT(sdlop_web_scratch_size)
+int SDLOP_WebScratchSize(void);
+/* Copy a C string into the arena, truncated to fit. The length handed to
+ * SDLOP_WebScratch() only places the terminator - it does not bound the
+ * write - so a caller with a string of unknown length uses this instead of
+ * strcpy()ing into the arena itself. */
+char *SDLOP_WebCopyString(const char *text);
+
+/* Storage for GL string results (glGetString and friends). A GL string stays
+ * valid for the life of the context, so every queried name gets its own
+ * slot: asking for GL_VENDOR must not overwrite the pointer an application
+ * already holds for GL_VERSION. The slot holds len bytes plus a terminator;
+ * NULL when len is out of range. */
 SDLOP_WEB_EXPORT(sdlop_web_gl_string)
-char *SDLOP_WebGLString(int len);
+char *SDLOP_WebGLString(int name, int len);
+/* Drop every slot (strings belong to a context). */
+void SDLOP_WebGLStringReset(void);
 
 /* ------------------------------------------------------------------ */
 /* helpers shared with the rest of the library                         */

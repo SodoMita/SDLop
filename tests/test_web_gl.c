@@ -82,6 +82,11 @@ typedef char GLchar;
 #define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
 #define GL_DEPTH_CLEAR_VALUE 0x0B73
 #define GL_DEPTH_RANGE 0x0B70
+#define GL_UNSIGNED_SHORT_5_6_5 0x8363
+#define GL_VERTEX_ATTRIB_ARRAY_SIZE 0x8623
+#define GL_VENDOR 0x1F00
+#define GL_RENDERER 0x1F01
+#define GL_VERSION 0x1F02
 
 static int failures;
 
@@ -167,6 +172,8 @@ typedef void (*PFN_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum,
 typedef void (*PFN_glEnableVertexAttribArray)(GLuint);
 typedef void (*PFN_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
 typedef void (*PFN_glDrawArrays)(GLenum, GLint, GLsizei);
+typedef const unsigned char *(*PFN_glGetString)(GLenum);
+typedef void (*PFN_glGetVertexAttribfv)(GLuint, GLenum, GLfloat *);
 
 /* one struct so a missing entry point is one check, not forty */
 typedef struct
@@ -231,6 +238,8 @@ typedef struct
     PFN_glEnableVertexAttribArray EnableVertexAttribArray;
     PFN_glVertexAttribPointer VertexAttribPointer;
     PFN_glDrawArrays DrawArrays;
+    PFN_glGetString GetString;
+    PFN_glGetVertexAttribfv GetVertexAttribfv;
 } GL;
 
 static bool resolve_gl(GL *gl)
@@ -300,6 +309,8 @@ static bool resolve_gl(GL *gl)
         { "glEnableVertexAttribArray", (void **)&gl->EnableVertexAttribArray },
         { "glVertexAttribPointer", (void **)&gl->VertexAttribPointer },
         { "glDrawArrays", (void **)&gl->DrawArrays },
+        { "glGetString", (void **)&gl->GetString },
+        { "glGetVertexAttribfv", (void **)&gl->GetVertexAttribfv },
     };
     bool ok = true;
     for (size_t i = 0; i < SDL_arraysize(entries); i++) {
@@ -501,6 +512,15 @@ int main(void)
     gl.VertexAttribPointer((GLuint)uv_loc, 2, GL_FLOAT, GL_FALSE, 16, (const void *)(2 * sizeof(GLfloat)));
     gl.EnableVertexAttribArray((GLuint)uv_loc);
     {
+        /* Some glGetVertexAttribfv parameters answer with a single number.
+         * The result is a GLfloat and has to be written as one: storing the
+         * integer 2 and reading it back as a float gives 2.8e-45. */
+        GLfloat attrib_size = -1.0f;
+        gl.GetVertexAttribfv((GLuint)pos_loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &attrib_size);
+        CHECK(attrib_size > 1.9f && attrib_size < 2.1f,
+              "glGetVertexAttribfv(pos, VERTEX_ATTRIB_ARRAY_SIZE) = %g (want 2)", (double)attrib_size);
+    }
+    {
         /* the attribute's buffer is a WebGL object: the query has to answer with
          * the name glGenBuffers handed out */
         GLint attrib_buffer = 0;
@@ -553,6 +573,47 @@ int main(void)
         gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
         gl.BindTexture(GL_TEXTURE_2D, texture); /* back to the quad's texture */
         gl.DeleteTextures(1, &align_tex);
+    }
+
+    /* A packed 16-bit type must reach WebGL as a Uint16Array. Passing the
+     * same bytes as a Uint8Array is rejected with GL_INVALID_OPERATION: WebGL
+     * checks the array class, not the byte count. */
+    {
+        static const unsigned short rgb565[4] = { 0xF800, 0xF800, 0xF800, 0xF800 }; /* opaque red */
+        GLuint packed_tex = 0;
+        gl.GenTextures(1, &packed_tex);
+        gl.BindTexture(GL_TEXTURE_2D, packed_tex);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 2, 2, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565);
+        const unsigned packed_error = gl.GetError();
+        CHECK(packed_error == GL_NO_ERROR,
+              "2x2 GL_UNSIGNED_SHORT_5_6_5 upload (needs a Uint16Array view): GL error 0x%04X",
+              packed_error);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl.DeleteTextures(1, &packed_tex);
+        gl.BindTexture(GL_TEXTURE_2D, texture);
+    }
+
+    /* GL keeps every string it hands out valid for the life of the context:
+     * querying one must not overwrite another (all four used to live in one
+     * static buffer, so GL_VERSION ended up holding the vendor string). */
+    {
+        const char *version = (const char *)gl.GetString(GL_VERSION);
+        const char *renderer = (const char *)gl.GetString(GL_RENDERER);
+        const char *vendor = (const char *)gl.GetString(GL_VENDOR);
+        CHECK(version && renderer && vendor, "glGetString answers");
+        if (version && renderer && vendor) {
+            CHECK(strstr(version, "WebGL") != NULL,
+                  "GL_VERSION still reads as a version after RENDERER and VENDOR were queried ('%s')",
+                  version);
+            CHECK(version != renderer && renderer != vendor && version != vendor,
+                  "GL_VERSION/GL_RENDERER/GL_VENDOR are three separate strings");
+            const char *version_again = (const char *)gl.GetString(GL_VERSION);
+            CHECK(version_again && strcmp(version_again, version) == 0,
+                  "re-querying GL_VERSION reads the same string ('%s' vs '%s')",
+                  version_again ? version_again : "(null)", version);
+        }
     }
 
     /* --- framebuffer + renderbuffer, drawn into and read back ---------- */
