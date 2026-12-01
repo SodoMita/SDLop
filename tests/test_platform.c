@@ -111,13 +111,35 @@ static void test_semaphore_timeout(void)
 
     CHECK(SDLOP_SEM_INIT(&sem, 0), "sem init");
 
-    clock_gettime(SDLOP_SEM_CLOCK, &deadline);
-    deadline.tv_nsec += WAIT_MS * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
+    /* The deadline is built the way the shim expects it on this platform, and
+     * the two differ. POSIX sem_timedwait takes an absolute time on
+     * SDLOP_SEM_CLOCK (REALTIME where sem_clockwait is missing -- that is the
+     * whole hazard this test exists for). The Win32 shim reinterprets the same
+     * timespec as CLOCK_MONOTONIC nanoseconds and compares it against
+     * SDLOP_MonotonicNowNS(). Calling clock_gettime() directly, as an earlier
+     * version of this test did, is also the one thing MinGW cannot link. */
+/* Detect "the Win32 shim", not "a clock id that happens to be 0": on Linux and
+ * Android CLOCK_REALTIME is 0 too, so testing SDLOP_SEM_CLOCK == 0 picks the
+ * wrong branch there and the test fails on a correct implementation. It did
+ * exactly that the first time this was written. */
+#if defined(SDL_PLATFORM_WINDOWS)
+    {
+        const Sint64 want_ns = SDLOP_MonotonicNowNS() + WAIT_MS * 1000000LL;
+        deadline.tv_sec = (time_t)(want_ns / 1000000000LL);
+        deadline.tv_nsec = (long)(want_ns % 1000000000LL);
     }
-
+#else
+    {
+        struct timespec now;
+        clock_gettime(SDLOP_SEM_CLOCK, &now);
+        deadline.tv_sec = now.tv_sec;
+        deadline.tv_nsec = now.tv_nsec + WAIT_MS * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+#endif
     start = now_ms();
     CHECK(!SDLOP_SemWaitUntil(&sem, &deadline), "an empty semaphore must time out");
     elapsed = now_ms() - start;
@@ -147,11 +169,11 @@ static void test_condvar_timeout(void)
     SDLOP_MUTEX_INIT_PLAIN(&mutex);
     SDLOP_COND_INIT(&cond);
 
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_nsec += WAIT_MS * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
+    {
+        /* condvars take a CLOCK_MONOTONIC deadline on every platform here */
+        const Sint64 want_ns = SDLOP_MonotonicNowNS() + WAIT_MS * 1000000LL;
+        deadline.tv_sec = (time_t)(want_ns / 1000000000LL);
+        deadline.tv_nsec = (long)(want_ns % 1000000000LL);
     }
 
     SDLOP_MUTEX_LOCK(&mutex);
