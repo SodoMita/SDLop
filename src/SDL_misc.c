@@ -39,9 +39,8 @@
 #include <unistd.h>
 #endif
 
-#if defined(__EMSCRIPTEN__)
-#include <emscripten.h>
-#include <emscripten/html5.h>
+#if defined(SDLOP_WEB)
+#include "video/web/sdlop_web_host.h"
 #elif !defined(_WIN32)
 #include <spawn.h>
 #include <sys/wait.h>
@@ -108,7 +107,7 @@ SDL_GUID SDL_StringToGUID(const char *pchGUID)
 /* Child processes (message boxes, URLs)                               */
 /* ------------------------------------------------------------------ */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 /* is `prog` an executable in $PATH? (posix_spawnp would tell us too,
  * but glibc reports a missing program only through the exit status) */
 bool SDLOP_ProgramInPath(const char *prog)
@@ -254,7 +253,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
     }
     return -1;
 }
-#endif /* !__EMSCRIPTEN__ && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 */
 
 /* ------------------------------------------------------------------ */
 /* Message boxes (zenity, as stock SDL3 does on Wayland)               */
@@ -264,7 +263,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
 
 static SDL_AtomicInt sdlop_messagebox_count; /* stock tracks open boxes too */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 bool SDLOP_ZenityVersion(int *major, int *minor)
 {
     const char *argv[] = { "zenity", "--version", NULL };
@@ -359,7 +358,7 @@ static bool zenity_show(const SDL_MessageBoxData *data, int *buttonID)
     free(out);
     return !(code < 0 || code == 255);
 }
-#endif /* !__EMSCRIPTEN__ && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 */
 
 #ifdef _WIN32
 static wchar_t *utf8_to_wide(const char *text)
@@ -484,7 +483,8 @@ bool SDL_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonID)
     SDL_ResetKeyboard();
     SDL_ClearError();
 
-#if defined(__EMSCRIPTEN__)
+#if defined(SDLOP_WEB)
+    /* a browser modal cannot block the page, so there is no message box */
     bool result = SDL_Unsupported();
 #elif defined(_WIN32)
     bool result = win32_show_messagebox(&mb, buttonID);
@@ -537,8 +537,10 @@ bool SDL_OpenURL(const char *url)
     if (!url) {
         return SDL_SetError("Parameter '%s' is invalid", "url");
     }
-#if defined(__EMSCRIPTEN__)
-    EM_ASM({ window.open(UTF8ToString($0), "_blank"); }, url);
+#if defined(SDLOP_WEB)
+    char *scratch = SDLOP_WebScratch((int)strlen(url));
+    strcpy(scratch, url);
+    sdlop_host_open_url(scratch);
     return true;
 #elif defined(_WIN32)
     wchar_t wurl[2048];
@@ -594,7 +596,7 @@ bool SDL_OpenURL(const char *url)
 /* Power                                                                */
 /* ------------------------------------------------------------------ */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 static bool read_power_file(const char *base, const char *node, const char *key, char *buf, size_t buflen)
 {
     char path[512];
@@ -803,20 +805,15 @@ SDL_PowerState SDL_GetPowerInfo(int *seconds, int *percent)
         }
         return SDL_POWERSTATE_ON_BATTERY;
     }
-#elif defined(__EMSCRIPTEN__)
-    /* Ported from SDL 3.4.20 (src/power/emscripten/SDL_syspower.c). */
-    EmscriptenBatteryEvent batteryState;
-    if (emscripten_get_battery_status(&batteryState) != EMSCRIPTEN_RESULT_NOT_SUPPORTED) {
-        const int haveBattery = batteryState.level != 1.0 || !batteryState.charging || batteryState.chargingTime != 0.0;
-        if (!haveBattery) {
-            *seconds = -1;
-            *percent = -1;
-            return SDL_POWERSTATE_NO_BATTERY;
-        }
-        *seconds = (int)batteryState.dischargingTime;
-        *percent = (int)(batteryState.level * 100.0);
-        if (batteryState.charging) {
-            return batteryState.chargingTime == 0.0 ? SDL_POWERSTATE_CHARGED : SDL_POWERSTATE_CHARGING;
+#elif defined(SDLOP_WEB)
+    /* the runtime caches navigator.getBattery() at start-up; level < 0 means
+     * the browser does not expose battery state (most desktops do not) */
+    const double level = sdlop_host_battery_level();
+    if (level >= 0.0) {
+        *seconds = -1;
+        *percent = (int)(level * 100.0);
+        if (sdlop_host_battery_charging()) {
+            return level >= 1.0 ? SDL_POWERSTATE_CHARGED : SDL_POWERSTATE_CHARGING;
         }
         return SDL_POWERSTATE_ON_BATTERY;
     }

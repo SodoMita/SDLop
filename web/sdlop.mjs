@@ -1,0 +1,1122 @@
+/*
+  SDLop web runtime - the browser side of the wasm build.
+
+  The library is a plain wasm32-wasi module: it needs no Emscripten glue and
+  no C library on the host. This file provides everything the module imports:
+
+    wasi_snapshot_preview1  the few WASI calls a single-threaded module makes
+                            (stdout/stderr, clocks, randomness, exit)
+    sdlop_web               canvas / DOM / WebGL context driving, i.e. what
+                            src/video/web/sdlop_web_host.h declares
+    gl                      every WebGL entry point in webgl_glue.mjs,
+                            forwarded to the current rendering context
+
+  and calls back into the module's exports (sdlop_web_entry, sdlop_web_frame
+  and the sdlop_web_on_* input entry points).
+
+  Usage:
+
+      import { boot } from "./sdlop.mjs";
+      await boot({ wasm: "test_web.wasm" });
+
+  The import objects are built from the module's own import list, so a
+  mismatch between the C side and this file can never silently rot: a missing
+  handler throws at load time.
+
+  This software is provided 'as-is', without any express or implied
+  warranty (zlib license, see LICENSE).
+*/
+
+import { glEntryPoints } from "./webgl_glue.mjs";
+
+const WASI_ESUCCESS = 0;
+const WASI_EBADF = 8;
+const WASI_ENOSYS = 52;
+const WASI_ENOTSUP = 58;
+
+const GL_BYTE = 0x1400, GL_UNSIGNED_BYTE = 0x1401, GL_SHORT = 0x1402;
+const GL_UNSIGNED_SHORT = 0x1403, GL_INT = 0x1404, GL_UNSIGNED_INT = 0x1405;
+const GL_FLOAT = 0x1406;
+const GL_RED = 0x1903, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
+const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
+const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
+const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
+
+/* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
+function pixelSize(format, type) {
+    let components;
+    switch (format) {
+    case GL_RGBA:
+        components = 4;
+        break;
+    case GL_RGB:
+        components = 3;
+        break;
+    case GL_LUMINANCE_ALPHA:
+        components = 2;
+        break;
+    case GL_RED:
+    case GL_ALPHA:
+    case GL_LUMINANCE:
+        components = 1;
+        break;
+    default:
+        components = 4;
+        break;
+    }
+    switch (type) {
+    case GL_UNSIGNED_BYTE:
+        return components;
+    case GL_FLOAT:
+        return components * 4;
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+        return 2;
+    case GL_UNSIGNED_SHORT:
+    case GL_SHORT:
+        return components * 2;
+    case GL_INT:
+    case GL_UNSIGNED_INT:
+        return components * 4;
+    default:
+        return components;
+    }
+}
+
+export class SDLopExit extends Error {
+    constructor(code) {
+        super(`SDLop exited with code ${code}`);
+        this.code = code;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* memory helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+class Memory {
+    constructor(getMemory) {
+        this.getMemory = getMemory;
+        this._buffer = null;
+        this._u8 = null;
+        this.decoder = new TextDecoder("utf-8");
+        this.encoder = new TextEncoder();
+    }
+
+    refresh() {
+        const buffer = this.getMemory().buffer;
+        if (buffer !== this._buffer) {
+            this._buffer = buffer;
+            this._u8 = new Uint8Array(buffer);
+        }
+    }
+
+    get u8() {
+        this.refresh();
+        return this._u8;
+    }
+
+    bytes(ptr, len) {
+        return this.u8.subarray(ptr, ptr + len);
+    }
+
+    u32(ptr, count = 1) {
+        this.refresh();
+        return new Uint32Array(this._buffer, ptr, count);
+    }
+
+    i32(ptr, count = 1) {
+        this.refresh();
+        return new Int32Array(this._buffer, ptr, count);
+    }
+
+    f32(ptr, count = 1) {
+        this.refresh();
+        return new Float32Array(this._buffer, ptr, count);
+    }
+
+    u16(ptr, count = 1) {
+        this.refresh();
+        return new Uint16Array(this._buffer, ptr, count);
+    }
+
+    string(ptr) {
+        if (!ptr) {
+            return "";
+        }
+        const mem = this.u8;
+        let end = ptr;
+        while (end < mem.length && mem[end] !== 0) {
+            end++;
+        }
+        return this.decoder.decode(mem.subarray(ptr, end));
+    }
+
+    u64(ptr, value) {
+        this.refresh();
+        new BigUint64Array(this._buffer, ptr, 1)[0] = BigInt(value);
+    }
+
+    writeString(ptr, text, max) {
+        const mem = this.u8;
+        const encoded = this.encoder.encode(text);
+        const n = Math.min(encoded.length, Math.max(0, max - 1));
+        mem.set(encoded.subarray(0, n), ptr);
+        mem[ptr + n] = 0;
+        return n;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* the host runtime                                                    */
+/* ------------------------------------------------------------------ */
+
+export class SDLopHost {
+    constructor(options = {}) {
+        this.options = options;
+        this.instance = null;
+        this.memory = null;
+        this.log = [];
+        this.logPartial = "";
+        this.exitCode = null;
+        this.ready = false;
+        this.frames = 0;
+        this.frameActive = false;
+        this.frameScheduled = false;
+
+        this.canvases = new Map(); /* handle -> { canvas, listening, locked } */
+        this.nextCanvas = 0;
+        this.contexts = new Map(); /* handle -> { ctx, canvas } */
+        this.nextContext = 0;
+        this.currentContext = 0;
+
+        this._onExit = null;
+        this._onLog = null;
+        this._done = new Promise((resolve) => {
+            this._resolveDone = resolve;
+        });
+    }
+
+    /* ---------- output ---------- */
+
+    emit(text) {
+        const parts = (this.logPartial + text).split("\n");
+        this.logPartial = parts.pop();
+        for (const line of parts) {
+            this.log.push(line);
+            if (typeof this._onLog === "function") {
+                this._onLog(line);
+            } else if (typeof console !== "undefined") {
+                console.log(line);
+            }
+        }
+    }
+
+    /* Print whatever is still buffered (a trailing line without a newline).
+     * Called when the application finishes. */
+    flushLog() {
+        if (!this.logPartial) {
+            return;
+        }
+        const line = this.logPartial;
+        this.logPartial = "";
+        this.log.push(line);
+        if (typeof this._onLog === "function") {
+            this._onLog(line);
+        } else if (typeof console !== "undefined") {
+            console.log(line);
+        }
+    }
+
+    /* ---------- wasi ---------- */
+
+    makeWasi() {
+        const host = this;
+        const mem = () => host.memory;
+        const iovs = (ptr, count) => {
+            const out = [];
+            const view = mem().u32(ptr, count * 2);
+            for (let i = 0; i < count; i++) {
+                out.push([view[i * 2], view[i * 2 + 1]]);
+            }
+            return out;
+        };
+        const stdout = (fd, text) => {
+            if (fd === 2 && typeof console !== "undefined" && typeof host._onLog !== "function") {
+                console.error(text);
+            }
+            host.emit(text);
+        };
+        return {
+            args_sizes_get(argcPtr, sizePtr) {
+                mem().u32(argcPtr)[0] = 1;
+                mem().u32(sizePtr)[0] = 5; /* "app\0" */
+                return WASI_ESUCCESS;
+            },
+            args_get(argvPtr, bufPtr) {
+                mem().u32(argvPtr)[0] = bufPtr;
+                host.memory.writeString(bufPtr, "app", 5);
+                return WASI_ESUCCESS;
+            },
+            environ_sizes_get(countPtr, sizePtr) {
+                mem().u32(countPtr)[0] = 0;
+                mem().u32(sizePtr)[0] = 0;
+                return WASI_ESUCCESS;
+            },
+            environ_get() {
+                return WASI_ESUCCESS;
+            },
+            clock_res_get(clockId, resPtr) {
+                host.memory.u64(resPtr, 1000);
+                return WASI_ESUCCESS;
+            },
+            clock_time_get(clockId, precision, timePtr) {
+                const now = clockId === 0
+                    ? Date.now() * 1e6
+                    : (globalThis.performance ? performance.now() : Date.now()) * 1e6;
+                host.memory.u64(timePtr, Math.round(now));
+                return WASI_ESUCCESS;
+            },
+            random_get(ptr, len) {
+                const bytes = host.memory.bytes(ptr, len);
+                const cryptoObj = globalThis.crypto;
+                if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+                    for (let i = 0; i < len; i += 65536) {
+                        cryptoObj.getRandomValues(bytes.subarray(i, Math.min(i + 65536, len)));
+                    }
+                } else {
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = (Math.random() * 256) | 0;
+                    }
+                }
+                return WASI_ESUCCESS;
+            },
+            fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+                let written = 0;
+                for (const [ptr, len] of iovs(iovsPtr, iovsLen)) {
+                    stdout(fd, host.memory.decoder.decode(host.memory.bytes(ptr, len)));
+                    written += len;
+                }
+                mem().u32(nwrittenPtr)[0] = written;
+                return WASI_ESUCCESS;
+            },
+            fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
+                mem().u32(nreadPtr)[0] = 0; /* stdin is always at EOF */
+                return WASI_ESUCCESS;
+            },
+            fd_close() {
+                return WASI_ESUCCESS;
+            },
+            fd_seek(fd, offsetLo, offsetHi, whence, outPtr) {
+                host.memory.u64(outPtr, 0);
+                return WASI_ESUCCESS;
+            },
+            fd_fdstat_get(fd, outPtr) {
+                const view = host.memory.bytes(outPtr, 24);
+                view.fill(0);
+                view[0] = fd <= 2 ? 2 : 0; /* filetype: character device */
+                return fd <= 2 ? WASI_ESUCCESS : WASI_EBADF;
+            },
+            fd_fdstat_set_flags() {
+                return WASI_ESUCCESS;
+            },
+            fd_filestat_get() {
+                return WASI_EBADF;
+            },
+            fd_prestat_get() {
+                return WASI_EBADF;
+            },
+            fd_prestat_dir_name() {
+                return WASI_EBADF;
+            },
+            fd_readdir() {
+                return WASI_EBADF;
+            },
+            fd_sync() {
+                return WASI_ESUCCESS;
+            },
+            fd_datasync() {
+                return WASI_ESUCCESS;
+            },
+            path_open() {
+                return WASI_ENOSYS; /* the web build has no filesystem */
+            },
+            path_filestat_get() {
+                return WASI_ENOSYS;
+            },
+            poll_oneoff(inPtr, outPtr, nsubs, neventsPtr) {
+                /* no sleeping: report "no events" so a sleep returns at once
+                 * (a blocking sleep would freeze the page) */
+                mem().u32(neventsPtr)[0] = 0;
+                return WASI_ESUCCESS;
+            },
+            sched_yield() {
+                return WASI_ESUCCESS;
+            },
+            proc_exit(code) {
+                throw new SDLopExit(code >>> 0);
+            },
+            proc_raise() {
+                return WASI_ENOSYS;
+            },
+            sock_accept() {
+                return WASI_ENOTSUP;
+            },
+            sock_recv() {
+                return WASI_ENOTSUP;
+            },
+            sock_send() {
+                return WASI_ENOTSUP;
+            },
+            sock_shutdown() {
+                return WASI_ENOTSUP;
+            },
+        };
+    }
+
+    /* ---------- DOM ---------- */
+
+    doc() {
+        return typeof document !== "undefined" ? document : null;
+    }
+
+    canvasFor(handle) {
+        const entry = this.canvases.get(handle);
+        return entry ? entry.canvas : null;
+    }
+
+    evaluate(js) {
+        /* eslint-disable-next-line no-eval */
+        (0, eval)(js);
+    }
+
+    /* ---------- sdlop_web imports ---------- */
+
+    makeHostModule() {
+        const host = this;
+        const exportsOf = () => host.instance.exports;
+
+        return {
+            sdlop_host_available() {
+                const doc = host.doc();
+                return doc && doc.getElementById("canvas") ? 1 : 0;
+            },
+            sdlop_host_canvas_width() {
+                const doc = host.doc();
+                const canvas = doc ? doc.getElementById("canvas") : null;
+                return canvas ? canvas.width : 0;
+            },
+            sdlop_host_canvas_height() {
+                const doc = host.doc();
+                const canvas = doc ? doc.getElementById("canvas") : null;
+                return canvas ? canvas.height : 0;
+            },
+            sdlop_host_win_create() {
+                const doc = host.doc();
+                if (!doc || typeof doc.createElement !== "function") {
+                    return -1;
+                }
+                let canvas = null;
+                let id = null;
+                if (host.nextCanvas === 0) {
+                    canvas = doc.getElementById("canvas");
+                    id = "canvas";
+                }
+                if (!canvas) {
+                    id = `sdlop-canvas-${host.nextCanvas}`;
+                    canvas = doc.createElement("canvas");
+                    canvas.id = id;
+                    canvas.width = 1280;
+                    canvas.height = 720;
+                    canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+                    (doc.body || doc.documentElement).appendChild(canvas);
+                }
+                const handle = host.nextCanvas++;
+                host.canvases.set(handle, { canvas, listening: false, locked: false, id });
+                return handle;
+            },
+            sdlop_host_win_destroy(handle) {
+                const entry = host.canvases.get(handle);
+                if (!entry) {
+                    return;
+                }
+                if (entry.listening && entry.canvas.removeEventListener) {
+                    for (const [type, fn] of entry.handlers || []) {
+                        entry.canvas.removeEventListener(type, fn);
+                    }
+                }
+                if (handle !== 0 && entry.canvas.remove) {
+                    entry.canvas.remove();
+                }
+                host.canvases.delete(handle);
+            },
+            sdlop_host_win_width(handle) {
+                const canvas = host.canvasFor(handle);
+                return canvas ? canvas.width : 0;
+            },
+            sdlop_host_win_height(handle) {
+                const canvas = host.canvasFor(handle);
+                return canvas ? canvas.height : 0;
+            },
+            sdlop_host_win_set_size(handle, width, height) {
+                const canvas = host.canvasFor(handle);
+                if (canvas) {
+                    canvas.width = width;
+                    canvas.height = height;
+                }
+            },
+            sdlop_host_win_listen(handle) {
+                const entry = host.canvases.get(handle);
+                if (!entry || entry.listening || !entry.canvas.addEventListener) {
+                    return;
+                }
+                entry.listening = true;
+                entry.handlers = [];
+                const add = (type, fn, options) => {
+                    entry.canvas.addEventListener(type, fn, options);
+                    entry.handlers.push([type, fn]);
+                };
+                const position = (event) => {
+                    const rect = entry.canvas.getBoundingClientRect
+                        ? entry.canvas.getBoundingClientRect()
+                        : { left: 0, top: 0 };
+                    return [event.clientX - rect.left, event.clientY - rect.top];
+                };
+                add("mousemove", (event) => {
+                    const [x, y] = position(event);
+                    exportsOf().sdlop_web_on_mouse_move(handle, x, y, event.movementX || 0, event.movementY || 0);
+                });
+                const button = (down) => (event) => {
+                    const [x, y] = position(event);
+                    exportsOf().sdlop_web_on_mouse_button(handle, down, event.button, x, y);
+                };
+                add("mousedown", button(1));
+                add("mouseup", button(0));
+                add("wheel", (event) => {
+                    if (event.preventDefault) {
+                        event.preventDefault();
+                    }
+                    exportsOf().sdlop_web_on_wheel(handle, event.deltaX || 0, event.deltaY || 0, event.deltaMode || 0);
+                }, { passive: false });
+            },
+            sdlop_host_win_fullscreen(handle, on) {
+                const canvas = host.canvasFor(handle);
+                const doc = host.doc();
+                try {
+                    if (on && canvas && canvas.requestFullscreen) {
+                        canvas.requestFullscreen().catch(() => {});
+                    } else if (!on && doc && doc.exitFullscreen && doc.fullscreenElement) {
+                        doc.exitFullscreen().catch(() => {});
+                    }
+                } catch (error) {
+                    /* needs a user gesture: ignore, the window stays as it is */
+                }
+            },
+            sdlop_host_win_pointer_lock(handle, on) {
+                const canvas = host.canvasFor(handle);
+                const doc = host.doc();
+                try {
+                    if (on) {
+                        if (canvas && canvas.requestPointerLock) {
+                            const result = canvas.requestPointerLock();
+                            if (result && typeof result.catch === "function") {
+                                result.catch(() => {});
+                            }
+                            return 1;
+                        }
+                        return 0;
+                    }
+                    if (doc && doc.exitPointerLock) {
+                        doc.exitPointerLock();
+                    }
+                    return 1;
+                } catch (error) {
+                    return -1;
+                }
+            },
+            sdlop_host_set_title(ptr) {
+                const doc = host.doc();
+                if (doc) {
+                    doc.title = host.memory.string(ptr);
+                }
+            },
+            sdlop_host_gl_create(handle, major, alpha, depth, stencil, antialias) {
+                const canvas = host.canvasFor(handle);
+                if (!canvas || !canvas.getContext) {
+                    return 0;
+                }
+                const attributes = {
+                    alpha: !!alpha,
+                    depth: !!depth,
+                    stencil: !!stencil,
+                    antialias: !!antialias,
+                    premultipliedAlpha: false,
+                    preserveDrawingBuffer: false,
+                    failIfMajorPerformanceCaveat: false,
+                };
+                let ctx = null;
+                try {
+                    ctx = canvas.getContext(major >= 2 ? "webgl2" : "webgl", attributes);
+                    if (!ctx && major >= 2) {
+                        ctx = canvas.getContext("webgl", attributes);
+                    }
+                } catch (error) {
+                    ctx = null;
+                }
+                if (!ctx) {
+                    return 0;
+                }
+                const id = ++host.nextContext;
+                host.contexts.set(id, { ctx, canvas });
+                /* a fresh context becomes current, like emscripten/EGL do */
+                host.currentContext = id;
+                return id;
+            },
+            sdlop_host_gl_destroy(id) {
+                const entry = host.contexts.get(id);
+                if (!entry) {
+                    return;
+                }
+                const lose = entry.ctx.getExtension && entry.ctx.getExtension("WEBGL_lose_context");
+                if (lose && lose.loseContext) {
+                    lose.loseContext();
+                }
+                host.contexts.delete(id);
+                if (host.currentContext === id) {
+                    host.currentContext = 0;
+                }
+            },
+            sdlop_host_gl_make_current(id) {
+                if (id === 0) {
+                    host.currentContext = 0;
+                    return 1;
+                }
+                if (!host.contexts.has(id)) {
+                    return 0;
+                }
+                host.currentContext = id;
+                return 1;
+            },
+            sdlop_host_request_frame() {
+                host.frameActive = true;
+                host.scheduleFrame();
+            },
+            sdlop_host_exit(code) {
+                host.finish(code);
+            },
+            sdlop_host_open_url(ptr) {
+                const url = host.memory.string(ptr);
+                const win = typeof window !== "undefined" ? window : null;
+                if (win && typeof win.open === "function") {
+                    win.open(url, "_blank", "noopener");
+                }
+            },
+            sdlop_host_battery_level() {
+                return host.battery && typeof host.battery.level === "number" ? host.battery.level : -1;
+            },
+            sdlop_host_battery_charging() {
+                return host.battery && host.battery.charging ? 1 : 0;
+            },
+            sdlop_host_eval(ptr) {
+                host.evaluate(host.memory.string(ptr));
+            },
+        };
+    }
+
+    /* ---------- WebGL imports ---------- */
+
+    glContext() {
+        const entry = this.contexts.get(this.currentContext);
+        return entry ? entry.ctx : null;
+    }
+
+    makeGLModule() {
+        const host = this;
+        const module = {};
+        for (const { name, kind } of glEntryPoints) {
+            module[name] = (...args) => host.dispatchGL(name, kind, args);
+        }
+        return module;
+    }
+
+    dispatchGL(name, kind, args) {
+        const ctx = this.glContext();
+        if (!ctx) {
+            return kind === "getstring" ? 0 : 0;
+        }
+        const mem = this.memory;
+        /* WebGL has no glGetString: the string entry points are getParameter()
+         * with the corresponding enum (GL_VERSION, GL_VENDOR, ...) */
+        const fn = name === "glGetString" ? ctx.getParameter : ctx[name];
+        const call = typeof fn === "function" ? (...a) => fn.apply(ctx, a) : null;
+        if (!call) {
+            return 0;
+        }
+        const [kindName, kindArg] = kind.split(":");
+        switch (kindName) {
+        case "plain":
+            return call(...args);
+        case "plainstr": {
+            const last = args.length - 1;
+            const copy = args.slice();
+            copy[last] = mem.string(args[last]);
+            return call(...copy);
+        }
+        case "getstring": {
+            const value = call(...args);
+            const text = value === null || value === undefined ? "" : String(value);
+            const ptr = this.instance.exports.sdlop_web_gl_string(text.length);
+            mem.writeString(ptr, text, text.length + 1);
+            return ptr;
+        }
+        case "intparam":
+        case "floatparam":
+        case "boolparam": {
+            const value = call(args[0]);
+            const out = args[1];
+            if (kindName === "floatparam") {
+                const view = mem.f32(out, 1);
+                if (typeof value === "number") {
+                    view[0] = value;
+                } else if (value && value.length !== undefined) {
+                    const target = mem.f32(out, value.length);
+                    for (let i = 0; i < value.length; i++) {
+                        target[i] = value[i];
+                    }
+                }
+            } else {
+                const view = kindName === "boolparam" ? mem.u8(out) : mem.i32(out);
+                if (typeof value === "number") {
+                    view[0] = value;
+                } else if (value && value.length !== undefined) {
+                    const target = kindName === "boolparam" ? mem.bytes(out, value.length) : mem.i32(out, value.length);
+                    for (let i = 0; i < value.length; i++) {
+                        target[i] = value[i];
+                    }
+                }
+            }
+            return 0;
+        }
+        case "gen": {
+            const count = args[0];
+            const out = args[1];
+            const view = mem.u32(out, count);
+            const creator = name.includes("Framebuffer")
+                ? "createFramebuffer"
+                : name.includes("Renderbuffer")
+                    ? "createRenderbuffer"
+                    : name.includes("Buffer")
+                        ? "createBuffer"
+                        : "createTexture";
+            for (let i = 0; i < count; i++) {
+                view[i] = ctx[creator]();
+            }
+            return 0;
+        }
+        case "deleten": {
+            const count = args[0];
+            const view = mem.u32(args[1], count);
+            const names = Array.from(view);
+            const deleter = name.includes("Framebuffer")
+                ? "deleteFramebuffer"
+                : name.includes("Renderbuffer")
+                    ? "deleteRenderbuffer"
+                    : name.includes("Buffer")
+                        ? "deleteBuffer"
+                        : "deleteTexture";
+            for (const object of names) {
+                if (object) {
+                    ctx[deleter](object);
+                }
+            }
+            return 0;
+        }
+        case "shadersource": {
+            const [shader, count, stringsPtr, lengthsPtr] = args;
+            const pointers = mem.u32(stringsPtr, count);
+            const lengths = lengthsPtr ? mem.i32(lengthsPtr, count) : null;
+            let source = "";
+            for (let i = 0; i < count; i++) {
+                if (lengths && lengths[i] >= 0) {
+                    source += mem.decoder.decode(mem.bytes(pointers[i], lengths[i]));
+                } else {
+                    source += mem.string(pointers[i]);
+                }
+            }
+            ctx.shaderSource(shader, source);
+            return 0;
+        }
+        case "getlog":
+        case "getsource": {
+            const [object, bufferSize, lengthPtr, logPtr] = args;
+            const text = kindName === "getlog"
+                ? (name.includes("Program") ? ctx.getProgramInfoLog(object) : ctx.getShaderInfoLog(object))
+                : ctx.getShaderSource(object);
+            const value = text === null || text === undefined ? "" : String(text);
+            const written = mem.writeString(logPtr, value, Math.max(0, bufferSize));
+            if (lengthPtr) {
+                mem.i32(lengthPtr)[0] = written;
+            }
+            return 0;
+        }
+        case "getattached": {
+            const [program, maxCount, countPtr, shadersPtr] = args;
+            const list = ctx.getAttachedShaders(program) || [];
+            const n = Math.min(list.length, maxCount);
+            const view = mem.u32(shadersPtr, n);
+            for (let i = 0; i < n; i++) {
+                view[i] = list[i];
+            }
+            if (countPtr) {
+                mem.i32(countPtr)[0] = n;
+            }
+            return 0;
+        }
+        case "getobjiv": {
+            const [object, pname, out] = args;
+            const value = name.includes("Program")
+                ? ctx.getProgramParameter(object, pname)
+                : ctx.getShaderParameter(object, pname);
+            mem.i32(out)[0] = typeof value === "number" ? value : (value ? 1 : 0);
+            return 0;
+        }
+        case "getbufferiv": {
+            const value = ctx.getBufferParameter(args[0], args[1]);
+            mem.i32(args[2])[0] = typeof value === "number" ? value : 0;
+            return 0;
+        }
+        case "getrenderbufiv": {
+            const value = ctx.getRenderbufferParameter(args[0], args[1]);
+            mem.i32(args[2])[0] = typeof value === "number" ? value : 0;
+            return 0;
+        }
+        case "getfbattachiv": {
+            const value = ctx.getFramebufferAttachmentParameter(args[0], args[1], args[2]);
+            mem.i32(args[3])[0] = typeof value === "number" ? value : 0;
+            return 0;
+        }
+        case "getprecision": {
+            const value = ctx.getShaderPrecisionFormat(args[0], args[1]) || { rangeMin: 0, rangeMax: 0, precision: 0 };
+            const range = mem.i32(args[2], 2);
+            range[0] = value.rangeMin;
+            range[1] = value.rangeMax;
+            mem.i32(args[3])[0] = value.precision;
+            return 0;
+        }
+        case "getattribfv":
+        case "getattribiv": {
+            const value = ctx.getVertexAttrib(args[0], args[1]);
+            if (value && value.length !== undefined) {
+                const view = kindName === "getattribfv" ? mem.f32(args[2], value.length) : mem.i32(args[2], value.length);
+                for (let i = 0; i < value.length; i++) {
+                    view[i] = value[i];
+                }
+            } else if (typeof value === "number") {
+                mem.i32(args[2])[0] = value;
+            }
+            return 0;
+        }
+        case "getattribptr": {
+            mem.u32(args[2])[0] = ctx.getVertexAttribOffset(args[0], args[1]) >>> 0;
+            return 0;
+        }
+        case "bufferdata": {
+            const [target, size, dataPtr, usage] = args;
+            const data = dataPtr && size > 0 ? mem.bytes(dataPtr, size) : size;
+            ctx.bufferData(target, data, usage);
+            return 0;
+        }
+        case "buffersubdata": {
+            const [target, offset, size, dataPtr] = args;
+            ctx.bufferSubData(target, offset, mem.bytes(dataPtr, size));
+            return 0;
+        }
+        case "teximage2d":
+        case "texsubimage2d": {
+            const copy = args.slice();
+            const last = copy.length - 1;
+            const pixelsPtr = copy[last];
+            /* glTexSubImage2D takes xoffset/yoffset after level */
+            const width = args[kindName === "teximage2d" ? 3 : 4];
+            const height = args[kindName === "teximage2d" ? 4 : 5];
+            const format = args[last - 2];
+            const type = args[last - 1];
+            const bytes = pixelsPtr ? width * height * pixelSize(format, type) : 0;
+            copy[last] = pixelsPtr && bytes > 0 ? mem.bytes(pixelsPtr, bytes) : null;
+            return call(...copy);
+        }
+        case "cteximage2d":
+        case "ctexsubimage2d": {
+            const copy = args.slice();
+            const last = copy.length - 1;
+            const dataPtr = copy[last];
+            const imageSize = args[last - 1];
+            copy[last] = dataPtr && imageSize > 0 ? mem.bytes(dataPtr, imageSize) : null;
+            return call(...copy);
+        }
+        case "readpixels": {
+            const [x, y, width, height, format, type, pixelsPtr] = args;
+            const bytes = width * height * pixelSize(format, type);
+            ctx.readPixels(x, y, width, height, format, type, mem.bytes(pixelsPtr, bytes));
+            return 0;
+        }
+        case "drawelements": {
+            const [mode, count, type, indicesPtr] = args;
+            const view = type === GL_UNSIGNED_SHORT ? mem.u16(indicesPtr, count)
+                : type === GL_UNSIGNED_INT ? mem.u32(indicesPtr, count)
+                    : mem.bytes(indicesPtr, count);
+            ctx.drawElements(mode, count, type, view);
+            return 0;
+        }
+        case "uniformv": {
+            const components = parseInt(kindArg, 10); /* "1f" .. "4i" */
+            const isInt = kindArg.endsWith("i");
+            const count = args[1];
+            const ptr = args[2];
+            const n = count * components;
+            const view = isInt ? mem.i32(ptr, n) : mem.f32(ptr, n);
+            return call(args[0], view);
+        }
+        case "uniformm": {
+            const size = parseInt(kindArg, 10); /* 2..4 */
+            const count = args[1];
+            const view = mem.f32(args[3], count * size * size);
+            return call(args[0], view, !!args[2]);
+        }
+        case "attribv": {
+            const components = parseInt(kindArg, 10);
+            return call(args[0], mem.f32(args[1], components));
+        }
+        default:
+            return 0;
+        }
+    }
+
+    /* ---------- frames ---------- */
+
+    scheduleFrame() {
+        if (this.frameScheduled || this.exitCode !== null) {
+            return;
+        }
+        this.frameScheduled = true;
+        const run = () => {
+            this.frameScheduled = false;
+            if (this.exitCode !== null) {
+                return;
+            }
+            try {
+                this.instance.exports.sdlop_web_frame();
+            } catch (error) {
+                this.fail(error);
+            }
+        };
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(run);
+        } else {
+            setTimeout(run, 16);
+        }
+    }
+
+    /* ---------- lifecycle ---------- */
+
+    finish(code) {
+        if (this.exitCode !== null) {
+            return;
+        }
+        this.exitCode = code >>> 0;
+        this.frameActive = false;
+        this.flushLog();
+        if (typeof globalThis === "object") {
+            globalThis.__sdlop = this;
+        }
+        this._resolveDone(this.exitCode);
+        if (typeof this._onExit === "function") {
+            this._onExit(this.exitCode);
+        }
+    }
+
+    fail(error) {
+        this.error = error;
+        if (typeof console !== "undefined") {
+            console.error("SDLop runtime error:", error);
+        }
+        this.finish(1);
+    }
+
+    /* ---------- loading ---------- */
+
+    async load(module) {
+        const importObject = {
+            wasi_snapshot_preview1: this.makeWasi(),
+            sdlop_web: this.makeHostModule(),
+            gl: this.makeGLModule(),
+        };
+
+        const needed = WebAssembly.Module.imports(module);
+        for (const { module: name, name: field } of needed) {
+            const provider = importObject[name];
+            if (!provider) {
+                throw new Error(`web runtime: unknown import module "${name}" (${field})`);
+            }
+            if (typeof provider[field] !== "function") {
+                if (name === "wasi_snapshot_preview1") {
+                    /* not implemented: report "no such syscall" instead of
+                     * refusing to start (file APIs, sockets, ...) */
+                    provider[field] = () => WASI_ENOSYS;
+                } else {
+                    throw new Error(`web runtime: missing import ${name}.${field}`);
+                }
+            }
+        }
+
+        this.instance = await WebAssembly.instantiate(module, importObject);
+        this.memory = new Memory(() => this.instance.exports.memory);
+        if (typeof this.instance.exports._initialize === "function") {
+            this.instance.exports._initialize();
+        }
+        this.ready = true;
+        return this;
+    }
+
+    /* Run the application. Resolves with the exit code once main() returns
+     * (SDL_MAIN_USE_CALLBACKS apps finish when their iteration loop does). */
+    async start() {
+        if (!this.ready) {
+            throw new Error("load() first");
+        }
+        /* sdlop_web_entry is the host entry point (SDL_main.c). Modules that do
+         * not use the video driver (pure unit tests) have no such export: run
+         * their plain C entry point instead, which was linked with
+         * -Wl,--export=__main_void for exactly this. */
+        const exported = this.instance.exports;
+        const entry = exported.sdlop_web_entry || exported.__main_void || exported.main || exported._start;
+        if (typeof entry !== "function") {
+            throw new Error("web runtime: the module exports no entry point (sdlop_web_entry, __main_void, main or _start)");
+        }
+        /* battery state, when the browser exposes it (SDL_GetPowerInfo) */
+        const navigatorObj = typeof navigator !== "undefined" ? navigator : null;
+        if (navigatorObj && typeof navigatorObj.getBattery === "function") {
+            navigatorObj.getBattery().then((battery) => {
+                this.battery = battery;
+            }).catch(() => {});
+        }
+        try {
+            const rc = entry();
+            if (entry !== exported.sdlop_web_entry && typeof rc === "number" && this.exitCode === null) {
+                /* a plain C main() that returned: its int is the exit code */
+                this.finish(rc);
+            }
+        } catch (error) {
+            if (error instanceof SDLopExit) {
+                this.finish(error.code);
+            } else {
+                this.fail(error);
+            }
+            return this.done();
+        }
+        if (typeof globalThis === "object") {
+            globalThis.__sdlop = this;
+        }
+        /* a plain main() that returned is a finished program; a callbacks app
+         * keeps running through requestAnimationFrame */
+        if (!this.frameActive && this.exitCode === null) {
+            this.finish(0);
+        }
+        return this.done();
+    }
+
+    done() {
+        return this._done;
+    }
+
+    /* Attach the window-level listeners. Called by boot() when a DOM exists;
+     * kept separate so a test can drive the host without them. */
+    installWindowListeners() {
+        const win = typeof window !== "undefined" ? window : null;
+        const doc = this.doc();
+        if (!win || !doc) {
+            return;
+        }
+        const exportsOf = () => this.instance.exports;
+        const key = (down) => (event) => {
+            /* 1 shift, 2 ctrl, 4 alt, 8 meta, 16 caps lock (the last is a
+             * toggle: the page knows it, a wasm module cannot) */
+            const caps = typeof event.getModifierState === "function" &&
+                event.getModifierState("CapsLock");
+            const mods = (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) |
+                (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0) |
+                (caps ? 16 : 0);
+            const encoded = new TextEncoder().encode(event.code || "");
+            const ptr = exportsOf().sdlop_web_scratch(encoded.length);
+            this.memory.u8.set(encoded, ptr);
+            this.memory.u8[ptr + encoded.length] = 0;
+            exportsOf().sdlop_web_on_key(down, event.repeat ? 1 : 0, event.keyCode || 0,
+                event.location || 0, mods, ptr);
+        };
+        win.addEventListener("keydown", key(1));
+        win.addEventListener("keyup", key(0));
+        win.addEventListener("focus", () => exportsOf().sdlop_web_on_focus(1));
+        win.addEventListener("blur", () => exportsOf().sdlop_web_on_focus(0));
+        win.addEventListener("beforeunload", (event) => {
+            exportsOf().sdlop_web_on_beforeunload();
+            if (event && typeof event.preventDefault === "function") {
+                event.preventDefault();
+                event.returnValue = "";
+            }
+        });
+        doc.addEventListener("pointerlockchange", () => {
+            const lockedCanvas = doc.pointerLockElement || null;
+            for (const [handle, entry] of this.canvases) {
+                const locked = entry.canvas === lockedCanvas;
+                if (locked !== entry.locked) {
+                    entry.locked = locked;
+                    exportsOf().sdlop_web_on_pointerlock(handle, locked ? 1 : 0);
+                }
+            }
+        });
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* public helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+export async function loadSDLop(options = {}) {
+    const source = options.wasm;
+    if (!source) {
+        throw new Error("loadSDLop: pass { wasm: 'app.wasm' }");
+    }
+    const host = new SDLopHost(options);
+    if (typeof options.onLog === "function") {
+        host._onLog = options.onLog;
+    }
+    let module;
+    if (typeof source === "string" || source instanceof URL) {
+        if (typeof WebAssembly.instantiateStreaming === "function" && typeof fetch === "function") {
+            const response = await fetch(source);
+            if (!response.ok) {
+                throw new Error(`fetch ${source}: ${response.status} ${response.statusText}`);
+            }
+            module = await WebAssembly.compileStreaming(response);
+        } else {
+            const bytes = await (await import("node:fs/promises")).readFile(source);
+            module = await WebAssembly.compile(bytes);
+        }
+    } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+        module = await WebAssembly.compile(source);
+    } else {
+        module = source; /* an already compiled WebAssembly.Module */
+    }
+    await host.load(module);
+    return host;
+}
+
+export async function boot(options = {}) {
+    const host = await loadSDLop(options);
+    host.installWindowListeners();
+    const code = await host.start();
+    return code;
+}
+
+export default boot;

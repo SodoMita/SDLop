@@ -297,7 +297,7 @@ const void *SDLCALL SDLOP_ClipboardTextCallback(void *userdata, const char *mime
 /* Provided by backends */
 extern SDLop_VideoDevice SDLop_android_device;
 extern SDLop_VideoDevice SDLop_windows_device;
-extern SDLop_VideoDevice SDLop_emscripten_device;
+extern SDLop_VideoDevice SDLop_web_device;
 extern SDLop_VideoDevice SDLop_wayland_device;
 extern SDLop_VideoDevice SDLop_x11_device;
 extern SDLop_VideoDevice SDLop_kmsdrm_device;
@@ -644,6 +644,8 @@ bool SDLOP_HintFlag(const char *name, bool default_value);
  * global one */
 const char *SDLOP_HintFirst(const char *const *names);
 void SDLOP_SendSimpleEvent(SDL_EventType type);  /* type + timestamp only */
+/* web build: run due SDL_AddTimer() callbacks (there is no timer thread) */
+void SDLOP_WebPumpTimers(void);
 const char *SDLOP_GetExeName(void);  /* basename of /proc/self/exe or NULL */
 const char *SDLOP_GetAppID(void);    /* SDL3 SDL_GetAppID() for WM_CLASS / xdg app_id */
 
@@ -758,7 +760,7 @@ void SDLOP_IME_DBus_WindowDestroyed(SDL_Window *window);
 void SDLOP_IME_DBus_Quit(void);
 void SDLOP_Dialog_Quit(void); /* SDL_dialog.c: drops pending portal requests */
 
-/* child processes (SDL_misc.c; not on Emscripten) */
+/* child processes (SDL_misc.c; not in the web build) */
 bool SDLOP_ProgramInPath(const char *prog);
 /* run argv (extra_env: NULL-terminated "NAME=value" overrides); with
  * output, capture stdout (malloc'ed). Exit status, or -1 */

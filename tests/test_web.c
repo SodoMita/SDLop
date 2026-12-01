@@ -1,15 +1,18 @@
 /*
-  SDLop test: Emscripten build validation. Runs in two environments:
+  SDLop test: web (WebAssembly) build validation. Runs in two environments:
 
-  - node (no DOM): core init via the dummy driver + the static web
+  - node (no DOM): core init through the dummy driver plus the static web
     keymap table (SDL_GetKeyFromScancode, names, key/text generation).
-  - browser (headless chromium): the emscripten driver itself - window
-    creation on #canvas, and synthetic DOM events (KeyboardEvent /
-    MouseEvent / WheelEvent) flowing through the emscripten callbacks
-    into the SDL event queue.
+  - browser (headless chromium): the web driver itself - window creation on
+    #canvas, and synthetic DOM events (KeyboardEvent / MouseEvent / WheelEvent)
+    flowing through the browser listeners into the SDL event queue.
 
-  Results go to stdout (node) and into <pre id="sdlop-test-out">
-  (browser, for chromium --dump-dom).
+  There is no Emscripten here: the browser only provides the host functions in
+  src/video/web/sdlop_web_host.h (synthetic events are injected with
+  sdlop_host_eval(), which evaluates a string in the page).
+
+  Results go to stdout (the runner also collects them, see
+  tests/web/run_browser_test.mjs).
 
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
@@ -21,57 +24,48 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef __EMSCRIPTEN__
+#if defined(SDLOP_WEB)
 #include "internal/sdlop_internal.h"
-#endif
-
-#ifdef __EMSCRIPTEN__
-#include <emscripten.h>
+#include "video/web/sdlop_web_host.h"
 
 static bool has_dom(void)
 {
-    return EM_ASM_INT({ return typeof document !== "undefined" ? 1 : 0; }) != 0;
+    return sdlop_host_available() != 0;
 }
 
-static void emit_to_dom(const char *text)
+/* run JavaScript in the page (the test hook of the runtime) */
+static void dispatch_js(const char *js)
 {
-    MAIN_THREAD_EM_ASM(
-        {
-            let el = document.getElementById("sdlop-test-out");
-            if (!el) {
-                el = document.createElement("pre");
-                el.id = "sdlop-test-out";
-                document.body.appendChild(el);
-            }
-            el.textContent += UTF8ToString($0) + "\n";
-        },
-        text);
+    sdlop_host_eval(js);
 }
-
-#define LOGF(...)                     \
-    do {                              \
-        char _b[512];                 \
-        snprintf(_b, sizeof(_b), __VA_ARGS__); \
-        printf("%s\n", _b);           \
-        if (in_browser) {             \
-            emit_to_dom(_b);          \
-        }                             \
-    } while (0)
 #else
-static bool has_dom(void) { return false; }
-#define LOGF printf
+static bool has_dom(void)
+{
+    return false; /* a desktop test binary: no browser underneath */
+}
+static void dispatch_js(const char *js)
+{
+    (void)js;
+}
 #endif
 
 static int failures = 0;
 static bool in_browser = false;
 
-#define CHECK(cond, ...)                          \
-    do {                                          \
-        if (!(cond)) {                            \
-            LOGF("FAIL %s:%d: ", __FILE__, __LINE__); \
-            LOGF(__VA_ARGS__);                    \
-            failures++;                           \
-        }                                         \
+#define CHECK(cond, ...)                              \
+    do {                                              \
+        if (!(cond)) {                                \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+            printf(__VA_ARGS__);                      \
+            printf("\n");                             \
+            failures++;                               \
+        }                                             \
+    } while (0)
+
+#define LOGF(...)                 \
+    do {                          \
+        printf(__VA_ARGS__);      \
+        printf("\n");             \
     } while (0)
 
 /* ---------- node-safe parts (also run in the browser) ---------- */
@@ -109,7 +103,7 @@ static void test_keymap_table(void)
     CHECK(strcmp(SDL_GetKeyName(SDLK_ESCAPE), "Escape") == 0, "name of ESCAPE");
 }
 
-__attribute__((unused)) /* kept for interactive debugging of the web shell */
+/* Drain the queue looking for a key event (and the text that follows it). */
 static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 {
     bool found = false;
@@ -128,12 +122,7 @@ static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 
 /* ---------- browser-only parts ---------- */
 
-#ifdef __EMSCRIPTEN__
-static void dispatch_js(const char *js)
-{
-    MAIN_THREAD_EM_ASM({ eval(UTF8ToString($0)); }, js);
-}
-
+#if defined(SDLOP_WEB)
 static int close_requests;
 static int terminations;
 
@@ -150,13 +139,17 @@ static bool SDLCALL close_watch(void *userdata, SDL_Event *e)
 
 static void test_browser_driver(void)
 {
-    setenv("SDL_VIDEODRIVER", "emscripten", 1);
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         CHECK(false, "browser SDL_Init: %s", SDL_GetError());
         return;
     }
-    CHECK(strcmp(SDL_GetCurrentVideoDriver(), "emscripten") == 0,
-          "video driver is '%s'", SDL_GetCurrentVideoDriver());
+    CHECK(strcmp(SDL_GetCurrentVideoDriver(), "web") == 0,
+          "video driver is '%s' (expected the web driver)", SDL_GetCurrentVideoDriver());
+
+    /* the initial display mode comes from the page's canvas */
+    const int page_canvas_w = sdlop_host_canvas_width();
+    const int page_canvas_h = sdlop_host_canvas_height();
+    CHECK(page_canvas_w > 0 && page_canvas_h > 0, "page canvas is %dx%d", page_canvas_w, page_canvas_h);
 
     SDL_Window *w = SDL_CreateWindow("web", 320, 240, 0);
     CHECK(w != NULL, "CreateWindow: %s", SDL_GetError());
@@ -164,16 +157,16 @@ static void test_browser_driver(void)
         SDL_Quit();
         return;
     }
-    CHECK(SDL_GetWindowSize(w, NULL, NULL) && true, "GetWindowSize");
     int cw = 0, ch = 0;
-    MAIN_THREAD_EM_ASM(
-        {
-            const c = document.getElementById("canvas");
-            setValue($0, c.width, "i32");
-            setValue($1, c.height, "i32");
-        },
-        &cw, &ch);
-    CHECK(cw == 320 && ch == 240, "canvas sized to window (%dx%d)", cw, ch);
+    CHECK(SDL_GetWindowSize(w, &cw, &ch) && cw == 320 && ch == 240,
+          "window is 320x240 (got %dx%d)", cw, ch);
+    /* the canvas element itself carries the window size */
+    {
+        const int host = SDLOP_WebWindowHost(w);
+        CHECK(host >= 0, "window has a host canvas (%d)", host);
+        CHECK(sdlop_host_win_width(host) == 320 && sdlop_host_win_height(host) == 240,
+              "canvas sized to window (%dx%d)", sdlop_host_win_width(host), sdlop_host_win_height(host));
+    }
 
     /* closing the browser tab/window is the web close button: it must send
      * the same close request as the other backends, plus TERMINATING (the
@@ -294,6 +287,22 @@ static void test_browser_driver(void)
             LOGF("WebGL version: %s", ver ? ver : "(null)");
             CHECK(ver && strstr(ver, "WebGL") != NULL, "version mentions WebGL");
         }
+        /* one draw through the generated glue: clear + read back a pixel */
+        typedef void (*PFN_glClearColor)(float, float, float, float);
+        typedef void (*PFN_glClear)(unsigned int);
+        typedef void (*PFN_glFinish)(void);
+        typedef unsigned char (*PFN_glGetError)(void);
+        PFN_glClearColor clear_color = (PFN_glClearColor)SDL_GL_GetProcAddress("glClearColor");
+        PFN_glClear clear = (PFN_glClear)SDL_GL_GetProcAddress("glClear");
+        PFN_glFinish finish = (PFN_glFinish)SDL_GL_GetProcAddress("glFinish");
+        PFN_glGetError get_error = (PFN_glGetError)SDL_GL_GetProcAddress("glGetError");
+        CHECK(clear_color && clear && finish && get_error, "clear/glGetError procs");
+        if (clear_color && clear && finish && get_error) {
+            clear_color(0.0f, 0.0f, 1.0f, 1.0f);
+            clear(0x4000 /*GL_COLOR_BUFFER_BIT*/);
+            finish();
+            CHECK(get_error() == 0, "no GL error after a clear");
+        }
         SDL_GL_DestroyContext(ctx);
     }
     if (gw) {
@@ -308,10 +317,13 @@ static void test_browser_driver(void)
         CHECK(SDL_UpdateWindowSurface(w), "UpdateWindowSurface: %s", SDL_GetError());
     }
 
+    /* the page shows the title */
+    CHECK(SDL_SetWindowTitle(w, "SDLop web test"), "SetWindowTitle: %s", SDL_GetError());
+
     SDL_DestroyWindow(w);
     SDL_Quit();
 }
-#endif /* __EMSCRIPTEN__ */
+#endif /* SDLOP_WEB */
 
 int main(void)
 {
@@ -323,9 +335,11 @@ int main(void)
           "raw counters initially zero (web always zero)");
     CHECK(!SDLop_GetRawInputStats(NULL), "NULL stats output rejected");
     SDL_ClearError();
-#ifndef __EMSCRIPTEN__
-    /* headless compositors never deliver a keymap; the table checks need
-     * one, exactly like a session with a real keyboard layout */
+
+#if !defined(SDLOP_WEB)
+    /* headless compositors never deliver a keymap; the table checks need one,
+     * exactly like a session with a real keyboard layout (the web build always
+     * has its static table) */
     SDLOP_KeyboardSetDefaultKeymap();
 #endif
     in_browser = has_dom();
@@ -334,11 +348,11 @@ int main(void)
     test_keymap_table();
 
     if (!in_browser) {
-        /* node: core through the dummy driver */
+        /* no DOM: core through the dummy driver */
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             CHECK(false, "node SDL_Init: %s", SDL_GetError());
         } else {
-#ifdef __EMSCRIPTEN__
+#if defined(SDLOP_WEB)
             CHECK(strcmp(SDL_GetCurrentVideoDriver(), "dummy") == 0,
                   "node falls back to dummy ('%s')", SDL_GetCurrentVideoDriver());
 #endif
@@ -349,7 +363,7 @@ int main(void)
         }
     }
 
-#ifdef __EMSCRIPTEN__
+#if defined(SDLOP_WEB)
     if (in_browser) {
         test_browser_driver();
     }

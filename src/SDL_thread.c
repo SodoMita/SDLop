@@ -44,8 +44,10 @@
 #endif
 #include <sched.h>
 #include <semaphore.h>
+#if !defined(SDLOP_WEB)
 #include <signal.h>
 #include <sys/resource.h>
+#endif
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -339,9 +341,16 @@ void SDL_DestroySemaphore(SDL_Semaphore *sem)
 /* Absolute deadline `timeout_ns` from now, expressed on the platform's
  * monotonic clock (clock_gettime on POSIX, QueryPerformanceCounter on
  * Windows, which is why it goes through SDLOP_MonotonicNowNS()). */
-static void abs_timeout_clock(Sint64 timeout_ns, struct timespec *ts, int clk)
-{
 #ifdef _WIN32
+typedef int SDLop_ClockID;
+#else
+typedef clockid_t SDLop_ClockID;
+#endif
+
+static void abs_timeout_clock(Sint64 timeout_ns, struct timespec *ts, SDLop_ClockID clk)
+{
+#if defined(_WIN32) || defined(SDLOP_WEB)
+    /* wasi has only CLOCK_MONOTONIC/CLOCK_REALTIME and no process clocks */
     (void)clk;
     SDLOP_DeadlineFromNS(ts, SDLOP_MonotonicNowNS() + timeout_ns);
 #else
@@ -900,7 +909,8 @@ run_thread(void *arg)
 
 #ifndef _WIN32
     set_current_thread_name(thread->name);
-    /* SDL3: SDL threads don't receive asynchronous signals */
+#if !defined(SDLOP_WEB)
+    /* SDL3: SDL threads don't receive asynchronous signals (wasm has none) */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGHUP);
@@ -1192,6 +1202,13 @@ bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
         return true;
     }
     return SDL_SetError("SetThreadPriority() failed: %lu", (unsigned long)GetLastError());
+#elif defined(SDLOP_WEB)
+    /* a single-threaded wasm module has nothing to prioritise */
+    if (priority != SDL_THREAD_PRIORITY_LOW && priority != SDL_THREAD_PRIORITY_NORMAL &&
+        priority != SDL_THREAD_PRIORITY_HIGH && priority != SDL_THREAD_PRIORITY_TIME_CRITICAL) {
+        return SDL_InvalidParamError("priority");
+    }
+    return true;
 #elif defined(__linux__)
     const bool realtime = SDL_GetHintBoolean(SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL, false);
     if (realtime && priority == SDL_THREAD_PRIORITY_TIME_CRITICAL) {

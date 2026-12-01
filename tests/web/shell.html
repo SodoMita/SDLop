@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<!--
+  SDLop web test shell.
+
+  Loads a wasm module (web/sdlop.mjs runtime) on top of a #canvas element and
+  keeps the result of the run in window.sdlopTest so the browser test runner
+  (tests/web/run_browser_test.mjs) can report it:
+
+      shell.html?wasm=test_web.wasm
+
+  Everything in this file is plain DOM: no Emscripten shell.js, no injected
+  runtime.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SDLop web test</title>
+<style>
+  body { margin: 0; background: #101014; color: #ddd;
+         font: 12px/1.5 monospace; }
+  #canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="640" height="480"></canvas>
+<pre id="sdlop-test-out"></pre>
+<script type="module">
+  const params = new URLSearchParams(location.search);
+  const wasm = params.get("wasm") || "test_web.wasm";
+  const out = document.getElementById("sdlop-test-out");
+  const test = { done: false, exitCode: null, log: [], error: null };
+  window.sdlopTest = test;
+
+  import("./web/sdlop.mjs").then(async ({ loadSDLop }) => {
+    const app = await loadSDLop({
+      wasm,
+      onLog(line) {
+        test.log.push(line);
+        out.textContent += line + "\n";
+        console.log(line);
+      },
+    });
+    app.installWindowListeners();
+    const code = await app.start();
+    test.exitCode = code;
+    test.done = true;
+  }).catch((error) => {
+    test.error = String((error && error.stack) || error);
+    test.done = true;
+    console.error(test.error);
+  });
+</script>
+</body>
+</html>

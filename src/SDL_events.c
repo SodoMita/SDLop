@@ -848,6 +848,12 @@ void SDL_PumpEvents(void)
         }
     }
 
+#if SDLOP_WEB
+    /* the web build has no timer thread: SDL_AddTimer() callbacks fire here,
+     * once per pump (i.e. once per frame in a callback-model app) */
+    SDLOP_WebPumpTimers();
+#endif
+
     /* 4. events pushed by other threads */
     merge_side_queue();
     pumping = false;

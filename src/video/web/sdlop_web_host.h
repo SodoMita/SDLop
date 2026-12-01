@@ -1,0 +1,134 @@
+/*
+  SDLop - web (WebAssembly) host interface.
+
+  This header is the whole contract between the C library and the JavaScript
+  runtime in web/sdlop.mjs. There is no Emscripten and no C library on the
+  host side: the library is compiled to a freestanding wasm32-wasi module and
+  talks to the browser through the imports below (module "sdlop_web") and
+  through the exports the runtime calls back into.
+
+  Design rules
+    * only scalars (i32/f64) and host-managed opaque handles cross the
+      boundary, so no string or struct layout has to be agreed on;
+    * strings are copied into a scratch arena the runtime allocates from
+      (SDLOP_WebScratch()), which keeps the ABI pointer-free;
+    * the runtime never allocates inside the library's heap and the library
+      never touches DOM objects - one owner per object.
+
+  This software is provided 'as-is', without any express or implied
+  warranty (zlib license, see LICENSE).
+*/
+
+#ifndef sdlop_web_host_h_
+#define sdlop_web_host_h_
+
+#include "internal/sdlop_internal.h"
+
+#if SDLOP_WEB
+
+#define SDLOP_WEB_IMPORT(name) __attribute__((import_module("sdlop_web"), import_name(#name)))
+/* The attribute stringifies its argument, so entries are written bare:
+ * SDLOP_WEB_EXPORT(sdlop_web_entry) exports "sdlop_web_entry". */
+#define SDLOP_WEB_EXPORT(name) __attribute__((export_name(#name)))
+
+/* No window can be created before this returns true (no DOM at all: the node
+ * test runner, for instance). The driver Init then fails and SDL falls back
+ * to the dummy driver, exactly like a desktop session without a display. */
+extern int sdlop_host_available(void) SDLOP_WEB_IMPORT(sdlop_host_available);
+/* size of the page's #canvas, used for the initial display mode */
+extern int sdlop_host_canvas_width(void) SDLOP_WEB_IMPORT(sdlop_host_canvas_width);
+extern int sdlop_host_canvas_height(void) SDLOP_WEB_IMPORT(sdlop_host_canvas_height);
+
+/* canvases: the first handle is the page's #canvas, later ones are created */
+extern int sdlop_host_win_create(void) SDLOP_WEB_IMPORT(sdlop_host_win_create);
+extern void sdlop_host_win_destroy(int win) SDLOP_WEB_IMPORT(sdlop_host_win_destroy);
+extern int sdlop_host_win_width(int win) SDLOP_WEB_IMPORT(sdlop_host_win_width);
+extern int sdlop_host_win_height(int win) SDLOP_WEB_IMPORT(sdlop_host_win_height);
+extern void sdlop_host_win_set_size(int win, int w, int h) SDLOP_WEB_IMPORT(sdlop_host_win_set_size);
+/* attach DOM input listeners for a canvas (idempotent) */
+extern void sdlop_host_win_listen(int win) SDLOP_WEB_IMPORT(sdlop_host_win_listen);
+extern void sdlop_host_win_fullscreen(int win, int on) SDLOP_WEB_IMPORT(sdlop_host_win_fullscreen);
+/* 1 = locked, 0 = refused (needs a user gesture), -1 = error */
+extern int sdlop_host_win_pointer_lock(int win, int on) SDLOP_WEB_IMPORT(sdlop_host_win_pointer_lock);
+extern void sdlop_host_set_title(const char *title) SDLOP_WEB_IMPORT(sdlop_host_set_title);
+
+/* WebGL contexts: handle > 0, or <= 0 on failure */
+extern int sdlop_host_gl_create(int win, int major, int alpha, int depth, int stencil, int antialias) SDLOP_WEB_IMPORT(sdlop_host_gl_create);
+extern void sdlop_host_gl_destroy(int gl) SDLOP_WEB_IMPORT(sdlop_host_gl_destroy);
+extern int sdlop_host_gl_make_current(int gl) SDLOP_WEB_IMPORT(sdlop_host_gl_make_current);
+
+/* frame loop: ask the runtime to call back into sdlop_web_frame() */
+extern void sdlop_host_request_frame(void) SDLOP_WEB_IMPORT(sdlop_host_request_frame);
+/* entry point returned: hand the process exit code to the host */
+extern void sdlop_host_exit(int code) SDLOP_WEB_IMPORT(sdlop_host_exit);
+
+extern void sdlop_host_open_url(const char *url) SDLOP_WEB_IMPORT(sdlop_host_open_url);
+/* battery state: 0..1, or < 0 when the browser does not expose it */
+extern double sdlop_host_battery_level(void) SDLOP_WEB_IMPORT(sdlop_host_battery_level);
+extern int sdlop_host_battery_charging(void) SDLOP_WEB_IMPORT(sdlop_host_battery_charging);
+/* evaluate JavaScript in the page (test hook: synthetic DOM events) */
+extern void sdlop_host_eval(const char *js) SDLOP_WEB_IMPORT(sdlop_host_eval);
+
+/* ------------------------------------------------------------------ */
+/* Library -> runtime entry points (called by web/sdlop.mjs)           */
+/* ------------------------------------------------------------------ */
+
+/* Run the application's main(); called once by the runtime at start-up.
+ * Defined in sdlop_web.c (so the linker keeps it: it is only called by the
+ * host) and implemented by SDL_main.c. */
+SDLOP_WEB_EXPORT(sdlop_web_entry)
+void SDLOP_WebEntry(void);
+/* One iteration of the SDL_MAIN_USE_CALLBACKS loop (called from the host's
+ * requestAnimationFrame when the app uses that entry point). */
+SDLOP_WEB_EXPORT(sdlop_web_frame)
+void SDLOP_WebFrame(void);
+
+/* SDL_main.c: the parts the exported wrappers above forward to */
+void SDLOP_MainEntry(void);
+void SDLOP_MainFrame(void);
+
+SDLOP_WEB_EXPORT(sdlop_web_on_key)
+void SDLOP_WebOnKey(int down, int repeat, int keycode, int location, int mods, const char *code);
+SDLOP_WEB_EXPORT(sdlop_web_on_mouse_move)
+void SDLOP_WebOnMouseMove(int win, double x, double y, double dx, double dy);
+SDLOP_WEB_EXPORT(sdlop_web_on_mouse_button)
+void SDLOP_WebOnMouseButton(int win, int down, int dom_button, double x, double y);
+SDLOP_WEB_EXPORT(sdlop_web_on_wheel)
+void SDLOP_WebOnWheel(int win, double dx, double dy, int delta_mode);
+SDLOP_WEB_EXPORT(sdlop_web_on_pointerlock)
+void SDLOP_WebOnPointerLock(int win, int active);
+SDLOP_WEB_EXPORT(sdlop_web_on_focus)
+void SDLOP_WebOnFocus(int focused);
+SDLOP_WEB_EXPORT(sdlop_web_on_beforeunload)
+void SDLOP_WebOnBeforeUnload(void);
+SDLOP_WEB_EXPORT(sdlop_web_on_resize)
+void SDLOP_WebOnResize(int win, int w, int h);
+
+/* Arena the runtime copies argument strings into. Reset by the runtime
+ * before each callback; SDLOP_WEB_SCRATCH_SIZE bounds one call. */
+#define SDLOP_WEB_SCRATCH_SIZE 4096
+SDLOP_WEB_EXPORT(sdlop_web_scratch)
+char *SDLOP_WebScratch(int len);
+/* Static buffer for GL string results (glGetString and friends). Those stay
+ * valid until the next call, like the GL specification says. */
+#define SDLOP_WEB_GL_STRING_SIZE 512
+SDLOP_WEB_EXPORT(sdlop_web_gl_string)
+char *SDLOP_WebGLString(int len);
+
+/* ------------------------------------------------------------------ */
+/* helpers shared with the rest of the library                         */
+/* ------------------------------------------------------------------ */
+
+/* host handles of live SDL windows, -1 when none */
+int SDLOP_WebWindowHost(SDL_Window *window);
+/* SDL_Window for a host canvas handle, NULL when unknown */
+SDL_Window *SDLOP_WebWindowFromHost(int host);
+
+/* webgl_glue.c (generated) */
+void *SDLOP_WebGLGetProcAddress(const char *name);
+int SDLOP_WebGLProcCount(void);
+const char *SDLOP_WebGLProcName(int index);
+
+#endif /* SDLOP_WEB */
+
+#endif /* sdlop_web_host_h_ */

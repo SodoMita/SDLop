@@ -19,6 +19,27 @@
 
 #include "internal/sdlop_internal.h"
 
+#if defined(SDLOP_WEB)
+
+/* no session bus in a browser: there is no theme to read and no taskbar to
+ * report progress to */
+
+void SDLOP_Desktop_Init(void) {}
+
+SDL_SystemTheme SDLOP_Desktop_GetSystemTheme(void)
+{
+    return SDL_SYSTEM_THEME_UNKNOWN;
+}
+
+void SDLOP_Desktop_UpdateProgress(SDL_Window *window)
+{
+    (void)window;
+}
+
+void SDLOP_Desktop_Quit(void) {}
+
+#else /* !SDLOP_WEB */
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,3 +233,5 @@ void SDLOP_Desktop_Quit(void)
     }
     memset(&dt, 0, sizeof(dt));
 }
+
+#endif /* !SDLOP_WEB */

@@ -19,8 +19,8 @@ static SDLop_VideoDevice *const video_drivers[] = {
 #if SDLop_VIDEO_WINDOWS
     &SDLop_windows_device,
 #endif
-#if SDLop_VIDEO_EMSCRIPTEN
-    &SDLop_emscripten_device,
+#if SDLop_VIDEO_WEB
+    &SDLop_web_device,
 #endif
 #if SDLop_VIDEO_WAYLAND
     &SDLop_wayland_device,
@@ -1956,7 +1956,7 @@ bool SDL_SetWindowFocusable(SDL_Window *window, bool focusable)
 bool SDL_SetWindowFillDocument(SDL_Window *window, bool fill)
 {
     CHECK_WINDOW(window, false);
-    /* emscripten-only in stock SDL3; a no-op everywhere else */
+    /* browser-only in stock SDL3 (SDL_GL_SwapWindow pacing); no-op here */
     (void)fill;
     return true;
 }

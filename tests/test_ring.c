@@ -2,6 +2,10 @@
   SDLop test: SPSC lock-free ring correctness under producer/consumer
   stress across threads.
 
+  The web build has no threads (a wasm module is a single thread), so there the
+  producer and the consumer take turns on the same stack: the ordering and
+  overflow contracts are checked without the interleaving.
+
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
 */
@@ -13,7 +17,12 @@
 #include <stdlib.h>
 
 #define CAPACITY 1024
+#if SDLOP_WEB
+/* no threads: no need for four million items, and the browser should not spin */
+#define TOTAL 100000
+#else
 #define TOTAL 4000000
+#endif
 
 static uint64_t storage[CAPACITY];
 static SDLOP_Ring ring;
@@ -34,6 +43,24 @@ int main(void)
     SDLOP_RingInit(&ring, storage, CAPACITY, sizeof(uint64_t));
     assert(SDLOP_RingEmpty(&ring));
 
+#if SDLOP_WEB
+    /* single thread: fill what fits, drain, repeat - same ordering and
+     * full-ring contract, without the interleaving */
+    {
+        uint64_t next = 0, expected = 0;
+        while (expected < TOTAL) {
+            while (next < TOTAL && SDLOP_RingPush(&ring, &next)) {
+                next++;
+            }
+            uint64_t v;
+            while (SDLOP_RingPop(&ring, &v)) {
+                assert(v == expected); /* ordering + no corruption */
+                expected++;
+            }
+        }
+    }
+    assert(SDLOP_RingEmpty(&ring));
+#else
     SDL_Thread *t = SDL_CreateThread(producer, "ring-producer", NULL);
     assert(t != NULL);
 
@@ -48,6 +75,7 @@ int main(void)
     SDL_WaitThread(t, NULL);
     assert(SDLOP_RingEmpty(&ring));
     assert(expected == TOTAL);
+#endif
 
     /* overflow behavior: push CAPACITY+1 items without consuming */
     SDLOP_RingInit(&ring, storage, CAPACITY, sizeof(uint64_t));

@@ -1052,11 +1052,87 @@ static int qsort_r_tramp(const void *a, const void *b, void *arg)
     return ctx->compare(ctx->userdata, a, b);
 }
 
+#if defined(SDLOP_WEB)
+/* wasi-libc has no qsort_r(): a plain in-place quicksort does the same job
+ * (SDL3 carries a fallback for the same reason) */
+static void web_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
+{
+    char *a = (char *)base;
+    while (nmemb > 1) {
+        /* median-of-three pivot into the middle slot */
+        char *lo = a;
+        char *hi = a + (nmemb - 1) * size;
+        char *mid = a + (nmemb / 2) * size;
+        if (compare(userdata, lo, mid) > 0) {
+            for (size_t i = 0; i < size; i++) {
+                char t = lo[i];
+                lo[i] = mid[i];
+                mid[i] = t;
+            }
+        }
+        if (compare(userdata, mid, hi) > 0) {
+            for (size_t i = 0; i < size; i++) {
+                char t = mid[i];
+                mid[i] = hi[i];
+                hi[i] = t;
+            }
+            if (compare(userdata, lo, mid) > 0) {
+                for (size_t i = 0; i < size; i++) {
+                    char t = lo[i];
+                    lo[i] = mid[i];
+                    mid[i] = t;
+                }
+            }
+        }
+        /* hoare partition around the pivot (moved to the last slot) */
+        for (size_t i = 0; i < size; i++) {
+            char t = mid[i];
+            mid[i] = a[(nmemb - 1) * size + i];
+            a[(nmemb - 1) * size + i] = t;
+        }
+        char *pivot = a + (nmemb - 1) * size;
+        size_t left = 0;
+        for (size_t i = 0; i + 1 < nmemb; i++) {
+            if (compare(userdata, a + i * size, pivot) < 0) {
+                if (left != i) {
+                    for (size_t k = 0; k < size; k++) {
+                        char t = a[i * size + k];
+                        a[i * size + k] = a[left * size + k];
+                        a[left * size + k] = t;
+                    }
+                }
+                left++;
+            }
+        }
+        for (size_t k = 0; k < size; k++) {
+            char t = a[left * size + k];
+            a[left * size + k] = pivot[k];
+            pivot[k] = t;
+        }
+        /* recurse into the smaller half, loop on the larger one */
+        const size_t left_count = left;
+        const size_t right_count = nmemb - left - 1;
+        if (left_count < right_count) {
+            web_qsort_r(a, left_count, size, compare, userdata);
+            a += (left + 1) * size;
+            nmemb = right_count;
+        } else {
+            web_qsort_r(a + (left + 1) * size, right_count, size, compare, userdata);
+            nmemb = left_count;
+        }
+    }
+}
+#endif
+
 void SDL_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
 {
     if (base && compare && size) {
+#if defined(SDLOP_WEB)
+        web_qsort_r(base, nmemb, size, compare, userdata);
+#else
         QsortCtx ctx = { compare, userdata };
         qsort_r(base, nmemb, size, qsort_r_tramp, &ctx);
+#endif
     }
 }
 

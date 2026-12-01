@@ -125,8 +125,9 @@ static SDL_Keycode resolve(SDL_Scancode sc, SDL_Keymod mod, bool key_event, char
         /* SDL3 assigns ASCII values to these; everything else is
          * scancode | SDLK_SCANCODE_MASK */
         switch (sc) {
-        case SDL_SCANCODE_RETURN:
-        case SDL_SCANCODE_KP_ENTER: return SDLK_RETURN;
+        case SDL_SCANCODE_RETURN:   return SDLK_RETURN;
+        /* KP_Enter keeps its scancode-masked keycode, like SDL3 (the keypad
+         * Enter is not the main Return) */
         case SDL_SCANCODE_ESCAPE:   return SDLK_ESCAPE;
         case SDL_SCANCODE_BACKSPACE: return SDLK_BACKSPACE;
         case SDL_SCANCODE_TAB:      return SDLK_TAB;
@@ -220,6 +221,8 @@ void SDLOP_SendKeyboardKey(bool down, bool repeat, SDL_Scancode scancode, Uint16
         sdlop.keystate[scancode] = true;
         if (modbit) {
             mod |= modbit;
+        } else if (scancode == SDL_SCANCODE_CAPSLOCK) {
+            mod ^= SDL_KMOD_CAPS; /* locked modifier: toggles on press */
         }
     } else {
         sdlop.keystate[scancode] = false;

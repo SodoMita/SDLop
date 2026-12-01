@@ -186,7 +186,74 @@ typedef pthread_cond_t SDLOP_COND_T;
 
 /* --- semaphore --------------------------------------------------- */
 
-#ifdef __APPLE__
+#if defined(SDLOP_WEB)
+/* A wasm module runs one thread, so a semaphore is a counter: SDL_SignalSemaphore
+ * always succeeds, and a wait that would have to block runs off the end of the
+ * world (nothing else can post while the caller is inside) - it reports the
+ * timeout instead of spinning. Code that waits on another thread's semaphore
+ * does not port to the web build; SDL's own event/timer paths never do. */
+typedef struct SDLOP_SEM_T
+{
+    Uint32 count;
+} SDLOP_SEM_T;
+
+#define SDLOP_SEM_CLOCK CLOCK_MONOTONIC
+
+static inline bool SDLOP_SemInit(SDLOP_SEM_T *sem, Uint32 initial_value)
+{
+    sem->count = initial_value;
+    return true;
+}
+
+static inline void SDLOP_SemDestroy(SDLOP_SEM_T *sem)
+{
+    sem->count = 0;
+}
+
+static inline void SDLOP_SemPost(SDLOP_SEM_T *sem)
+{
+    if (sem->count != 0xFFFFFFFFu) {
+        ++sem->count;
+    }
+}
+
+static inline bool SDLOP_SemTryWait(SDLOP_SEM_T *sem)
+{
+    if (sem->count == 0) {
+        return false;
+    }
+    --sem->count;
+    return true;
+}
+
+static inline bool SDLOP_SemWait(SDLOP_SEM_T *sem)
+{
+    if (sem->count == 0) {
+        SDL_SetError("Cannot wait on a semaphore in a single-threaded web build");
+        return false;
+    }
+    --sem->count;
+    return true;
+}
+
+static inline bool SDLOP_SemWaitUntil(SDLOP_SEM_T *sem, const struct timespec *deadline)
+{
+    (void)deadline;
+    return SDLOP_SemWait(sem);
+}
+
+static inline Uint32 SDLOP_SemValue(SDLOP_SEM_T *sem)
+{
+    return sem->count;
+}
+
+#define SDLOP_SEM_INIT(s, v)  SDLOP_SemInit((s), (Uint32)(v))
+#define SDLOP_SEM_DESTROY(s)  SDLOP_SemDestroy(s)
+#define SDLOP_SEM_POST(s)     SDLOP_SemPost(s)
+#define SDLOP_SEM_TRYWAIT(s)  SDLOP_SemTryWait(s)
+#define SDLOP_SEM_WAIT(s)     SDLOP_SemWait(s)
+
+#elif defined(__APPLE__)
 /* macOS deprecates sem_init()/sem_destroy() and returns ENOSYS for
  * sem_getvalue(). Match SDL3 (src/thread/pthread/SDL_syssem.c ->
  * generic/SDL_syssem.c) with a mutex + condvar semaphore. */
@@ -575,5 +642,32 @@ void SDLOP_InitTicks(void);
 /* Split a monotonic deadline into a struct timespec (the absolute-deadline
  * form the condition/semaphore waits take). */
 void SDLOP_DeadlineFromNS(struct timespec *ts, Sint64 deadline_ns);
+
+#if defined(SDLOP_WEB)
+/* Sleeping in a wasm module: nothing can block the module against the host
+ * clock (yielding to the event loop would need a continuation), so SDL_Delay()
+ * spins on performance.now(), exactly like Emscripten without Asyncify. The
+ * page is blocked for the duration - an app that wants to wait without
+ * freezing the page uses SDL_MAIN_USE_CALLBACKS (or a timer). */
+static inline void SDLOP_SleepSpinNS(Sint64 ns)
+{
+    if (ns <= 0) {
+        return;
+    }
+    const Sint64 end = SDLOP_MonotonicNowNS() + ns;
+    while (SDLOP_MonotonicNowNS() < end) {
+        /* spin */
+    }
+}
+
+#undef SDLOP_SLEEP_NS
+#undef SDLOP_SLEEP_UNTIL_NS
+#define SDLOP_SLEEP_NS(ns) SDLOP_SleepSpinNS((Sint64)(ns))
+#define SDLOP_SLEEP_UNTIL_NS(abs_ns)                                              \
+    do {                                                                          \
+        const Sint64 _left = (Sint64)(abs_ns) - SDLOP_MonotonicNowNS();           \
+        SDLOP_SleepSpinNS(_left);                                                 \
+    } while (0)
+#endif /* SDLOP_WEB */
 
 #endif /* sdlop_platform_h_ */

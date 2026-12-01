@@ -1,0 +1,199 @@
+# SDLop web build - WebGL entry points.
+#
+# The web build does not link a GL implementation: every GL call is a wasm
+# import satisfied by web/sdlop.mjs (which forwards it to the current WebGL
+# rendering context), and every entry point is wrapped in a C trampoline so
+# SDL_GL_GetProcAddress() can hand out a callable wasm function pointer.
+#
+# tools/gen_webgl.py turns this file into
+#   <build>/generated/webgl_glue.h    typedefs, import declarations, prototypes
+#   <build>/generated/webgl_glue.c    trampolines + name -> function table
+#   <build>/generated/webgl_glue.mjs  [{ name, kind }] for the JS dispatcher
+#
+# Format: name | return type | C argument list | JS marshalling kind
+#
+# The argument list is used verbatim in the generated prototype, so it must be
+# a valid C parameter list. The kind selects the JS handler in web/sdlop.mjs
+# that knows how wasm pointers map onto WebGL calls; the C side only needs the
+# signature.
+#
+# Kinds:
+#   plain            scalars only, return value passed through
+#   plainstr         like plain, but the last argument is a C string
+#   getstring        name -> string (copied into wasm memory)
+#   intparam         (pname, GLint *)          <- gl.getParameter()
+#   floatparam       (pname, GLfloat *)        <- gl.getParameter()
+#   boolparam        (pname, GLboolean *)      <- gl.getParameter()
+#   gen:n            (n, GLuint *)             <- n fresh object names
+#   deleten          (n, const GLuint *)       <- n object names
+#   shadersource     (shader, count, const GLchar *const*, const GLint *)
+#   getlog           (obj, bufsize, GLsizei *, GLchar *)
+#   getsource        (shader, bufsize, GLsizei *, GLchar *)
+#   getattached      (program, maxcount, GLsizei *, GLuint *)
+#   getobjiv         (obj, pname, GLint *)     <- getShaderParameter/getProgramParameter
+#   getbufferiv      (target, pname, GLint *)
+#   getrenderbufiv   (target, pname, GLint *)
+#   getfbattachiv    (target, attachment, pname, GLint *)
+#   getprecision     (shadertype, precisiontype, GLint *range, GLint *precision)
+#   getattribfv      (index, pname, GLfloat *)
+#   getattribiv      (index, pname, GLint *)
+#   getattribptr     (index, pname, void **)
+#   bufferdata       (target, size, const void *, usage)
+#   buffersubdata    (target, offset, size, const void *)
+#   teximage2d       (..., GLsizei width, GLsizei height, ..., const void *pixels)
+#   texsubimage2d    (..., GLsizei width, GLsizei height, ..., const void *pixels)
+#   cteximage2d      (..., GLsizei imageSize, const void *data)
+#   ctexsubimage2d   (..., GLsizei imageSize, const void *data)
+#   readpixels       (x, y, w, h, format, type, void *pixels)
+#   drawelements     (mode, count, type, const void *indices)
+#   uniformv:Nf      (location, count, const GLfloat *)       - N = 1..4
+#   uniformv:Ni      (location, count, const GLint *)         - N = 1..4
+#   uniformm:N       (location, count, GLboolean, const GLfloat *) - N = 2..4
+#   attribv:Nf       (index, const GLfloat *)                 - N = 1..4
+
+# --- state ---------------------------------------------------------------
+glActiveTexture|void|GLenum texture|plain
+glBlendColor|void|GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha|plain
+glBlendEquation|void|GLenum mode|plain
+glBlendEquationSeparate|void|GLenum modeRGB, GLenum modeAlpha|plain
+glBlendFunc|void|GLenum sfactor, GLenum dfactor|plain
+glBlendFuncSeparate|void|GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha|plain
+glClear|void|GLbitfield mask|plain
+glClearColor|void|GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha|plain
+glClearDepthf|void|GLfloat depth|plain
+glClearStencil|void|GLint s|plain
+glColorMask|void|GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha|plain
+glCullFace|void|GLenum mode|plain
+glDepthFunc|void|GLenum func|plain
+glDepthMask|void|GLboolean flag|plain
+glDepthRangef|void|GLfloat zNear, GLfloat zFar|plain
+glDisable|void|GLenum cap|plain
+glEnable|void|GLenum cap|plain
+glFinish|void||plain
+glFlush|void||plain
+glFrontFace|void|GLenum mode|plain
+glGetError|GLenum||plain
+glGetString|const GLubyte *|GLenum name|getstring
+glGetBooleanv|void|GLenum pname, GLboolean *params|boolparam
+glGetFloatv|void|GLenum pname, GLfloat *params|floatparam
+glGetIntegerv|void|GLenum pname, GLint *params|intparam
+glHint|void|GLenum target, GLenum mode|plain
+glIsEnabled|GLboolean|GLenum cap|plain
+glLineWidth|void|GLfloat width|plain
+glPixelStorei|void|GLenum pname, GLint param|plain
+glPolygonOffset|void|GLfloat factor, GLfloat units|plain
+glSampleCoverage|void|GLfloat value, GLboolean invert|plain
+glScissor|void|GLint x, GLint y, GLsizei width, GLsizei height|plain
+glStencilFunc|void|GLenum func, GLint ref, GLuint mask|plain
+glStencilFuncSeparate|void|GLenum face, GLenum func, GLint ref, GLuint mask|plain
+glStencilMask|void|GLuint mask|plain
+glStencilMaskSeparate|void|GLenum face, GLuint mask|plain
+glStencilOp|void|GLenum sfail, GLenum dpfail, GLenum dppass|plain
+glStencilOpSeparate|void|GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass|plain
+glViewport|void|GLint x, GLint y, GLsizei width, GLsizei height|plain
+
+# --- textures ------------------------------------------------------------
+glBindTexture|void|GLenum target, GLuint texture|plain
+glCompressedTexImage2D|void|GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data|cteximage2d
+glCompressedTexSubImage2D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void *data|ctexsubimage2d
+glCopyTexImage2D|void|GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border|plain
+glCopyTexSubImage2D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height|plain
+glDeleteTextures|void|GLsizei n, const GLuint *textures|deleten
+glGenTextures|void|GLsizei n, GLuint *textures|gen:n
+glGenerateMipmap|void|GLenum target|plain
+glIsTexture|GLboolean|GLuint texture|plain
+glTexImage2D|void|GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels|teximage2d
+glTexParameterf|void|GLenum target, GLenum pname, GLfloat param|plain
+glTexParameteri|void|GLenum target, GLenum pname, GLint param|plain
+glTexSubImage2D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels|texsubimage2d
+
+# --- buffers -------------------------------------------------------------
+glBindBuffer|void|GLenum target, GLuint buffer|plain
+glBufferData|void|GLenum target, GLsizeiptr size, const void *data, GLenum usage|bufferdata
+glBufferSubData|void|GLenum target, GLintptr offset, GLsizeiptr size, const void *data|buffersubdata
+glDeleteBuffers|void|GLsizei n, const GLuint *buffers|deleten
+glGenBuffers|void|GLsizei n, GLuint *buffers|gen:n
+glGetBufferParameteriv|void|GLenum target, GLenum pname, GLint *params|getbufferiv
+glIsBuffer|GLboolean|GLuint buffer|plain
+
+# --- shaders and programs ------------------------------------------------
+glAttachShader|void|GLuint program, GLuint shader|plain
+glBindAttribLocation|void|GLuint program, GLuint index, const GLchar *name|plainstr
+glCompileShader|void|GLuint shader|plain
+glCreateProgram|GLuint||plain
+glCreateShader|GLuint|GLenum type|plain
+glDeleteProgram|void|GLuint program|plain
+glDeleteShader|void|GLuint shader|plain
+glDetachShader|void|GLuint program, GLuint shader|plain
+glGetAttachedShaders|void|GLuint program, GLsizei maxCount, GLsizei *count, GLuint *shaders|getattached
+glGetAttribLocation|GLint|GLuint program, const GLchar *name|plainstr
+glGetProgramInfoLog|void|GLuint program, GLsizei bufSize, GLsizei *length, GLchar *infoLog|getlog
+glGetProgramiv|void|GLuint program, GLenum pname, GLint *params|getobjiv
+glGetShaderInfoLog|void|GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *infoLog|getlog
+glGetShaderSource|void|GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *source|getsource
+glGetShaderiv|void|GLuint shader, GLenum pname, GLint *params|getobjiv
+glGetShaderPrecisionFormat|void|GLenum shadertype, GLenum precisiontype, GLint *range, GLint *precision|getprecision
+glGetUniformLocation|GLint|GLuint program, const GLchar *name|plainstr
+glIsProgram|GLboolean|GLuint program|plain
+glIsShader|GLboolean|GLuint shader|plain
+glLinkProgram|void|GLuint program|plain
+glReleaseShaderCompiler|void||plain
+glShaderSource|void|GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length|shadersource
+glUseProgram|void|GLuint program|plain
+glValidateProgram|void|GLuint program|plain
+
+# --- uniforms and attributes ---------------------------------------------
+glDisableVertexAttribArray|void|GLuint index|plain
+glEnableVertexAttribArray|void|GLuint index|plain
+glGetVertexAttribfv|void|GLuint index, GLenum pname, GLfloat *params|getattribfv
+glGetVertexAttribiv|void|GLuint index, GLenum pname, GLint *params|getattribiv
+glGetVertexAttribPointerv|void|GLuint index, GLenum pname, void **pointer|getattribptr
+glVertexAttrib1f|void|GLuint index, GLfloat x|plain
+glVertexAttrib1fv|void|GLuint index, const GLfloat *v|attribv:1f
+glVertexAttrib2f|void|GLuint index, GLfloat x, GLfloat y|plain
+glVertexAttrib2fv|void|GLuint index, const GLfloat *v|attribv:2f
+glVertexAttrib3f|void|GLuint index, GLfloat x, GLfloat y, GLfloat z|plain
+glVertexAttrib3fv|void|GLuint index, const GLfloat *v|attribv:3f
+glVertexAttrib4f|void|GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w|plain
+glVertexAttrib4fv|void|GLuint index, const GLfloat *v|attribv:4f
+glVertexAttribPointer|void|GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer|plain
+glUniform1f|void|GLint location, GLfloat x|plain
+glUniform1fv|void|GLint location, GLsizei count, const GLfloat *value|uniformv:1f
+glUniform1i|void|GLint location, GLint x|plain
+glUniform1iv|void|GLint location, GLsizei count, const GLint *value|uniformv:1i
+glUniform2f|void|GLint location, GLfloat x, GLfloat y|plain
+glUniform2fv|void|GLint location, GLsizei count, const GLfloat *value|uniformv:2f
+glUniform2i|void|GLint location, GLint x, GLint y|plain
+glUniform2iv|void|GLint location, GLsizei count, const GLint *value|uniformv:2i
+glUniform3f|void|GLint location, GLfloat x, GLfloat y, GLfloat z|plain
+glUniform3fv|void|GLint location, GLsizei count, const GLfloat *value|uniformv:3f
+glUniform3i|void|GLint location, GLint x, GLint y, GLint z|plain
+glUniform3iv|void|GLint location, GLsizei count, const GLint *value|uniformv:3i
+glUniform4f|void|GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w|plain
+glUniform4fv|void|GLint location, GLsizei count, const GLfloat *value|uniformv:4f
+glUniform4i|void|GLint location, GLint x, GLint y, GLint z, GLint w|plain
+glUniform4iv|void|GLint location, GLsizei count, const GLint *value|uniformv:4i
+glUniformMatrix2fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:2
+glUniformMatrix3fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:3
+glUniformMatrix4fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:4
+
+# --- drawing -------------------------------------------------------------
+glDrawArrays|void|GLenum mode, GLint first, GLsizei count|plain
+glDrawElements|void|GLenum mode, GLsizei count, GLenum type, const void *indices|drawelements
+
+# --- framebuffers --------------------------------------------------------
+glBindFramebuffer|void|GLenum target, GLuint framebuffer|plain
+glBindRenderbuffer|void|GLenum target, GLuint renderbuffer|plain
+glCheckFramebufferStatus|GLenum|GLenum target|plain
+glDeleteFramebuffers|void|GLsizei n, const GLuint *framebuffers|deleten
+glDeleteRenderbuffers|void|GLsizei n, const GLuint *renderbuffers|deleten
+glFramebufferRenderbuffer|void|GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer|plain
+glFramebufferTexture2D|void|GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level|plain
+glGenFramebuffers|void|GLsizei n, GLuint *framebuffers|gen:n
+glGenRenderbuffers|void|GLsizei n, GLuint *renderbuffers|gen:n
+glGetFramebufferAttachmentParameteriv|void|GLenum target, GLenum attachment, GLenum pname, GLint *params|getfbattachiv
+glGetRenderbufferParameteriv|void|GLenum target, GLenum pname, GLint *params|getrenderbufiv
+glIsFramebuffer|GLboolean|GLuint framebuffer|plain
+glIsRenderbuffer|GLboolean|GLuint renderbuffer|plain
+glReadPixels|void|GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels|readpixels
+glRenderbufferStorage|void|GLenum target, GLenum internalformat, GLsizei width, GLsizei height|plain
