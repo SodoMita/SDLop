@@ -475,15 +475,15 @@ symbol": run it with `LD_BIND_NOW=1` to see all of them at once.
 ### Web (WebAssembly, no Emscripten)
 
 ```sh
-# any wasm32-wasi toolchain: zig (bundled, `pip install ziglang`), the
-# wasi-sdk, or a distro clang with a wasi sysroot
+# zig is picked automatically when it is on PATH (`pip install ziglang`);
+# -DWASI_SDK_PATH=/opt/wasi-sdk or -DSDLOP_WASM_CC=clang also work
 cmake -S . -B build-web -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
-      -DSDLOP_WASM_COMPILER=zig -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web -j
-ctest --test-dir build-web                     # the .wasm modules under node
+ctest --test-dir build-web -E _browser       # the .wasm modules under node
 CHROME_PATH=/usr/bin/chromium \
-  tests/web/run_browser_test.mjs build-web     # real DOM + WebGL run
+  ctest --test-dir build-web -R _browser     # real DOM + WebGL runs
 ```
 
 There is no Emscripten anywhere: no `emcc`, no `emscripten.h`, no JS glue
