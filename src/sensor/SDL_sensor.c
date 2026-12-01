@@ -144,6 +144,71 @@ static SDL_SensorDriver SDL_EVDEV_SensorDriver = {
 #endif /* __linux__ */
 
 /* ------------------------------------------------------------------ */
+/* The Android backend: a thin read-only view of the one accelerometer    */
+/* android_PumpEvents() keeps latched in sdlop_android.accel[] (that file  */
+/* owns receiving SensorEvent samples bridged over JNI from Java's        */
+/* SensorEventListener - see sdlop_android_jni.c:nativeAccel() and         */
+/* SDLOPActivity.java - because, unlike touchscreens/keyboards/gamepads,   */
+/* phone accelerometers are never exposed to apps as /dev/input (evdev)   */
+/* nodes, only through android.hardware.SensorManager). GetCount()/Open()  */
+/* only report real presence (SDLOP_AndroidState.has_accel, set once from  */
+/* Java before this subsystem can even be queried - see nativeInit()), so  */
+/* an Android device/emulator with no accelerometer still correctly        */
+/* reports zero sensors instead of a fake always-present one.              */
+/* ------------------------------------------------------------------ */
+
+#ifdef __ANDROID__
+
+#include "../video/android/sdlop_android_internal.h"
+
+#define SDLOP_ANDROID_ACCEL_INSTANCE_ID 900001u
+
+static bool SDL_ANDROID_SensorInit(void) { return true; }
+static int SDL_ANDROID_SensorGetCount(void) { return sdlop_android.has_accel ? 1 : 0; }
+static void SDL_ANDROID_SensorDetect(void) {}
+static const char *SDL_ANDROID_SensorGetDeviceName(int device_index) { (void)device_index; return "Android Accelerometer"; }
+static SDL_SensorType SDL_ANDROID_SensorGetDeviceType(int device_index) { (void)device_index; return SDL_SENSOR_ACCEL; }
+static int SDL_ANDROID_SensorGetDeviceNonPortableType(int device_index) { (void)device_index; return -1; }
+static SDL_SensorID SDL_ANDROID_SensorGetDeviceInstanceID(int device_index) { (void)device_index; return SDLOP_ANDROID_ACCEL_INSTANCE_ID; }
+
+static bool SDL_ANDROID_SensorOpen(struct SDL_Sensor *sensor, int device_index)
+{
+    (void)device_index;
+    if (sensor) {
+        /* Matched by android_PumpEvents()'s SDLOP_FindSensorByDeviceIndex()
+         * call when a fresh SDLOP_ANDROID_EVENT_ACCEL sample is drained. */
+        sensor->device_index = SDLOP_ANDROID_ACCEL_DEVICE_INDEX;
+        /* Seed with whatever the last-known reading is (zero before the
+         * first SensorEvent has arrived) so a caller that reads data right
+         * after SDL_OpenSensor doesn't see uninitialized memory. */
+        sensor->data[0] = sdlop_android.accel[0];
+        sensor->data[1] = sdlop_android.accel[1];
+        sensor->data[2] = sdlop_android.accel[2];
+    }
+    return true;
+}
+
+static void SDL_ANDROID_SensorUpdate(struct SDL_Sensor *sensor) { (void)sensor; }
+static void SDL_ANDROID_SensorClose(struct SDL_Sensor *sensor) { (void)sensor; }
+static void SDL_ANDROID_SensorQuit(void) {}
+
+static SDL_SensorDriver SDL_ANDROID_SensorDriver = {
+    SDL_ANDROID_SensorInit,
+    SDL_ANDROID_SensorGetCount,
+    SDL_ANDROID_SensorDetect,
+    SDL_ANDROID_SensorGetDeviceName,
+    SDL_ANDROID_SensorGetDeviceType,
+    SDL_ANDROID_SensorGetDeviceNonPortableType,
+    SDL_ANDROID_SensorGetDeviceInstanceID,
+    SDL_ANDROID_SensorOpen,
+    SDL_ANDROID_SensorUpdate,
+    SDL_ANDROID_SensorClose,
+    SDL_ANDROID_SensorQuit,
+};
+
+#endif /* __ANDROID__ */
+
+/* ------------------------------------------------------------------ */
 /* The Windows backend (adapted from SDL 3.4.20                       */
 /* src/sensor/windows/SDL_windowssensor.c, zlib license).             */
 /* Uses the Win7 Sensor COM API (ISensorManager / ISensor). COM       */
@@ -616,6 +681,9 @@ static bool SDL_sensor_driver_enabled[4];
 static SDL_SensorDriver *SDL_sensor_drivers[] = {
 #ifdef __linux__
     &SDL_EVDEV_SensorDriver,
+#endif
+#ifdef __ANDROID__
+    &SDL_ANDROID_SensorDriver,
 #endif
 #ifdef _WIN32
     &SDL_WINDOWS_SensorDriver,

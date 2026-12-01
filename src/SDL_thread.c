@@ -914,7 +914,12 @@ run_thread(void *arg)
     sigaddset(&mask, SIGVTALRM);
     sigaddset(&mask, SIGPROF);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
+#ifndef __ANDROID__
+    /* bionic has no pthread cancellation support at all (no pthread_cancel,
+     * no PTHREAD_CANCEL_*); SDLop never calls pthread_cancel() either way,
+     * this only ever affected a thread's own response to being canceled. */
     pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+#endif
 #else
     /* Windows has no signal mask to inherit; SDL3 sets the thread
      * description so debuggers and the debugger's thread list show it. */

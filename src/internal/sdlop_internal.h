@@ -281,6 +281,7 @@ int SDLOP_URIToLocal(const char *src, char *dst); /* file: URI -> path (in place
 const void *SDLCALL SDLOP_ClipboardTextCallback(void *userdata, const char *mime_type, size_t *size);
 
 /* Provided by backends */
+extern SDLop_VideoDevice SDLop_android_device;
 extern SDLop_VideoDevice SDLop_windows_device;
 extern SDLop_VideoDevice SDLop_emscripten_device;
 extern SDLop_VideoDevice SDLop_wayland_device;
@@ -761,7 +762,19 @@ bool SDLOP_SensorEventsEnabled(void);
  * evdev worker/sensor source is unavailable). Declared in SDL3/SDLop.h. */
 SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
 SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
-#ifdef __linux__
+#if defined(__linux__)
+/* Android is Linux-kernel and the same /dev/input evdev nodes exist there;
+ * whether a given process can open them is a DAC/SELinux permission question
+ * (root, the 'input' group, or a permissive SELinux policy - all routinely
+ * true on an eng/userdebug emulator image used for development, false on an
+ * unrooted production device/Play Store install), not a kernel-interface
+ * difference. sdlop_evdev.c's scanner already treats "no readable /dev/input
+ * devices" as a normal, handled outcome (see its "need root or the 'input'
+ * group" fallback message) and reports zero sensors/joysticks rather than
+ * failing, so Android takes the same real evdev branch as desktop Linux
+ * instead of a separate stub. A JNI-based NDK ASensorManager/InputDevice
+ * backend is still the right long-term answer for an unrooted, Play
+ * Store-distributed APK, but is not required for emulator-based testing. */
 SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index);
 void SDLOP_RemoveSensor(SDL_SensorID instance_id);
 void SDLOP_RemoveAllSensors(void);

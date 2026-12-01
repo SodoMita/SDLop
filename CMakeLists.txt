@@ -116,6 +116,89 @@ if(EMSCRIPTEN)
 endif()
 
 # ---------------------------------------------------------------------------
+# Android build: single-window Vulkan video driver, JNI-surface-backed.
+# No X11/Wayland/xkb/evdev/dbus - those are desktop Linux session concerns
+# that do not exist in an Android app sandbox. Cross-compile with the NDK's
+# own CMake toolchain file, e.g.:
+#   cmake -B build-android -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
+#         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DSDLop_BUILD_EXAMPLES=OFF -DSDLop_BUILD_TESTS=OFF
+# ---------------------------------------------------------------------------
+if(ANDROID)
+  set(SDLop_ANDROID_SOURCES
+    src/SDLop_core.c
+    src/SDL_stdlib.c
+    src/SDL_error.c
+    src/SDL_log.c
+    src/SDL_timer.c
+    src/SDL_events.c
+    src/SDL_properties.c
+    src/SDL_hints.c
+    src/SDL_events_desc.c
+    src/SDL_events_categories.c
+    src/SDL_clipboard.c
+    src/SDL_dropevents.c
+    src/SDL_thread.c
+    src/SDL_misc.c
+    src/SDL_joystick.c
+    src/SDL_joystick_evdev.c
+    src/SDL_haptic.c
+    src/SDL_haptic_dummy.c
+    src/sensor/SDL_sensor.c
+    src/SDL_filesystem.c
+    src/SDL_main.c
+    src/SDL_rect.c
+    src/SDL_pixels.c
+    src/SDL_blit.c
+    src/SDL_blit_float.c
+    src/SDL_rotate.c
+    src/SDL_keyboard.c
+    src/SDL_keynames.c
+    src/SDL_mouse.c
+    src/SDL_pen.c
+    src/SDL_devices.c
+    src/SDL_video.c
+    src/SDL_desktop.c
+    src/SDL_dialog.c
+    src/SDL_ime_dbus.c
+    src/internal/sdlop_platform.c
+    src/internal/sdlop_evdev.c
+    src/internal/sdlop_dbus_stub_android.c
+    src/SDL_surface.c
+    src/SDL_gl.c
+    src/SDL_vulkan.c
+    src/video/dummy/sdlop_dummy.c
+    src/video/sdlop_vk_offload.c
+    src/video/sdlop_gl_offload.c
+    src/video/sdlop_egl_dyn.c
+    src/video/android/sdlop_android.c
+    src/video/android/sdlop_android_window.c
+    src/video/android/sdlop_android_vulkan.c
+    src/video/android/sdlop_android_compat.c
+    src/core/android/sdlop_android_jni.c
+  )
+
+  add_library(sdlop STATIC ${SDLop_ANDROID_SOURCES})
+  add_library(SDLop::SDLop ALIAS sdlop)
+  target_include_directories(sdlop PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_include_directories(sdlop PRIVATE src)
+  target_compile_definitions(sdlop PUBLIC SDLop_VIDEO_ANDROID=1)
+  # Bionic lacks memfd_create() below API 30 and shm_open() entirely; neither
+  # is reachable from the Android backend (no Wayland shm path), but
+  # sdlop_portable.h's generic Linux fallback still has to compile, and
+  # qsort_r() (sdlop_android_compat.c provides it) has no bionic prototype.
+  target_compile_definitions(sdlop PRIVATE SDLOP_HAVE_MEMFD_CREATE=0 SDLOP_HAVE_SHM_OPEN=0)
+  target_compile_options(sdlop PRIVATE -Wno-implicit-function-declaration)
+  target_link_libraries(sdlop PUBLIC m log android)
+
+  if(SDLop_BUILD_EXAMPLES)
+    add_subdirectory(examples/android_vulkan_window)
+  endif()
+
+  return()
+endif()
+
+# ---------------------------------------------------------------------------
 # Dependencies
 #
 # SDLop dlopen-s every optional library at run time (wayland-client,
@@ -635,6 +718,19 @@ if(SDLop_BUILD_EXAMPLES)
 
     add_executable(vulkan_stress examples/vulkan_stress.c)
     target_link_libraries(vulkan_stress PRIVATE sdlop Vulkan::Vulkan m)
+
+    # Tilt-to-joystick on-screen keyboard demo. keyboard_core.h (the
+    # navigation/typing logic) has no OS dependency; on Linux this links
+    # tests/uinput_synth.c so it can exercise the real SDL_Sensor evdev
+    # path via a synthetic accelerometer when no physical one exists. The
+    # same keyboard_core.h is reused verbatim by the Android example.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(keyboard_demo examples/keyboard_demo.c tests/uinput_synth.c)
+      target_include_directories(keyboard_demo PRIVATE tests)
+    else()
+      add_executable(keyboard_demo examples/keyboard_demo.c)
+    endif()
+    target_link_libraries(keyboard_demo PRIVATE sdlop Vulkan::Vulkan m)
 
     # Same stress scene against a stock SDL3 build, for direct comparison.
     # The reference SDL3 must be built with Vulkan enabled; CI's headless

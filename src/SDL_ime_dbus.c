@@ -38,8 +38,10 @@
 
 #include "internal/sdlop_internal.h"
 
-#ifdef _WIN32
-/* no session bus on Windows (sdlop_dbus_stub_win32.c): Windows has IMM */
+#if defined(_WIN32) || defined(__ANDROID__)
+/* no session bus on Windows (sdlop_dbus_stub_win32.c) or Android
+ * (sdlop_dbus_stub_android.c): neither has Fcitx/IBus over D-Bus, and
+ * Android's own IME composition goes through the hosting Service, not here. */
 void SDLOP_IME_DBus_Update(void) {}
 void SDLOP_IME_DBus_UpdateArea(SDL_Window *window) { (void)window; }
 void SDLOP_IME_DBus_Reset(void) {}
