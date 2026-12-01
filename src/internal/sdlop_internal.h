@@ -22,6 +22,17 @@
 /* mutex / rwlock / condition / semaphore / clock primitives */
 #include "sdlop_platform.h"
 
+#ifdef __ANDROID__
+/* Bionic exposes no qsort_r() prototype at the API levels this port targets.
+ * sdlop_android_compat.c supplies a GNU-signature implementation (void return,
+ * comparator takes userdata last); declare it here so SDL_stdlib.c's call is
+ * properly prototyped and the Android build does not need to suppress
+ * -Wimplicit-function-declaration library-wide. The signature matches glibc's
+ * exactly, so this also stays compatible where glibc declares it. */
+void qsort_r(void *base, size_t nmemb, size_t size,
+             int (*compare)(const void *, const void *, void *), void *userdata);
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Window internal                                                     */
 /* ------------------------------------------------------------------ */

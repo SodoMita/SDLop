@@ -27,7 +27,7 @@ import android.view.WindowManager;
  * keyboards and USB/Bluetooth gamepads are. So unlike those, accelerometer
  * data has to be bridged from Java into native code explicitly here.
  */
-public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, SensorEventListener, Runnable {
+public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, SensorEventListener {
     private static final String TAG = "DriftKeysSDLop";
     private SurfaceView surfaceView;
     private Thread nativeThread;
@@ -63,6 +63,20 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         }
     }
 
+    /* Static nested Runnable for the native main thread. It must NOT capture
+     * the Activity: the native loop persists across Activity destruction and
+     * recreation (it is started once per process), so a Runnable holding the
+     * first Activity would leak that destroyed Activity (and its SurfaceView)
+     * for the whole process lifetime. A static class with no outer instance
+     * also avoids the d8 MethodParameters NPE described above. nativeRunMain
+     * is static to match. */
+    private static class NativeMainRunner implements Runnable {
+        @Override
+        public void run() {
+            nativeRunMain();
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -83,16 +97,12 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // happens-before edge for everything written before it).
         nativeInit(accelerometer != null);
 
-        // SDLOPActivity implements Runnable itself (see run() below) instead
-        // of passing an anonymous Runnable here, for the same d8 NPE reason
-        // as TouchSurfaceView above.
-        nativeThread = new Thread(this, "SDLOPMain");
+        // A static runner (no Activity reference) so the long-lived native
+        // thread does not leak this Activity if it is destroyed and recreated.
+        // On recreation nativeRunMain is a no-op (the loop is already running),
+        // so this extra thread simply returns.
+        nativeThread = new Thread(new NativeMainRunner(), "SDLOPMain");
         nativeThread.start();
-    }
-
-    @Override
-    public void run() {
-        nativeRunMain();
     }
 
     private boolean handleTouch(MotionEvent event) {
@@ -177,7 +187,7 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     }
 
     private native void nativeInit(boolean hasAccelerometer);
-    private native void nativeRunMain();
+    private static native void nativeRunMain();
     private native void nativeSurfaceCreated(Surface surface);
     private native void nativeSurfaceChanged(int width, int height);
     private native void nativeSurfaceDestroyed();

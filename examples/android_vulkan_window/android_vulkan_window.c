@@ -58,6 +58,9 @@ static VkCommandBuffer g_cmd_bufs[8];
 static VkSemaphore g_sem_acquire, g_sem_render;
 static VkFence g_fence;
 static Swapchain g_swap;
+/* Actual surface format, queried before the render pass is built so the two
+ * can never disagree (VK_FORMAT_UNDEFINED until the first swapchain). */
+static VkFormat g_surface_format;
 
 /* keyboard quad pipeline: unlike the desktop demo's instanced-vertex-buffer
  * version (examples/keyboard_demo.c), this pushes one KBCQuad (rect+color)
@@ -190,6 +193,38 @@ static void destroy_keyboard_pipeline(void)
     if (g_kb_pipeline_layout) destroyLayout(g_device, g_kb_pipeline_layout, NULL);
 }
 
+/* Build (or rebuild) the render pass from the ACTUAL surface format. Creating
+ * it from a hardcoded format while the swapchain may pick another is a
+ * framebuffer/render-pass mismatch (validation error / undefined rendering);
+ * deriving both from the same queried format removes that whole class of bug. */
+static void create_render_pass(VkFormat format)
+{
+    PFN_vkCreateRenderPass createRenderPass = VK_FN(g_instance, vkCreateRenderPass);
+    PFN_vkDestroyRenderPass destroyRenderPass = VK_FN(g_instance, vkDestroyRenderPass);
+    if (g_render_pass) {
+        destroyRenderPass(g_device, g_render_pass, NULL);
+        g_render_pass = VK_NULL_HANDLE;
+    }
+    VkAttachmentDescription attach = { 0 };
+    attach.format = format;
+    attach.samples = VK_SAMPLE_COUNT_1_BIT;
+    attach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attach.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attach.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attach.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference ref = { .attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subpass = { 0 };
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &attach;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &subpass;
+    createRenderPass(g_device, &rpci, NULL, &g_render_pass);
+}
+
 static bool create_swapchain(SDL_Window *window)
 {
     int w = 0, h = 0;
@@ -212,6 +247,10 @@ static bool create_swapchain(SDL_Window *window)
     getFormats(g_phys, g_surface, &fmt_count, NULL);
     VkSurfaceFormatKHR formats[32];
     if (fmt_count > 32) fmt_count = 32;
+    if (fmt_count == 0) {
+        LOGE("no surface formats reported");
+        return false;
+    }
     getFormats(g_phys, g_surface, &fmt_count, formats);
     VkSurfaceFormatKHR chosen = formats[0];
     for (uint32_t i = 0; i < fmt_count; i++) {
@@ -219,6 +258,16 @@ static bool create_swapchain(SDL_Window *window)
             chosen = formats[i];
             break;
         }
+    }
+
+    /* Keep the render pass in lockstep with the swapchain format. On the first
+     * call g_surface_format is UNDEFINED, so this builds it; on a later call
+     * with a different format it rebuilds the render pass and the pipeline
+     * that depends on it. */
+    bool format_changed = (chosen.format != g_surface_format);
+    if (format_changed) {
+        g_surface_format = chosen.format;
+        create_render_pass(g_surface_format);
     }
 
     VkExtent2D extent = caps.currentExtent;
@@ -278,8 +327,43 @@ static bool create_swapchain(SDL_Window *window)
         createFb(g_device, &fci, NULL, &g_swap.framebuffers[i]);
     }
 
+    /* If the render pass was rebuilt and a pipeline already exists (i.e. this
+     * is a recreation, not the initial build), rebuild the pipeline against
+     * the new render pass. On the initial call g_kb_pipeline is still NULL and
+     * main() creates it after this returns. */
+    if (format_changed && g_kb_pipeline) {
+        destroy_keyboard_pipeline();
+        if (!create_keyboard_pipeline()) {
+            LOGE("pipeline rebuild after format change failed");
+            return false;
+        }
+    }
+
     LOGI("swapchain created: %ux%u, %u images", extent.width, extent.height, g_swap.image_count);
     return true;
+}
+
+/* Tear down the VkSurfaceKHR (which wraps a specific ANativeWindow) and wrap
+ * the window's current native window again. Needed after backgrounding: the
+ * old surface is bound to a destroyed ANativeWindow and cannot present even
+ * after a swapchain rebuild. Pumps events while waiting for the new surface
+ * to arrive from the Java UI thread (bounded). */
+static bool recreate_surface(SDL_Window *window)
+{
+    PFN_vkDestroySurfaceKHR destroySurface = VK_FN(g_instance, vkDestroySurfaceKHR);
+    if (g_surface) {
+        destroySurface(g_instance, g_surface, NULL);
+        g_surface = VK_NULL_HANDLE;
+    }
+    for (int attempt = 0; attempt < 100; attempt++) {
+        SDL_PumpEvents();
+        if (SDL_Vulkan_CreateSurface(window, g_instance, NULL, &g_surface)) {
+            return true;
+        }
+        SDL_Delay(10);
+    }
+    LOGE("recreate_surface: no native window after retries: %s", SDL_GetError());
+    return false;
 }
 
 static void destroy_swapchain(void)
@@ -339,19 +423,9 @@ int main(int argc, char *argv[])
     /* On Android the real ANativeWindow arrives asynchronously from the Java
      * UI thread's surfaceCreated/surfaceChanged callbacks; SDL_CreateWindow
      * above may have run before that happened, so its cached native-window
-     * pointer can still be NULL. SDL only refreshes that cache from its
-     * event pump, so poll briefly until the surface shows up (or give up
-     * after a timeout) before asking Vulkan to wrap it. */
-    bool surface_ok = false;
-    for (int attempt = 0; attempt < 100; attempt++) {
-        SDL_PumpEvents();
-        surface_ok = SDL_Vulkan_CreateSurface(window, g_instance, NULL, &g_surface);
-        if (surface_ok) {
-            break;
-        }
-        SDL_Delay(50);
-    }
-    if (!surface_ok) {
+     * pointer can still be NULL. recreate_surface() pumps events while waiting
+     * for the surface to show up (bounded) before asking Vulkan to wrap it. */
+    if (!recreate_surface(window)) {
         LOGE("SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
         return 1;
     }
@@ -410,26 +484,9 @@ int main(int argc, char *argv[])
     PFN_vkGetDeviceQueue getDeviceQueue = VK_FN(g_instance, vkGetDeviceQueue);
     getDeviceQueue(g_device, g_queue_family, 0, &g_queue);
 
-    PFN_vkCreateRenderPass createRenderPass = VK_FN(g_instance, vkCreateRenderPass);
-    VkAttachmentDescription attach = { 0 };
-    attach.format = VK_FORMAT_B8G8R8A8_UNORM; /* refined per actual surface format below */
-    attach.samples = VK_SAMPLE_COUNT_1_BIT;
-    attach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attach.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attach.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attach.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    VkAttachmentReference ref = { .attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-    VkSubpassDescription subpass = { 0 };
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &ref;
-    VkRenderPassCreateInfo rpci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
-    rpci.attachmentCount = 1;
-    rpci.pAttachments = &attach;
-    rpci.subpassCount = 1;
-    rpci.pSubpasses = &subpass;
-    createRenderPass(g_device, &rpci, NULL, &g_render_pass);
-
+    /* The render pass is built inside create_swapchain() from the actual
+     * queried surface format (g_surface_format starts UNDEFINED), so the two
+     * always agree; no hardcoded format here. */
     if (!create_swapchain(window)) {
         return 1;
     }
@@ -443,7 +500,10 @@ int main(int argc, char *argv[])
     VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     cbai.commandPool = g_cmd_pool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = g_swap.image_count;
+    /* Allocate the maximum (8) once, not the initial swapchain's image count:
+     * a recreated swapchain may return more images, and indexing g_cmd_bufs by
+     * the acquired image index must always be valid. */
+    cbai.commandBufferCount = 8;
     allocCmdBufs(g_device, &cbai, g_cmd_bufs);
 
     PFN_vkCreateSemaphore createSem = VK_FN(g_instance, vkCreateSemaphore);
@@ -503,12 +563,17 @@ int main(int argc, char *argv[])
     LOGI("entering main loop");
     bool running = true;
     Uint64 frame = 0;
+    /* Surface lifecycle: the native loop persists across Activity
+     * destruction/recreation. While backgrounded (HIDDEN) we submit no GPU
+     * work; on SHOWN we rebuild the VkSurface + swapchain against the new
+     * ANativeWindow before rendering again. */
+    bool surface_valid = true;
+    bool need_surface_recreate = false;
     while (running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {
             case SDL_EVENT_QUIT:
-            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 running = false;
                 break;
             case SDL_EVENT_FINGER_DOWN:
@@ -519,10 +584,24 @@ int main(int argc, char *argv[])
                 LOGI("finger up at (%.3f, %.3f)", ev.tfinger.x, ev.tfinger.y);
                 touch_down = false;
                 break;
+            case SDL_EVENT_WINDOW_HIDDEN:
+                /* Backgrounded: stop rendering and idle the device BEFORE the
+                 * surface is destroyed (onPause precedes surfaceDestroyed), so
+                 * no in-flight present touches a dead surface. */
+                LOGI("window hidden: pausing rendering");
+                surface_valid = false;
+                destroy_swapchain(); /* vkDeviceWaitIdle + tear down swapchain */
+                break;
+            case SDL_EVENT_WINDOW_SHOWN:
+                LOGI("window shown: scheduling surface recreation");
+                need_surface_recreate = true;
+                break;
             case SDL_EVENT_WINDOW_RESIZED:
                 LOGI("window resized to %dx%d", ev.window.data1, ev.window.data2);
-                destroy_swapchain();
-                create_swapchain(window);
+                if (surface_valid) {
+                    destroy_swapchain();
+                    create_swapchain(window);
+                }
                 break;
             default:
                 break;
@@ -530,14 +609,38 @@ int main(int argc, char *argv[])
         }
         if (!running) break;
 
+        /* Rebuild the surface + swapchain after backgrounding / surface loss. */
+        if (need_surface_recreate) {
+            if (recreate_surface(window) && create_swapchain(window)) {
+                surface_valid = true;
+                need_surface_recreate = false;
+            }
+        }
+        if (!surface_valid) {
+            SDL_Delay(10); /* idle while backgrounded; keep pumping events */
+            continue;
+        }
+
+        /* Wait for the previous submit, but do NOT reset the fence until just
+         * before the next submit: an acquire failure below `continue`s without
+         * submitting, and a reset-but-unsignaled fence would hang the next wait. */
         waitFences(g_device, 1, &g_fence, VK_TRUE, UINT64_MAX);
-        resetFences(g_device, 1, &g_fence);
 
         uint32_t image_index = 0;
         VkResult acq = acquireNext(g_device, g_swap.handle, UINT64_MAX, g_sem_acquire, VK_NULL_HANDLE, &image_index);
+        if (acq == VK_ERROR_SURFACE_LOST_KHR) {
+            surface_valid = false;
+            need_surface_recreate = true;
+            continue;
+        }
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
             destroy_swapchain();
             create_swapchain(window);
+            continue;
+        }
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+            LOGE("vkAcquireNextImageKHR failed: %d", (int)acq);
+            SDL_Delay(10);
             continue;
         }
 
@@ -616,6 +719,7 @@ int main(int argc, char *argv[])
         si.pCommandBuffers = &cb;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &g_sem_render;
+        resetFences(g_device, 1, &g_fence);
         queueSubmit(g_queue, 1, &si, g_fence);
 
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
@@ -624,7 +728,16 @@ int main(int argc, char *argv[])
         pi.swapchainCount = 1;
         pi.pSwapchains = &g_swap.handle;
         pi.pImageIndices = &image_index;
-        queuePresent(g_queue, &pi);
+        VkResult pres = queuePresent(g_queue, &pi);
+        if (pres == VK_ERROR_SURFACE_LOST_KHR) {
+            surface_valid = false;
+            need_surface_recreate = true;
+        } else if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+            destroy_swapchain();
+            create_swapchain(window);
+        } else if (pres != VK_SUCCESS) {
+            LOGE("vkQueuePresentKHR failed: %d", (int)pres);
+        }
 
         frame++;
         if (frame % 60 == 0) {
@@ -637,6 +750,11 @@ int main(int argc, char *argv[])
     waitFences(g_device, 1, &g_fence, VK_TRUE, UINT64_MAX);
     destroy_keyboard_pipeline();
     destroy_swapchain();
+    if (g_surface) {
+        PFN_vkDestroySurfaceKHR destroySurface = VK_FN(g_instance, vkDestroySurfaceKHR);
+        destroySurface(g_instance, g_surface, NULL);
+        g_surface = VK_NULL_HANDLE;
+    }
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;

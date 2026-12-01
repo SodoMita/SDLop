@@ -8,6 +8,7 @@
   that upstream SDL carries for general-purpose games are intentionally
   left out; they can be ported the same way later if DriftKeys needs them.
 
+  Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
 */
@@ -74,6 +75,24 @@ typedef struct SDLOP_AndroidState
     bool surface_ready;
     bool app_resumed;
 
+    /* One-time runtime init (ring/eventfd/mutex/cond). Performed in nativeInit
+     * on the Java UI thread BEFORE Thread.start() launches the native main
+     * thread, so every later JNI callback and the native thread observe a
+     * fully-published ring (release/acquire via runtime_ready). init_claimed
+     * makes the initializer idempotent (android_Init calls it too as a
+     * fallback). shutting_down gates event pushes after SDL_Quit. */
+    _Atomic bool init_claimed;
+    _Atomic bool runtime_ready;
+    _Atomic bool shutting_down;
+
+    /* Surface-destruction handshake, protected by window_mutex: the UI thread
+     * blocks in nativeSurfaceDestroyed until the native main thread has
+     * observed SURFACE_DESTROYED (surface_ack_seq catches surface_destroy_seq)
+     * or a bounded timeout elapses. See sdlop_android_jni.c. */
+    pthread_cond_t surface_cond;
+    uint64_t surface_destroy_seq;
+    uint64_t surface_ack_seq;
+
     SDL_Window *window; /* the single SDL_Window, once created */
     SDL_DisplayID display_id;
 
@@ -90,13 +109,19 @@ typedef struct SDLOP_AndroidState
 
     SDLOP_Ring event_ring;
     SDLOP_AndroidEvent event_storage[256];
-    int event_fd; /* eventfd, signalled on push, drained on pop */
+    int event_fd; /* eventfd, signalled on push, drained on pump; -1 until
+                   * InitRuntime, then kept open for the process lifetime */
 
+    /* Latches once per process: the native main() runs a single persistent
+     * loop that survives Activity destruction/recreation (it is not restarted
+     * per Activity), so this is "started", not "currently running". */
     _Atomic bool main_started;
-    pthread_t main_thread;
 } SDLOP_AndroidState;
 
 extern SDLOP_AndroidState sdlop_android;
+
+/* sdlop_android.c */
+void SDLOP_Android_InitRuntime(void); /* idempotent; called from nativeInit + android_Init */
 
 /* sdlop_android_jni.c */
 void SDLOP_Android_PushEvent(const SDLOP_AndroidEvent *ev);

@@ -10,14 +10,17 @@
 
   Exported names follow Java package io.driftkeys.sdlop, class SDLOPActivity.
 
+  Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
 */
 #include "../../video/android/sdlop_android_internal.h"
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <errno.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "DriftKeysSDLop"
@@ -32,15 +35,23 @@ extern int main(int argc, char *argv[]);
 
 void SDLOP_Android_PushEvent(const SDLOP_AndroidEvent *ev)
 {
+    /* Before InitRuntime publishes the ring (runtime_ready), or after
+     * SDL_Quit (shutting_down), there is no consumer: drop the event rather
+     * than touch an uninitialized ring or a stale eventfd. The acquire load
+     * pairs with the release store at the end of InitRuntime, so a push that
+     * sees runtime_ready also sees the fully-written ring fields. */
+    if (!atomic_load_explicit(&sdlop_android.runtime_ready, memory_order_acquire) ||
+        atomic_load_explicit(&sdlop_android.shutting_down, memory_order_acquire)) {
+        return;
+    }
     if (!SDLOP_RingPush(&sdlop_android.event_ring, ev)) {
         LOGE("event ring full, dropping event type=%d", (int)ev->type);
     }
-    if (sdlop_android.event_fd >= 0) {
+    int fd = sdlop_android.event_fd;
+    if (fd >= 0) {
         uint64_t one = 1;
-        if (write(sdlop_android.event_fd, &one, sizeof(one)) < 0) {
-            /* EAGAIN just means the counter is already non-zero (poll will
-             * wake anyway); anything else is not actionable here. */
-        }
+        ssize_t r = write(fd, &one, sizeof(one));
+        (void)r; /* EAGAIN: counter already non-zero, poll will wake anyway */
     }
 }
 
@@ -67,21 +78,36 @@ static void *main_thread_entry(void *arg)
 
 JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz, jboolean hasAccelerometer)
 {
-    sdlop_android.jvm = NULL;
     (*env)->GetJavaVM(env, &sdlop_android.jvm);
+    /* On Activity recreation a previous global ref may still be held (if
+     * nativeDestroy has not run yet); release it before taking the new one. */
+    if (sdlop_android.activity) {
+        (*env)->DeleteGlobalRef(env, sdlop_android.activity);
+    }
     sdlop_android.activity = (*env)->NewGlobalRef(env, thiz);
     /* Set synchronously here, before Java starts the native thread (see
      * SDLOPActivity.onCreate): that Thread.start() is a happens-before edge,
      * so main()/SDL_Init(SDL_INIT_SENSOR) always see the final value with
      * no race, even though nothing locks has_accel. */
     sdlop_android.has_accel = hasAccelerometer ? true : false;
+    /* Initialize the shared runtime here, on the UI thread, before
+     * Thread.start() launches the native main thread. Every later UI-thread
+     * callback (surface/touch/sensor/lifecycle) runs after this returns, and
+     * the native thread is started after it, so the ring/eventfd/mutex are
+     * fully published to both - closing the pre-SDL_Init race where an early
+     * surfaceChanged could be lost and the window left at the wrong size. */
+    SDLOP_Android_InitRuntime();
     LOGI("nativeInit (accelerometer %s)", sdlop_android.has_accel ? "present" : "not present");
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeRunMain)(JNIEnv *env, jobject thiz)
+/* Static native method (the Java side runs it from a static Runnable that does
+ * not capture the Activity), so the second argument is a jclass, not a jobject.
+ * The native main() runs once per process and persists across Activity
+ * recreation; a second call (from a recreated Activity) is a no-op. */
+JNIEXPORT void JNICALL JNI_FN(nativeRunMain)(JNIEnv *env, jclass clazz)
 {
     (void)env;
-    (void)thiz;
+    (void)clazz;
     bool already = atomic_exchange(&sdlop_android.main_started, true);
     if (already) {
         return;
@@ -125,11 +151,35 @@ JNIEXPORT void JNICALL JNI_FN(nativeSurfaceDestroyed)(JNIEnv *env, jobject thiz)
         ANativeWindow_release(sdlop_android.native_window);
         sdlop_android.native_window = NULL;
     }
+    uint64_t seq = ++sdlop_android.surface_destroy_seq;
     pthread_mutex_unlock(&sdlop_android.window_mutex);
 
     SDLOP_AndroidEvent ev = { 0 };
     ev.type = SDLOP_ANDROID_EVENT_SURFACE_DESTROYED;
     SDLOP_Android_PushEvent(&ev);
+
+    /* Block the UI thread until the native main thread has observed the
+     * destruction (it acks from android_PumpEvents), so Android does not reuse
+     * or free the underlying Surface while SDL might still touch it. The wait
+     * is bounded to avoid an ANR if the app is stalled.
+     *
+     * Contract: this is a backstop, not a substitute for the app stopping GPU
+     * work. The Android lifecycle delivers onPause (-> SDL_EVENT_WINDOW_HIDDEN)
+     * before surfaceDestroyed; apps MUST stop submitting render work on HIDDEN
+     * and idle the device. The demo does exactly that. The ack here only
+     * confirms the event loop has seen the event. */
+    pthread_mutex_lock(&sdlop_android.window_mutex);
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 1;
+    while (sdlop_android.surface_ack_seq < seq &&
+           !atomic_load_explicit(&sdlop_android.shutting_down, memory_order_acquire)) {
+        if (pthread_cond_timedwait(&sdlop_android.surface_cond, &sdlop_android.window_mutex, &deadline) == ETIMEDOUT) {
+            LOGE("nativeSurfaceDestroyed: native thread did not acknowledge within 1s");
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sdlop_android.window_mutex);
 }
 
 JNIEXPORT void JNICALL JNI_FN(nativeTouch)(JNIEnv *env, jobject thiz, jint action, jint pointerId,

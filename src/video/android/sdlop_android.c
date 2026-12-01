@@ -7,6 +7,7 @@
   mechanism SDLop's evdev worker already uses) instead of upstream's
   Android_ActivityMutex + condition variable.
 
+  Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
 */
@@ -16,7 +17,29 @@
 #include <time.h>
 #include <unistd.h>
 
-SDLOP_AndroidState sdlop_android;
+/* event_fd starts at -1 (not 0) so a push that somehow precedes InitRuntime
+ * never writes to stdin; InitRuntime replaces it with a real eventfd. */
+SDLOP_AndroidState sdlop_android = { .event_fd = -1 };
+
+/* One-time initialization of everything the Java UI thread and the native
+ * main thread share. Called from nativeInit (UI thread, before Thread.start)
+ * and, defensively, from android_Init. The atomic claim makes it idempotent;
+ * runtime_ready is published with release semantics AFTER the ring fields are
+ * written, and PushEvent acquires it, so no push can observe a half-built ring.
+ * In the real flow nativeInit completes before any surface/touch callback and
+ * before the native thread starts, so nothing is actually dropped. */
+void SDLOP_Android_InitRuntime(void)
+{
+    if (atomic_exchange_explicit(&sdlop_android.init_claimed, true, memory_order_acq_rel)) {
+        return;
+    }
+    pthread_mutex_init(&sdlop_android.window_mutex, NULL);
+    pthread_cond_init(&sdlop_android.surface_cond, NULL);
+    sdlop_android.event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    SDLOP_RingInit(&sdlop_android.event_ring, sdlop_android.event_storage,
+                   SDL_arraysize(sdlop_android.event_storage), sizeof(SDLOP_AndroidEvent));
+    atomic_store_explicit(&sdlop_android.runtime_ready, true, memory_order_release);
+}
 
 /* ------------------------------------------------------------------ */
 /* Touch: SDL3 convention - coordinates normalized 0..1 against the    */
@@ -86,11 +109,20 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 {
     (void)device;
     SDLOP_AndroidEvent batch[32];
-    uint64_t drained_total = 0;
 
     if (timeout_ms > 0 && SDLOP_RingEmpty(&sdlop_android.event_ring)) {
         struct pollfd pfd = { sdlop_android.event_fd, POLLIN, 0 };
         poll(&pfd, 1, timeout_ms);
+    }
+
+    /* Drain the wake counter BEFORE draining the ring. A producer that pushes
+     * after this read leaves the counter non-zero, so the next poll() still
+     * wakes even though that event is already queued in the ring. Draining
+     * after the pop loop instead could clear the wake for an event pushed
+     * between the last empty pop and the drain, delaying it until a timeout. */
+    if (sdlop_android.event_fd >= 0) {
+        uint64_t val;
+        while (read(sdlop_android.event_fd, &val, sizeof(val)) > 0) { }
     }
 
     for (;;) {
@@ -98,7 +130,6 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
         if (n == 0) {
             break;
         }
-        drained_total += n;
         for (uint32_t i = 0; i < n; i++) {
             const SDLOP_AndroidEvent *ev = &batch[i];
             switch (ev->type) {
@@ -114,10 +145,32 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
             case SDLOP_ANDROID_EVENT_SURFACE_DESTROYED:
                 sdlop_android.surface_ready = false;
                 SDLOP_Android_RefreshWindowSurface(sdlop_android.window);
+                /* Acknowledge the destruction so the UI thread's bounded wait
+                 * in nativeSurfaceDestroyed can return. RefreshWindowSurface
+                 * took window_mutex internally and released it, so locking
+                 * here is not nested. */
+                pthread_mutex_lock(&sdlop_android.window_mutex);
+                sdlop_android.surface_ack_seq = sdlop_android.surface_destroy_seq;
+                pthread_cond_broadcast(&sdlop_android.surface_cond);
+                pthread_mutex_unlock(&sdlop_android.window_mutex);
                 break;
             case SDLOP_ANDROID_EVENT_WINDOW_FOCUS:
                 if (sdlop_android.window) {
-                    SDLOP_SendWindowEvent(sdlop_android.window,
+                    SDL_Window *window = sdlop_android.window;
+                    if (ev->data1) {
+                        sdlop.keyboard_focus = window;
+                        sdlop.mouse_focus = window;
+                        window->flags |= SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS;
+                    } else {
+                        window->flags &= ~(SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS);
+                        if (sdlop.keyboard_focus == window) {
+                            sdlop.keyboard_focus = NULL;
+                        }
+                        if (sdlop.mouse_focus == window) {
+                            sdlop.mouse_focus = NULL;
+                        }
+                    }
+                    SDLOP_SendWindowEvent(window,
                                           ev->data1 ? SDL_EVENT_WINDOW_FOCUS_GAINED : SDL_EVENT_WINDOW_FOCUS_LOST, 0, 0);
                 }
                 break;
@@ -134,8 +187,14 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 }
                 break;
             case SDLOP_ANDROID_EVENT_DESTROY:
+                /* Activity destroyed (possibly for recreation). The native
+                 * thread and the single SDL_Window persist across Activity
+                 * instances, so this is "surface gone / window hidden", NOT a
+                 * quit: a new Activity's surfaceCreated + onResume rebind the
+                 * surface and send SHOWN. Apps quit on SDL_EVENT_QUIT. */
+                sdlop_android.surface_ready = false;
                 if (sdlop_android.window) {
-                    SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_CLOSE_REQUESTED, 0, 0);
+                    SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
                 }
                 break;
             case SDLOP_ANDROID_EVENT_TOUCH:
@@ -170,12 +229,6 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
             break;
         }
     }
-
-    if (drained_total > 0) {
-        /* drain the eventfd counter down to zero so the next poll() blocks again */
-        uint64_t val;
-        while (read(sdlop_android.event_fd, &val, sizeof(val)) > 0) { }
-    }
 }
 
 static int android_GetEventFD(SDLop_VideoDevice *device)
@@ -187,10 +240,11 @@ static int android_GetEventFD(SDLop_VideoDevice *device)
 static bool android_Init(SDLop_VideoDevice *device)
 {
     (void)device;
-    pthread_mutex_init(&sdlop_android.window_mutex, NULL);
-    sdlop_android.event_fd = eventfd(0, EFD_NONBLOCK);
-    SDLOP_RingInit(&sdlop_android.event_ring, sdlop_android.event_storage,
-                   SDL_arraysize(sdlop_android.event_storage), sizeof(SDLOP_AndroidEvent));
+    /* Normally already done in nativeInit before the native thread started;
+     * idempotent fallback for a build/embedder that reaches SDL_Init first. */
+    SDLOP_Android_InitRuntime();
+    /* Re-enable event delivery if a previous SDL_Quit set the teardown flag. */
+    atomic_store_explicit(&sdlop_android.shutting_down, false, memory_order_release);
 
     int w = sdlop_android.surface_w > 0 ? sdlop_android.surface_w : 1080;
     int h = sdlop_android.surface_h > 0 ? sdlop_android.surface_h : 2280;
@@ -201,14 +255,19 @@ static bool android_Init(SDLop_VideoDevice *device)
 static void android_Quit(SDLop_VideoDevice *device)
 {
     (void)device;
+    /* Stop accepting events first: the Java UI thread may still deliver
+     * surface/lifecycle callbacks after the native main() returns. */
+    atomic_store_explicit(&sdlop_android.shutting_down, true, memory_order_release);
     if (sdlop_android.display_id) {
         SDLOP_DelDisplay(sdlop_android.display_id, false);
+        sdlop_android.display_id = 0;
     }
-    if (sdlop_android.event_fd >= 0) {
-        close(sdlop_android.event_fd);
-        sdlop_android.event_fd = -1;
-    }
-    pthread_mutex_destroy(&sdlop_android.window_mutex);
+    /* The ring, eventfd, window_mutex and surface_cond intentionally live for
+     * the process lifetime. Destroying them here would race UI-thread
+     * callbacks that lock the mutex / write the fd (destroyed-mutex UB,
+     * writes to a recycled fd), and a later SDL_Init must be able to reuse
+     * them (InitRuntime is idempotent). One fd + one mutex + one cond leaked
+     * at teardown is safe and removes both hazards. */
 }
 
 static void android_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window)

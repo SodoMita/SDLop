@@ -1,0 +1,246 @@
+# Android branch audit — 2026-12-01
+
+**Scope:** commit `127218c` ("Add Android x86_64 port of SDLop with tilt-to-joystick
+keyboard demo") on top of `main` (`1861b32`). 47 files, +4180/−3 lines: the Android
+video/input/sensor backend (`src/video/android/`, `src/core/android/`), the JNI/Java
+shell (`android-project/`), the shared tilt-keyboard logic (`examples/keyboard_core.h`)
+and its two demo frontends, build integration, generators, and `docs/android-status.md`.
+
+**Method:** full read of every changed file; cross-checks against the unchanged core
+(`SDL_events.c`, `SDL_video.c`, `SDL_sensor.c`, `sdlop_ring.h`, `SDL_main.h`, CI workflow);
+host compile-check of the exact Android translation-unit set; headless unit + sanitizer
+tests of the shared keyboard logic; SPIR-V decode of the checked-in shader blobs;
+concrete reproduction of the one CI-breaking regression. A real NDK/emulator build was
+not possible in this sandbox (no NDK, no desktop Linux display deps), so runtime claims
+in the status doc were assessed by code review, not re-run.
+
+## Verdict
+
+The port is **substantially sound and unusually well documented**: clean architecture
+(single-producer JNI ring → main-thread pump), correct Vulkan WSI, a real
+SensorManager-backed accelerometer, honest gap tracking, and a genuinely portable
+shared keyboard core that passes all logic/sanitizer checks. **One concrete regression
+breaks default Linux CI** (exec bits stripped from test scripts), and the **surface/activity
+lifecycle handling has real races and gaps** that the status doc's "verified end-to-end"
+foreground-rendering test does not cover. Nothing here is a security vulnerability in the
+app sandbox; the issues are correctness/robustness and one build regression.
+
+## Verification performed (evidence)
+
+| Check | Result |
+|---|---|
+| Compile all 50 `SDLop_ANDROID_SOURCES` TUs, host gcc 12, `-D__ANDROID__ -DSDLop_VIDEO_ANDROID=1 -DSDLOP_HAVE_MEMFD_CREATE=0 -DSDLOP_HAVE_SHM_OPEN=0`, stub NDK headers, `-Wall -Wextra` | **PASS — 0 errors, 0 warnings** |
+| Compile `android_vulkan_window.c` (real Vulkan-Headers 1.3.290) and desktop `keyboard_demo.c`, `-Wall -Wextra` | **PASS — 0 warnings** |
+| SPIR-V blobs: magic/version; push-constant `Quad` block member offsets 0/16, `gl_VertexIndex` builtin, `v_color` loc 0 | **PASS — layout matches `KBCQuad` (32 B ≤ 128 B guaranteed push-constant budget)** |
+| `keyboard_core.h` headless harness: layout bounds, deadzone, initial-delay/repeat timing, confirm-edge (no auto-repeat), backspace underflow, text-buffer bound (`KBC_MAX_TEXT−1`+NUL), enter submit/clear, worst-case quad budget, BFS reachability of all keys | **PASS — 39/39 keys reachable, 901/8192 worst-case quads** |
+| Same harness under ASan+UBSan | **PASS — clean** |
+| `pthread_cancel` reachability on Android (doc claim) | **CONFIRMED** — all calls in `sdlop_evdev.c` sit under `#ifdef SDLOP_THREADS_BACKEND` (lines 1000–1106, 1273+), never defined by the Android CMake branch |
+| SPSC ring contract | **HOLDS** — every JNI producer (touch, lifecycle, `nativeAccel` via `registerListener` without a Handler → main looper) runs on the Java UI thread; sole consumer is the native main thread |
+| `has_accel` happens-before via `Thread.start()` (doc claim) | **CORRECT** as documented |
+| Desktop regression surface | **MINIMAL** — 3-line driver-table insert (`SDL_video.c`), IME guard, `pthread_setcanceltype` guard; all `#ifdef`-isolated, desktop paths untouched |
+| `surface_diff` ctest exec regression | **REPRODUCED** — `tests/run_surface_diff.sh` is mode `0644`; direct exec → `EACCES` (see P1) |
+
+## Findings
+
+### P1 — breaks default Linux CI (introduced by this commit)
+
+**1. Executable bit stripped from 14 test/tool scripts.**
+`git diff main..HEAD --summary` shows `mode change 100755 => 100644` for
+`tests/run_{abi_check,behaviour_wayland,browser_test,fbdev_qemu,kmsdrm_qemu,surface_diff}.sh`,
+`tools/{api_exports_check,api_subset_check,options_check}.sh`, and 5 `tools/qemu/*` scripts.
+Most are invoked via `sh` in CMake and survive, but **`surface_diff` is exec'd directly**:
+
+```cmake
+# CMakeLists.txt:1417 / 1421
+add_test(NAME surface_diff
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_surface_diff.sh ...)
+```
+
+This test is registered on every Linux build with `SDLop_BUILD_TESTS=ON` (the default,
+and what CI uses), with or without a reference SDL3. Reproduced: the script is `0644`
+and direct execution fails with `Permission denied`. The repo even documents this exact
+hazard at the `abi_check` site ("Invoked through `sh` so a lost exec bit cannot turn the
+gate into a CTest failure") — `surface_diff` was not given that treatment.
+**Fix:** `chmod +x` the 14 files (or `git update-index --chmod=+x`), and/or route
+`surface_diff` through `sh` like the other gates. Almost certainly a sandbox filesystem
+artifact, not intentional.
+
+### P2 — lifecycle / concurrency robustness (library)
+
+**2. Pre-`SDL_Init` JNI race: uninitialized ring + `event_fd == 0`.**
+`sdlop_android` is zero-initialized, so before `android_Init` runs
+(`sdlop_android.c:191–193`) the ring has `mask=0, elem_size=0, data=NULL` and
+`event_fd == 0`. Java's `surfaceCreated`/`surfaceChanged`/touch can fire on the UI thread
+before the native thread reaches `SDL_Init` (thread start in `onCreate` does not order
+against surface callbacks). In that window `SDLOP_Android_PushEvent`
+(`sdlop_android_jni.c:34–46`):
+- `SDLOP_RingPush` does `memcpy(NULL, ev, 0)` (technically UB) and advances `head`,
+  silently losing the event — no "ring full" log either;
+- `write(0, …)` writes 8 binary bytes to **stdin** (fd 0; `/dev/null` in an app process,
+  so harmless in practice, but wrong);
+- `SDLOP_RingInit` then resets `head/tail` and writes `mask/elem_size/data`
+  non-atomically, racing any concurrent push.
+Consequence: early `SURFACE_CHANGED` (real surface size) can be dropped, leaving the
+window at the requested 1080×2280 and mis-scaling touch normalization until the next
+resize. The demo's `SDL_Vulkan_CreateSurface` retry loop masks the surface-availability
+half of this, which is why the emulator test passed.
+**Fix:** initialize ring + `event_fd` in `nativeInit` (JNI, before `Thread.start()`),
+set `event_fd = -1` until then, and drop/log pushes before init.
+
+**3. No render/UI synchronization on surface destruction; resume is broken.**
+`nativeSurfaceDestroyed` (`sdlop_android_jni.c`) releases the `ANativeWindow` ref and
+returns immediately while the render thread may be mid-`vkQueuePresentKHR`. The
+`ANativeWindow` refcount keeps the native object alive, but the `SurfaceView` contract
+requires the app to stop using the surface *before* `surfaceDestroyed` returns; upstream
+SDL blocks there until the app acknowledges. Worse, the demo never recreates
+`g_surface`: after background→foreground, `SURFACE_CREATED` refreshes the window's
+cached `ANativeWindow`, but the `VkSurfaceKHR` is still bound to the dead one, so
+swapchain recreation on `VK_ERROR_OUT_OF_DATE_KHR` cannot recover. The status doc only
+verified continuous *foreground* rendering, so this is untested, not "working".
+**Fix (library):** an ack handshake in `surfaceDestroyed` (or document the contract
+loudly); **(demo):** handle `SDL_EVENT_WINDOW_HIDDEN`/`SHOWN`, tear down and recreate
+the `VkSurfaceKHR` + swapchain across backgrounding.
+
+**4. Activity recreation → permanent black screen.**
+`nativeRunMain` latches `main_started` with `atomic_exchange`
+(`sdlop_android_jni.c:85`), and the demo exits its loop on
+`SDL_EVENT_WINDOW_CLOSE_REQUESTED` (sent by `nativeDestroy`). If the Activity is
+destroyed and recreated while the process lives — config changes *not* in the manifest's
+`configChanges` list (density, locale, fontScale, mcc/mnc), or back-button + relaunch —
+the new Activity's `nativeRunMain` is a no-op and nothing pumps events again.
+`nativeDestroy` also `DeleteGlobalRef`s the activity while the native thread may still
+be running `main`. Fine for a smoke test; a blocker for the real DriftKeys keyboard.
+**Fix:** keep the native thread alive across Activity instances (upstream SDL's model)
+or restart it cleanly; don't treat `DESTROY` as process quit.
+
+**5. Teardown race in `android_Quit`.**
+`android_Quit` (`sdlop_android.c:205–212`) closes `event_fd` and
+`pthread_mutex_destroy`s `window_mutex` while the UI thread can still call
+`nativeSurfaceDestroyed`/`PushEvent` (locks the destroyed mutex; writes to a closed —
+possibly recycled — fd). Normal Android callback ordering usually avoids this, but
+nothing enforces it. **Fix:** a "shutting down" flag checked by JNI entry points, or
+leak the mutex/fd intentionally at process teardown.
+
+### P3 — latent Vulkan bugs (demo; desktop demo shares the first)
+
+**6. Render-pass format hardcoded, comment is wrong.**
+`android_vulkan_window.c:415`:
+`attach.format = VK_FORMAT_B8G8R8A8_UNORM; /* refined per actual surface format below */`
+— no refinement happens anywhere. `create_swapchain` may legally choose
+`VK_FORMAT_R8G8B8A8_UNORM`, producing a framebuffer whose format differs from the
+render-pass attachment (validation error / undefined rendering). It worked on the
+emulator because its surface is B8G8R8A8. The desktop `keyboard_demo.c:549` has the same
+hardcode (its swapchain prefers B8G8R8A8 but falls back to `fmts[0]`).
+**Fix:** create the render pass *after* format selection, from `g_swap.format`.
+
+**7. Command buffers sized once.** `g_cmd_bufs` is allocated for the initial
+`g_swap.image_count` (`android_vulkan_window.c:447`); a recreated swapchain may return
+more images, and `g_cmd_bufs[image_index]` would then be NULL. Reallocate on recreation
+(or allocate the max, 8).
+
+**8. Thin acquire/present error handling.** Only `VK_ERROR_OUT_OF_DATE_KHR` is handled
+(`:538`); `VK_ERROR_SURFACE_LOST_KHR`/device-lost leave `image_index` stale and the
+acquire semaphore unsignaled → hang or crash loop. Acceptable for a smoke test, worth
+tightening before this renderer is reused.
+
+### P4 — hygiene / low severity
+
+9. **`-Wno-implicit-function-declaration` library-wide** (`CMakeLists.txt:191`) exists
+   only because bionic lacks a `qsort_r` prototype; it masks real missing-prototype bugs
+   everywhere else. Declare `qsort_r` locally (compat header) and drop the flag. Related:
+   the shim relies on C11 `<threads.h>` `thread_local` (NDK-version-sensitive; prefer
+   `_Thread_local`), and a future bionic `qsort_r` with a different signature would
+   conflict with the strong symbol.
+10. **`eventfd(0, EFD_NONBLOCK)` lacks `EFD_CLOEXEC`** (`sdlop_android.c:191`); the core
+    wake fd uses it. Add it.
+11. **eventfd drain ordering** (`sdlop_android.c:175`): the counter is drained *after*
+    the ring is seen empty; a push in between is cleared from the fd while still queued
+    in the ring. `SDL_WaitEventTimeout`'s 10 ms poll cap bounds the damage to ≤10 ms
+    extra latency, but re-checking the ring after drain (or draining first) removes it.
+12. **Focus events don't update state**: `WINDOW_FOCUS` sends SDL events but never
+    touches `window->flags` / `sdlop.keyboard_focus` (`sdlop_android.c:118–123`), so
+    `SDL_GetWindowFlags` reports stale focus after focus loss.
+13. **README not updated**: the status table has no Android row; the port is invisible
+    from the front door. The status doc itself notes porting notes are unwritten.
+14. **Attribution**: new SDL3-derived files say "ported from SDL3 … (zlib licensed)" but
+    carry no copyright notice; `SDL_main.c`/`SDL_surface.c` keep "Copyright (C) 1997-2026
+    Sam Lantinga (SDL3 parts)". Convention is mixed in-repo, but retaining the upstream
+    notice in derived files is the safe zlib practice.
+15. **`minSdkVersion 21` vs Vulkan (API 24+)**: `uses-feature vulkan required=true`
+    gates Play, but a sideload on API 21–23 installs and fails at `SDL_Vulkan_LoadLibrary`.
+    `minSdk 24` is more honest; the CMake example suggests `android-28`.
+16. **Minor**: `kbd_demo_screenshot.png` (4 KB) sits at repo root rather than `docs/`;
+    `sdlop_android.jvm`/`main_thread` fields are stored but unused; display bounds never
+    update on resize; `SDL_ANDROID_SensorOpen` seeds `accel[]` without the sensor lock
+    (races a cross-thread `SDL_OpenSensor` — SDL3 sensor API is main-thread, so minor);
+    `FindSensorByDeviceIndex` + `SendSensorUpdate` isn't atomic (a concurrent close could
+    free between them — pre-existing pattern shared with the evdev path, not new here).
+
+## Documentation accuracy
+
+`docs/android-status.md` is **accurate and refreshingly candid**: it correctly documents
+the evdev-can't-see-accelerometers correction, the two real bugs found/fixed
+(`SDL_PumpEvents`-before-`CreateSurface` race; goldfish `vkMapMemory` SIGSEGV → push
+constants), the d8/JDK and manifest/`resources.arsc` toolchain gotchas, and every stub
+(clipboard, IME, GL hooks, filesystem paths, `SDL_OpenURL`, dialogs, power). Claims I
+could verify statically (pthread_cancel exclusion, `has_accel` ordering, SPSC producers,
+push-constant layout, shared `keyboard_core.h`) all check out. The one impression to
+correct: "verified end-to-end" covers **foreground rendering + injected tilt only** —
+backgrounding/resume, Activity recreation, and touch delivery were explicitly *not*
+verified, and P2.3/P2.4 show they would currently fail.
+
+## What's good (keep)
+
+- Ring-based JNI→main-thread design reuses the proven evdev SPSC machinery; all
+  producers provably on the UI thread; no locks on the hot path.
+- `ANativeWindow` refcounting under `window_mutex` with a consistent acquire helper;
+  correct `VK_KHR_android_surface` creation and `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`
+  mapping.
+- Sensor driver reports **real presence only**, reuses the locked `SDLOP_SendSensorUpdate`
+  path, and picks instance/device IDs that can't collide with evdev.
+- `keyboard_core.h` is genuinely dependency-free and identical across both demos; all
+  logic, bounds, and reachability checks pass, ASan/UBSan clean.
+- Manifest is minimal and safe: no permissions, `allowBackup=false`, correct exported
+  launcher, rotation handled via `configChanges`, Vulkan feature gate.
+- Desktop blast radius is three `#ifdef`-isolated lines; desktop behavior is unchanged.
+
+## Recommended priority
+
+1. **Restore exec bits** (P1) — one command, unblocks CI. Optionally also route
+   `surface_diff` through `sh`.
+2. **Init ring/eventfd in `nativeInit`; `event_fd = -1` sentinel** (P2.2).
+3. **Surface lifecycle handshake + demo surface recreation on resume** (P2.3) — the
+   largest functional gap before this backend can host a real keyboard app.
+4. **Activity-recreation strategy** (P2.4) and **teardown guard** (P2.5).
+5. Demo Vulkan fixes (P3.6–8), then the P4 hygiene list.
+
+## Resolution — fixes applied (2026-12-01, follow-up commit)
+
+All findings above were addressed. Verification: all 50 Android translation units
+compile clean (`-Wall -Wextra -Werror=implicit-function-declaration`, **no** blanket
+warning suppression) via host gcc + stub NDK headers; both demos compile clean; the
+`keyboard_core.h` harness passes under ASan+UBSan (39/39 keys reachable, 901/8192
+worst-case quads). A real NDK/emulator run was not possible in this sandbox.
+
+| Finding | Fix |
+|---|---|
+| **P1** exec bits | Restored `0755` on all 14 scripts (mode regression fully reverted vs `main`); also routed `surface_diff` through `sh` in CMake like the other gates, so a future lost exec bit cannot break it. |
+| **P2.2** pre-init race | New idempotent `SDLOP_Android_InitRuntime()` builds ring/eventfd/mutex/cond in `nativeInit` (UI thread, before `Thread.start()`); `event_fd` starts at `-1`; `runtime_ready` (release/acquire) gates `PushEvent`, which now drops events before init / after quit instead of touching an uninitialized ring or stdin. |
+| **P2.3** surface lifecycle | `nativeSurfaceDestroyed` now invalidates the window and blocks (bounded 1 s) until the pump acks `SURFACE_DESTROYED` via a `window_mutex`-protected cond/seq handshake. Demo stops rendering + idles the device on `WINDOW_HIDDEN`, and rebuilds the `VkSurfaceKHR` **and** swapchain on `WINDOW_SHOWN`/surface-loss (`recreate_surface`). The app contract (stop GPU work on HIDDEN) is documented. |
+| **P2.4** activity recreation | `DESTROY` now maps to `WINDOW_HIDDEN`, not `CLOSE_REQUESTED`; the native loop persists across Activity instances and quits only on `SDL_EVENT_QUIT`. Java runs the thread from a **static** `NativeMainRunner` (no Activity capture, avoids leaking the destroyed Activity and the d8 NPE); `nativeRunMain` is static. |
+| **P2.5** teardown race | `android_Quit` sets `shutting_down` and intentionally keeps the ring/eventfd/mutex/cond for the process lifetime (no destroyed-mutex UB, no recycled-fd writes); `android_Init` clears the flag so re-init works. |
+| **P3.6** render-pass format | Both demos derive the render pass from the **queried** surface format. Android rebuilds render pass + pipeline if the format changes on recreation; desktop queries once (`pick_surface_format`) and reuses it. Removed the wrong "refined below" comment. |
+| **P3.7** command buffers | Android allocates the max (8) once, so any acquired image index is valid after swapchain recreation. |
+| **P3.8** acquire/present errors | Android handles `SURFACE_LOST` (recreate surface), `OUT_OF_DATE`/`SUBOPTIMAL` (recreate swapchain), and other errors; the fence is reset only immediately before submit, fixing a latent hang on the acquire-failure `continue` path. |
+| **P4.9** warning flag | Removed library-wide `-Wno-implicit-function-declaration`; added a GNU-signature (`void`) `qsort_r` prototype under `__ANDROID__` and changed the shim to `void`/`_Thread_local` (no `<threads.h>` dependency). Confirmed the only genuine bionic prototype gap was `qsort_r` (`pipe2`/`mkostemp` are bionic-declared; `sem_clockwait` is unused on bionic via the `__GLIBC__` guard). |
+| **P4.10** `EFD_CLOEXEC` | Added to the Android eventfd. |
+| **P4.11** eventfd drain | Pump now drains the wake counter **before** the ring pop loop, removing the lost-wakeup window. |
+| **P4.12** focus state | `WINDOW_FOCUS` now updates `window->flags` and `sdlop.keyboard_focus`/`mouse_focus`. |
+| **P4.13** README | Added an Android row to the status table linking `docs/android-status.md`. |
+| **P4.14** attribution | Added the SDL3 copyright notice to the derived Android files. |
+| **P4.15** minSdk | Manifest `minSdkVersion` 21 → 24 (Vulkan requires API 24+). |
+| **P4.16** minor | Moved `kbd_demo_screenshot.png` to `docs/`; removed the unused `main_thread` field. (Sensor-lock seed / find+update atomicity left as documented main-thread assumptions, matching the existing evdev path.) |
+
+**Still deferred (unchanged, tracked in `docs/android-status.md`):** GL/EGL hooks,
+clipboard, IME/text input, filesystem paths, `SDL_OpenURL`, dialogs, power — these are
+feature gaps, not regressions, and out of scope for this fix pass.

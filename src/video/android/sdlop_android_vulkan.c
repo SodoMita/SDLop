@@ -7,6 +7,7 @@
   upstream SDL3's Android_Vulkan_CreateSurface (SDL_androidvulkan.c, zlib
   licensed).
 
+  Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
 */

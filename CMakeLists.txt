@@ -185,10 +185,11 @@ if(ANDROID)
   target_compile_definitions(sdlop PUBLIC SDLop_VIDEO_ANDROID=1)
   # Bionic lacks memfd_create() below API 30 and shm_open() entirely; neither
   # is reachable from the Android backend (no Wayland shm path), but
-  # sdlop_portable.h's generic Linux fallback still has to compile, and
-  # qsort_r() (sdlop_android_compat.c provides it) has no bionic prototype.
+  # sdlop_portable.h's generic Linux fallback still has to compile. The
+  # GNU-signature qsort_r() shim (sdlop_android_compat.c) is prototyped in
+  # sdlop_internal.h under __ANDROID__, so no blanket warning suppression is
+  # needed (a missing prototype anywhere else must still be a hard error).
   target_compile_definitions(sdlop PRIVATE SDLOP_HAVE_MEMFD_CREATE=0 SDLOP_HAVE_SHM_OPEN=0)
-  target_compile_options(sdlop PRIVATE -Wno-implicit-function-declaration)
   target_link_libraries(sdlop PUBLIC m log android)
 
   if(SDLop_BUILD_EXAMPLES)
@@ -1413,12 +1414,14 @@ if(SDLop_BUILD_TESTS)
       target_link_libraries(surface_diff_ref PRIVATE ${SDL3_REFERENCE_LIB})
       get_filename_component(_sdl3_ref_dir ${SDL3_REFERENCE_LIB} DIRECTORY)
       set_target_properties(surface_diff_ref PROPERTIES BUILD_RPATH ${_sdl3_ref_dir})
+      # Invoked through `sh` (like abi_check/options_check) so a lost exec bit
+      # cannot turn this gate into a spurious CTest failure.
       add_test(NAME surface_diff
-               COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_surface_diff.sh
+               COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_surface_diff.sh
                        $<TARGET_FILE:surface_diff> $<TARGET_FILE:surface_diff_ref>)
     else()
       add_test(NAME surface_diff
-               COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_surface_diff.sh $<TARGET_FILE:surface_diff>)
+               COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_surface_diff.sh $<TARGET_FILE:surface_diff>)
     endif()
   endif()
 

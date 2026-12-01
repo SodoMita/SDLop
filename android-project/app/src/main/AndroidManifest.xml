@@ -2,7 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.driftkeys.sdlop">
 
-    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="30" />
+    <!-- Vulkan (and VK_KHR_android_surface) require API 24+; minSdk 21 would
+         let API 21-23 devices install and then fail at SDL_Vulkan_LoadLibrary.
+         The required Vulkan uses-feature below gates Play, but minSdk makes
+         sideloads honest too. -->
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="30" />
 
     <uses-feature android:glEsVersion="0x00030001" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:required="true" />
