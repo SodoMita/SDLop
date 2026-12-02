@@ -569,6 +569,16 @@ Notes:
   the context goes - `SDL_GL_DestroyContext` *and* the window that owned it
   being destroyed without that call - so creating and dropping windows does not
   accumulate them;
+* a window surface and a GL context can be used on the same window, as in stock
+  SDL: the canvas has exactly one WebGL context, so the software presenter
+  blits through the one the app draws with. It saves the app's state before the
+  blit - current program, viewport, the active texture unit and the bindings of
+  that unit and of unit 0 (which it uploads and samples on), the `ARRAY_BUFFER`
+  binding, unpack alignment, the vertex attrib arrays it uses, and the enable
+  bits that would cut a full-screen quad (depth test, blending, scissor,
+  culling, stencil) plus the colour mask - and restores all of it afterwards,
+  along with the context that was current. Presenting therefore neither changes
+  what the app sees nor what its next frame draws with;
 * a uniform location of `-1` ("the shader does not use this uniform") is ignored
   by every setter - the scalar `glUniform1f/2f/3f/4f` and `glUniform1i/2i/3i/4i`
   as well as the `*v` and matrix ones - without raising a GL error, as GL says,
@@ -578,6 +588,12 @@ Notes:
   shader throws a `TypeError` that would take the whole module (the page) down.
   `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
   `glUseProgram(0)` still unbind;
+* `glActiveTexture` selects the unit it is given. The generated table used to
+  translate its parameter as an object name (the parameter is *called*
+  `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing
+  silently sampled unit 0. Object-name arguments are chosen by type now - they
+  are `GLuint`, or a uniform `location` (`GLint`) - so the unit number passes
+  through;
 * a scalar answer to `glGetVertexAttribfv` is written as the `GLfloat` it is
   (an integer view read back as a float is a denormal such as 5.6e-45);
 * GLES spellings whose WebGL method is named differently are mapped
@@ -622,12 +638,19 @@ FBO + renderbuffer, draw, `glReadPixels`, state queries incl. object-valued
 ones, row alignment, packed 16-bit uploads, `glGetString` results that survive a
 second context, string slots released with a window destroyed without
 `SDL_GL_DestroyContext` (checked with counting allocators), `-1` uniform
-locations ignored by every setter, stale names that answer `GL_INVALID_VALUE`
+locations ignored by every setter, a window surface presented on a GL window
+leaving the app's program, viewport, bindings, unpack alignment and vertex
+attrib array - and its current context - exactly as they were (and presenting
+anyway with the app's scissor box, colour mask and depth test in force), stale
+names that answer `GL_INVALID_VALUE`
 without taking the module down, scalar `glGetVertexAttribfv` answers, the GLES
 spellings, deferred deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
 `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
 `SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
-still dispatches events immediately.
+still dispatches events immediately. The two web examples are loaded in the
+browser too (`--alive`): the page has to answer after a few seconds, which it
+cannot do if a blocking loop froze the tab. That makes 13 tests in the web
+build.
 
 The suite is verified against two compositors (13/13 on both):
 
@@ -656,14 +679,19 @@ Highlights:
 ## Examples
 
 - `examples/window.c` — classic SDL3 loop; **compiles unmodified against real
-  SDL3 too** (verified).
+  SDL3 too** (verified). Built for the web (as is `surface_plasma`) it uses
+  `SDL_MAIN_USE_CALLBACKS` instead: a blocking loop cannot work in a browser,
+  and `tests/web/run_browser_test.mjs --alive` loads both examples in Chromium
+  and checks the tab still answers, so the two artefacts someone opens first
+  are tested rather than assumed.
 - `examples/wasd.c` — asyncinput-style: raw callback drives movement, with
   automatic SDL-queue fallback when raw input is unavailable (on X11/Wayland
   run it with `SDLOP_RAW_INPUT=1` for the raw path).
 - `examples/raw_latency.c` — measures kernel→callback latency percentiles
   (asyncinput `read_keys` equivalent).
 - `examples/surface_plasma.c` — software rendering: plasma drawn straight
-  into the zero-copy shm window surface.
+  into the zero-copy shm window surface (on the web: one frame per animation
+  frame, through the same presenter).
 - `examples/gl_triangle.c` — OpenGL ES 2 triangle via EGL (llvmpipe on
   GPU-less systems), with center-pixel read-back.
 - `examples/vulkan_clear.c` — full Vulkan swapchain loop via `SDL_Vulkan_*`,

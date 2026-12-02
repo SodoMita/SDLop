@@ -144,9 +144,35 @@ HANDLE_ARG_NAMES = {
 HANDLE_RETURNING_KINDS = ("create", "location")
 
 
+def arg_types(fn):
+    """Parameter types, in declaration order ("const GLfloat *value" -> GLfloat)."""
+    types = []
+    for arg in fn["args"].split(","):
+        arg = arg.strip()
+        if not arg:
+            continue
+        parts = [p for p in arg.replace("*", " ").split() if p != "const"]
+        types.append(parts[0] if parts else "")
+    return types
+
+
 def handle_args(fn):
-    """Argument positions that carry a GL object name."""
-    return [i for i, name in enumerate(arg_names(fn)) if name in HANDLE_ARG_NAMES]
+    """Argument positions that carry a GL object name.
+
+    The parameter name alone is not enough: glActiveTexture(GLenum texture)
+    names a texture *unit* (GL_TEXTURE0 + n), not an object, so translating it
+    through the registry turned every glActiveTexture(GL_TEXTURE1) into
+    glActiveTexture(0) - multitexturing silently used unit 0. Object names are
+    GLuint in the GLES2 API; the one exception is a uniform `location`, a GLint
+    (-1 for "not a uniform").
+    """
+    args = []
+    for i, (name, type_) in enumerate(zip(arg_names(fn), arg_types(fn))):
+        if name not in HANDLE_ARG_NAMES:
+            continue
+        if type_ == "GLuint" or (type_ == "GLint" and name == "location"):
+            args.append(i)
+    return args
 
 
 def kind_name(kind):

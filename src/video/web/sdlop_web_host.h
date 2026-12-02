@@ -56,6 +56,16 @@ extern void sdlop_host_set_title(const char *title) SDLOP_WEB_IMPORT(sdlop_host_
 extern int sdlop_host_gl_create(int win, int major, int alpha, int depth, int stencil, int antialias) SDLOP_WEB_IMPORT(sdlop_host_gl_create);
 extern void sdlop_host_gl_destroy(int gl) SDLOP_WEB_IMPORT(sdlop_host_gl_destroy);
 extern int sdlop_host_gl_make_current(int gl) SDLOP_WEB_IMPORT(sdlop_host_gl_make_current);
+/* the context that is current right now (0 when none is) */
+extern int sdlop_host_gl_get_current(void) SDLOP_WEB_IMPORT(sdlop_host_gl_get_current);
+
+/* The software presenter blits through the canvas' WebGL context, which is the
+ * same one an app with SDL_WINDOW_OPENGL draws with: the runtime snapshots the
+ * app's GL state before the blit and restores it afterwards. The attrib indices
+ * are the presenter's (they are pinned with glBindAttribLocation), -1 skips one.
+ * present_end also makes `previous` current again. */
+extern void sdlop_host_present_begin(int gl, int attrib0, int attrib1) SDLOP_WEB_IMPORT(sdlop_host_present_begin);
+extern void sdlop_host_present_end(int gl, int previous) SDLOP_WEB_IMPORT(sdlop_host_present_end);
 
 /* frame loop: ask the runtime to call back into sdlop_web_frame() */
 extern void sdlop_host_request_frame(void) SDLOP_WEB_IMPORT(sdlop_host_request_frame);

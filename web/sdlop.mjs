@@ -826,6 +826,113 @@ export class SDLopHost {
                 host.currentContext = id;
                 return 1;
             },
+            sdlop_host_gl_get_current() {
+                return host.currentContext || 0;
+            },
+            /* A canvas has exactly one WebGL context, so an app that asked for
+             * SDL_WINDOW_OPENGL and the software presenter that blits
+             * SDL_GetWindowSurface() share it - the presenter's handle is a
+             * second name for the same GL context, with its own object names.
+             * Everything the blit touches is therefore the app's state: snapshot
+             * it here, hand the presenter a clean slate, and put it back in
+             * present_end(). Jobs are done on the raw context, so the objects
+             * are the same objects the app's names refer to. */
+            sdlop_host_present_begin(id, attrib0, attrib1) {
+                const entry = host.contexts.get(id);
+                if (!entry) {
+                    return 0;
+                }
+                const g = entry.ctx;
+                const attribs = [];
+                for (const index of [attrib0, attrib1]) {
+                    if (index < 0) {
+                        continue;
+                    }
+                    attribs.push({
+                        index,
+                        buffer: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),
+                        size: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_SIZE),
+                        type: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_TYPE),
+                        normalized: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_NORMALIZED),
+                        stride: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_STRIDE),
+                        offset: g.getVertexAttribOffset(index, g.VERTEX_ATTRIB_ARRAY_POINTER),
+                        enabled: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_ENABLED),
+                    });
+                }
+                /* a full-screen quad must not inherit the app's enables: a
+                 * depth test, a scissor box or a cull face left over from the
+                 * app would clip or drop the presented frame */
+                /* the presenter samples and uploads on texture unit 0, so the
+                 * app's active unit *and* unit 0 both have to come back */
+                const activeTexture = g.getParameter(g.ACTIVE_TEXTURE);
+                const activeTextureBinding = g.getParameter(g.TEXTURE_BINDING_2D);
+                g.activeTexture(g.TEXTURE0);
+                const unit0Texture = g.getParameter(g.TEXTURE_BINDING_2D);
+                const caps = [g.DEPTH_TEST, g.BLEND, g.SCISSOR_TEST, g.CULL_FACE, g.STENCIL_TEST];
+                entry.present = {
+                    program: g.getParameter(g.CURRENT_PROGRAM),
+                    viewport: g.getParameter(g.VIEWPORT),
+                    unpack: g.getParameter(g.UNPACK_ALIGNMENT),
+                    activeTexture,
+                    activeTextureBinding,
+                    unit0Texture,
+                    arrayBuffer: g.getParameter(g.ARRAY_BUFFER_BINDING),
+                    /* WebGL names GL_COLOR_WRITEMASK "COLOR_WRITEMASK" (and has
+                     * no COLOR_MASK at all) */
+                    colorMask: g.getParameter(g.COLOR_WRITEMASK !== undefined ? g.COLOR_WRITEMASK : 0x0C23),
+                    caps: caps.map((cap) => [cap, g.isEnabled(cap)]),
+                    attribs,
+                };
+                for (const [cap] of entry.present.caps) {
+                    g.disable(cap);
+                }
+                g.colorMask(true, true, true, true);
+                g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+                host.currentContext = id;
+                return 1;
+            },
+            sdlop_host_present_end(id, previous) {
+                const entry = host.contexts.get(id);
+                const state = entry && entry.present;
+                if (!state) {
+                    return 0;
+                }
+                const g = entry.ctx;
+                for (const a of state.attribs) {
+                    if (a.buffer) {
+                        g.bindBuffer(g.ARRAY_BUFFER, a.buffer);
+                        g.vertexAttribPointer(a.index, a.size, a.type, a.normalized, a.stride, a.offset);
+                    }
+                    if (a.enabled) {
+                        g.enableVertexAttribArray(a.index);
+                    } else {
+                        g.disableVertexAttribArray(a.index);
+                    }
+                }
+                g.bindBuffer(g.ARRAY_BUFFER, state.arrayBuffer);
+                g.activeTexture(g.TEXTURE0);
+                g.bindTexture(g.TEXTURE_2D, state.unit0Texture);
+                g.activeTexture(state.activeTexture);
+                if (state.activeTexture !== g.TEXTURE0) {
+                    g.bindTexture(g.TEXTURE_2D, state.activeTextureBinding);
+                }
+                g.viewport(state.viewport[0], state.viewport[1], state.viewport[2], state.viewport[3]);
+                g.pixelStorei(g.UNPACK_ALIGNMENT, state.unpack);
+                g.colorMask(state.colorMask[0], state.colorMask[1], state.colorMask[2], state.colorMask[3]);
+                for (const [cap, enabled] of state.caps) {
+                    if (enabled) {
+                        g.enable(cap);
+                    } else {
+                        g.disable(cap);
+                    }
+                }
+                g.useProgram(state.program);
+                entry.present = null;
+                /* the presenter's handle was current during the blit: the app's
+                 * context goes back, or its names would stop resolving */
+                host.currentContext = previous && host.contexts.has(previous) ? previous : 0;
+                return 1;
+            },
             sdlop_host_request_frame() {
                 host.frameActive = true;
                 host.scheduleFrame();

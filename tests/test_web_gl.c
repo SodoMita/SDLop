@@ -89,6 +89,15 @@ typedef char GLchar;
 #define GL_RENDERER 0x1F01
 #define GL_VERSION 0x1F02
 #define GL_INVALID_VALUE 0x0501
+#define GL_CURRENT_PROGRAM 0x8B8D
+#define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
+#define GL_DEPTH_TEST 0x0B71
+#define GL_NEVER 0x0200
+#define GL_LESS 0x0201
+#define GL_SCISSOR_TEST 0x0C11
+#define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE1 0x84C1
+#define GL_ACTIVE_TEXTURE 0x84E0
 
 static int failures;
 
@@ -227,6 +236,12 @@ typedef void (*PFN_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsi
 typedef void (*PFN_glDrawArrays)(GLenum, GLint, GLsizei);
 typedef const unsigned char *(*PFN_glGetString)(GLenum);
 typedef void (*PFN_glGetVertexAttribfv)(GLuint, GLenum, GLfloat *);
+typedef void (*PFN_glEnable)(GLenum);
+typedef void (*PFN_glDisable)(GLenum);
+typedef void (*PFN_glDepthFunc)(GLenum);
+typedef void (*PFN_glScissor)(GLint, GLint, GLsizei, GLsizei);
+typedef void (*PFN_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+typedef void (*PFN_glActiveTexture)(GLenum);
 
 /* one struct so a missing entry point is one check, not forty */
 typedef struct
@@ -302,6 +317,12 @@ typedef struct
     PFN_glDrawArrays DrawArrays;
     PFN_glGetString GetString;
     PFN_glGetVertexAttribfv GetVertexAttribfv;
+    PFN_glEnable Enable;
+    PFN_glDisable Disable;
+    PFN_glDepthFunc DepthFunc;
+    PFN_glScissor Scissor;
+    PFN_glColorMask ColorMask;
+    PFN_glActiveTexture ActiveTexture;
 } GL;
 
 static bool resolve_gl(GL *gl)
@@ -382,6 +403,12 @@ static bool resolve_gl(GL *gl)
         { "glDrawArrays", (void **)&gl->DrawArrays },
         { "glGetString", (void **)&gl->GetString },
         { "glGetVertexAttribfv", (void **)&gl->GetVertexAttribfv },
+        { "glEnable", (void **)&gl->Enable },
+        { "glDisable", (void **)&gl->Disable },
+        { "glDepthFunc", (void **)&gl->DepthFunc },
+        { "glScissor", (void **)&gl->Scissor },
+        { "glColorMask", (void **)&gl->ColorMask },
+        { "glActiveTexture", (void **)&gl->ActiveTexture },
     };
     bool ok = true;
     for (size_t i = 0; i < SDL_arraysize(entries); i++) {
@@ -702,6 +729,113 @@ int main(void)
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.DeleteTextures(1, &packed_tex);
         gl.BindTexture(GL_TEXTURE_2D, texture);
+    }
+
+    /* --- a window surface on a GL window ------------------------------- *
+     * The canvas has exactly one WebGL context, and SDL_GetWindowSurface() +
+     * SDL_UpdateWindowSurface() present the app's pixels through it. Everything
+     * the presenter touches - the current program, the viewport, the texture
+     * and buffer bindings, the unpack alignment, the vertex attrib arrays - is
+     * the app's state and has to be exactly as the app left it; and the app's
+     * next GL call has to reach the app's context again, not the presenter's. */
+    {
+        gl.UseProgram(program);
+        gl.Viewport(10, 10, 20, 20);
+        gl.BindTexture(GL_TEXTURE_2D, texture);
+        /* unit 1 is the app's active unit: the presenter uploads and samples on
+         * unit 0, so both the active unit and unit 0 have to come back */
+        gl.ActiveTexture(GL_TEXTURE1);
+        gl.BindTexture(GL_TEXTURE_2D, texture);
+        gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+        {
+            GLint unit = -1;
+            gl.GetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+            CHECK(unit == GL_TEXTURE1, "glActiveTexture(GL_TEXTURE1) took effect (%d)", (int)unit);
+        }
+        gl.EnableVertexAttribArray((GLuint)pos_loc);
+        gl.VertexAttribPointer((GLuint)pos_loc, 2, GL_FLOAT, GL_FALSE, 16, (const void *)0);
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+        SDL_Surface *surface = SDL_GetWindowSurface(window);
+        CHECK(surface != NULL, "SDL_GetWindowSurface on a GL window: %s", SDL_GetError());
+        if (surface) {
+            CHECK(SDL_FillSurfaceRect(surface, NULL, SDL_MapSurfaceRGBA(surface, 255, 0, 255, 255)),
+                  "fill the window surface with magenta");
+            CHECK(SDL_UpdateWindowSurface(window), "SDL_UpdateWindowSurface: %s", SDL_GetError());
+            /* the second present is the one that reuses the presenter's program,
+             * buffer and texture instead of creating them */
+            CHECK(SDL_UpdateWindowSurface(window), "a second SDL_UpdateWindowSurface: %s", SDL_GetError());
+        }
+
+        GLint current_program = -1, bound_texture = -1, bound_buffer = -1, unpack = -1, attrib_enabled = -1;
+        GLint active_texture = -1, unit0_texture = -1;
+        GLint viewport[4] = { -1, -1, -1, -1 };
+        gl.GetIntegerv(GL_CURRENT_PROGRAM, &current_program);
+        gl.GetIntegerv(GL_ACTIVE_TEXTURE, &active_texture);
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &bound_texture); /* the active unit's */
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &unit0_texture); /* what the presenter used */
+        gl.ActiveTexture(GL_TEXTURE1);                         /* the app's again */
+        gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound_buffer);
+        gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
+        gl.GetIntegerv(GL_VIEWPORT, viewport);
+        gl.GetVertexAttribiv((GLuint)pos_loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attrib_enabled);
+
+        CHECK(current_program == (GLint)program,
+              "the app's program is still current after a present (%d, want %u)",
+              (int)current_program, (unsigned)program);
+        CHECK(viewport[0] == 10 && viewport[1] == 10 && viewport[2] == 20 && viewport[3] == 20,
+              "the app's viewport survives a present (%d,%d %dx%d, want 10,10 20x20)",
+              (int)viewport[0], (int)viewport[1], (int)viewport[2], (int)viewport[3]);
+        CHECK(active_texture == GL_TEXTURE1,
+              "the app's active texture unit survives a present (0x%04X, want GL_TEXTURE1)",
+              (unsigned)active_texture);
+        CHECK(bound_texture == (GLint)texture,
+              "the app's texture binding survives a present (%d, want %u)",
+              (int)bound_texture, (unsigned)texture);
+        CHECK(unit0_texture == (GLint)texture,
+              "the binding on texture unit 0 - which the presenter used - is the app's again (%d, want %u)",
+              (int)unit0_texture, (unsigned)texture);
+        CHECK(bound_buffer == (GLint)vbo,
+              "the app's ARRAY_BUFFER binding survives a present (%d, want %u)",
+              (int)bound_buffer, (unsigned)vbo);
+        CHECK(unpack == 1, "the app's unpack alignment survives a present (%d, want 1)", (int)unpack);
+        CHECK(attrib_enabled == 1,
+              "the app's enabled vertex attrib array is still enabled after a present (%d)",
+              (int)attrib_enabled);
+        CHECK(gl.GetError() == GL_NO_ERROR,
+              "the GL calls after a present reach the app's context and raise nothing");
+        gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+        /* The blit is a full-screen quad, so the app's own enables and masks
+         * must not cut it: paint the frame black, then present with a one-pixel
+         * scissor box, a colour mask that writes nothing and a depth test that
+         * rejects every fragment. Nothing of that may reach the presented
+         * frame - it is the app's state, left exactly where the app put it. */
+        gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        gl.Clear(GL_COLOR_BUFFER_BIT); /* wipes the earlier present */
+        gl.Enable(GL_SCISSOR_TEST);
+        gl.Scissor(0, 0, 1, 1);
+        gl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        gl.Enable(GL_DEPTH_TEST);
+        gl.DepthFunc(GL_NEVER);
+        CHECK(SDL_UpdateWindowSurface(window), "a present with the app's enables on: %s", SDL_GetError());
+        {
+            int win_w = 0, win_h = 0;
+            SDL_GetWindowSize(window, &win_w, &win_h);
+            unsigned char presented[4] = { 9, 9, 9, 9 };
+            gl.ReadPixels(win_w / 2, win_h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, presented);
+            CHECK(presented[0] > 200 && presented[1] < 60 && presented[2] > 200,
+                  "the surface reaches the canvas despite the app's scissor box, colour mask and depth test "
+                  "(%u,%u,%u)",
+                  (unsigned)presented[0], (unsigned)presented[1], (unsigned)presented[2]);
+        }
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.Disable(GL_DEPTH_TEST);
+        gl.DepthFunc(GL_LESS); /* back to the default */
+        gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gl.ActiveTexture(GL_TEXTURE0); /* back to the unit the rest of the test uses */
+        LOGF("test_web_gl: presenting a window surface leaves the app's GL state alone");
     }
 
     /* GL keeps every string it hands out valid for the life of the context:

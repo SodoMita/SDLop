@@ -206,12 +206,24 @@ if(SDLOP_WEB_BUILD)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)
+    # The examples are what someone opens first on the web target, so they use
+    # SDL_MAIN_USE_CALLBACKS there: a blocking main() loop freezes the tab.
     foreach(ex window surface_plasma)
       add_executable(${ex} examples/${ex}.c)
       set_target_properties(${ex} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${ex} PRIVATE sdlop m)
       target_link_options(${ex} PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
     endforeach()
+    # ... and that is tested, not assumed: load each example in a browser, wait
+    # a few seconds and ask the page a question. A blocked module never answers.
+    foreach(ex window surface_plasma)
+      add_test(NAME example_${ex}_browser
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                       --module ${ex}.wasm --alive 3)
+    endforeach()
+    set_tests_properties(example_window_browser example_surface_plasma_browser
+                         PROPERTIES TIMEOUT 180)
   endif()
 
   return()

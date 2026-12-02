@@ -4,6 +4,13 @@
 
   Usage: tests/web/run_browser_test.mjs [build-dir] [--module test_web.wasm]
                                         [--keep-open] [--verbose]
+                                        [--alive <seconds>]
+
+  With --alive the module is not expected to exit: after that many seconds the
+  runner asks the page to evaluate an expression. A blocking while() loop in a
+  wasm module freezes the tab, so an answer proves the app yielded to the
+  browser - that is how the examples (which run until the tab is closed) are
+  checked.
 
   What it does:
 
@@ -56,6 +63,8 @@ function parseArgs(argv) {
             options.module = argv[++i];
         } else if (arg === "--timeout") {
             options.timeout = parseInt(argv[++i], 10);
+        } else if (arg === "--alive") {
+            options.alive = parseFloat(argv[++i]);
         } else if (arg === "--verbose") {
             options.verbose = true;
         } else if (arg.startsWith("-")) {
@@ -184,9 +193,11 @@ async function main() {
     });
 
     let code = 1;
+    const buffered = [];
     try {
         const page = await browser.newPage();
         page.on("console", (message) => {
+            buffered.push(message.text());
             if (options.verbose) {
                 console.log(`[browser] ${message.text()}`);
             }
@@ -195,10 +206,38 @@ async function main() {
             console.error(`[browser error] ${error.message}`);
         });
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
-        await page.waitForFunction("window.sdlopTest && window.sdlopTest.done", {
-            timeout: options.timeout * 1000,
-            polling: 50,
-        });
+        let alive = null;
+        if (options.alive) {
+            /* an app that keeps running (an example): give it that long, then
+             * ask the page something. A blocked wasm call never answers, which
+             * is exactly the failure this mode looks for. */
+            await new Promise((resolveWait) => setTimeout(resolveWait, options.alive * 1000));
+            alive = await Promise.race([
+                page.evaluate(() => 1),
+                new Promise((resolveWait) => setTimeout(() => resolveWait("timeout"), 8000)),
+            ]);
+            if (alive !== 1) {
+                /* The renderer is blocked inside wasm: it cannot answer, and it
+                 * cannot tear down either, so report and leave. */
+                for (const line of buffered) {
+                    console.log(line);
+                }
+                console.log(`FAIL the page did not respond after ${options.alive}s: ` +
+                            "the module blocked the tab (a blocking main() loop?)");
+                try {
+                    browser.process().kill("SIGKILL");
+                } catch (error) {
+                    /* already gone */
+                }
+                server.close();
+                process.exit(1);
+            }
+        } else {
+            await page.waitForFunction("window.sdlopTest && window.sdlopTest.done", {
+                timeout: options.timeout * 1000,
+                polling: 50,
+            });
+        }
         const result = await page.evaluate(() => ({
             log: window.sdlopTest.log,
             exitCode: window.sdlopTest.exitCode,
@@ -219,10 +258,17 @@ async function main() {
         if (result.error) {
             console.error(result.error);
         }
-        const passed = result.exitCode === 0 && result.log.some((line) => line.includes("PASS")) &&
-            !result.log.some((line) => line.startsWith("FAIL"));
+        const failedLog = result.log.some((line) => line.startsWith("FAIL"));
+        const passed = options.alive
+            ? alive === 1 && !failedLog && !result.error
+            : result.exitCode === 0 && result.log.some((line) => line.includes("PASS")) && !failedLog;
         console.log(`browser: ${result.userAgent}`);
         console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, exit code: ${result.exitCode}`);
+        if (options.alive) {
+            console.log(alive === 1
+                ? `the page is still responsive after ${options.alive}s: the app yields to the browser`
+                : `FAIL the page did not respond after ${options.alive}s: the module blocked the tab`);
+        }
         code = passed ? 0 : 1;
     } catch (error) {
         console.error(`browser test failed: ${error.message}`);
