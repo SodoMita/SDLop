@@ -458,6 +458,16 @@ static void web_update_display_size(int width, int height)
     }
 }
 
+/* Which window *is* the screen: host handle 0 is the page's #canvas, every
+ * other handle is a canvas the driver made itself and just another element on
+ * the page. It cannot be "the first window" either - SDLOP_AddWindow()
+ * prepends to sdlop.windows, so that pointer names the newest window. */
+static bool web_is_screen_window(const SDL_Window *window)
+{
+    const WebWindowData *d = window ? (const WebWindowData *)window->driverdata : NULL;
+    return d && d->host == 0;
+}
+
 /* A resize the page made (its own code, a fullscreen the browser entered or
  * left, a device-pixel-ratio change) rather than one SDL asked for. */
 void SDLOP_WebOnResize(int win, int width, int height)
@@ -472,8 +482,7 @@ void SDLOP_WebOnResize(int win, int width, int height)
     web_set_surface_size(w, width, height);
     w->w = width;
     w->h = height;
-    if (w == sdlop.windows) {
-        /* the first canvas is the page's screen */
+    if (web_is_screen_window(w)) {
         web_update_display_size(width, height);
     }
     SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_RESIZED, width, height);
@@ -528,6 +537,11 @@ static bool web_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
 
     sdlop_host_win_set_size(host, window->w, window->h);
     sdlop_host_win_listen(host);
+    if (web_is_screen_window(window)) {
+        /* this window owns the page's canvas - it *is* the screen, and opening
+         * a window is the usual way the screen gets its size */
+        web_update_display_size(window->w, window->h);
+    }
     if (window->title) {
         /* copy, do not strcpy(): a title can be longer than the arena */
         sdlop_host_set_title(SDLOP_WebCopyString(window->title));
@@ -551,7 +565,13 @@ static void web_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
     if (d->sw_context) {
         sdlop_host_gl_destroy(d->sw_context);
     }
+    const bool was_screen = web_is_screen_window(window);
     sdlop_host_win_destroy(d->host);
+    if (was_screen) {
+        /* #canvas stays in the page (the runtime does not remove it), so the
+         * screen is still the canvas' size, whatever happened to it meanwhile */
+        web_update_display_size(sdlop_host_canvas_width(), sdlop_host_canvas_height());
+    }
     free(d);
     window->driverdata = NULL;
 }
@@ -590,7 +610,7 @@ static bool web_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window)
     if (d) {
         sdlop_host_win_set_size(d->host, window->w, window->h);
     }
-    if (window == sdlop.windows) {
+    if (web_is_screen_window(window)) {
         web_update_display_size(window->w, window->h);
     }
     if (!web_set_surface_size(window, window->w, window->h)) {

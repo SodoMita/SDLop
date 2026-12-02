@@ -360,6 +360,29 @@ static void test_browser_driver(void)
               "canvas sized to window (%dx%d)", sdlop_host_win_width(host), sdlop_host_win_height(host));
     }
 
+    /* The screen is the canvas, so opening a window is what sizes it: a window
+     * created at 320x240 makes the display 320x240 instead of leaving it at
+     * whatever the page's canvas had before SDL started. */
+    {
+        SDL_Rect page_bounds;
+        SDL_zero(page_bounds);
+        CHECK(SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &page_bounds),
+              "GetDisplayBounds after CreateWindow: %s", SDL_GetError());
+        CHECK(page_bounds.w == 320 && page_bounds.h == 240,
+              "after SDL_CreateWindow(320x240) the display is %dx%d (the page canvas is %dx%d)",
+              page_bounds.w, page_bounds.h, page_canvas_w, page_canvas_h);
+        const SDL_DisplayMode *created_mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+        CHECK(created_mode && created_mode->w == 320 && created_mode->h == 240,
+              "after SDL_CreateWindow(320x240) the desktop mode is %dx%d",
+              created_mode ? created_mode->w : 0, created_mode ? created_mode->h : 0);
+        int num_modes = 0;
+        SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), &num_modes);
+        CHECK(modes && num_modes > 0 && modes[0]->w == 320 && modes[0]->h == 240,
+              "the desktop mode in the fullscreen list follows too (%dx%d)",
+              modes && num_modes > 0 ? modes[0]->w : 0, modes && num_modes > 0 ? modes[0]->h : 0);
+        SDL_free(modes);
+    }
+
     /* closing the browser tab/window is the web close button: it must send
      * the same close request as the other backends, plus TERMINATING (the
      * stock SDL3 event, delivered synchronously to watchers). */
@@ -645,6 +668,28 @@ static void test_browser_driver(void)
         CHECK(mode_w == win_w && mode_h == win_h,
               "the desktop mode is %dx%d, the window is %dx%d", mode_w, mode_h, win_w, win_h);
 
+        /* An extra window is another canvas on the page, not the screen: the
+         * driver used to compare against sdlop.windows, whose head is the
+         * *newest* window (SDLOP_AddWindow() prepends), so the second window's
+         * size drove the display and the page's canvas never did. */
+        SDL_Window *extra = SDL_CreateWindow("extra canvas", 200, 120, 0);
+        CHECK(extra != NULL, "second window: %s", SDL_GetError());
+        if (extra) {
+            SDL_zero(bounds);
+            SDL_GetDisplayBounds(display, &bounds);
+            CHECK(bounds.w == win_w && bounds.h == win_h,
+                  "a second window does not move the display (%dx%d, want the screen's %dx%d)",
+                  bounds.w, bounds.h, win_w, win_h);
+            CHECK(SDL_SetWindowSize(extra, 500, 400), "resize the second window: %s", SDL_GetError());
+            SDL_PumpEvents();
+            while (SDL_PollEvent(&e)) { }
+            SDL_zero(bounds);
+            SDL_GetDisplayBounds(display, &bounds);
+            CHECK(bounds.w == win_w && bounds.h == win_h,
+                  "SDL_SetWindowSize(second window) leaves the display at %dx%d (want %dx%d)",
+                  bounds.w, bounds.h, win_w, win_h);
+        }
+
         /* a resize the page makes */
         dispatch_js(
             "const c9 = document.getElementById('canvas');"
@@ -672,7 +717,16 @@ static void test_browser_driver(void)
         CHECK(bounds.w == win_w && bounds.h == win_h,
               "after SDL_SetWindowSize the display's bounds are %dx%d, want %dx%d",
               bounds.w, bounds.h, win_w, win_h);
-        LOGF("test_web: the display follows the canvas' size");
+        if (extra) {
+            /* destroying an extra window must not disturb the screen either */
+            SDL_DestroyWindow(extra);
+            SDL_zero(bounds);
+            SDL_GetDisplayBounds(display, &bounds);
+            CHECK(bounds.w == win_w && bounds.h == win_h,
+                  "destroying a second window leaves the display at %dx%d (want %dx%d)",
+                  bounds.w, bounds.h, win_w, win_h);
+        }
+        LOGF("test_web: the display follows the page canvas, not the newest window");
     }
 
     /* GL context creation (WebGL) */

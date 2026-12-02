@@ -527,11 +527,15 @@ Notes:
   a stretched fullscreen, a scaled layout) reports `(200,100)` as `(100,50)`
   instead of putting the pointer outside the window, and a 10 px mouse movement
   turns the app by 5 px rather than twice as far as the mouse moved;
-* the canvas is the screen. The web backend registers one root display, and its
-  bounds, desktop mode and usable bounds follow the canvas: the display always
-  reports the window's current size, through a resize the page makes and through
-  `SDL_SetWindowSize`, instead of keeping the size the canvas had at
-  `SDL_Init()`. A resize sends `SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED` and
+* the page's `#canvas` is the screen. The web backend registers one root
+  display, and its bounds, desktop mode, fullscreen list entry and usable bounds
+  follow the window that owns that canvas - not the newest window, which is just
+  another canvas on the page, and not the size the canvas had at `SDL_Init()`.
+  The display is sized when such a window is created (the ordinary
+  `SDL_CreateWindow(w, h)` path), on a resize the page makes, on
+  `SDL_SetWindowSize`, and it falls back to the canvas' size when that window is
+  destroyed (the element stays in the page). A change sends
+  `SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED` and
   `SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED`;
 * a resize the page makes - its own code, a fullscreen the browser entered or
   left, a device-pixel-ratio change - reaches the app as
@@ -606,6 +610,8 @@ driver + keymap table + sorting + timers; browser: window on `#canvas`, syntheti
 flowing through the DOM listeners into the SDL queue (including a canvas shown at
 twice its backing size, for absolute positions and for pointer-lock motion), a
 page-made and an SDL-made resize with the display's bounds/mode following them,
+a window created at a size of its own moving the display while a second window
+does not,
 `beforeunload` close request, WebGL
 context + `glGetString`, software-surface blit with the canvas read back to prove
 the pixels arrived (the clear color is read back too, so a
