@@ -525,21 +525,28 @@ Notes:
 * **stack switching (JSPI)** is used when the browser has it - Chromium ships
   it on by default, Firefox and Safari do not yet - and it is opt-out, not
   opt-in: `loadSDLop({ jspi: false })` (the test shell takes `?jspi=0`) keeps
-  the spin path. The runtime wraps exactly one import, `sdlop_host_sleep_ns`, in
-  `WebAssembly.Suspending`, and *every* call it makes into the module goes
-  through `WebAssembly.promising` - the entry point, each frame, and each DOM
-  handler (`sdlop_web_on_key` and friends). That last part matters: an event
-  watch or filter that sleeps runs inside `SDL_PushEvent()` from a DOM handler,
-  and a sleep there would otherwise trap ("trying to suspend without
-  `WebAssembly.promising`") and abort the handler half-way, silently eating the
-  input. Wrapped, it suspends that handler's own stack and resumes it later, so
-  the event still arrives (`tests/test_web_dom_sleep.c`). A frame that suspends
-  is not re-entered: the next `requestAnimationFrame` is noted and taken after
-  the module resumes, so the app's stack is never nested on itself. The exports
-  the runtime calls directly (the scratch arena, GL names) never sleep, which is
-  what makes the wrapping complete rather than a heuristic. A sleep also lasts
-  at least as long as asked: `setTimeout()` takes whole milliseconds, so the
-  runtime re-arms it until its clock agrees, which is the "on or after" that
+  the spin path. The runtime wraps one import, `sdlop_host_sleep_ns`, in
+  `WebAssembly.Suspending`, and the calls it makes into the module through
+  `WebAssembly.promising` are the entry point, each frame and `_initialize` -
+  the stacks a sleep may suspend. It does *not* guess: `SDLOP_SLEEP_NS` asks
+  `sdlop_host_can_suspend()` first and spins (`sdlop_host_sleep_spin_ns`) when
+  the answer is no, so a suspending call is never made from a stack that cannot
+  take it (which would trap, abort the C call half-way and lose whatever it was
+  doing). The answer is no inside a DOM handler, and that is load-bearing:
+  `sdlop_web_on_key` and friends stay plain synchronous calls because they push
+  events and `SDL_PushEvent()` runs the app's event watchers - a press whose
+  debouncing watcher slept as a suspension would let its release, dispatched
+  next, be queued in front of it, and an app tracking `pressed[key]` would be
+  left with the key stuck down (`tests/test_web_dom_sleep.c` checks the order).
+  There the sleep spins, exactly as the desktop blocks the thread that is
+  pushing an event, and the handler completes with its events queued in order.
+  On the app's own stack a sleep does suspend, so a blocking `main()` keeps the
+  page alive. A frame that suspends is not re-entered: the next
+  `requestAnimationFrame` is noted and taken after the module resumes. At most
+  the app's own call is suspended (one entry point or frame, plus whatever is
+  nested in it); DOM handlers are never left half-way. A sleep lasts at least as
+  long as asked - `setTimeout()` takes whole milliseconds, so the runtime
+  re-arms it until its clock agrees, which is the "on or after" that
   `SDLOP_SLEEP_UNTIL_NS` promises. Asyncify is not involved anywhere - there is
   no Emscripten in this build;
 * a pump pass runs each due timer at most once: a repeating timer whose callback
@@ -683,9 +690,11 @@ was alive meanwhile - a 10 ms `setInterval` in the page has to tick while the ap
 sleeps, which it cannot do when the module spins, so the test fails without JSPI
 (`--jspi 0`) and passes with it. `test_web_dom_sleep` is the DOM side of the
 same thing: an event watch that sleeps 5 ms, once for an event pushed from C and
-once for a key the page dispatches (the handler the DOM calls must suspend, not
-trap - the event has to arrive either way), plus 20 sub-millisecond sleeps that
-must not come back early. The two web examples are loaded in the browser too
+once for a key the page dispatches (the handler the DOM calls must not trap - the
+event has to arrive either way - and its sleep must not let the next event
+overtake it: a press whose watcher sleeps is followed by its release, and the app
+has to see them in that order), plus 20 sub-millisecond sleeps that must not come
+back early. The two web examples are loaded in the browser too
 (`--alive`): the page has to answer after a few seconds, which it cannot do if a
 blocking loop froze the tab - and `--alive` also requires the module to be *still
 running* at that point, so an example that cannot create its window and exits

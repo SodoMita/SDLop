@@ -644,36 +644,50 @@ void SDLOP_InitTicks(void);
 void SDLOP_DeadlineFromNS(struct timespec *ts, Sint64 deadline_ns);
 
 #if defined(SDLOP_WEB)
-/* Sleeping in a wasm module is the host's business. The runtime implements
- * this import one of two ways:
+/* Sleeping in a wasm module is the host's business, and it has two shapes:
  *
- *   * with JSPI (WebAssembly.Suspending/promising, Chromium today) it wraps the
- *     import, so the sleep suspends the wasm stack and the page keeps running:
- *     timers fire, DOM input lands in the queue, the tab stays alive - the
- *     desktop behaviour, and what makes a classic
- *     `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop work. The
- *     runtime calls into the module through WebAssembly.promising on every
- *     path (the entry point, a frame, a DOM handler), so a sleep is legal
- *     wherever the app does it - including inside an event watch, which runs
- *     from a DOM handler via SDL_PushEvent();
- *   * without it the same import spins on performance.now(), exactly as this
- *     driver used to do in C: the page is frozen for the duration (the
- *     SDL_MAIN_USE_CALLBACKS entry point is still the way to never block).
+ *   * suspending: with JSPI (WebAssembly.Suspending/promising, Chromium today)
+ *     the runtime wraps sdlop_host_sleep_ns(), so the sleep suspends the wasm
+ *     stack and the page keeps running - timers fire, input lands in the queue,
+ *     the tab stays alive. That is the desktop behaviour, and what makes a
+ *     classic `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop work.
+ *   * spinning: sdlop_host_sleep_spin_ns() blocks for the duration, exactly as
+ *     this driver used to do in C. It is what a browser without JSPI gets, and
+ *     what a sleep on a DOM callback path gets.
  *
- * Either way it lasts at least ns, so SDLOP_SLEEP_UNTIL_NS keeps its "on or
- * after the deadline" contract. Declared here rather than in sdlop_web_host.h
- * because the sleep macros live in this header, which that one includes (via
+ * Which one is allowed is not a guess: sdlop_host_can_suspend() answers whether
+ * the stack we are running on is inside one of the runtime's
+ * WebAssembly.promising calls (the entry point, a frame, _initialize). It is
+ * false inside a DOM handler, and there the sleep *must* spin, because
+ * SDL_PushEvent() runs the app's event watchers: if an event whose watcher
+ * sleeps could be left half-way, the next event - whose watcher does not sleep -
+ * would be queued in front of it, and an app that debounces a keypress would
+ * see the release before the press. The desktop blocks the pushing thread in
+ * that situation too.
+ *
+ * Both shapes last at least ns, so SDLOP_SLEEP_UNTIL_NS keeps its "on or after
+ * the deadline" contract. Declared here rather than in sdlop_web_host.h because
+ * the sleep macros live in this header, which that one includes (via
  * sdlop_internal.h). */
+extern int sdlop_host_can_suspend(void)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_can_suspend")));
 extern void sdlop_host_sleep_ns(double ns)
     __attribute__((import_module("sdlop_web"), import_name("sdlop_host_sleep_ns")));
+extern void sdlop_host_sleep_spin_ns(double ns)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_sleep_spin_ns")));
 
 #undef SDLOP_SLEEP_NS
 #undef SDLOP_SLEEP_UNTIL_NS
 
 static inline void SDLOP_SleepWebNS(Sint64 ns)
 {
-    if (ns > 0) {
+    if (ns <= 0) {
+        return;
+    }
+    if (sdlop_host_can_suspend()) {
         sdlop_host_sleep_ns((double)ns);
+    } else {
+        sdlop_host_sleep_spin_ns((double)ns);
     }
 }
 

@@ -67,8 +67,9 @@ extern int sdlop_host_gl_get_current(void) SDLOP_WEB_IMPORT(sdlop_host_gl_get_cu
 extern void sdlop_host_present_begin(int gl, int attrib0, int attrib1) SDLOP_WEB_IMPORT(sdlop_host_present_begin);
 extern void sdlop_host_present_end(int gl, int previous) SDLOP_WEB_IMPORT(sdlop_host_present_end);
 
-/* Sleeping: declared in internal/sdlop_platform.h, next to the sleep macros
- * that call it (SDLOP_SLEEP_NS). With JSPI the runtime makes it suspend. */
+/* Sleeping: sdlop_host_can_suspend() and the two sleeps are declared in
+ * internal/sdlop_platform.h, next to the sleep macros that call them
+ * (SDLOP_SLEEP_NS), because the macros decide between them. */
 
 /* frame loop: ask the runtime to call back into sdlop_web_frame() */
 extern void sdlop_host_request_frame(void) SDLOP_WEB_IMPORT(sdlop_host_request_frame);

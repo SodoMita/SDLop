@@ -7,15 +7,17 @@
   (sdlop_web_on_key), so such a sleep happens in the middle of a call the page
   made, not in the app's main loop.
 
-  With JSPI the runtime calls those entry points through
-  WebAssembly.promising too, so the handler's stack suspends and resumes and the
-  event still arrives; without JSPI the same call spins. Either way the event
-  must be delivered and the watch must run exactly once - what must not happen
-  is a trap ("trying to suspend without WebAssembly.promising"), which would
-  abort sdlop_web_on_key() half-way and silently eat the input.
+  A DOM handler is a plain synchronous call in the runtime, and while one runs
+  the sleep spins (sdlop_host_can_suspend() answers no) - it must not be left
+  suspended, or the next event would be queued in front of the one it is
+  pushing. Two things can go wrong there and are checked here: a trap ("trying
+  to suspend without WebAssembly.promising", which would abort
+  sdlop_web_on_key() half-way and eat the input), and reordering (a press whose
+  watcher sleeps, then its release, arriving the wrong way round).
 
   Phase 1 pushes the event from C (works under node as well), phase 2 waits for
-  one dispatched by the page, which is the path that used to trap.
+  one dispatched by the page, phase 3 checks that a press still comes before its
+  release. Also checked: a sleep is never shorter than asked for.
 
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
@@ -175,9 +177,8 @@ int main(void)
             "window.dispatchEvent(new KeyboardEvent('keydown',"
             "  { code: 'KeyB', key: 'b', keyCode: 66, bubbles: true }));");
 
-        /* with JSPI the handler is still suspended when the dispatch returns,
-         * so the event lands a moment later (the wait yields for it); without
-         * it the handler has already pushed the event by the time we ask */
+        /* the handler has pushed the event by the time the dispatch returns,
+         * since its sleep spins; the wait is what a real app does anyway */
         const bool got_dom = wait_for_key(&event, 1000);
         const Uint64 waited_ns = SDL_GetTicksNS() - t0;
         CHECK(got_dom, "the key event dispatched by the page arrived");
@@ -187,6 +188,49 @@ int main(void)
               watch_delays, key_delays_before + 1);
         LOGF("test_web_dom_sleep: the page's key arrived after %.0f ms, "
              "the watch slept inside it", (double)waited_ns / 1e6);
+
+        /* ---- phase 3: a press and its release, dispatched back to back. The
+         * press runs a watch that sleeps, the release's watch does not: if that
+         * sleep were a suspension the release would be pushed while the press
+         * is still inside SDL_PushEvent(), and the app would see the two the
+         * wrong way round - a debouncing watch would leave the key stuck down.
+         * The pushing thread is not allowed to be left, which is why a sleep in
+         * a DOM handler spins instead of yielding. ---- */
+        const int order_delays_before = watch_delays;
+        sdlop_host_eval(
+            "window.dispatchEvent(new KeyboardEvent('keydown',"
+            "  { code: 'KeyC', key: 'c', keyCode: 67, bubbles: true }));"
+            "window.dispatchEvent(new KeyboardEvent('keyup',"
+            "  { code: 'KeyC', key: 'c', keyCode: 67, bubbles: true }));");
+        int seen_up = 0;
+        int seen_down = 0;
+        bool order_ok = true;
+        const Uint64 order_deadline = SDL_GetTicks() + 2000;
+        while ((seen_up + seen_down) < 2 && SDL_GetTicks() < order_deadline) {
+            const Uint64 now = SDL_GetTicks();
+            if (!SDL_WaitEventTimeout(&event, (Sint32)(order_deadline - now))) {
+                break;
+            }
+            if (event.type == SDL_EVENT_KEY_UP) {
+                /* a release before its press means the press' sleeping watch
+                 * did not finish inside its own SDL_PushEvent() */
+                if (seen_down == 0) {
+                    order_ok = false;
+                }
+                seen_up++;
+            } else if (event.type == SDL_EVENT_KEY_DOWN) {
+                seen_down++;
+            }
+        }
+        CHECK(seen_up == 1 && seen_down == 1,
+              "both the release and the press arrived (%d up, %d down)", seen_up, seen_down);
+        CHECK(order_ok, "the press came before the release (downs %d, ups %d)",
+              seen_down, seen_up);
+        CHECK(watch_delays == order_delays_before + 1,
+              "only the press ran the sleeping watch (%d of %d)",
+              watch_delays, order_delays_before + 1);
+        LOGF("test_web_dom_sleep: the press and the release arrived in dispatch order "
+             "(watch delays %d)", watch_delays);
     } else {
         LOGF("test_web_dom_sleep: no DOM (node): only phase 1 applies");
     }
