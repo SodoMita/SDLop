@@ -277,11 +277,87 @@ export class SDLopHost {
         this.nextContext = 0;
         this.currentContext = 0;
 
+        /* JSPI: WebAssembly.Suspending/promising let an import suspend the wasm
+         * stack, so SDL_Delay() can yield to the browser instead of spinning
+         * (a classic blocking main() then behaves like on the desktop). Opt out
+         * with { jspi: false } (or ?jspi=0 in the test shell); without the API
+         * the sleep import spins and nothing else changes. */
+        const jspiApi = typeof WebAssembly === "object" &&
+            typeof WebAssembly.Suspending === "function" &&
+            typeof WebAssembly.promising === "function";
+        this.jspi = jspiApi && options.jspi !== false;
+        this.jspiRequested = options.jspi === true;
+        /* > 0 while a promising-wrapped call into wasm is on the stack: the only
+         * place a sleep may suspend. Elsewhere (a DOM event handler calling into
+         * the module) it spins, exactly as before. */
+        this.promisingDepth = 0;
+        this.promisingExports = new Map();
+        this.framePending = false;
+        this.frameAgain = false;
+
         this._onExit = null;
         this._onLog = null;
         this._done = new Promise((resolve) => {
             this._resolveDone = resolve;
         });
+    }
+
+    /* ---------- sleeping ---------- */
+
+    /* The no-JSPI sleep: block this thread, which is the page - what this
+     * driver always did, now in the runtime because the C side calls the
+     * import either way. */
+    spin(ns) {
+        const ms = Number(ns) / 1e6;
+        if (!(ms > 0)) {
+            return;
+        }
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const end = clock() + ms;
+        while (clock() < end) {
+            /* spin */
+        }
+    }
+
+    /* Called through WebAssembly.Suspending when JSPI is on: returning a promise
+     * suspends the wasm stack (the delay really is a timer), and returning one
+     * that is already resolved just continues. */
+    sleepSuspending(ns) {
+        const ms = Number(ns) / 1e6;
+        if (!(ms > 0) || this.promisingDepth === 0) {
+            /* a sleep from a DOM handler is not inside a promising call: no
+             * suspension is possible there, so keep the old behaviour */
+            this.spin(ns);
+            return Promise.resolve();
+        }
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    /* Call a module export in a way that may suspend (JSPI) and resolve when it
+     * has finished, so nested sleeps are legal for the whole call. */
+    invokePromising(fn) {
+        this.promisingDepth++;
+        try {
+            return Promise.resolve(fn()).finally(() => {
+                this.promisingDepth--;
+            });
+        } catch (error) {
+            this.promisingDepth--;
+            return Promise.reject(error);
+        }
+    }
+
+    /* Wrap a module export once: with JSPI the entry points must be called
+     * through WebAssembly.promising, or a sleep inside them throws SuspendError.
+     * The wrapper is cached - a new one per animation frame would be waste. */
+    promisingExport(name) {
+        if (this.promisingExports.has(name)) {
+            return this.promisingExports.get(name);
+        }
+        const fn = this.instance && this.instance.exports[name];
+        const wrapped = typeof fn === "function" ? WebAssembly.promising(fn) : null;
+        this.promisingExports.set(name, wrapped);
+        return wrapped;
     }
 
     /* ---------- output ---------- */
@@ -828,6 +904,15 @@ export class SDLopHost {
             },
             sdlop_host_gl_get_current() {
                 return host.currentContext || 0;
+            },
+            /* SDLOP_SLEEP_NS: replaced by a WebAssembly.Suspending wrapper in
+             * load() when JSPI is available - the function stays the same, the
+             * engine is what turns its promise into a suspended wasm stack. */
+            sdlop_host_sleep_ns(ns) {
+                if (host.jspi) {
+                    return host.sleepSuspending(ns);
+                }
+                host.spin(ns);
             },
             /* A canvas has exactly one WebGL context, so an app that asked for
              * SDL_WINDOW_OPENGL and the software presenter that blits
@@ -1434,8 +1519,32 @@ export class SDLopHost {
             if (this.exitCode !== null) {
                 return;
             }
+            if (this.framePending) {
+                /* a frame is suspended in SDL_Delay/SDL_WaitEvent: calling in
+                 * again would re-enter the module on top of it */
+                this.frameAgain = true;
+                return;
+            }
             try {
-                this.instance.exports.sdlop_web_frame();
+                if (!this.jspi) {
+                    this.instance.exports.sdlop_web_frame();
+                    return;
+                }
+                const call = this.promisingExport("sdlop_web_frame");
+                if (!call) {
+                    return;
+                }
+                this.framePending = true;
+                this.invokePromising(call).then(() => {
+                    this.framePending = false;
+                    if (this.frameAgain && this.exitCode === null) {
+                        this.frameAgain = false;
+                        this.scheduleFrame();
+                    }
+                }, (error) => {
+                    this.framePending = false;
+                    this.fail(error);
+                });
             } catch (error) {
                 this.fail(error);
             }
@@ -1499,6 +1608,19 @@ export class SDLopHost {
             }
         }
 
+        if (this.jspi) {
+            /* the one import that may suspend; everything else stays a plain
+             * synchronous call, so GL and DOM work exactly as before. Wrapped
+             * after the import check above - a WebAssembly.Suspending object is
+             * what the engine wants there, but it is not a function. */
+            const hostModule = importObject.sdlop_web;
+            hostModule.sdlop_host_sleep_ns =
+                new WebAssembly.Suspending(hostModule.sdlop_host_sleep_ns);
+        } else if (this.jspiRequested) {
+            this.emit("SDLop web runtime: this browser has no WebAssembly.Suspending " +
+                      "(JSPI), so SDL_Delay() spins and blocks the page\n");
+        }
+
         this.instance = await WebAssembly.instantiate(module, importObject);
         this.memory = new Memory(() => this.instance.exports.memory);
         if (typeof this.instance.exports._initialize === "function") {
@@ -1531,7 +1653,12 @@ export class SDLopHost {
             }).catch(() => {});
         }
         try {
-            const rc = entry();
+            /* with JSPI the call has to go through WebAssembly.promising: that
+             * is what makes a sleep inside it suspend instead of throwing
+             * SuspendError. A blocking main() therefore keeps this promise
+             * pending while the page carries on (frames, input, timers). */
+            const call = this.jspi ? WebAssembly.promising(entry) : entry;
+            const rc = this.jspi ? await this.invokePromising(call) : call();
             if (entry !== exported.sdlop_web_entry && typeof rc === "number" && this.exitCode === null) {
                 /* a plain C main() that returned: its int is the exit code */
                 this.finish(rc);

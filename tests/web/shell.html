@@ -27,6 +27,9 @@
 <script type="module">
   const params = new URLSearchParams(location.search);
   const wasm = params.get("wasm") || "test_web.wasm";
+  /* ?jspi=0 forces the spin path (SDL_Delay blocks the page), ?jspi=1 asks for
+   * stack switching; unset means "use it when the browser has it" */
+  const jspi = params.has("jspi") ? params.get("jspi") !== "0" : undefined;
   const out = document.getElementById("sdlop-test-out");
   const test = { done: false, exitCode: null, log: [], error: null };
   window.sdlopTest = test;
@@ -34,12 +37,14 @@
   import("./web/sdlop.mjs").then(async ({ loadSDLop }) => {
     const app = await loadSDLop({
       wasm,
+      jspi,
       onLog(line) {
         test.log.push(line);
         out.textContent += line + "\n";
         console.log(line);
       },
     });
+    test.jspi = app.jspi;
     app.installWindowListeners();
     const code = await app.start();
     test.exitCode = code;

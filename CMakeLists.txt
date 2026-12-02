@@ -201,8 +201,21 @@ if(SDLOP_WEB_BUILD)
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                      --module test_web_rate.wasm)
+    # A classic blocking main() (no SDL_MAIN_USE_CALLBACKS): only the browser can
+    # show that SDL_Delay() suspends the wasm stack instead of freezing the tab,
+    # so this one has no node test. --alive asks the page a question while the
+    # loop sleeps, --finish then wants the module to exit cleanly.
+    add_executable(test_web_block tests/test_web_block.c)
+    set_target_properties(test_web_block PROPERTIES SUFFIX ".wasm")
+    target_include_directories(test_web_block PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_link_libraries(test_web_block PRIVATE sdlop m)
+    target_link_options(test_web_block PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    add_test(NAME test_web_block_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_block.wasm --alive 2 --finish --timeout 60)
     set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
-                         test_web_rate_browser PROPERTIES TIMEOUT 180)
+                         test_web_rate_browser test_web_block_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)

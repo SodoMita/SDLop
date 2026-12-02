@@ -493,7 +493,7 @@ reactor** and talks to the page through a small, explicit ABI:
 | piece | file | what it is |
 |---|---|---|
 | toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
-| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 15 host imports (`sdlop_host_*`) and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
+| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 24 host imports (`sdlop_host_*`), `sdlop_host_sleep_ns()` (declared next to the sleep macros in `src/internal/sdlop_platform.h`) and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
@@ -503,17 +503,36 @@ reactor** and talks to the page through a small, explicit ABI:
 Notes:
 
 * the module runs one thread, so `SDL_CreateThread` fails like on any
-  threadless platform; semaphores are counters and `SDL_Delay` spins (there is
-  no way to block a wasm module - use `SDL_MAIN_USE_CALLBACKS` to keep the page
-  responsive);
+  threadless platform, and semaphores are counters. Sleeping is the one thing a
+  wasm module cannot do on its own, so `SDL_Delay`/`SDL_WaitEventTimeout` go
+  through one host import and the runtime decides: with **JSPI**
+  (`WebAssembly.Suspending`/`promising`, auto-detected) the sleep really is a
+  timer and suspends the wasm stack, so the page keeps running while the app
+  sleeps; without it the same import spins and blocks the page, as before.
+  Nothing changes in C either way, and `SDL_MAIN_USE_CALLBACKS` stays the entry
+  point that never needs to block;
 * raw evdev input is unavailable by design: the `SDLop_*` raw APIs report
   unsupported and standard SDL events come from the DOM;
-* a blocking `while (!done) { SDL_PollEvent(&e); }` loop freezes the page; the
-  callback entry point is driven from `requestAnimationFrame`
-  (`sdlop_web_frame()` once per frame). Events are pumped *and dispatched* on
+* the callback entry point is driven from `requestAnimationFrame`
+  (`sdlop_web_frame()` once per frame); a classic
+  `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop works when the
+  browser has JSPI (its sleeps yield, the page stays alive, the module keeps its
+  own stack) and freezes the page where it does not, which is what
+  `tests/test_web_block.c` tells apart. Events are pumped *and dispatched* on
   every frame, so `SDL_AppEvent` never waits; `SDL_HINT_MAIN_CALLBACK_RATE` caps
   `SDL_AppIterate` only ("20" runs it 20 times a second, "waitevent" only when
   there is input - a 1 Hz app still sees input one frame after it happens);
+* **stack switching (JSPI)** is used when the browser has it - Chromium ships
+  it on by default, Firefox and Safari do not yet - and it is opt-out, not
+  opt-in: `loadSDLop({ jspi: false })` (the test shell takes `?jspi=0`) keeps
+  the spin path. The runtime wraps exactly one import, `sdlop_host_sleep_ns`, in
+  `WebAssembly.Suspending` and calls the entry point and every frame through
+  `WebAssembly.promising`, so `SDL_Delay`, `SDL_WaitEventTimeout` and a sleeping
+  `SDL_AppIterate` suspend instead of blocking. A frame that suspends is not
+  re-entered: the next `requestAnimationFrame` is noted and taken after the
+  module resumes, so the app's stack is never nested on itself. A sleep reached
+  from a DOM handler (outside a promising call) still spins. Asyncify is not
+  involved anywhere - there is no Emscripten in this build;
 * a pump pass runs each due timer at most once: a repeating timer whose callback
   takes longer than its interval is re-armed for the next frame instead of
   running again inside the same pump (which would freeze the page). The pass
@@ -647,10 +666,15 @@ without taking the module down, scalar `glGetVertexAttribfv` answers, the GLES
 spellings, deferred deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
 `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
 `SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
-still dispatches events immediately. The two web examples are loaded in the
-browser too (`--alive`): the page has to answer after a few seconds, which it
-cannot do if a blocking loop froze the tab. That makes 13 tests in the web
-build.
+still dispatches events immediately and that a frame sleeping 30 ms in
+`SDL_AppIterate` neither nests the module nor stops the loop. `test_web_block` is
+the other way round: a classic blocking `main()` (half its frames wait in
+`SDL_Delay`, the rest in `SDL_WaitEventTimeout`) with the page asked whether it
+was alive meanwhile - a 10 ms `setInterval` in the page has to tick while the app
+sleeps, which it cannot do when the module spins, so the test fails without JSPI
+(`--jspi 0`) and passes with it. The two web examples are loaded in the browser
+too (`--alive`): the page has to answer after a few seconds, which it cannot do
+if a blocking loop froze the tab. That makes 14 tests in the web build.
 
 The suite is verified against two compositors (13/13 on both):
 
@@ -680,7 +704,9 @@ Highlights:
 
 - `examples/window.c` — classic SDL3 loop; **compiles unmodified against real
   SDL3 too** (verified). Built for the web (as is `surface_plasma`) it uses
-  `SDL_MAIN_USE_CALLBACKS` instead: a blocking loop cannot work in a browser,
+  `SDL_MAIN_USE_CALLBACKS` instead: a blocking loop only works where the
+  browser can suspend the wasm stack (JSPI), so the callback entry point stays
+  the portable route,
   and `tests/web/run_browser_test.mjs --alive` loads both examples in Chromium
   and checks the tab still answers, so the two artefacts someone opens first
   are tested rather than assumed.

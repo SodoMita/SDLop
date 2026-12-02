@@ -644,30 +644,35 @@ void SDLOP_InitTicks(void);
 void SDLOP_DeadlineFromNS(struct timespec *ts, Sint64 deadline_ns);
 
 #if defined(SDLOP_WEB)
-/* Sleeping in a wasm module: nothing can block the module against the host
- * clock (yielding to the event loop would need a continuation), so SDL_Delay()
- * spins on performance.now(), exactly like Emscripten without Asyncify. The
- * page is blocked for the duration - an app that wants to wait without
- * freezing the page uses SDL_MAIN_USE_CALLBACKS (or a timer). */
-static inline void SDLOP_SleepSpinNS(Sint64 ns)
-{
-    if (ns <= 0) {
-        return;
-    }
-    const Sint64 end = SDLOP_MonotonicNowNS() + ns;
-    while (SDLOP_MonotonicNowNS() < end) {
-        /* spin */
-    }
-}
+/* Sleeping in a wasm module is the host's business. The runtime implements
+ * this import one of two ways:
+ *
+ *   * with JSPI (WebAssembly.Suspending/promising, Chromium today) it wraps the
+ *     import, so the sleep suspends the wasm stack and the page keeps running:
+ *     timers fire, DOM input lands in the queue, the tab stays alive - the
+ *     desktop behaviour, and what makes a classic
+ *     `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop work;
+ *   * without it the same import spins on performance.now(), exactly as this
+ *     driver used to do in C: the page is frozen for the duration (the
+ *     SDL_MAIN_USE_CALLBACKS entry point is still the way to never block).
+ *
+ * Declared here rather than in sdlop_web_host.h because the sleep macros live
+ * in this header, which that one includes (via sdlop_internal.h). */
+extern void sdlop_host_sleep_ns(double ns)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_sleep_ns")));
 
 #undef SDLOP_SLEEP_NS
 #undef SDLOP_SLEEP_UNTIL_NS
-#define SDLOP_SLEEP_NS(ns) SDLOP_SleepSpinNS((Sint64)(ns))
-#define SDLOP_SLEEP_UNTIL_NS(abs_ns)                                              \
-    do {                                                                          \
-        const Sint64 _left = (Sint64)(abs_ns) - SDLOP_MonotonicNowNS();           \
-        SDLOP_SleepSpinNS(_left);                                                 \
-    } while (0)
+
+static inline void SDLOP_SleepWebNS(Sint64 ns)
+{
+    if (ns > 0) {
+        sdlop_host_sleep_ns((double)ns);
+    }
+}
+
+#define SDLOP_SLEEP_NS(ns) SDLOP_SleepWebNS((Sint64)(ns))
+#define SDLOP_SLEEP_UNTIL_NS(abs_ns)     SDLOP_SleepWebNS((Sint64)(abs_ns) - SDLOP_MonotonicNowNS())
 #endif /* SDLOP_WEB */
 
 #endif /* sdlop_platform_h_ */

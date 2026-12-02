@@ -4,13 +4,17 @@
 
   Usage: tests/web/run_browser_test.mjs [build-dir] [--module test_web.wasm]
                                         [--keep-open] [--verbose]
-                                        [--alive <seconds>]
+                                        [--alive <seconds>] [--finish] [--jspi <0|1>]
+
+  --jspi 0 runs with the spin path even in a browser that has JSPI (and
+  --jspi 1 asks for it); the default is to use it when available.
 
   With --alive the module is not expected to exit: after that many seconds the
   runner asks the page to evaluate an expression. A blocking while() loop in a
   wasm module freezes the tab, so an answer proves the app yielded to the
   browser - that is how the examples (which run until the tab is closed) are
-  checked.
+  checked. --finish adds "and then it still exits cleanly" (used by the
+  blocking-loop test, which yields through SDL_Delay and ends on its own).
 
   What it does:
 
@@ -65,6 +69,10 @@ function parseArgs(argv) {
             options.timeout = parseInt(argv[++i], 10);
         } else if (arg === "--alive") {
             options.alive = parseFloat(argv[++i]);
+        } else if (arg === "--finish") {
+            options.finish = true;
+        } else if (arg === "--jspi") {
+            options.jspi = argv[++i] !== "0";
         } else if (arg === "--verbose") {
             options.verbose = true;
         } else if (arg.startsWith("-")) {
@@ -175,7 +183,12 @@ async function main() {
     const puppeteer = await loadPuppeteer();
     const server = await serve(root);
     const port = server.address().port;
-    const url = `http://127.0.0.1:${port}/shell.html?wasm=${encodeURIComponent(options.module)}`;
+    /* --jspi forces the runtime's stack-switching switch either way; unset
+     * leaves it at "use it when the browser has WebAssembly.Suspending" */
+    const jspiQuery = typeof options.jspi === "boolean"
+        ? `&jspi=${options.jspi ? "1" : "0"}`
+        : "";
+    const url = `http://127.0.0.1:${port}/shell.html?wasm=${encodeURIComponent(options.module)}${jspiQuery}`;
 
     const browser = await puppeteer.launch({
         executablePath: chrome,
@@ -212,9 +225,14 @@ async function main() {
              * ask the page something. A blocked wasm call never answers, which
              * is exactly the failure this mode looks for. */
             await new Promise((resolveWait) => setTimeout(resolveWait, options.alive * 1000));
+            /* --finish means "and the app is still running at this point, then it
+             * ends by itself": the answer has to come back promptly. Plain
+             * --alive covers apps that never exit, where the only question is
+             * whether the page answers at all (a frozen tab never does). */
+            const answerBudget = options.finish ? 1000 : 8000;
             alive = await Promise.race([
                 page.evaluate(() => 1),
-                new Promise((resolveWait) => setTimeout(() => resolveWait("timeout"), 8000)),
+                new Promise((resolveWait) => setTimeout(() => resolveWait("timeout"), answerBudget)),
             ]);
             if (alive !== 1) {
                 /* The renderer is blocked inside wasm: it cannot answer, and it
@@ -232,7 +250,8 @@ async function main() {
                 server.close();
                 process.exit(1);
             }
-        } else {
+        }
+        if (!options.alive || options.finish) {
             await page.waitForFunction("window.sdlopTest && window.sdlopTest.done", {
                 timeout: options.timeout * 1000,
                 polling: 50,
@@ -242,6 +261,7 @@ async function main() {
             log: window.sdlopTest.log,
             exitCode: window.sdlopTest.exitCode,
             error: window.sdlopTest.error,
+            jspi: window.sdlopTest.jspi,
             webgl2: (() => {
                 try {
                     const canvas = document.createElement("canvas");
@@ -259,11 +279,13 @@ async function main() {
             console.error(result.error);
         }
         const failedLog = result.log.some((line) => line.startsWith("FAIL"));
+        const exitedCleanly = result.exitCode === 0 && result.log.some((line) => line.includes("PASS"));
         const passed = options.alive
-            ? alive === 1 && !failedLog && !result.error
-            : result.exitCode === 0 && result.log.some((line) => line.includes("PASS")) && !failedLog;
+            ? alive === 1 && !failedLog && !result.error && (!options.finish || exitedCleanly)
+            : exitedCleanly && !failedLog;
         console.log(`browser: ${result.userAgent}`);
-        console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, exit code: ${result.exitCode}`);
+        console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, exit code: ${result.exitCode}, ` +
+                    `jspi: ${result.jspi ? "on" : "off"}`);
         if (options.alive) {
             console.log(alive === 1
                 ? `the page is still responsive after ${options.alive}s: the app yields to the browser`
