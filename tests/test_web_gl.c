@@ -87,6 +87,7 @@ typedef char GLchar;
 #define GL_VENDOR 0x1F00
 #define GL_RENDERER 0x1F01
 #define GL_VERSION 0x1F02
+#define GL_INVALID_VALUE 0x0501
 
 static int failures;
 
@@ -159,7 +160,10 @@ typedef void (*PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
 typedef void (*PFN_glGetIntegerv)(GLenum, GLint *);
 typedef void (*PFN_glGetBooleanv)(GLenum, GLboolean *);
 typedef void (*PFN_glGetFloatv)(GLenum, GLfloat *);
-typedef unsigned char (*PFN_glGetError)(void);
+/* glGetError returns GLenum (0x0501, not a byte): calling it through a
+ * GLboolean pointer truncated the code to its low byte, which made 0x0500
+ * (GL_INVALID_ENUM) look like GL_NO_ERROR and every other error indistinguishable */
+typedef unsigned int (*PFN_glGetError)(void);
 typedef void (*PFN_glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *);
 typedef void (*PFN_glDetachShader)(GLuint, GLuint);
 typedef void (*PFN_glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint *);
@@ -616,6 +620,47 @@ int main(void)
         }
     }
 
+    /* GL strings belong to the context that returned them: creating (or
+     * destroying) a second context must not move or change them. One shared
+     * slot per name was reused across contexts, so the pointer an app kept
+     * from context A's glGetString(GL_VERSION) came back holding context B's
+     * vendor string. */
+    {
+        const char *a_version = (const char *)gl.GetString(GL_VERSION);
+        char a_copy[256] = { 0 };
+        if (a_version) {
+            SDL_strlcpy(a_copy, a_version, sizeof(a_copy));
+        }
+        CHECK(strstr(a_copy, "WebGL") != NULL, "the first context's version before the second one exists ('%s')", a_copy);
+
+        SDL_Window *other_window = SDL_CreateWindow("second context", 32, 32, SDL_WINDOW_OPENGL);
+        SDL_GLContext other_context = other_window ? SDL_GL_CreateContext(other_window) : NULL;
+        CHECK(other_context != NULL, "a second WebGL context: %s", SDL_GetError());
+        if (other_context) {
+            SDL_GL_MakeCurrent(other_window, other_context);
+            const char *b_version = (const char *)gl.GetString(GL_VERSION);
+            const char *b_vendor = (const char *)gl.GetString(GL_VENDOR);
+            CHECK(b_version && strstr(b_version, "WebGL") != NULL, "the second context's version");
+            CHECK(b_vendor != NULL, "the second context's vendor");
+            CHECK(b_version != a_version && b_vendor != a_version,
+                  "the second context does not reuse the first one's string storage");
+            CHECK(a_version && strcmp(a_version, a_copy) == 0,
+                  "the first context's GL_VERSION still reads '%s' after a second context queried its own "
+                  "(it reads '%s')", a_copy, a_version ? a_version : "(null)");
+
+            /* and destroying it again must leave A alone too */
+            SDL_GL_MakeCurrent(window, context);
+            SDL_GL_DestroyContext(other_context);
+            CHECK(a_version && strcmp(a_version, a_copy) == 0,
+                  "the first context's GL_VERSION survives the second context being destroyed ('%s')",
+                  a_version ? a_version : "(null)");
+        }
+        if (other_window) {
+            SDL_DestroyWindow(other_window);
+        }
+        SDL_GL_MakeCurrent(window, context);
+    }
+
     /* --- framebuffer + renderbuffer, drawn into and read back ---------- */
     GLuint fbo = 0, rbo = 0;
     gl.GenFramebuffers(1, &fbo);
@@ -734,6 +779,42 @@ int main(void)
 
     /* --- deletes that do drop the name ---------------------------------- */
     gl.DeleteBuffers(1, &vbo);
+    /* A zero or stale object name is GL_INVALID_VALUE and the call does
+     * nothing (GL 2.0, "Errors"). Handing the null to WebGL instead throws
+     * "parameter 1 is not of type 'WebGLProgram'", which killed the whole
+     * module - the page just stopped. */
+    {
+        GLint status = -1;
+        gl.GetProgramiv(0, GL_LINK_STATUS, &status);
+        unsigned error = gl.GetError();
+        CHECK(error == GL_INVALID_VALUE,
+              "glGetProgramiv(0) reports GL_INVALID_VALUE: 0x%04X", error);
+        CHECK(status == -1, "glGetProgramiv(0) writes nothing (%d)", (int)status);
+
+        GLsizei count = -1;
+        GLuint names[2] = { 0, 0 };
+        gl.GetAttachedShaders(0, 2, &count, names);
+        error = gl.GetError();
+        CHECK(error == GL_INVALID_VALUE, "glGetAttachedShaders(0) reports GL_INVALID_VALUE: 0x%04X", error);
+
+        CHECK(gl.GetUniformLocation(0, "u") == -1, "glGetUniformLocation(0) is -1");
+        error = gl.GetError();
+        CHECK(error == GL_INVALID_VALUE, "glGetUniformLocation(0) reports GL_INVALID_VALUE: 0x%04X", error);
+
+        /* a name that used to be a shader and is gone now */
+        gl.GetShaderiv(vsh, GL_COMPILE_STATUS, &status);
+        error = gl.GetError();
+        CHECK(error == GL_INVALID_VALUE,
+              "glGetShaderiv(<deleted %u>) reports GL_INVALID_VALUE: 0x%04X", (unsigned)vsh, error);
+
+        /* glIs* is the exception: a name that names nothing is simply false,
+         * and glDelete* ignores it */
+        CHECK(!gl.IsProgram(0) && !gl.IsShader(0), "glIsProgram(0)/glIsShader(0) are false");
+        gl.DeleteShader(vsh);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glDeleteShader of a stale name is a no-op");
+        LOGF("test_web_gl: stale object names answer GL_INVALID_VALUE and keep the module alive");
+    }
+
     CHECK(!gl.IsBuffer(vbo), "deleted buffer %u still answers glIsBuffer", (unsigned)vbo);
     gl.DeleteTextures(1, &texture);
     CHECK(!gl.IsTexture(texture), "deleted texture %u still answers glIsTexture", (unsigned)texture);

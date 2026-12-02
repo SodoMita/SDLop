@@ -108,9 +108,18 @@ typedef struct SDLOP_Timer
     void *userdata;
     Uint64 interval_ns;
     Uint64 deadline_ns;     /* absolute SDL_GetPerformanceCounter() time */
+    Uint32 ran_in_pass;     /* id of the pump pass this timer last fired in */
+    Uint32 created_in_pass; /* id of the pump pass it was created in */
     bool canceled;
     struct SDLOP_Timer *next;
 } SDLOP_Timer;
+
+/* Identifies one run_due_timers() pass. A timer fires at most once per pass,
+ * and only if it existed when the pass started: comparing a *timestamp* against
+ * the pass start is not enough, because the clock the web build reads is coarser
+ * than a nanosecond - a timer re-armed at "now" inside the same tick has a
+ * deadline equal to the pass start and would pass that test. */
+static Uint32 timer_pass_id;
 
 static SDLOP_STATIC_MUTEX(timer_lock);
 static SDLOP_COND_T timer_cond;
@@ -146,10 +155,10 @@ static void run_due_timers(void)
      * than its interval is rescheduled at "now", which is already past, so a
      * plain "while something is due" loop would run it over and over and never
      * return (which, on the web build, locks the page: the pump is the frame).
-     * The pass therefore only fires timers that were already due when it
-     * started; anything rescheduled during the pass waits for the next one
-     * (1000/frame ms later), which keeps the browser responsive. */
-    const Uint64 pass_start_ns = SDL_GetPerformanceCounter();
+     * The pass therefore fires a given timer at most once (and skips timers
+     * created during the pass); anything rescheduled during it waits for the
+     * next one (1000/frame ms later), which keeps the browser responsive. */
+    const Uint32 pass = ++timer_pass_id;
     SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
     if (timer_quit) {
         SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
@@ -159,17 +168,25 @@ static void run_due_timers(void)
     for (;;) {
         SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
         Uint64 now = SDL_GetPerformanceCounter();
+        /* the timers are sorted by deadline: skip the ones that are due but
+         * have already had their turn in this pass (or were born during it),
+         * and stop at the first one that is not due yet */
+        SDLOP_Timer *prev = NULL;
         SDLOP_Timer *t = timers;
+        while (t && t->deadline_ns <= now && (t->ran_in_pass == pass || t->created_in_pass == pass)) {
+            prev = t;
+            t = t->next;
+        }
         if (!t || t->deadline_ns > now || timer_quit) {
             SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
             return;
         }
-        if (t->deadline_ns > pass_start_ns) {
-            /* rescheduled while this pass was running: next pump */
-            SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
-            return;
+        if (prev) {
+            prev->next = t->next;
+        } else {
+            timers = t->next;
         }
-        timers = t->next;
+        t->ran_in_pass = pass;
         if (t->canceled) {
             SDL_free(t);
             SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
@@ -295,8 +312,11 @@ static SDL_TimerID add_timer(Uint64 interval_ns, SDL_TimerCallback cb_ms, SDL_NS
     t->userdata = userdata;
     t->interval_ns = interval_ns;
     t->deadline_ns = SDL_GetPerformanceCounter() + interval_ns;
-
     SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
+    /* a timer created by a callback waits for the next pass: otherwise a
+     * callback that keeps adding sub-millisecond timers would spin forever
+     * inside one pump, which on the web build locks the page */
+    t->created_in_pass = timer_pass_id;
     if (!timer_cond_inited) {
         SDLOP_COND_INIT(&timer_cond);
         timer_cond_inited = true;

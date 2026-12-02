@@ -238,6 +238,50 @@ static void test_timers_do_not_starve(void)
     SDL_Quit();
 }
 
+/* A repeating timer whose interval is shorter than the clock's resolution -
+ * SDL_AddTimerNS(1, ...) - must still fire at most once per pump. The pump
+ * guard cannot compare timestamps for this: a callback re-armed "now" inside
+ * the same clock tick has a deadline equal to the pass start. */
+static Uint64 SDLCALL fast_ns_timer_cb(void *userdata, SDL_TimerID id, Uint64 interval)
+{
+    (void)id;
+    (void)interval;
+    *(int *)userdata += 1;
+    return 1; /* 1ns: due again immediately */
+}
+
+static void test_sub_millisecond_timer(void)
+{
+    if (!SDL_Init(SDL_INIT_EVENTS)) {
+        CHECK(false, "ns timer test SDL_Init: %s", SDL_GetError());
+        return;
+    }
+    int fires = 0;
+    SDL_TimerID timer = SDL_AddTimerNS(1, fast_ns_timer_cb, &fires);
+    CHECK(timer != 0, "SDL_AddTimerNS(1): %s", SDL_GetError());
+    if (!timer) {
+        SDL_Quit();
+        return;
+    }
+    /* let real time pass (a busy sleep, not a pump), so the 1ns deadline is
+     * behind us: the browser's clock is coarser than a nanosecond, which is
+     * exactly what used to let the timer slip through the pump guard twice */
+    SDL_Delay(2);
+    for (int pump = 0; pump < 3; pump++) {
+        const int before = fires;
+        SDL_PumpEvents();
+        const int fired = fires - before;
+        CHECK(fired <= 1, "pump %d ran the 1ns timer %d times (want at most once)", pump, fired);
+        if (pump == 0) {
+            CHECK(fired == 1, "the due 1ns timer fires once in the first pump (%d)", fired);
+        }
+    }
+    CHECK(fires > 0, "the 1ns timer did fire");
+    CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer(ns)");
+    LOGF("test_web: a 1ns repeating timer fired %d times over 3 pumps", fires);
+    SDL_Quit();
+}
+
 /* The WASI side of the runtime has no files: fd_seek must say so instead of
  * reporting success (a wrong answer here used to write at memory offset 0). */
 static void test_wasi_seek_is_rejected(void)
@@ -458,6 +502,75 @@ static void test_browser_driver(void)
     }
     CHECK(saw_wheel, "WHEEL y=-120 from DOM deltaY=120");
 
+    /* The canvas is often displayed at another size than its backing store
+     * (responsive CSS, a stretched fullscreen, a device pixel ratio). A DOM
+     * event is in displayed pixels, SDL works in backing-store pixels: without
+     * the ratio an app sees the mouse at the wrong place, and a position past
+     * the backing size looks like it is outside the window. */
+    {
+        dispatch_js(
+            "window.__sdlopMouse = null;"
+            "const c = document.getElementById('canvas');"
+            "c.style.width = (c.width * 2) + 'px';"
+            "c.style.height = (c.height * 2) + 'px';"
+            "const r = c.getBoundingClientRect();"
+            "c.dispatchEvent(new MouseEvent('mousemove',"
+            "  {clientX: r.left + 100, clientY: r.top + 50, bubbles: true}));");
+        SDL_PumpEvents();
+        float scaled_x = -1.0f, scaled_y = -1.0f;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                scaled_x = e.motion.x;
+                scaled_y = e.motion.y;
+            }
+        }
+        CHECK(scaled_x == 50.0f && scaled_y == 25.0f,
+              "a canvas shown at twice its backing size maps client (100,50) to (%.1f,%.1f), want (50,25)",
+              (double)scaled_x, (double)scaled_y);
+        dispatch_js("const c4 = document.getElementById('canvas');"
+                    "c4.style.width = '';"
+                    "c4.style.height = '';");
+    }
+
+    /* A resize the page makes (its own code, a fullscreen the browser entered,
+     * a DPI change) has to reach the app: the window size, the events and the
+     * software surface all follow the canvas' new backing store. */
+    {
+        int w0 = 0, h0 = 0;
+        SDL_GetWindowSize(w, &w0, &h0);
+        CHECK(w0 > 0 && h0 > 0, "window size %dx%d", w0, h0);
+        dispatch_js(
+            "const c5 = document.getElementById('canvas');"
+            "c5.width = c5.width + 32;"
+            "c5.height = c5.height + 16;"
+            "window.dispatchEvent(new Event('resize'));");
+        SDL_PumpEvents();
+        bool saw_resized = false, saw_pixel_size = false;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_WINDOW_RESIZED && e.window.data1 == w0 + 32 && e.window.data2 == h0 + 16) {
+                saw_resized = true;
+            }
+            if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && e.window.data1 == w0 + 32 &&
+                e.window.data2 == h0 + 16) {
+                saw_pixel_size = true;
+            }
+        }
+        int w1 = 0, h1 = 0;
+        SDL_GetWindowSize(w, &w1, &h1);
+        CHECK(w1 == w0 + 32 && h1 == h0 + 16,
+              "a page resize moved the window from %dx%d to %dx%d (want %dx%d)", w0, h0, w1, h1, w0 + 32, h0 + 16);
+        CHECK(saw_resized, "WINDOW_RESIZED %dx%d from a page resize", w0 + 32, h0 + 16);
+        CHECK(saw_pixel_size, "WINDOW_PIXEL_SIZE_CHANGED %dx%d from a page resize", w0 + 32, h0 + 16);
+        SDL_Surface *resized = SDL_GetWindowSurface(w);
+        CHECK(resized && resized->w == w1 && resized->h == h1,
+              "the software surface follows the resize (%dx%d)", resized ? resized->w : 0, resized ? resized->h : 0);
+        /* no feedback loop: SDL's own resize must not come back as an event */
+        SDL_FlushEvents(SDL_EVENT_WINDOW_RESIZED, SDL_EVENT_WINDOW_RESIZED);
+        SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
+        while (SDL_PollEvent(&e)) { }
+    }
+
     /* GL context creation (WebGL) */
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_Window *gw = SDL_CreateWindow("webgl", 64, 64, SDL_WINDOW_OPENGL);
@@ -659,6 +772,7 @@ int main(void)
     test_keymap_table();
     test_qsort_equal_keys();
     test_timers_do_not_starve();
+    test_sub_millisecond_timer();
     test_wasi_seek_is_rejected();
 
     if (!in_browser) {

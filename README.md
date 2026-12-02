@@ -516,7 +516,21 @@ Notes:
   there is input - a 1 Hz app still sees input one frame after it happens);
 * a pump pass runs each due timer at most once: a repeating timer whose callback
   takes longer than its interval is re-armed for the next frame instead of
-  running again inside the same pump (which would freeze the page);
+  running again inside the same pump (which would freeze the page). The pass
+  counts passes instead of comparing timestamps, because the browser's clock is
+  coarser than the nanoseconds SDL counts in: `SDL_AddTimerNS(1, ...)` used to
+  slip through the guard twice per pump; timers created *during* a pass wait for
+  the next one, so a callback that keeps adding timers cannot spin;
+* DOM input is in CSS pixels, SDL is in canvas backing-store pixels. Mouse
+  coordinates are scaled by the ratio, so a canvas displayed at twice its
+  backing size (responsive CSS, a stretched fullscreen, a scaled layout) reports
+  `(200,100)` as `(100,50)` instead of putting the pointer outside the window;
+* a resize the page makes - its own code, a fullscreen the browser entered or
+  left, a device-pixel-ratio change - reaches the app as
+  `SDL_EVENT_WINDOW_RESIZED` / `SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED`, and in
+  fullscreen the canvas renders at the display's real pixels instead of
+  stretching its old backing store; SDL's own `SDL_SetWindowSize` does not come
+  back as an event;
 * the page owns the lock keys. The DOM modifier mask in a key event already
   carries the new Caps/Num/Scroll Lock state, so `SDL_GetModState()` reports it
   and the library does not toggle it a second time;
@@ -536,9 +550,15 @@ Notes:
   `getParameter()`, and any result that is an object - a binding, a framebuffer
   attachment, `GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING` - comes back as the GL
   name (`GL_ARRAY_BUFFER_BINDING` -> the name `glGenBuffers` handed out);
-* `glGetString` gives every queried name its own storage, like GL does: the
-  pointer an app keeps from `glGetString(GL_VERSION)` still reads as a version
-  after `GL_VENDOR`/`GL_RENDERER` were queried;
+* `glGetString` gives every queried name its own storage *per context*, like GL
+  does: the pointer an app keeps from `glGetString(GL_VERSION)` still reads as a
+  version after `GL_VENDOR`/`GL_RENDERER` were queried, and creating or
+  destroying another context does not move it;
+* a zero or stale object name is `GL_INVALID_VALUE` and the call does nothing,
+  as GL says - it is not handed to WebGL, where passing `null` for a program or
+  shader throws a `TypeError` that would take the whole module (the page) down.
+  `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
+  `glUseProgram(0)` still unbind;
 * a scalar answer to `glGetVertexAttribfv` is written as the `GLfloat` it is
   (an integer view read back as a float is a denormal such as 5.6e-45);
 * GLES spellings whose WebGL method is named differently are mapped
@@ -566,18 +586,20 @@ Notes:
 `run_node_test.mjs` (runs a module under node: no DOM, so the dummy driver) and
 `run_browser_test.mjs` (serves the build directory and drives headless Chromium
 through puppeteer-core). `test_web` covers both environments - node: dummy
-driver + keymap table; browser: window on `#canvas`, synthetic
+driver + keymap table + sorting + timers; browser: window on `#canvas`, synthetic
 `KeyboardEvent`/`MouseEvent`/`WheelEvent` injected with `sdlop_host_eval()`
-flowing through the DOM listeners into the SDL queue, `beforeunload` close
-request, WebGL context + `glGetString`, software-surface blit with the canvas
-read back to prove the pixels arrived (the clear color is read back too, so a
+flowing through the DOM listeners into the SDL queue (including a canvas shown at
+twice its backing size), a page-made resize, `beforeunload` close request, WebGL
+context + `glGetString`, software-surface blit with the canvas read back to prove
+the pixels arrived (the clear color is read back too, so a
 dispatcher that drops a call cannot pass on `glGetError` alone) - while
 `test_web_gl` drives a whole
 resource workflow (shaders, program, scalar and matrix uniforms, VBO, texture,
 FBO + renderbuffer, draw, `glReadPixels`, state queries incl. object-valued
-ones, row alignment, packed 16-bit uploads, independent `glGetString` results,
-scalar `glGetVertexAttribfv` answers, the GLES spellings, deferred deletion,
-deletes) and `test_web_frames` / `test_web_rate` prove the
+ones, row alignment, packed 16-bit uploads, `glGetString` results that survive a
+second context, stale names that answer `GL_INVALID_VALUE` without taking the
+module down, scalar `glGetVertexAttribfv` answers, the GLES spellings, deferred
+deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
 `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
 `SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
 still dispatches events immediately.

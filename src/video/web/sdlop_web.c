@@ -198,26 +198,29 @@ char *SDLOP_WebCopyString(const char *text)
 }
 
 /* ---------------------------------------------------------------- */
-/* GL strings: one grow-only slot per queried name                  */
+/* GL strings: one grow-only slot per (context, queried name)       */
 /* ---------------------------------------------------------------- */
 
-typedef struct
+/* GL keeps a string valid for as long as the context that returned it lives,
+ * so the slots cannot be shared between contexts: creating or destroying a
+ * second context must not disturb what the first one handed out. */
+typedef struct SDLOP_WebGLStringSlot
 {
-    GLenum name;   /* 0 = unused (GL_INVALID_ENUM is not a string name) */
+    int context;   /* runtime context handle */
+    GLenum name;   /* GL_VERSION, GL_VENDOR, ... */
     char *text;
     size_t capacity; /* bytes, terminator included */
-} WebGLStringSlot;
+    struct SDLOP_WebGLStringSlot *next;
+} SDLOP_WebGLStringSlot;
 
-static WebGLStringSlot gl_strings[8];
+static SDLOP_WebGLStringSlot *gl_strings;
 
 #define SDLOP_WEB_GL_STRING_MAX 65535 /* GL strings are tiny; refuse nonsense */
 
-char *SDLOP_WebGLString(int name, int len)
+char *SDLOP_WebGLString(int context, int name, int len)
 {
-    int i;
+    SDLOP_WebGLStringSlot *slot;
     size_t need;
-    WebGLStringSlot *slot;
-    WebGLStringSlot *free_slot = NULL;
 
     if (len < 0) {
         len = 0;
@@ -227,29 +230,20 @@ char *SDLOP_WebGLString(int name, int len)
     }
     need = (size_t)len + 1;
 
-    for (i = 0; i < (int)SDL_arraysize(gl_strings); i++) {
-        if (gl_strings[i].text && gl_strings[i].name == (GLenum)name) {
-            slot = &gl_strings[i];
+    for (slot = gl_strings; slot; slot = slot->next) {
+        if (slot->context == context && (int)slot->name == name) {
             break;
         }
     }
-    if (i == (int)SDL_arraysize(gl_strings)) {
-        for (i = 0; i < (int)SDL_arraysize(gl_strings); i++) {
-            if (!gl_strings[i].text) {
-                free_slot = &gl_strings[i];
-                break;
-            }
+    if (!slot) {
+        slot = (SDLOP_WebGLStringSlot *)SDL_calloc(1, sizeof(*slot));
+        if (!slot) {
+            return NULL;
         }
-        if (!free_slot) {
-            /* every slot is taken by a name that was already queried: reuse
-             * the first one rather than fail, a context only has a handful */
-            free_slot = &gl_strings[0];
-            SDL_free(free_slot->text);
-            free_slot->text = NULL;
-            free_slot->capacity = 0;
-        }
-        slot = free_slot;
+        slot->context = context;
         slot->name = (GLenum)name;
+        slot->next = gl_strings;
+        gl_strings = slot;
     }
     if (!slot->text || slot->capacity < need) {
         /* grow in fixed steps so the pointer stays put for the usual case
@@ -266,14 +260,18 @@ char *SDLOP_WebGLString(int name, int len)
     return slot->text;
 }
 
-void SDLOP_WebGLStringReset(void)
+void SDLOP_WebGLStringRelease(int context)
 {
-    int i;
-    for (i = 0; i < (int)SDL_arraysize(gl_strings); i++) {
-        SDL_free(gl_strings[i].text);
-        gl_strings[i].text = NULL;
-        gl_strings[i].capacity = 0;
-        gl_strings[i].name = 0;
+    SDLOP_WebGLStringSlot **link = &gl_strings;
+    while (*link) {
+        SDLOP_WebGLStringSlot *slot = *link;
+        if (slot->context == context) {
+            *link = slot->next;
+            SDL_free(slot->text);
+            SDL_free(slot);
+        } else {
+            link = &slot->next;
+        }
     }
 }
 
@@ -429,12 +427,39 @@ void SDLOP_WebOnBeforeUnload(void)
     SDLOP_SendSimpleEvent(SDL_EVENT_TERMINATING);
 }
 
+/* The canvas backing store is the window's pixel size, so the software
+ * surface has to be reallocated whenever that changes - including when the page
+ * changed it, not SDL. */
+static bool web_set_surface_size(SDL_Window *window, int width, int height)
+{
+    if (!window || !window->surface) {
+        return true;
+    }
+    void *pixels = realloc(window->surface->pixels, (size_t)width * 4u * (size_t)height);
+    if (!pixels) {
+        return SDL_OutOfMemory();
+    }
+    window->surface->pixels = pixels;
+    window->surface->w = width;
+    window->surface->h = height;
+    window->surface->pitch = width * 4;
+    return true;
+}
+
+/* A resize the page made (its own code, a fullscreen the browser entered or
+ * left, a device-pixel-ratio change) rather than one SDL asked for. */
 void SDLOP_WebOnResize(int win, int width, int height)
 {
     SDL_Window *w = SDLOP_WebWindowFromHost(win);
-    if (!w) {
+    if (!w || width <= 0 || height <= 0) {
         return;
     }
+    if (w->w == width && w->h == height) {
+        return; /* the size SDL already knows: nothing happened */
+    }
+    web_set_surface_size(w, width, height);
+    w->w = width;
+    w->h = height;
     SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_RESIZED, width, height);
     SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, width, height);
 }
@@ -546,15 +571,8 @@ static bool web_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window)
     if (d) {
         sdlop_host_win_set_size(d->host, window->w, window->h);
     }
-    if (window->surface) {
-        void *pixels = realloc(window->surface->pixels, (size_t)window->w * 4u * (size_t)window->h);
-        if (!pixels) {
-            return SDL_OutOfMemory();
-        }
-        window->surface->pixels = pixels;
-        window->surface->w = window->w;
-        window->surface->h = window->h;
-        window->surface->pitch = window->w * 4;
+    if (!web_set_surface_size(window, window->w, window->h)) {
+        return false;
     }
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, window->w, window->h);
@@ -797,8 +815,6 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("WebGL make-current failed");
         return NULL;
     }
-    /* GL strings belong to the context that produced them */
-    SDLOP_WebGLStringReset();
     d->gl_context = gl;
     return (void *)(intptr_t)gl;
 }
@@ -825,8 +841,9 @@ static void web_GL_DeleteContext(SDLop_VideoDevice *device, void *context)
     (void)device;
     int gl = (int)(intptr_t)context;
     sdlop_host_gl_destroy(gl);
-    /* the strings of a destroyed context are not valid any more */
-    SDLOP_WebGLStringReset();
+    /* the strings of *this* context are not valid any more - the ones another
+     * live context handed out still are */
+    SDLOP_WebGLStringRelease(gl);
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
         WebWindowData *d = (WebWindowData *)w->driverdata;
         if (d && d->gl_context == gl) {

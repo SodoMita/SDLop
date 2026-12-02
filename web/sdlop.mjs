@@ -47,6 +47,7 @@ const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
 const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
 const GL_HALF_FLOAT = 0x140B;
 const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
+const GL_INVALID_VALUE = 0x0501;
 
 /* GLES entry points whose WebGL method is named differently. Deriving the
  * method from the C name (drop "gl", lowercase the next letter) gets these
@@ -475,6 +476,10 @@ export class SDLopHost {
         return typeof document !== "undefined" ? document : null;
     }
 
+    win() {
+        return typeof window !== "undefined" ? window : null;
+    }
+
     canvasFor(handle) {
         const entry = this.canvases.get(handle);
         return entry ? entry.canvas : null;
@@ -527,7 +532,16 @@ export class SDLopHost {
                     (doc.body || doc.documentElement).appendChild(canvas);
                 }
                 const handle = host.nextCanvas++;
-                host.canvases.set(handle, { canvas, listening: false, locked: false, id });
+                host.canvases.set(handle, {
+                    canvas,
+                    listening: false,
+                    locked: false,
+                    id,
+                    /* the backing-store size SDL has been told about: anything
+                     * else that changes canvas.width/height is a resize the app
+                     * has to hear about */
+                    sdlSize: [canvas.width, canvas.height],
+                });
                 return handle;
             },
             sdlop_host_win_destroy(handle) {
@@ -535,11 +549,20 @@ export class SDLopHost {
                 if (!entry) {
                     return;
                 }
-                if (entry.listening && entry.canvas.removeEventListener) {
-                    for (const [type, fn] of entry.handlers || []) {
-                        entry.canvas.removeEventListener(type, fn);
+                if (entry.listening) {
+                    for (const [target, type, fn] of entry.handlers || []) {
+                        if (target && target.removeEventListener) {
+                            target.removeEventListener(type, fn);
+                        }
+                    }
+                    entry.handlers = [];
+                }
+                for (const observer of entry.observers || []) {
+                    if (observer && observer.disconnect) {
+                        observer.disconnect();
                     }
                 }
+                entry.observers = [];
                 if (handle !== 0 && entry.canvas.remove) {
                     entry.canvas.remove();
                 }
@@ -555,9 +578,15 @@ export class SDLopHost {
             },
             sdlop_host_win_set_size(handle, width, height) {
                 const canvas = host.canvasFor(handle);
+                const entry = host.canvases.get(handle);
                 if (canvas) {
                     canvas.width = width;
                     canvas.height = height;
+                }
+                if (entry) {
+                    /* SDL asked for this size: it is the baseline, not a
+                     * resize it needs to be told about */
+                    entry.sdlSize = [width, height];
                 }
             },
             sdlop_host_win_listen(handle) {
@@ -569,14 +598,85 @@ export class SDLopHost {
                 entry.handlers = [];
                 const add = (type, fn, options) => {
                     entry.canvas.addEventListener(type, fn, options);
-                    entry.handlers.push([type, fn]);
+                    entry.handlers.push([entry.canvas, type, fn]);
                 };
+                const addOn = (target, type, fn) => {
+                    if (!target || !target.addEventListener) {
+                        return;
+                    }
+                    target.addEventListener(type, fn);
+                    entry.handlers.push([target, type, fn]);
+                };
+                /* A DOM event is in CSS pixels relative to the canvas box, SDL
+                 * works in the canvas' backing-store pixels. The two differ
+                 * whenever the page displays the canvas at another size -
+                 * responsive CSS, a stretched fullscreen, a scaled layout - so
+                 * the position has to be multiplied by the ratio instead of
+                 * being used as it is (200,100 in a canvas shown at twice its
+                 * backing size is (100,50) to the app). */
                 const position = (event) => {
-                    const rect = entry.canvas.getBoundingClientRect
-                        ? entry.canvas.getBoundingClientRect()
-                        : { left: 0, top: 0 };
-                    return [event.clientX - rect.left, event.clientY - rect.top];
+                    const canvas = entry.canvas;
+                    const rect = canvas.getBoundingClientRect
+                        ? canvas.getBoundingClientRect()
+                        : { left: 0, top: 0, width: canvas.width, height: canvas.height };
+                    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+                    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+                    return [(event.clientX - rect.left) * scaleX, (event.clientY - rect.top) * scaleY];
                 };
+                /* The canvas' backing store can change without SDL asking: this
+                 * page's own code, a fullscreen the browser entered or left, a
+                 * device-pixel-ratio change. The app has to hear about it, so
+                 * anything that moves canvas.width/height is reported through
+                 * sdlop_web_on_resize(). SDL's own resizes go through
+                 * sdlop_host_win_set_size(), which moves the baseline first, so
+                 * they do not come back as an event. */
+                const syncSize = () => {
+                    const canvas = entry.canvas;
+                    if (!canvas || !entry.sdlSize) {
+                        return;
+                    }
+                    if (canvas.width === entry.sdlSize[0] && canvas.height === entry.sdlSize[1]) {
+                        return;
+                    }
+                    entry.sdlSize = [canvas.width, canvas.height];
+                    exportsOf().sdlop_web_on_resize(handle, canvas.width, canvas.height);
+                };
+                /* in fullscreen the browser owns the size: render at the
+                 * display's real pixels instead of stretching the old backing
+                 * store, and tell SDL the new size */
+                const fitFullscreen = () => {
+                    const doc = host.doc();
+                    if (!doc || doc.fullscreenElement !== entry.canvas) {
+                        return;
+                    }
+                    const rect = entry.canvas.getBoundingClientRect();
+                    const win = host.win();
+                    const dpr = win && win.devicePixelRatio ? win.devicePixelRatio : 1;
+                    if (rect.width > 0 && rect.height > 0) {
+                        entry.canvas.width = Math.round(rect.width * dpr);
+                        entry.canvas.height = Math.round(rect.height * dpr);
+                    }
+                    syncSize();
+                };
+                addOn(host.win(), "resize", () => {
+                    fitFullscreen();
+                    syncSize();
+                });
+                addOn(host.doc(), "fullscreenchange", () => {
+                    fitFullscreen();
+                    syncSize();
+                });
+                const win = host.win();
+                if (win && typeof win.ResizeObserver === "function") {
+                    /* display-size changes (CSS, layout, a fullscreen the
+                     * browser entered) do not fire a window resize */
+                    const observer = new win.ResizeObserver(() => {
+                        fitFullscreen();
+                        syncSize();
+                    });
+                    observer.observe(entry.canvas);
+                    (entry.observers || (entry.observers = [])).push(observer);
+                }
                 add("mousemove", (event) => {
                     const [x, y] = position(event);
                     exportsOf().sdlop_web_on_mouse_move(handle, x, y, event.movementX || 0, event.movementY || 0);
@@ -669,9 +769,14 @@ export class SDLopHost {
                 /* each context owns its object names: WebGL objects cannot be
                  * shared with another context */
                 host.contexts.set(id, {
+                    id,
                     ctx,
                     canvas,
                     handles: new GLHandles(),
+                    /* GL error this runtime owes the app (a name that does not
+                     * name a live object is GL_INVALID_VALUE, which WebGL
+                     * cannot be asked for because it throws instead) */
+                    error: 0,
                     /* glPixelStorei state: rows of uploaded and read-back
                      * images are padded to these (GL's defaults are 4) */
                     pack: 4,
@@ -800,10 +905,16 @@ export class SDLopHost {
          * object where the C side passed the GLuint. `rawNames` keeps the
          * numbers for glDelete* (the registry entry has to go as well). */
         let rawNames = null;
+        let missingObject = false;
         if (handles) {
             rawNames = args.slice();
             for (const index of handles) {
                 args[index] = registry.deref(args[index]);
+                if (args[index] === null || args[index] === undefined) {
+                    /* 0 ("no object"), a name that never was, or one whose
+                     * object is gone */
+                    missingObject = true;
+                }
             }
         }
         /* WebGL has no glGetString: the string entry points are getParameter()
@@ -834,8 +945,33 @@ export class SDLopHost {
             return typeof value === "number" ? value : 0;
         };
         const [kindName, kindArg] = kind.split(":");
+        /* A zero or stale object name is GL_INVALID_VALUE and the call does
+         * nothing (GL 2.0 / ES 2.0 "Errors"). Handing the null to WebGL instead
+         * throws "parameter 1 is not of type 'WebGLProgram'", which the runtime
+         * cannot recover from: the whole module dies. The exceptions are the
+         * calls where GL defines "names nothing" as ordinary input: glIs*
+         * answers false, glDelete* ignores it, glBind*(.., 0)/glUseProgram(0)
+         * unbind, glFramebuffer*(.., 0) detaches, and the uniform setters
+         * ignore the -1 that a failed glGetUniformLocation returns. */
+        const acceptsMissingObject = kindName === "deleten" || kindName === "uniformv" ||
+            kindName === "uniformm" || name.startsWith("glIs") || name.startsWith("glDelete") ||
+            name.startsWith("glBind") || name === "glUseProgram" ||
+            name === "glFramebufferTexture2D" || name === "glFramebufferRenderbuffer";
+        if (missingObject && !acceptsMissingObject) {
+            rendering.error = GL_INVALID_VALUE;
+            return kindName.startsWith("location") ? -1 : 0;
+        }
         switch (kindName) {
         case "plain": {
+            if (name === "glGetError") {
+                const pending = rendering.error | 0;
+                if (pending) {
+                    /* the error this runtime owed the app, before the ones the
+                     * context itself is holding */
+                    rendering.error = 0;
+                    return pending;
+                }
+            }
             if (name === "glPixelStorei") {
                 /* the alignment decides how the pixel transfers below are
                  * sized: glPixelStorei(GL_UNPACK_ALIGNMENT, 1) means "rows are
@@ -902,11 +1038,12 @@ export class SDLopHost {
         case "getstring": {
             const value = call(...args);
             const text = value === null || value === undefined ? "" : String(value);
-            /* One slot per name: an application keeps the pointer it got from
-             * glGetString(GL_VERSION), and a later GL_VENDOR query must not
-             * write over it. The slot has room for the string and its
-             * terminator, so nothing is truncated and nothing overruns. */
-            const ptr = this.instance.exports.sdlop_web_gl_string(args[0], text.length);
+            /* One slot per (context, name): an application keeps the pointer it
+             * got from glGetString(GL_VERSION), so a later GL_VENDOR query - in
+             * this context or in another one - must not write over it. The slot
+             * has room for the string and its terminator, so nothing is
+             * truncated and nothing overruns. */
+            const ptr = this.instance.exports.sdlop_web_gl_string(rendering.id, args[0], text.length);
             if (!ptr) {
                 return 0;
             }

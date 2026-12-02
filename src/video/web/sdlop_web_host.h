@@ -120,14 +120,15 @@ int SDLOP_WebScratchSize(void);
 char *SDLOP_WebCopyString(const char *text);
 
 /* Storage for GL string results (glGetString and friends). A GL string stays
- * valid for the life of the context, so every queried name gets its own
- * slot: asking for GL_VENDOR must not overwrite the pointer an application
- * already holds for GL_VERSION. The slot holds len bytes plus a terminator;
- * NULL when len is out of range. */
+ * valid for the life of the context that returned it, so every queried name
+ * gets its own slot *per context*: asking for GL_VENDOR must not overwrite the
+ * pointer an application already holds for GL_VERSION, and creating or
+ * destroying another context must not move it either. The slot holds len bytes
+ * plus a terminator; NULL when len is out of range. */
 SDLOP_WEB_EXPORT(sdlop_web_gl_string)
-char *SDLOP_WebGLString(int name, int len);
-/* Drop every slot (strings belong to a context). */
-void SDLOP_WebGLStringReset(void);
+char *SDLOP_WebGLString(int context, int name, int len);
+/* Drop the slots of one (destroyed) context. */
+void SDLOP_WebGLStringRelease(int context);
 
 /* ------------------------------------------------------------------ */
 /* helpers shared with the rest of the library                         */
