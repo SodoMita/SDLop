@@ -2153,3 +2153,13 @@ SDL_SystemTheme SDL_GetSystemTheme(void)
     }
     return SDL_SYSTEM_THEME_UNKNOWN;
 }
+
+#ifndef SDLop_VIDEO_ANDROID
+/* Public SDLop extension (SDL3/SDLop.h). The Android surface-destruction
+ * handshake is meaningless off Android (no Java SurfaceHolder), so this is a
+ * no-op. The real implementation lives in src/video/android/sdlop_android.c. */
+void SDLop_AndroidSetRenderingActive(bool active)
+{
+    (void)active;
+}
+#endif

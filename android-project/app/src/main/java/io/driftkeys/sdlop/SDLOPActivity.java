@@ -169,7 +169,12 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
 
     @Override
     protected void onDestroy() {
-        nativeDestroy();
+        // isFinishing() is true when the Activity is going away for good (back
+        // press / finish()); false for a config-change recreation (rotation,
+        // density, etc.). Only a final finish should quit the native loop -
+        // recreation keeps it alive so the new Activity's surface rebinds to
+        // the same SDL_Window without a costly teardown/re-init.
+        nativeDestroy(isFinishing());
         super.onDestroy();
     }
 
@@ -196,5 +201,5 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private native void nativeWindowFocusChanged(boolean hasFocus);
     private native void nativePause();
     private native void nativeResume();
-    private native void nativeDestroy();
+    private native void nativeDestroy(boolean finishing);
 }

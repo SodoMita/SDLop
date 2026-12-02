@@ -41,6 +41,27 @@ void SDLOP_Android_InitRuntime(void)
     atomic_store_explicit(&sdlop_android.runtime_ready, true, memory_order_release);
 }
 
+/* Public SDLop extension (SDL3/SDLop.h). The app reports renderer quiescence so
+ * the surface-destruction handshake covers actual GPU shutdown, not just event
+ * delivery. See the header for the contract. */
+void SDLop_AndroidSetRenderingActive(bool active)
+{
+    if (active) {
+        atomic_store_explicit(&sdlop_android.renderer_quiesced, false, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&sdlop_android.renderer_quiesced, true, memory_order_release);
+    /* Release any pending surfaceDestroyed wait. Before runtime init there can
+     * be no pending destruction (and no mutex yet), so just record the state. */
+    if (!atomic_load_explicit(&sdlop_android.runtime_ready, memory_order_acquire)) {
+        return;
+    }
+    pthread_mutex_lock(&sdlop_android.window_mutex);
+    sdlop_android.surface_ack_seq = sdlop_android.surface_destroy_seq;
+    pthread_cond_broadcast(&sdlop_android.surface_cond);
+    pthread_mutex_unlock(&sdlop_android.window_mutex);
+}
+
 /* ------------------------------------------------------------------ */
 /* Touch: SDL3 convention - coordinates normalized 0..1 against the    */
 /* window size, like the wayland/x11 backends.                         */
@@ -145,14 +166,21 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
             case SDLOP_ANDROID_EVENT_SURFACE_DESTROYED:
                 sdlop_android.surface_ready = false;
                 SDLOP_Android_RefreshWindowSurface(sdlop_android.window);
-                /* Acknowledge the destruction so the UI thread's bounded wait
-                 * in nativeSurfaceDestroyed can return. RefreshWindowSurface
-                 * took window_mutex internally and released it, so locking
-                 * here is not nested. */
-                pthread_mutex_lock(&sdlop_android.window_mutex);
-                sdlop_android.surface_ack_seq = sdlop_android.surface_destroy_seq;
-                pthread_cond_broadcast(&sdlop_android.surface_cond);
-                pthread_mutex_unlock(&sdlop_android.window_mutex);
+                /* Acknowledge only once the renderer has actually quiesced.
+                 * The app signals that with SDLop_AndroidSetRenderingActive(false)
+                 * after stopping GPU work and idling the device (on HIDDEN).
+                 * Usually HIDDEN precedes surfaceDestroyed, so it has already
+                 * quiesced and we ack here; otherwise the app's later call acks
+                 * and wakes the UI thread. Acking on mere event delivery would
+                 * let surfaceDestroyed return while a present is still in
+                 * flight. RefreshWindowSurface took window_mutex internally and
+                 * released it, so locking here is not nested. */
+                if (atomic_load_explicit(&sdlop_android.renderer_quiesced, memory_order_acquire)) {
+                    pthread_mutex_lock(&sdlop_android.window_mutex);
+                    sdlop_android.surface_ack_seq = sdlop_android.surface_destroy_seq;
+                    pthread_cond_broadcast(&sdlop_android.surface_cond);
+                    pthread_mutex_unlock(&sdlop_android.window_mutex);
+                }
                 break;
             case SDLOP_ANDROID_EVENT_WINDOW_FOCUS:
                 if (sdlop_android.window) {
@@ -187,14 +215,20 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 }
                 break;
             case SDLOP_ANDROID_EVENT_DESTROY:
-                /* Activity destroyed (possibly for recreation). The native
-                 * thread and the single SDL_Window persist across Activity
-                 * instances, so this is "surface gone / window hidden", NOT a
-                 * quit: a new Activity's surfaceCreated + onResume rebind the
-                 * surface and send SHOWN. Apps quit on SDL_EVENT_QUIT. */
+                /* Activity destroyed. data1 carries Activity.isFinishing():
+                 * - recreation (0): the native thread and the single SDL_Window
+                 *   persist; treat as "surface gone / window hidden" and let a
+                 *   new Activity's surfaceCreated + onResume rebind + SHOWN.
+                 * - final finish (1): the Activity is going away for good, so
+                 *   quit the native loop too - otherwise the thread and its
+                 *   resources would linger in the background after the app is
+                 *   finished. HIDDEN first lets the renderer quiesce cleanly. */
                 sdlop_android.surface_ready = false;
                 if (sdlop_android.window) {
                     SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
+                }
+                if (ev->data1) {
+                    SDLOP_SendQuitEvent();
                 }
                 break;
             case SDLOP_ANDROID_EVENT_TOUCH:
@@ -245,6 +279,10 @@ static bool android_Init(SDLop_VideoDevice *device)
     SDLOP_Android_InitRuntime();
     /* Re-enable event delivery if a previous SDL_Quit set the teardown flag. */
     atomic_store_explicit(&sdlop_android.shutting_down, false, memory_order_release);
+    /* A (re)initialized renderer is active until it reports quiescence; clear
+     * any stale quiesced flag left by a previous run so a relaunch after a
+     * final finish does not auto-ack the first surface destruction. */
+    atomic_store_explicit(&sdlop_android.renderer_quiesced, false, memory_order_release);
 
     int w = sdlop_android.surface_w > 0 ? sdlop_android.surface_w : 1080;
     int h = sdlop_android.surface_h > 0 ? sdlop_android.surface_h : 2280;

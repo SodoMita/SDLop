@@ -41,7 +41,7 @@ typedef enum SDLOP_AndroidEventType
     SDLOP_ANDROID_EVENT_WINDOW_FOCUS,    /* data1=has_focus */
     SDLOP_ANDROID_EVENT_PAUSE,
     SDLOP_ANDROID_EVENT_RESUME,
-    SDLOP_ANDROID_EVENT_DESTROY,
+    SDLOP_ANDROID_EVENT_DESTROY,         /* data1=isFinishing (1=final quit, 0=recreate) */
     SDLOP_ANDROID_EVENT_TOUCH,           /* action,pointer_id,x,y,pressure (pixels) */
     SDLOP_ANDROID_EVENT_KEY,             /* down,keycode,unicode */
     SDLOP_ANDROID_EVENT_INSETS,          /* data1=bottom inset (navigation bar), px */
@@ -92,6 +92,12 @@ typedef struct SDLOP_AndroidState
     pthread_cond_t surface_cond;
     uint64_t surface_destroy_seq;
     uint64_t surface_ack_seq;
+    /* Set by the app via SDLop_AndroidSetRenderingActive(): false while the
+     * renderer is submitting GPU work, true once it has stopped and idled the
+     * device. The SURFACE_DESTROYED ack is gated on this so the Java
+     * surfaceDestroyed callback only returns after renderer shutdown, not
+     * merely after the event was delivered. Defaults to false (active). */
+    _Atomic bool renderer_quiesced;
 
     SDL_Window *window; /* the single SDL_Window, once created */
     SDL_DisplayID display_id;

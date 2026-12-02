@@ -244,3 +244,24 @@ worst-case quads). A real NDK/emulator run was not possible in this sandbox.
 **Still deferred (unchanged, tracked in `docs/android-status.md`):** GL/EGL hooks,
 clipboard, IME/text input, filesystem paths, `SDL_OpenURL`, dialogs, power — these are
 feature gaps, not regressions, and out of scope for this fix pass.
+
+## PR #17 review follow-up (2026-12-01)
+
+Three review findings on the first fix pass were addressed in a follow-up commit.
+These tighten the surface/Activity lifecycle so the guarantees are real, not nominal.
+
+| Finding | Fix |
+|---|---|
+| **[P1] Swapchain outlives a lost surface** | `recreate_surface()` now calls `destroy_swapchain()` (which `vkDeviceWaitIdle`s, then tears down framebuffers/views/swapchain and zeroes `g_swap`) **before** destroying the `VkSurfaceKHR`. Both `VK_ERROR_SURFACE_LOST_KHR` paths (acquire + present) route through `recreate_surface`, so a surface is never destroyed while a swapchain still references it, and the old swapchain handle/arrays are no longer leaked by a subsequent `create_swapchain`. The call is idempotent (a no-op when `WINDOW_HIDDEN` already tore the swapchain down). |
+| **[P2] Surface-destroy ACK only covered event delivery** | The ACK now gates on **renderer quiescence**, not mere event delivery. New public API `SDLop_AndroidSetRenderingActive(bool)` (declared in `SDL3/SDLop.h`, real impl in `sdlop_android.c`, cross-platform no-op in `SDL_video.c` under `#ifndef SDLop_VIDEO_ANDROID`). The demo calls `(false)` on `WINDOW_HIDDEN` *after* idling the device + destroying the swapchain, and `(true)` once rendering resumes. The pump acks `SURFACE_DESTROYED` only if the renderer has already quiesced; otherwise the app's later `(false)` call acks and wakes the UI thread. `nativeSurfaceDestroyed` still waits on the same cond/seq, bounded to 1 s as an ANR backstop. Either ordering (HIDDEN processed before or after the pump sees `SURFACE_DESTROYED`) is race-free: the pump re-checks the quiesced flag and the direct call acks the current sequence. |
+| **[P2] Final Activity destruction left the loop running** | Java `onDestroy` now passes `isFinishing()` to `nativeDestroy(boolean)`. The pump maps `DESTROY` to `WINDOW_HIDDEN` for a config-change recreation (loop persists) but additionally pushes `SDL_EVENT_QUIT` on a **final finish**, so the native loop exits instead of lingering in the background. `main_thread_entry` clears the `main_started` latch when `main()` returns, and `android_Init` clears `shutting_down` + `renderer_quiesced`, so a later fresh launch can restart the loop cleanly (recreation remains a no-op). |
+
+**Verification (follow-up):** all 50 Android TUs recompile clean (0 errors, 0 warnings,
+same flags as above); the Android demo compiles clean with the new `SDLop.h` include;
+the desktop `keyboard_demo` and a standalone `SDLop.h` include compile clean; `nm`
+confirms exactly one `SDLop_AndroidSetRenderingActive` definition per platform (no-op
+stub on desktop, real symbol in `sdlop_android.o` on Android, absent from Android's
+`SDL_video.o`). Java reviewed by hand (no JDK in this sandbox); the `nativeDestroy(Z)`
+JNI signature matches the non-overloaded short name. No NDK/emulator runtime run was
+possible. `keyboard_demo` is desktop-only (the Android build compiles
+`android_vulkan_window`), so the handshake contract change does not affect it.

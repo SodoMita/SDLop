@@ -377,6 +377,32 @@ extern SDL_DECLSPEC bool SDLop_GetRawInputStats(SDLop_RawInputStats *stats);
  */
 extern SDL_DECLSPEC void SDLop_SetWindowClearColor(SDL_Window *window, Uint8 r, Uint8 g, Uint8 b);
 
+/**
+ * Android surface-destruction handshake: report whether the renderer is active.
+ *
+ * On Android the Java UI thread blocks in surfaceDestroyed until the native
+ * renderer has stopped touching the surface. The library cannot know when your
+ * GPU work is done, so you must tell it:
+ *
+ * - Call with `active = false` once you have stopped submitting render work AND
+ *   idled the device (e.g. vkDeviceWaitIdle) and torn down the swapchain, in
+ *   response to SDL_EVENT_WINDOW_HIDDEN. This releases the blocked
+ *   surfaceDestroyed callback. The Android lifecycle delivers HIDDEN (onPause)
+ *   before surfaceDestroyed, so doing this promptly lets the callback return
+ *   without waiting.
+ * - Call with `active = true` when you resume rendering, so a subsequent surface
+ *   destruction waits for you to quiesce again instead of auto-acknowledging.
+ *
+ * If the renderer never reports quiescence, surfaceDestroyed falls back to a
+ * bounded timeout (and logs) rather than blocking the UI thread indefinitely.
+ *
+ * This is a no-op on non-Android platforms.
+ *
+ * \param active true when rendering is (re)starting, false once it has fully
+ *               stopped and the device is idle.
+ */
+extern SDL_DECLSPEC void SDLop_AndroidSetRenderingActive(bool active);
+
 #ifdef __cplusplus
 }
 #endif

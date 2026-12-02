@@ -19,6 +19,7 @@
  */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <SDL3/SDLop.h> /* SDLop_AndroidSetRenderingActive (surface handshake) */
 #include <android/log.h>
 #include <vulkan/vulkan.h>
 #include <string.h>
@@ -343,13 +344,23 @@ static bool create_swapchain(SDL_Window *window)
     return true;
 }
 
+static void destroy_swapchain(void);
+
 /* Tear down the VkSurfaceKHR (which wraps a specific ANativeWindow) and wrap
- * the window's current native window again. Needed after backgrounding: the
- * old surface is bound to a destroyed ANativeWindow and cannot present even
- * after a swapchain rebuild. Pumps events while waiting for the new surface
- * to arrive from the Java UI thread (bounded). */
+ * the window's current native window again. Needed after backgrounding or
+ * VK_ERROR_SURFACE_LOST_KHR: the old surface is bound to a dead ANativeWindow
+ * and cannot present even after a swapchain rebuild. Pumps events while
+ * waiting for the new surface to arrive from the Java UI thread (bounded). */
 static bool recreate_surface(SDL_Window *window)
 {
+    /* A VkSurfaceKHR must outlive every swapchain created from it, and the
+     * swapchain's images/views/framebuffers reference it. Destroy and clear
+     * the swapchain (idling the device first) BEFORE destroying the surface,
+     * otherwise we destroy a surface with a live swapchain (invalid lifetime)
+     * and create_swapchain() would overwrite the old handle/arrays, leaking
+     * them. Idempotent: a no-op if HIDDEN already tore the swapchain down. */
+    destroy_swapchain();
+
     PFN_vkDestroySurfaceKHR destroySurface = VK_FN(g_instance, vkDestroySurfaceKHR);
     if (g_surface) {
         destroySurface(g_instance, g_surface, NULL);
@@ -591,6 +602,12 @@ int main(int argc, char *argv[])
                 LOGI("window hidden: pausing rendering");
                 surface_valid = false;
                 destroy_swapchain(); /* vkDeviceWaitIdle + tear down swapchain */
+                /* Tell the library the renderer has quiesced. This is what
+                 * releases the blocked Java surfaceDestroyed callback - the
+                 * handshake waits for renderer shutdown, not mere event
+                 * delivery, so it must be signalled only after the device is
+                 * idle and the swapchain is gone. */
+                SDLop_AndroidSetRenderingActive(false);
                 break;
             case SDL_EVENT_WINDOW_SHOWN:
                 LOGI("window shown: scheduling surface recreation");
@@ -614,6 +631,9 @@ int main(int argc, char *argv[])
             if (recreate_surface(window) && create_swapchain(window)) {
                 surface_valid = true;
                 need_surface_recreate = false;
+                /* Rendering resumes: a later surface destruction must wait for
+                 * us to quiesce again rather than auto-acknowledging. */
+                SDLop_AndroidSetRenderingActive(true);
             }
         }
         if (!surface_valid) {

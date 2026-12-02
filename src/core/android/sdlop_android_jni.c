@@ -73,6 +73,13 @@ static void *main_thread_entry(void *arg)
     LOGI("native main thread starting");
     int rc = main(0, NULL);
     LOGI("native main() returned %d", rc);
+    /* main() only returns on a final Activity finish (SDL_EVENT_QUIT) or a
+     * fatal init error - not on recreation, where the loop keeps running.
+     * Clear the "started" latch so a later fresh launch can start a new loop
+     * instead of being a permanent no-op. The latch means "currently running",
+     * and main() has already called SDL_Quit() by this point, so a restart
+     * re-initializes cleanly. */
+    atomic_store_explicit(&sdlop_android.main_started, false, memory_order_release);
     return NULL;
 }
 
@@ -102,8 +109,10 @@ JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz, jboolean ha
 
 /* Static native method (the Java side runs it from a static Runnable that does
  * not capture the Activity), so the second argument is a jclass, not a jobject.
- * The native main() runs once per process and persists across Activity
- * recreation; a second call (from a recreated Activity) is a no-op. */
+ * The native main() persists across Activity recreation, so a second call from
+ * a recreated Activity is a no-op (the latch is already set). After a FINAL
+ * finish (isFinishing -> SDL_EVENT_QUIT) main() returns and main_thread_entry
+ * clears the latch, so a later fresh launch can start the loop again. */
 JNIEXPORT void JNICALL JNI_FN(nativeRunMain)(JNIEnv *env, jclass clazz)
 {
     (void)env;
@@ -158,16 +167,18 @@ JNIEXPORT void JNICALL JNI_FN(nativeSurfaceDestroyed)(JNIEnv *env, jobject thiz)
     ev.type = SDLOP_ANDROID_EVENT_SURFACE_DESTROYED;
     SDLOP_Android_PushEvent(&ev);
 
-    /* Block the UI thread until the native main thread has observed the
-     * destruction (it acks from android_PumpEvents), so Android does not reuse
-     * or free the underlying Surface while SDL might still touch it. The wait
-     * is bounded to avoid an ANR if the app is stalled.
+    /* Block the UI thread until the renderer has quiesced, so Android does not
+     * reuse or free the underlying Surface while a present is still in flight.
+     * The ack is gated on renderer shutdown, NOT mere event delivery: the pump
+     * acks SURFACE_DESTROYED only if the app has already reported quiescence via
+     * SDLop_AndroidSetRenderingActive(false), and that call also acks directly.
+     * The wait is bounded to avoid an ANR if the app never quiesces.
      *
-     * Contract: this is a backstop, not a substitute for the app stopping GPU
-     * work. The Android lifecycle delivers onPause (-> SDL_EVENT_WINDOW_HIDDEN)
-     * before surfaceDestroyed; apps MUST stop submitting render work on HIDDEN
-     * and idle the device. The demo does exactly that. The ack here only
-     * confirms the event loop has seen the event. */
+     * Contract: the Android lifecycle delivers onPause (-> SDL_EVENT_WINDOW_HIDDEN)
+     * before surfaceDestroyed; apps MUST stop submitting render work on HIDDEN,
+     * idle the device, tear down the swapchain, then call
+     * SDLop_AndroidSetRenderingActive(false). The demo does exactly that, so the
+     * callback normally returns without waiting. */
     pthread_mutex_lock(&sdlop_android.window_mutex);
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -238,11 +249,15 @@ JNIEXPORT void JNICALL JNI_FN(nativeResume)(JNIEnv *env, jobject thiz)
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz)
+JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)
 {
     (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
     ev.type = SDLOP_ANDROID_EVENT_DESTROY;
+    /* Activity.isFinishing(): true when the Activity is going away for good
+     * (back press / finish()), false for a config-change recreation. The pump
+     * quits the native loop only on a final finish. */
+    ev.data1 = finishing ? 1 : 0;
     SDLOP_Android_PushEvent(&ev);
     if (sdlop_android.activity) {
         (*env)->DeleteGlobalRef(env, sdlop_android.activity);
