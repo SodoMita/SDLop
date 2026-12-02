@@ -72,8 +72,6 @@ typedef struct SDLOP_AndroidState
     pthread_mutex_t window_mutex;
     ANativeWindow *native_window;
     int surface_w, surface_h;
-    bool surface_ready;
-    bool app_resumed;
 
     /* One-time runtime init (ring/eventfd/mutex/cond). Performed in nativeInit
      * on the Java UI thread BEFORE Thread.start() launches the native main

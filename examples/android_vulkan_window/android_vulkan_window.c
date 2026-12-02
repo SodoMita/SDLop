@@ -617,7 +617,11 @@ int main(int argc, char *argv[])
                 LOGI("window resized to %dx%d", ev.window.data1, ev.window.data2);
                 if (surface_valid) {
                     destroy_swapchain();
-                    create_swapchain(window);
+                    if (!create_swapchain(window)) {
+                        /* Rebuild from the surface up on the next iteration. */
+                        surface_valid = false;
+                        need_surface_recreate = true;
+                    }
                 }
                 break;
             default:
@@ -655,7 +659,10 @@ int main(int argc, char *argv[])
         }
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
             destroy_swapchain();
-            create_swapchain(window);
+            if (!create_swapchain(window)) {
+                surface_valid = false;
+                need_surface_recreate = true;
+            }
             continue;
         }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
@@ -754,7 +761,10 @@ int main(int argc, char *argv[])
             need_surface_recreate = true;
         } else if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
             destroy_swapchain();
-            create_swapchain(window);
+            if (!create_swapchain(window)) {
+                surface_valid = false;
+                need_surface_recreate = true;
+            }
         } else if (pres != VK_SUCCESS) {
             LOGE("vkQueuePresentKHR failed: %d", (int)pres);
         }

@@ -265,3 +265,34 @@ stub on desktop, real symbol in `sdlop_android.o` on Android, absent from Androi
 JNI signature matches the non-overloaded short name. No NDK/emulator runtime run was
 possible. `keyboard_demo` is desktop-only (the Android build compiles
 `android_vulkan_window`), so the handshake contract change does not affect it.
+
+## Additional sweep (2026-12-01, second follow-up commit)
+
+A fresh pass over the backend, JNI, Java, sensor path and demo after the review
+fixes. Concrete issues fixed:
+
+| Finding | Severity | Fix |
+|---|---|---|
+| **Window visibility flag never updated** | P3 | The pump drives `WINDOW_HIDDEN`/`SHOWN` from the Activity lifecycle (PAUSE/RESUME/DESTROY), not via `SDL_Show/HideWindow`, so it never touched `window->flags`. `SDL_GetWindowFlags()` therefore always reported "shown" even while backgrounded — wrong for any app that polls the flag instead of the event. The pump now sets/clears `SDL_WINDOW_HIDDEN` alongside the events (matching the win32 backend and SDL3's centralized behaviour). |
+| **Dead state: `surface_ready`, `app_resumed`** | P4 | Both fields were written (surface/lifecycle handlers) but never read anywhere. Removed them and their write sites; surface availability is already tracked via `native_window != NULL` and the app's own state. |
+| **`nativeDestroy` could drop a newer Activity's ref** | P4 | The global-ref release was unconditional. `nativeInit`'s own comment anticipates it running before the previous `nativeDestroy`; in that ordering the old `nativeDestroy` would delete the *new* Activity's ref. Now guarded with `IsSameObject(env, activity, thiz)` so the release is order-independent. (Android's usual old-`onDestroy`-before-new-`onCreate` ordering already avoided this; the guard makes it robust regardless.) |
+| **Demo ignored `create_swapchain()` failure** | P4 | The RESIZED and acquire/present `OUT_OF_DATE`/`SUBOPTIMAL` paths called `create_swapchain()` without checking the result; a failure left a null swapchain handle for the next acquire. They now fall back to surface recreation (`surface_valid=false; need_surface_recreate=true`) on failure. |
+
+Verified clean again: 50 Android TUs + JNI + Android demo (0 errors / 0 warnings),
+desktop `keyboard_demo`, and the desktop no-op stub symbol still present.
+
+**Found but deferred (minor / needs Java plumbing, not regressions):**
+- **Display orientation & bounds are static.** `android_Init` adds the display as
+  `SDL_ORIENTATION_PORTRAIT` and nothing updates `current_orientation` or the mode
+  on rotation, so `SDL_GetDisplayOrientation()`/`SDL_GetDisplayBounds()` stay at the
+  initial portrait values. A correct fix needs a Java→native orientation bridge
+  (`Display.getRotation()` / `Configuration.orientation`); a width>height heuristic
+  would misreport tablets whose natural orientation is landscape. Window size *is*
+  updated on resize, which is what the demo and most apps use.
+- **`SDLOP_ANDROID_EVENT_INSETS` has no producer.** Reserved for navigation-bar /
+  cutout insets; `WindowInsets` is not bridged from Java, so an edge-to-edge overlay
+  keyboard cannot yet stay clear of the gesture bar. Commented as deferred.
+- **`configChanges` omits `density|locale|fontScale|mcc|mnc`.** These therefore
+  trigger Activity recreation rather than in-place handling — now harmless because
+  recreation is handled correctly (loop persists, surface rebuilds), but listing
+  them would avoid needless teardown/rebuild cycles.

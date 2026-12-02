@@ -155,16 +155,13 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
             const SDLOP_AndroidEvent *ev = &batch[i];
             switch (ev->type) {
             case SDLOP_ANDROID_EVENT_SURFACE_CREATED:
-                sdlop_android.surface_ready = true;
                 SDLOP_Android_RefreshWindowSurface(sdlop_android.window);
                 break;
             case SDLOP_ANDROID_EVENT_SURFACE_CHANGED:
-                sdlop_android.surface_ready = true;
                 SDLOP_Android_RefreshWindowSurface(sdlop_android.window);
                 android_HandleResize(ev->data1, ev->data2);
                 break;
             case SDLOP_ANDROID_EVENT_SURFACE_DESTROYED:
-                sdlop_android.surface_ready = false;
                 SDLOP_Android_RefreshWindowSurface(sdlop_android.window);
                 /* Acknowledge only once the renderer has actually quiesced.
                  * The app signals that with SDLop_AndroidSetRenderingActive(false)
@@ -203,14 +200,18 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 }
                 break;
             case SDLOP_ANDROID_EVENT_PAUSE:
-                sdlop_android.app_resumed = false;
                 if (sdlop_android.window) {
+                    /* Visibility here is driven by the Activity lifecycle, not
+                     * SDL_Show/HideWindow, so update the HIDDEN flag ourselves
+                     * (as the win32 backend does) to keep SDL_GetWindowFlags
+                     * truthful for apps that poll it instead of the event. */
+                    sdlop_android.window->flags |= SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
                 }
                 break;
             case SDLOP_ANDROID_EVENT_RESUME:
-                sdlop_android.app_resumed = true;
                 if (sdlop_android.window) {
+                    sdlop_android.window->flags &= ~SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_SHOWN, 0, 0);
                 }
                 break;
@@ -223,8 +224,8 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                  *   quit the native loop too - otherwise the thread and its
                  *   resources would linger in the background after the app is
                  *   finished. HIDDEN first lets the renderer quiesce cleanly. */
-                sdlop_android.surface_ready = false;
                 if (sdlop_android.window) {
+                    sdlop_android.window->flags |= SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
                 }
                 if (ev->data1) {
@@ -239,6 +240,10 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                  * touch-driven overlay keyboard; intentionally unhandled. */
                 break;
             case SDLOP_ANDROID_EVENT_INSETS:
+                /* Reserved for navigation-bar / display-cutout insets. No Java
+                 * producer yet (WindowInsets is not bridged), so this is a
+                 * no-op; an edge-to-edge overlay keyboard would consume the
+                 * bottom inset to stay clear of the gesture bar. Deferred. */
                 break;
             case SDLOP_ANDROID_EVENT_ACCEL: {
                 sdlop_android.accel[0] = ev->x;

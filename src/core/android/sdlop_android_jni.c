@@ -251,7 +251,6 @@ JNIEXPORT void JNICALL JNI_FN(nativeResume)(JNIEnv *env, jobject thiz)
 
 JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)
 {
-    (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
     ev.type = SDLOP_ANDROID_EVENT_DESTROY;
     /* Activity.isFinishing(): true when the Activity is going away for good
@@ -259,7 +258,11 @@ JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean
      * quits the native loop only on a final finish. */
     ev.data1 = finishing ? 1 : 0;
     SDLOP_Android_PushEvent(&ev);
-    if (sdlop_android.activity) {
+    /* Release the global ref only if it still points to THIS Activity. On a
+     * config-change recreation nativeInit(new) may already have swapped in the
+     * new Activity's ref (see its comment); deleting that here would drop the
+     * live Activity's ref. IsSameObject makes the release order-independent. */
+    if (sdlop_android.activity && (*env)->IsSameObject(env, sdlop_android.activity, thiz)) {
         (*env)->DeleteGlobalRef(env, sdlop_android.activity);
         sdlop_android.activity = NULL;
     }
