@@ -390,6 +390,25 @@ void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density)
     }
 }
 
+/* Update a display's natural/current orientation after AddDisplay. Backends
+ * whose orientation is dynamic (Android: the Activity reports the display
+ * rotation) call this; a current-orientation change fires
+ * SDL_EVENT_DISPLAY_ORIENTATION with the new value in data1, like SDL3. */
+void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
+                                 SDL_DisplayOrientation current)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    d->natural_orientation = natural;
+    if (d->current_orientation != current) {
+        d->current_orientation = current;
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_ORIENTATION, current, 0);
+    }
+}
+
 void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event)
 {
     int i = SDLOP_GetDisplayIndexById(displayID);

@@ -329,6 +329,83 @@ the reachable case for hazards and found none that need a code change:
   not listed.
 
 **Still deferred (need Java plumbing or display-internal work I can't verify on a
-device here):** display orientation/bounds on rotation (a `Display.getRotation()`
-bridge plus a careful display-mode/bounds update) and `WindowInsets`. Left as-is
-rather than guessed.
+device here):** display bounds/refresh-rate/density updates on resize and
+`WindowInsets`. (Display *orientation* was deferred here too, but the fourth pass
+below implemented it using SDL3's exact mapping.) Left as-is rather than guessed.
+
+## Fourth pass (2026-12-01) — SDL3 Java-layer alignment
+
+Compared SDLop's `SDLOPActivity.java` against SDL3's real Android Java layer on
+`libsdl-org/SDL` `main` (`org.libsdl.app.SDLActivity` 2549 lines, `SDLSurface` 622,
+`SDLSensorManager` 73, `SDL` 142, plus the native bridges `SDL_android.c` /
+`SDL_androidvideo.c`). SDLop's shell already matched SDL3's core architecture —
+Java-created thread runs native `main`, UI thread only forwards
+surface/touch/lifecycle/sensor callbacks through JNI — so this pass ports the
+proven *patterns* that were missing, not a rewrite.
+
+**Ported (all high-confidence, SDL3 references cited):**
+
+1. **Sensor register/unregister retry (P3, device-specific crash).** SDL3's
+   `SDLSensorManager.java` serializes `registerListener`/`unregisterListener` and
+   retries up to 3 times (1 ms sleep) on `java.util.ConcurrentModificationException`,
+   which Android 16 / Samsung Tab S9 Ultra throw from inside `SensorManager`.
+   SDLop called both raw from `onResume`/`onPause` — an uncaught CME there kills
+   the app. Now `registerSensorListener`/`unregisterSensorListener` in
+   `SDLOPActivity.java` are `private static synchronized` with the same ≤3-retry
+   loop. Static methods (not a nested `SDLSensorManager` instance) keep the
+   build-tools 30.0.3 `d8` `MethodParameters` workaround intact.
+
+2. **DISPLAY thread priority (P3, latency).** SDL3's `SDLMain` runnable sets
+   `Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)` before entering
+   native main. `NativeMainRunner.run()` now does the same, best-effort in
+   try/catch — lower input-to-render latency for a tilt-driven overlay.
+
+3. **Display orientation bridge (P2 feature gap, previously deferred).** SDL3:
+   `SDLActivity.getNaturalOrientation()` infers natural orientation from
+   `Display.getRotation()` + `Configuration.orientation`; `surfaceChanged`/init
+   report `(natural, rotation°)`; `SDL_android.c` `onNativeRotationChanged`
+   (:1226–1256) maps natural-LANDSCAPE ⇒ `rotation += 90`, then `%360` →
+   0/90/180/270 ⇒ PORTRAIT/LANDSCAPE/PORTRAIT_FLIPPED/LANDSCAPE_FLIPPED, else
+   UNKNOWN, and fires `SDL_EVENT_DISPLAY_ORIENTATION`. Ported end-to-end:
+   - Java `getNaturalOrientation()`/`getCurrentRotation()` (same inference),
+     reported from `onCreate` (before `nativeThread.start()`, so the value is
+     visible to `main` via the thread-start happens-before edge) and from
+     `surfaceChanged` (fires on rotation because `orientation` is in
+     `configChanges` → no recreation, but the surface relayouts).
+   - New JNI `nativeSetDisplayOrientation(int,int)` stores both values in
+     `_Atomic int` fields (release) and pushes `SDLOP_ANDROID_EVENT_ORIENTATION`.
+   - `android_Init` acquire-loads them (UNKNOWN natural defaults to PORTRAIT),
+     seeds `SDLOP_AddDisplay`, and applies the orientation; the event pump
+     recomputes via `android_ComputeOrientation()` — byte-for-byte SDL3's
+     mapping. SDLop's `SDL_DisplayOrientation` enum order matches SDL3's Java
+     constants, so no translation table is needed.
+   - New `SDLOP_SetDisplayOrientation()` in `src/SDL_video.c` fires
+     `SDL_EVENT_DISPLAY_ORIENTATION` (new value in `data1`) only when the
+     orientation actually changes. Only the main thread mutates
+     `SDLop_Display`; the atomics make the init-time read race-free.
+
+**Studied but deliberately not ported** (larger state machines whose failure
+modes I can't exercise without a device/emulator; SDLop's simpler lifecycle is
+currently correct for its single-window, process-persistent-main design):
+- `handleNativeState()` dedup state machine (RESUMED requires surface-ready &&
+  (focus || multi-window) && `onResume` called; first ready starts `SDLThread`,
+  later ones call `nativeResume()`).
+- Multi-window `onStart`/`onStop` split (SDK ≥ 24) and `onDestroy` →
+  `nativeSendQuit()` + `SDLThread.join(1000)` + `nativeQuit()` (SDLop's native
+  loop intentionally outlives the Activity).
+- `mBrokenLibraries` load guard, `SDL.loadLibrary` ReLinker fallback, and the
+  overridable `getLibraries`/`getMainFunction`/`getArguments` extension points.
+- `SDLSurface.surfaceChanged` reporting display size + `densityDpi/160` +
+  refresh rate (SDLop's display bounds/modes are still static — deferred above).
+- `onApplyWindowInsets` (SDK ≥ 30) — `SDLOP_ANDROID_EVENT_INSETS` pump case
+  remains a documented no-op with no Java producer.
+
+**Verification:** all 50 Android TUs compile clean (`-Wall -Wextra
+-Werror=implicit-function-declaration`, 0 errors / 0 warnings) against the NDK
+header stubs; `android_vulkan_window.c` (Android) and `keyboard_demo.c` +
+`src/SDL_video.c` (desktop) compile clean; `nm` confirms
+`Java_io_driftkeys_sdlop_SDLOPActivity_nativeSetDisplayOrientation` and
+`SDLOP_SetDisplayOrientation` are exported; the Java `native` declaration list
+and the `JNI_FN(...)` implementation list match exactly (12 natives, `comm`
+diff empty). **No JDK/NDK/emulator in this environment: the Java changes are
+verified by full-file review + the native-symbol cross-check only.**

@@ -547,6 +547,11 @@ void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event);
  * from the logical size, so a backend on a scaled desktop reports density
  * here rather than growing AddDisplay's signature for every backend). */
 void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
+/* Update natural/current orientation after AddDisplay (dynamic-orientation
+ * backends, e.g. Android). A current-orientation change sends
+ * SDL_EVENT_DISPLAY_ORIENTATION. */
+void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
+                                 SDL_DisplayOrientation current);
 void SDLOP_SendDisplayEvent(SDL_DisplayID displayID, SDL_EventType type, Sint32 data1, Sint32 data2);
 bool SDLOP_GetDisplayBoundsById(SDL_DisplayID displayID, SDL_Rect *rect);
 int SDLOP_GetDisplayIndexById(SDL_DisplayID displayID); /* -1 when absent */

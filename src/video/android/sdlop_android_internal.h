@@ -45,8 +45,9 @@ typedef enum SDLOP_AndroidEventType
     SDLOP_ANDROID_EVENT_TOUCH,           /* action,pointer_id,x,y,pressure (pixels) */
     SDLOP_ANDROID_EVENT_KEY,             /* down,keycode,unicode */
     SDLOP_ANDROID_EVENT_INSETS,          /* data1=bottom inset (navigation bar), px */
-    SDLOP_ANDROID_EVENT_ACCEL            /* x,y,pressure reused as accel x,y,z (m/s^2);
+    SDLOP_ANDROID_EVENT_ACCEL,           /* x,y,pressure reused as accel x,y,z (m/s^2);
                                            * see SDL_ANDROID_SensorDriver in SDL_sensor.c */
+    SDLOP_ANDROID_EVENT_ORIENTATION      /* data1=natural SDL_ORIENTATION_*, data2=rotation deg (0/90/180/270) */
 } SDLOP_AndroidEventType;
 
 typedef struct SDLOP_AndroidEvent
@@ -99,6 +100,15 @@ typedef struct SDLOP_AndroidState
 
     SDL_Window *window; /* the single SDL_Window, once created */
     SDL_DisplayID display_id;
+
+    /* Display orientation, reported by the Activity (SDL3-style). Written on
+     * the UI thread in nativeSetDisplayOrientation, read on the main thread in
+     * android_Init (initial) and the pump (runtime, via the ORIENTATION event).
+     * Atomics keep the init-time read race-free even if a surfaceChanged lands
+     * while SDL_Init is running. natural_orientation is a SDL_ORIENTATION_*
+     * value (0/UNKNOWN until first reported); current_rotation is degrees. */
+    _Atomic int natural_orientation;
+    _Atomic int current_rotation;
 
     /* Accelerometer, for SDL_ANDROID_SensorDriver (src/sensor/SDL_sensor.c).
      * has_accel is set once, synchronously, in nativeInit() - before the

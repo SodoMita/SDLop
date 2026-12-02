@@ -151,6 +151,24 @@ JNIEXPORT void JNICALL JNI_FN(nativeSurfaceChanged)(JNIEnv *env, jobject thiz, j
     SDLOP_Android_PushEvent(&ev);
 }
 
+/* SDL3-style orientation bridge: the Activity computes the natural orientation
+ * and the current display rotation (see getNaturalOrientation/getCurrentRotation
+ * in SDLOPActivity.java) and reports both here at onCreate and on surfaceChanged.
+ * Latch them for android_Init's initial display add, and push an event so the
+ * pump updates the live display on rotation. Only the main thread touches the
+ * SDLop_Display; the atomics make the init-time read safe. */
+JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayOrientation)(JNIEnv *env, jobject thiz, jint natural, jint rotation)
+{
+    (void)env; (void)thiz;
+    atomic_store_explicit(&sdlop_android.natural_orientation, (int)natural, memory_order_release);
+    atomic_store_explicit(&sdlop_android.current_rotation, (int)rotation, memory_order_release);
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_ORIENTATION;
+    ev.data1 = natural;
+    ev.data2 = rotation;
+    SDLOP_Android_PushEvent(&ev);
+}
+
 JNIEXPORT void JNICALL JNI_FN(nativeSurfaceDestroyed)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;

@@ -126,6 +126,23 @@ static void android_HandleResize(int w, int h)
     }
 }
 
+/* Map the Activity's natural orientation + display rotation to an SDL
+ * orientation. Identical to SDL3's onNativeRotationChanged: a landscape-natural
+ * device is offset by 90 degrees, then rotation%360 selects the quadrant. */
+static SDL_DisplayOrientation android_ComputeOrientation(int natural, int rotation)
+{
+    if (natural == SDL_ORIENTATION_LANDSCAPE) {
+        rotation += 90;
+    }
+    switch (rotation % 360) {
+    case 0:   return SDL_ORIENTATION_PORTRAIT;
+    case 90:  return SDL_ORIENTATION_LANDSCAPE;
+    case 180: return SDL_ORIENTATION_PORTRAIT_FLIPPED;
+    case 270: return SDL_ORIENTATION_LANDSCAPE_FLIPPED;
+    default:  return SDL_ORIENTATION_UNKNOWN;
+    }
+}
+
 static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 {
     (void)device;
@@ -245,6 +262,13 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                  * no-op; an edge-to-edge overlay keyboard would consume the
                  * bottom inset to stay clear of the gesture bar. Deferred. */
                 break;
+            case SDLOP_ANDROID_EVENT_ORIENTATION:
+                if (sdlop_android.display_id) {
+                    SDL_DisplayOrientation current = android_ComputeOrientation(ev->data1, ev->data2);
+                    SDLOP_SetDisplayOrientation(sdlop_android.display_id,
+                                                (SDL_DisplayOrientation)ev->data1, current);
+                }
+                break;
             case SDLOP_ANDROID_EVENT_ACCEL: {
                 sdlop_android.accel[0] = ev->x;
                 sdlop_android.accel[1] = ev->y;
@@ -291,7 +315,17 @@ static bool android_Init(SDLop_VideoDevice *device)
 
     int w = sdlop_android.surface_w > 0 ? sdlop_android.surface_w : 1080;
     int h = sdlop_android.surface_h > 0 ? sdlop_android.surface_h : 2280;
-    sdlop_android.display_id = SDLOP_AddDisplay("android", w, h, 60000, SDL_ORIENTATION_PORTRAIT, NULL, true);
+    /* Natural orientation reported by the Activity (portrait until the first
+     * nativeSetDisplayOrientation); derive the current one from the reported
+     * rotation. The pump's ORIENTATION handler keeps it live on rotation. */
+    int natural = atomic_load_explicit(&sdlop_android.natural_orientation, memory_order_acquire);
+    if (natural == SDL_ORIENTATION_UNKNOWN) {
+        natural = SDL_ORIENTATION_PORTRAIT;
+    }
+    int rotation = atomic_load_explicit(&sdlop_android.current_rotation, memory_order_acquire);
+    sdlop_android.display_id = SDLOP_AddDisplay("android", w, h, 60000, (SDL_DisplayOrientation)natural, NULL, true);
+    SDLOP_SetDisplayOrientation(sdlop_android.display_id, (SDL_DisplayOrientation)natural,
+                                android_ComputeOrientation(natural, rotation));
     return true;
 }
 

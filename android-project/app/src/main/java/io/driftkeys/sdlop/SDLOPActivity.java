@@ -1,12 +1,15 @@
 package io.driftkeys.sdlop;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Bundle;
+import android.os.Process;
 import android.util.Log;
+import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -29,6 +32,11 @@ import android.view.WindowManager;
  */
 public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, SensorEventListener {
     private static final String TAG = "DriftKeysSDLop";
+    /* SDL_DisplayOrientation values mirrored from SDL_video.h (like SDL3's
+     * SDLActivity) for the natural-orientation computation below. */
+    private static final int SDL_ORIENTATION_LANDSCAPE = 1;
+    private static final int SDL_ORIENTATION_PORTRAIT = 3;
+    private static final int SENSOR_RETRY_COUNT = 3;
     private SurfaceView surfaceView;
     private Thread nativeThread;
     private SensorManager sensorManager;
@@ -73,6 +81,13 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private static class NativeMainRunner implements Runnable {
         @Override
         public void run() {
+            // SDL3 runs its SDLThread at DISPLAY priority for lower input/render
+            // latency; match that before entering native main. Best-effort.
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+            } catch (Exception e) {
+                Log.w(TAG, "setThreadPriority failed: " + e);
+            }
             nativeRunMain();
         }
     }
@@ -96,6 +111,9 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // a fully-initialized value with no race (Thread.start() is a
         // happens-before edge for everything written before it).
         nativeInit(accelerometer != null);
+        // SDL3-style: report natural orientation + current rotation so the native
+        // display starts with the correct orientation (and refreshes on rotation).
+        nativeSetDisplayOrientation(getNaturalOrientation(), getCurrentRotation());
 
         // A static runner (no Activity reference) so the long-lived native
         // thread does not leak this Activity if it is destroyed and recreated.
@@ -133,6 +151,8 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         Log.i(TAG, "surfaceChanged " + width + "x" + height);
         nativeSurfaceChanged(width, height);
+        // A resize is usually a rotation; refresh the display orientation too.
+        nativeSetDisplayOrientation(getNaturalOrientation(), getCurrentRotation());
     }
 
     @Override
@@ -151,7 +171,7 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     protected void onPause() {
         super.onPause();
         if (sensorManager != null && accelerometer != null) {
-            sensorManager.unregisterListener(this, accelerometer);
+            unregisterSensorListener(sensorManager, this, accelerometer);
         }
         nativePause();
     }
@@ -162,7 +182,7 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         if (sensorManager != null && accelerometer != null) {
             // SENSOR_DELAY_GAME (~20ms) is plenty for a tilt-driven cursor
             // and far cheaper than SENSOR_DELAY_FASTEST.
-            sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME);
+            registerSensorListener(sensorManager, this, accelerometer, SensorManager.SENSOR_DELAY_GAME);
         }
         nativeResume();
     }
@@ -191,10 +211,75 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // a roughly-stable direction, not calibration-grade accuracy.
     }
 
+    /* SDL3-style orientation helpers (SDLActivity.getNaturalOrientation /
+     * getCurrentRotation). Natural orientation is inferred from the display
+     * rotation combined with the current configuration orientation; the native
+     * side maps (natural, rotation) to an SDL_ORIENTATION_* value. */
+    private int getNaturalOrientation() {
+        Configuration config = getResources().getConfiguration();
+        Display display = getWindowManager().getDefaultDisplay();
+        int rotation = display.getRotation();
+        if (((rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180) &&
+                config.orientation == Configuration.ORIENTATION_LANDSCAPE) ||
+            ((rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) &&
+                config.orientation == Configuration.ORIENTATION_PORTRAIT)) {
+            return SDL_ORIENTATION_LANDSCAPE;
+        }
+        return SDL_ORIENTATION_PORTRAIT;
+    }
+
+    private int getCurrentRotation() {
+        Display display = getWindowManager().getDefaultDisplay();
+        switch (display.getRotation()) {
+            case Surface.ROTATION_90:  return 90;
+            case Surface.ROTATION_180: return 180;
+            case Surface.ROTATION_270: return 270;
+            default:                   return 0;
+        }
+    }
+
+    /* SDL3's SDLSensorManager serializes register/unregister and retries on
+     * java.util.ConcurrentModificationException, which some devices (Android 16
+     * / Samsung Tab S9 Ultra) throw from SensorManager. Static synchronized
+     * methods give the same mutual exclusion without a nested instance (also
+     * avoiding the d8 MethodParameters issue described above). */
+    private static synchronized void registerSensorListener(SensorManager manager, SensorEventListener listener,
+                                                            Sensor sensor, int samplingPeriodUs) {
+        for (int retries = 0; ; ) {
+            try {
+                manager.registerListener(listener, sensor, samplingPeriodUs);
+                return;
+            } catch (java.util.ConcurrentModificationException e) {
+                if (++retries > SENSOR_RETRY_COUNT) {
+                    Log.w(TAG, "registerListener: giving up after ConcurrentModificationException");
+                    return;
+                }
+                try { Thread.sleep(1); } catch (InterruptedException ignored) { }
+            }
+        }
+    }
+
+    private static synchronized void unregisterSensorListener(SensorManager manager, SensorEventListener listener,
+                                                              Sensor sensor) {
+        for (int retries = 0; ; ) {
+            try {
+                manager.unregisterListener(listener, sensor);
+                return;
+            } catch (java.util.ConcurrentModificationException e) {
+                if (++retries > SENSOR_RETRY_COUNT) {
+                    Log.w(TAG, "unregisterListener: giving up after ConcurrentModificationException");
+                    return;
+                }
+                try { Thread.sleep(1); } catch (InterruptedException ignored) { }
+            }
+        }
+    }
+
     private native void nativeInit(boolean hasAccelerometer);
     private static native void nativeRunMain();
     private native void nativeSurfaceCreated(Surface surface);
     private native void nativeSurfaceChanged(int width, int height);
+    private native void nativeSetDisplayOrientation(int natural, int rotation);
     private native void nativeSurfaceDestroyed();
     private native void nativeTouch(int action, int pointerId, float x, float y, float pressure);
     private native void nativeAccel(float x, float y, float z);
