@@ -292,7 +292,43 @@ desktop `keyboard_demo`, and the desktop no-op stub symbol still present.
 - **`SDLOP_ANDROID_EVENT_INSETS` has no producer.** Reserved for navigation-bar /
   cutout insets; `WindowInsets` is not bridged from Java, so an edge-to-edge overlay
   keyboard cannot yet stay clear of the gesture bar. Commented as deferred.
-- **`configChanges` omits `density|locale|fontScale|mcc|mnc`.** These therefore
-  trigger Activity recreation rather than in-place handling — now harmless because
-  recreation is handled correctly (loop persists, surface rebuilds), but listing
-  them would avoid needless teardown/rebuild cycles.
+
+## Third pass (2026-12-01): rooted-evdev clarification + `configChanges`
+
+**Correction to the previous summary.** The note that "the evdev subsystem fails
+gracefully on Android (no readable `/dev/input` → no worker thread)" over-generalized.
+That is only the *unrooted production* case. On a **rooted device / eng-userdebug
+emulator** (`adb root`, permissive SELinux or readable nodes) `/dev/input` *is*
+reachable and the real evdev backend runs exactly as on desktop Linux — this is an
+intended, working path, already documented in `docs/android-status.md`. Re-checked
+the reachable case for hazards and found none that need a code change:
+
+- **No `EVIOCGRAB` anywhere** in `sdlop_evdev.c` / `SDL_joystick_evdev.c`, so the
+  worker never steals events from Android's own `InputReader`.
+- **No duplicate touch**: the classifier rejects direct/multitouch screens
+  (`ABS_MT_POSITION_X` / `INPUT_PROP_DIRECT` → "needs a touch translator, not mouse
+  emulation"), so the Java finger path stays the only touch source.
+- **Raw keyboard/mouse input is opt-in and default-off** on Android
+  (`window_system_input=true` → `SDLOP_RAW_INPUT` defaults to 0), and the "never mix"
+  policy still requires a readable keyboard *and* pointer.
+- **Joysticks** (USB/BT gamepads) enumerate through their own evdev scan independent
+  of the raw-input worker, so they work on rooted devices regardless.
+- **Sensor coexistence is safe**: evdev sensor slots are `0..SDLOP_MAX_DEVICES-1`
+  (`SDLOP_MAX_DEVICES=32`), far below the Android accelerometer's `device_index`
+  `10000`, so lookups cannot collide. The phone's *own* accelerometer is never an
+  evdev node (Sensors HAL → `SensorManager`), so the Java bridge remains the only
+  source for it — with or without root — while USB/BT IMU dongles that do appear as
+  evdev are handled by the real evdev sensor path.
+
+**Fixed (confident remaining part):**
+- **`configChanges` now handles `density|fontScale|locale|layoutDirection|mcc|mnc`**
+  in addition to the existing flags, so these soft config changes no longer force a
+  full Activity teardown/recreation. A `density` change still relayouts the surface
+  and arrives as `surfaceChanged` → resize → swapchain rebuild; the rest have no
+  visual effect for a native-rendered app. Recreation remains correct for anything
+  not listed.
+
+**Still deferred (need Java plumbing or display-internal work I can't verify on a
+device here):** display orientation/bounds on rotation (a `Display.getRotation()`
+bridge plus a careful display-mode/bounds update) and `WindowInsets`. Left as-is
+rather than guessed.
