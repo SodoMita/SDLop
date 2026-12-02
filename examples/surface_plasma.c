@@ -32,7 +32,11 @@ static void render(SDL_Surface *s, Uint64 t_ns)
             Uint32 r = (Uint32)(127 + 127 * sin(v * 3.14159));
             Uint32 g = (Uint32)(127 + 127 * sin(v * 3.14159 + 2.0));
             Uint32 b = (Uint32)(127 + 127 * sin(v * 3.14159 + 4.0));
-            pix[(size_t)y * (size_t)pitch32 + x] = (r << 16) | (g << 8) | b; /* XRGB8888 */
+            /* opaque 0xAARRGGBB: the window surface is ARGB8888 on the web (its
+             * alpha byte is ignored by the opaque present) and XRGB8888 on most
+             * desktops, where the top byte is padding */
+            pix[(size_t)y * (size_t)pitch32 + x] =
+                0xFF000000u | (r << 16) | (g << 8) | b;
         }
     }
 }
@@ -49,9 +53,11 @@ static SDL_Window *create_window(void)
 
 static void print_surface(SDL_Surface *surface)
 {
-    printf("software surface: %dx%d pitch=%d format=0x%08x (XRGB8888=%d)\n",
-           surface->w, surface->h, surface->pitch, (unsigned)surface->format,
-           surface->format == SDL_PIXELFORMAT_XRGB8888);
+    /* name the format instead of comparing against one: render() writes packed
+     * 32-bit pixels, which both XRGB8888 and ARGB8888 store the same way */
+    printf("software surface: %dx%d pitch=%d format=%s (0x%08x)\n",
+           surface->w, surface->h, surface->pitch,
+           SDL_GetPixelFormatName(surface->format), (unsigned)surface->format);
 }
 
 #if defined(SDLOP_WEB)
