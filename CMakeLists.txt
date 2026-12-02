@@ -166,7 +166,8 @@ if(SDLOP_WEB_BUILD)
       message(WARNING "SDLop: node was not found, the web tests cannot run")
       set(SDLOP_NODE_EXECUTABLE node)
     endif()
-    foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl test_web_rate)
+    foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl test_web_rate
+              test_web_dom_sleep)
       add_executable(${t} tests/${t}.c)
       set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${t} PRIVATE sdlop)
@@ -210,12 +211,20 @@ if(SDLOP_WEB_BUILD)
     target_include_directories(test_web_block PRIVATE src ${SDLOP_WEB_GENERATED})
     target_link_libraries(test_web_block PRIVATE sdlop m)
     target_link_options(test_web_block PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    # a sleep on a DOM callback path: the watch runs inside SDL_PushEvent() from
+    # sdlop_web_on_key(), so with JSPI that handler has to be called through
+    # WebAssembly.promising as well (without it the sleep spins instead)
+    add_test(NAME test_web_dom_sleep_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_dom_sleep.wasm)
     add_test(NAME test_web_block_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                      --module test_web_block.wasm --alive 2 --finish --timeout 60)
     set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
-                         test_web_rate_browser test_web_block_browser PROPERTIES TIMEOUT 180)
+                         test_web_rate_browser test_web_dom_sleep_browser
+                         test_web_block_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)

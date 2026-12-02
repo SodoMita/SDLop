@@ -526,13 +526,22 @@ Notes:
   it on by default, Firefox and Safari do not yet - and it is opt-out, not
   opt-in: `loadSDLop({ jspi: false })` (the test shell takes `?jspi=0`) keeps
   the spin path. The runtime wraps exactly one import, `sdlop_host_sleep_ns`, in
-  `WebAssembly.Suspending` and calls the entry point and every frame through
-  `WebAssembly.promising`, so `SDL_Delay`, `SDL_WaitEventTimeout` and a sleeping
-  `SDL_AppIterate` suspend instead of blocking. A frame that suspends is not
-  re-entered: the next `requestAnimationFrame` is noted and taken after the
-  module resumes, so the app's stack is never nested on itself. A sleep reached
-  from a DOM handler (outside a promising call) still spins. Asyncify is not
-  involved anywhere - there is no Emscripten in this build;
+  `WebAssembly.Suspending`, and *every* call it makes into the module goes
+  through `WebAssembly.promising` - the entry point, each frame, and each DOM
+  handler (`sdlop_web_on_key` and friends). That last part matters: an event
+  watch or filter that sleeps runs inside `SDL_PushEvent()` from a DOM handler,
+  and a sleep there would otherwise trap ("trying to suspend without
+  `WebAssembly.promising`") and abort the handler half-way, silently eating the
+  input. Wrapped, it suspends that handler's own stack and resumes it later, so
+  the event still arrives (`tests/test_web_dom_sleep.c`). A frame that suspends
+  is not re-entered: the next `requestAnimationFrame` is noted and taken after
+  the module resumes, so the app's stack is never nested on itself. The exports
+  the runtime calls directly (the scratch arena, GL names) never sleep, which is
+  what makes the wrapping complete rather than a heuristic. A sleep also lasts
+  at least as long as asked: `setTimeout()` takes whole milliseconds, so the
+  runtime re-arms it until its clock agrees, which is the "on or after" that
+  `SDLOP_SLEEP_UNTIL_NS` promises. Asyncify is not involved anywhere - there is
+  no Emscripten in this build;
 * a pump pass runs each due timer at most once: a repeating timer whose callback
   takes longer than its interval is re-armed for the next frame instead of
   running again inside the same pump (which would freeze the page). The pass
@@ -672,9 +681,16 @@ the other way round: a classic blocking `main()` (half its frames wait in
 `SDL_Delay`, the rest in `SDL_WaitEventTimeout`) with the page asked whether it
 was alive meanwhile - a 10 ms `setInterval` in the page has to tick while the app
 sleeps, which it cannot do when the module spins, so the test fails without JSPI
-(`--jspi 0`) and passes with it. The two web examples are loaded in the browser
-too (`--alive`): the page has to answer after a few seconds, which it cannot do
-if a blocking loop froze the tab. That makes 14 tests in the web build.
+(`--jspi 0`) and passes with it. `test_web_dom_sleep` is the DOM side of the
+same thing: an event watch that sleeps 5 ms, once for an event pushed from C and
+once for a key the page dispatches (the handler the DOM calls must suspend, not
+trap - the event has to arrive either way), plus 20 sub-millisecond sleeps that
+must not come back early. The two web examples are loaded in the browser too
+(`--alive`): the page has to answer after a few seconds, which it cannot do if a
+blocking loop froze the tab - and `--alive` also requires the module to be *still
+running* at that point, so an example that cannot create its window and exits
+during startup fails instead of answering, and an uncaught error in the page
+fails any test. That makes 16 tests in the web build.
 
 The suite is verified against two compositors (13/13 on both):
 

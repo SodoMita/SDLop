@@ -287,10 +287,9 @@ export class SDLopHost {
             typeof WebAssembly.promising === "function";
         this.jspi = jspiApi && options.jspi !== false;
         this.jspiRequested = options.jspi === true;
-        /* > 0 while a promising-wrapped call into wasm is on the stack: the only
-         * place a sleep may suspend. Elsewhere (a DOM event handler calling into
-         * the module) it spins, exactly as before. */
-        this.promisingDepth = 0;
+        /* every call from the page into the module goes through
+         * WebAssembly.promising when JSPI is on - see callEntry() - so a sleep
+         * anywhere in C may suspend, whatever called it */
         this.promisingExports = new Map();
         this.framePending = false;
         this.frameAgain = false;
@@ -320,31 +319,29 @@ export class SDLopHost {
     }
 
     /* Called through WebAssembly.Suspending when JSPI is on: returning a promise
-     * suspends the wasm stack (the delay really is a timer), and returning one
-     * that is already resolved just continues. */
+     * suspends the wasm stack, so the delay really is a timer. It lasts at least
+     * ns: setTimeout() takes whole milliseconds (so a fractional delay can fire
+     * early) and a timer may fire a hair before the clock says the time is up,
+     * so re-arm until the clock agrees - SDLOP_SLEEP_UNTIL_NS promises "on or
+     * after", and the desktop implementation loops the same way. */
     sleepSuspending(ns) {
-        const ms = Number(ns) / 1e6;
-        if (!(ms > 0) || this.promisingDepth === 0) {
-            /* a sleep from a DOM handler is not inside a promising call: no
-             * suspension is possible there, so keep the old behaviour */
-            this.spin(ns);
-            return Promise.resolve();
-        }
-        return new Promise((resolve) => setTimeout(resolve, ms));
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const deadline = clock() + Number(ns) / 1e6;
+        return (async () => {
+            for (;;) {
+                const left = deadline - clock();
+                if (!(left > 0)) {
+                    return;
+                }
+                await new Promise((resolve) => setTimeout(resolve, left));
+            }
+        })();
     }
 
-    /* Call a module export in a way that may suspend (JSPI) and resolve when it
-     * has finished, so nested sleeps are legal for the whole call. */
-    invokePromising(fn) {
-        this.promisingDepth++;
-        try {
-            return Promise.resolve(fn()).finally(() => {
-                this.promisingDepth--;
-            });
-        } catch (error) {
-            this.promisingDepth--;
-            return Promise.reject(error);
-        }
+    /* A promise for a promising call, with a synchronous throw turned into a
+     * rejection (JSPI suspends on that promise, so it must always exist). */
+    invokePromising(call, ...args) {
+        return new Promise((resolve) => resolve(call(...args)));
     }
 
     /* Wrap a module export once: with JSPI the entry points must be called
@@ -358,6 +355,43 @@ export class SDLopHost {
         const wrapped = typeof fn === "function" ? WebAssembly.promising(fn) : null;
         this.promisingExports.set(name, wrapped);
         return wrapped;
+    }
+
+    /* Call one of the module's entry points from the page (a frame, or a DOM
+     * event handler). With JSPI these *all* go through WebAssembly.promising:
+     * a sleep anywhere in the call - in SDL_AppIterate(), but also in an event
+     * watch, which runs inside SDL_PushEvent() from sdlop_web_on_key() - then
+     * suspends this call's own stack and resumes later. Called plainly, that
+     * sleep would trap ("trying to suspend without WebAssembly.promising"),
+     * abort the handler half-way and silently eat the event, which is why the
+     * DOM handlers are wrapped too and not just the frame loop.
+     *
+     * A DOM listener cannot await the result; a rejection is reported instead.
+     * Exports called directly elsewhere (the scratch arena, GL names) never
+     * sleep and stay plain calls. */
+    callEntry(name, ...args) {
+        const exports = this.instance && this.instance.exports;
+        if (!exports) {
+            return undefined;
+        }
+        if (!this.jspi) {
+            const fn = exports[name];
+            return typeof fn === "function" ? fn(...args) : undefined;
+        }
+        const call = this.promisingExport(name);
+        if (!call) {
+            return undefined;
+        }
+        this.invokePromising(call, ...args).catch((error) => {
+            /* a handler may call SDL_ExitProcess(): that is an exit, not a
+             * runtime error */
+            if (error instanceof SDLopExit) {
+                this.finish(error.code);
+            } else {
+                this.fail(error);
+            }
+        });
+        return undefined;
     }
 
     /* ---------- output ---------- */
@@ -727,7 +761,7 @@ export class SDLopHost {
                         return;
                     }
                     entry.sdlSize = [canvas.width, canvas.height];
-                    exportsOf().sdlop_web_on_resize(handle, canvas.width, canvas.height);
+                    host.callEntry("sdlop_web_on_resize", handle, canvas.width, canvas.height);
                 };
                 /* in fullscreen the browser owns the size: render at the
                  * display's real pixels instead of stretching the old backing
@@ -768,11 +802,11 @@ export class SDLopHost {
                 add("mousemove", (event) => {
                     const [x, y] = position(event);
                     const [dx, dy] = motion(event);
-                    exportsOf().sdlop_web_on_mouse_move(handle, x, y, dx, dy);
+                    host.callEntry("sdlop_web_on_mouse_move", handle, x, y, dx, dy);
                 });
                 const button = (down) => (event) => {
                     const [x, y] = position(event);
-                    exportsOf().sdlop_web_on_mouse_button(handle, down, event.button, x, y);
+                    host.callEntry("sdlop_web_on_mouse_button", handle, down, event.button, x, y);
                 };
                 add("mousedown", button(1));
                 add("mouseup", button(0));
@@ -780,7 +814,8 @@ export class SDLopHost {
                     if (event.preventDefault) {
                         event.preventDefault();
                     }
-                    exportsOf().sdlop_web_on_wheel(handle, event.deltaX || 0, event.deltaY || 0, event.deltaMode || 0);
+                    host.callEntry("sdlop_web_on_wheel", handle, event.deltaX || 0,
+                                   event.deltaY || 0, event.deltaMode || 0);
                 }, { passive: false });
             },
             sdlop_host_win_fullscreen(handle, on) {
@@ -1712,15 +1747,15 @@ export class SDLopHost {
             const ptr = exportsOf().sdlop_web_scratch(encoded.length);
             this.memory.u8.set(encoded, ptr);
             this.memory.u8[ptr + encoded.length] = 0;
-            exportsOf().sdlop_web_on_key(down, event.repeat ? 1 : 0, event.keyCode || 0,
-                event.location || 0, mods, ptr);
+            this.callEntry("sdlop_web_on_key", down, event.repeat ? 1 : 0,
+                           event.keyCode || 0, event.location || 0, mods, ptr);
         };
         win.addEventListener("keydown", key(1));
         win.addEventListener("keyup", key(0));
-        win.addEventListener("focus", () => exportsOf().sdlop_web_on_focus(1));
-        win.addEventListener("blur", () => exportsOf().sdlop_web_on_focus(0));
+        win.addEventListener("focus", () => this.callEntry("sdlop_web_on_focus", 1));
+        win.addEventListener("blur", () => this.callEntry("sdlop_web_on_focus", 0));
         win.addEventListener("beforeunload", (event) => {
-            exportsOf().sdlop_web_on_beforeunload();
+            this.callEntry("sdlop_web_on_beforeunload");
             if (event && typeof event.preventDefault === "function") {
                 event.preventDefault();
                 event.returnValue = "";
@@ -1732,7 +1767,7 @@ export class SDLopHost {
                 const locked = entry.canvas === lockedCanvas;
                 if (locked !== entry.locked) {
                     entry.locked = locked;
-                    exportsOf().sdlop_web_on_pointerlock(handle, locked ? 1 : 0);
+                    this.callEntry("sdlop_web_on_pointerlock", handle, locked ? 1 : 0);
                 }
             }
         });

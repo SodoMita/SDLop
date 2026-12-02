@@ -13,7 +13,8 @@
   runner asks the page to evaluate an expression. A blocking while() loop in a
   wasm module freezes the tab, so an answer proves the app yielded to the
   browser - that is how the examples (which run until the tab is closed) are
-  checked. --finish adds "and then it still exits cleanly" (used by the
+  checked. The module also has to be *still running* then: an app that died or
+  finished during startup answers just as well, and used to pass. --finish adds "and then it still exits cleanly" (used by the
   blocking-loop test, which yields through SDL_Delay and ends on its own).
 
   What it does:
@@ -24,7 +25,8 @@
        shell.html?wasm=<module>;
     3. waits for the module to exit (window.sdlopTest.done), prints its log
        (which contains the C test's PASS/FAIL lines) and exits non-zero when
-       the test failed, timed out, or the page raised an error.
+       the test failed, timed out, the page raised an uncaught error, or (with
+       --alive) the module stopped instead of keeping running.
 
   A browser is required; there is no Emscripten and nothing is downloaded:
 
@@ -207,6 +209,10 @@ async function main() {
 
     let code = 1;
     const buffered = [];
+    /* Uncaught page errors (a trap thrown out of a DOM handler, a runtime that
+     * failed to load) are failures: printing them and staying green is how a
+     * handler that dies half-way goes unnoticed. */
+    const pageErrors = [];
     try {
         const page = await browser.newPage();
         page.on("console", (message) => {
@@ -216,6 +222,7 @@ async function main() {
             }
         });
         page.on("pageerror", (error) => {
+            pageErrors.push(error.message);
             console.error(`[browser error] ${error.message}`);
         });
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
@@ -231,10 +238,36 @@ async function main() {
              * whether the page answers at all (a frozen tab never does). */
             const answerBudget = options.finish ? 1000 : 8000;
             alive = await Promise.race([
-                page.evaluate(() => 1),
+                /* "still there" is not enough: an app that died during startup
+                 * answers just as well as one that is running */
+                page.evaluate(() => {
+                    const test = window.sdlopTest;
+                    return {
+                        done: !!(test && test.done),
+                        exitCode: test ? test.exitCode : null,
+                    };
+                }),
                 new Promise((resolveWait) => setTimeout(() => resolveWait("timeout"), answerBudget)),
             ]);
-            if (alive !== 1) {
+            if (alive !== "timeout" && alive && (alive.done || alive.exitCode !== null)) {
+                /* it started and then stopped (or failed to start): --alive
+                 * wants an app that is still running, since an example does not
+                 * exit on its own */
+                for (const line of buffered) {
+                    console.log(line);
+                }
+                console.log(`FAIL the module was not running after ${options.alive}s: ` +
+                            `it ${alive.done ? "finished" : "exited"} with code ${alive.exitCode}`);
+                console.log("     (an example that cannot create its window exits here)");
+                try {
+                    browser.process().kill("SIGKILL");
+                } catch (error) {
+                    /* already gone */
+                }
+                server.close();
+                process.exit(1);
+            }
+            if (alive === "timeout") {
                 /* The renderer is blocked inside wasm: it cannot answer, and it
                  * cannot tear down either, so report and leave. */
                 for (const line of buffered) {
@@ -280,16 +313,24 @@ async function main() {
         }
         const failedLog = result.log.some((line) => line.startsWith("FAIL"));
         const exitedCleanly = result.exitCode === 0 && result.log.some((line) => line.includes("PASS"));
+        /* --alive: the page answered *and* the module was still running when it
+         * did (an app that died at startup answers just as well) */
+        const aliveOk = typeof alive === "object" && alive !== null &&
+            !alive.done && alive.exitCode === null;
         const passed = options.alive
-            ? alive === 1 && !failedLog && !result.error && (!options.finish || exitedCleanly)
-            : exitedCleanly && !failedLog;
+            ? aliveOk && !failedLog && !result.error && pageErrors.length === 0 &&
+              (!options.finish || exitedCleanly)
+            : exitedCleanly && !failedLog && !result.error && pageErrors.length === 0;
         console.log(`browser: ${result.userAgent}`);
         console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, exit code: ${result.exitCode}, ` +
                     `jspi: ${result.jspi ? "on" : "off"}`);
         if (options.alive) {
-            console.log(alive === 1
-                ? `the page is still responsive after ${options.alive}s: the app yields to the browser`
-                : `FAIL the page did not respond after ${options.alive}s: the module blocked the tab`);
+            console.log(aliveOk
+                ? `the page is still responsive after ${options.alive}s and the app is still running`
+                : `FAIL the module was not running after ${options.alive}s`);
+        }
+        if (pageErrors.length > 0) {
+            console.log(`FAIL ${pageErrors.length} uncaught error(s) in the page, first: ${pageErrors[0]}`);
         }
         code = passed ? 0 : 1;
     } catch (error) {

@@ -651,13 +651,19 @@ void SDLOP_DeadlineFromNS(struct timespec *ts, Sint64 deadline_ns);
  *     import, so the sleep suspends the wasm stack and the page keeps running:
  *     timers fire, DOM input lands in the queue, the tab stays alive - the
  *     desktop behaviour, and what makes a classic
- *     `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop work;
+ *     `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop work. The
+ *     runtime calls into the module through WebAssembly.promising on every
+ *     path (the entry point, a frame, a DOM handler), so a sleep is legal
+ *     wherever the app does it - including inside an event watch, which runs
+ *     from a DOM handler via SDL_PushEvent();
  *   * without it the same import spins on performance.now(), exactly as this
  *     driver used to do in C: the page is frozen for the duration (the
  *     SDL_MAIN_USE_CALLBACKS entry point is still the way to never block).
  *
- * Declared here rather than in sdlop_web_host.h because the sleep macros live
- * in this header, which that one includes (via sdlop_internal.h). */
+ * Either way it lasts at least ns, so SDLOP_SLEEP_UNTIL_NS keeps its "on or
+ * after the deadline" contract. Declared here rather than in sdlop_web_host.h
+ * because the sleep macros live in this header, which that one includes (via
+ * sdlop_internal.h). */
 extern void sdlop_host_sleep_ns(double ns)
     __attribute__((import_module("sdlop_web"), import_name("sdlop_host_sleep_ns")));
 
