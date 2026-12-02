@@ -25,6 +25,7 @@
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* The handful of GLES2/WebGL1 constants and types this test needs. Apps get
@@ -91,6 +92,45 @@ typedef char GLchar;
 
 static int failures;
 
+/* live-block counter: the GL-string slots are SDL allocations, so a leak shows
+ * up as a growing count (SDL_GetNumAllocations() is -1 in a release build) */
+static int live_blocks;
+
+static void *count_malloc(size_t size)
+{
+    void *p = malloc(size);
+    if (p) {
+        live_blocks++;
+    }
+    return p;
+}
+
+static void *count_calloc(size_t nmemb, size_t size)
+{
+    void *p = calloc(nmemb, size);
+    if (p) {
+        live_blocks++;
+    }
+    return p;
+}
+
+static void *count_realloc(void *old_ptr, size_t size)
+{
+    void *p = realloc(old_ptr, size);
+    if (p && !old_ptr) {
+        live_blocks++;
+    }
+    return p;
+}
+
+static void count_free(void *p)
+{
+    if (p) {
+        live_blocks--;
+    }
+    free(p);
+}
+
 #define CHECK(cond, ...)                                \
     do {                                                \
         if (!(cond)) {                                  \
@@ -125,6 +165,15 @@ typedef void (*PFN_glDeleteProgram)(GLuint);
 typedef GLint (*PFN_glGetUniformLocation)(GLuint, const GLchar *);
 typedef GLint (*PFN_glGetAttribLocation)(GLuint, const GLchar *);
 typedef void (*PFN_glUniform1f)(GLint, GLfloat);
+typedef void (*PFN_glUniform2f)(GLint, GLfloat, GLfloat);
+typedef void (*PFN_glUniform3f)(GLint, GLfloat, GLfloat, GLfloat);
+typedef void (*PFN_glUniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+typedef void (*PFN_glUniform1i)(GLint, GLint);
+typedef void (*PFN_glUniform2i)(GLint, GLint, GLint);
+typedef void (*PFN_glUniform3i)(GLint, GLint, GLint, GLint);
+typedef void (*PFN_glUniform4i)(GLint, GLint, GLint, GLint, GLint);
+typedef void (*PFN_glUniform1fv)(GLint, GLsizei, const GLfloat *);
+typedef void (*PFN_glUniform4fv)(GLint, GLsizei, const GLfloat *);
 typedef void (*PFN_glBindAttribLocation)(GLuint, GLuint, const GLchar *);
 typedef GLboolean (*PFN_glIsShader)(GLuint);
 typedef GLboolean (*PFN_glIsProgram)(GLuint);
@@ -199,6 +248,15 @@ typedef struct
     PFN_glGetUniformLocation GetUniformLocation;
     PFN_glGetAttribLocation GetAttribLocation;
     PFN_glUniform1f Uniform1f;
+    PFN_glUniform2f Uniform2f;
+    PFN_glUniform3f Uniform3f;
+    PFN_glUniform4f Uniform4f;
+    PFN_glUniform1i Uniform1i;
+    PFN_glUniform2i Uniform2i;
+    PFN_glUniform3i Uniform3i;
+    PFN_glUniform4i Uniform4i;
+    PFN_glUniform1fv Uniform1fv;
+    PFN_glUniform4fv Uniform4fv;
     PFN_glIsShader IsShader;
     PFN_glIsProgram IsProgram;
     PFN_glGenBuffers GenBuffers;
@@ -270,6 +328,15 @@ static bool resolve_gl(GL *gl)
         { "glGetUniformLocation", (void **)&gl->GetUniformLocation },
         { "glGetAttribLocation", (void **)&gl->GetAttribLocation },
         { "glUniform1f", (void **)&gl->Uniform1f },
+        { "glUniform2f", (void **)&gl->Uniform2f },
+        { "glUniform3f", (void **)&gl->Uniform3f },
+        { "glUniform4f", (void **)&gl->Uniform4f },
+        { "glUniform1i", (void **)&gl->Uniform1i },
+        { "glUniform2i", (void **)&gl->Uniform2i },
+        { "glUniform3i", (void **)&gl->Uniform3i },
+        { "glUniform4i", (void **)&gl->Uniform4i },
+        { "glUniform1fv", (void **)&gl->Uniform1fv },
+        { "glUniform4fv", (void **)&gl->Uniform4fv },
         { "glIsShader", (void **)&gl->IsShader },
         { "glIsProgram", (void **)&gl->IsProgram },
         { "glGenBuffers", (void **)&gl->GenBuffers },
@@ -436,6 +503,44 @@ int main(void)
     const GLint missing = gl.GetUniformLocation(program, "not_a_uniform");
     CHECK(missing == -1, "unknown uniform gives -1 (got %d)", (int)missing);
     gl.Uniform1f(tint, 1.0f); /* a location name that is not a plain 0 */
+
+    /* An "optional uniform" - one the shader only uses on some paths - has no
+     * location, and GL 2.0 says a setter with location -1 is silently ignored.
+     * That has to hold for every setter, the plain scalar ones included: they
+     * used to raise GL_INVALID_VALUE, and a latched error then made the app's
+     * next real error show up one glGetError() query too late. */
+    {
+        static const GLfloat values[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        gl.Uniform1f(missing, 1.0f);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform1f(-1, ...) is ignored");
+        gl.Uniform2f(missing, 1.0f, 2.0f);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform2f(-1, ...) is ignored");
+        gl.Uniform3f(missing, 1.0f, 2.0f, 3.0f);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform3f(-1, ...) is ignored");
+        gl.Uniform4f(missing, 1.0f, 2.0f, 3.0f, 4.0f);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform4f(-1, ...) is ignored");
+        gl.Uniform1i(missing, 1);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform1i(-1, ...) is ignored");
+        gl.Uniform2i(missing, 1, 2);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform2i(-1, ...) is ignored");
+        gl.Uniform3i(missing, 1, 2, 3);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform3i(-1, ...) is ignored");
+        gl.Uniform4i(missing, 1, 2, 3, 4);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform4i(-1, ...) is ignored");
+        gl.Uniform1fv(missing, 1, values);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform1fv(-1, ...) is ignored");
+        gl.Uniform4fv(missing, 1, values);
+        CHECK(gl.GetError() == GL_NO_ERROR, "glUniform4fv(-1, ...) is ignored");
+
+        /* nothing was left behind: the next real error comes out on the very
+         * first query, and only once */
+        GLint ignored = -1;
+        gl.GetProgramiv(0, GL_LINK_STATUS, &ignored);
+        CHECK(gl.GetError() == GL_INVALID_VALUE,
+              "the first glGetError() after the ignored sets reports the real GL_INVALID_VALUE");
+        CHECK(gl.GetError() == GL_NO_ERROR, "and the error queue is empty again");
+        LOGF("test_web_gl: an absent uniform location (-1) is ignored by every setter");
+    }
 
     /* matrices: C is glUniformMatrix4fv(location, count, transpose, value),
      * WebGL wants (location, transpose, value) - the order used to be wrong and
@@ -659,6 +764,69 @@ int main(void)
             SDL_DestroyWindow(other_window);
         }
         SDL_GL_MakeCurrent(window, context);
+    }
+
+    /* --- GL strings are released with their window -----------------------
+     * glGetString() results live as long as the context, so they have to be
+     * copied out of WebGL and cached - one slot per (context, name). A window
+     * destroyed without SDL_GL_DestroyContext() (the common case: the app just
+     * closes it) drops the context, and the slots it owned have to go with it;
+     * otherwise every create/destroy cycle keeps a handful of blocks alive.
+     * Counting allocators are the only way to see that from inside the app. */
+    {
+        SDL_SetMemoryFunctions(count_malloc, count_calloc, count_realloc, count_free);
+
+        /* one warm-up cycle: the first window after SDL_Init() grows tables
+         * that stay (event queue, the window list), and those are not leaks */
+        for (int i = 0; i < 2; i++) {
+            SDL_Window *cycle_window = SDL_CreateWindow("gl strings cycle", 64, 64, SDL_WINDOW_OPENGL);
+            SDL_GLContext cycle_context = cycle_window ? SDL_GL_CreateContext(cycle_window) : NULL;
+            if (cycle_window && cycle_context) {
+                SDL_GL_MakeCurrent(cycle_window, cycle_context);
+                gl.GetString(GL_VERSION);
+                gl.GetString(GL_VENDOR);
+                gl.GetString(GL_RENDERER);
+                SDL_GL_MakeCurrent(window, context);
+            }
+            if (cycle_window) {
+                SDL_DestroyWindow(cycle_window); /* no SDL_GL_DestroyContext() */
+            }
+        }
+
+        const int before = live_blocks;
+        const int cycles = 6;
+        for (int i = 0; i < cycles; i++) {
+            SDL_Window *cycle_window = SDL_CreateWindow("gl strings cycle", 64, 64, SDL_WINDOW_OPENGL);
+            SDL_GLContext cycle_context = cycle_window ? SDL_GL_CreateContext(cycle_window) : NULL;
+            CHECK(cycle_window && cycle_context, "window/context %d of the create-destroy cycle", i);
+            if (cycle_window && cycle_context) {
+                SDL_GL_MakeCurrent(cycle_window, cycle_context);
+                gl.GetString(GL_VERSION);
+                gl.GetString(GL_VENDOR);
+                gl.GetString(GL_RENDERER);
+                SDL_GL_MakeCurrent(window, context);
+            }
+            if (cycle_window) {
+                SDL_DestroyWindow(cycle_window); /* no SDL_GL_DestroyContext() */
+            }
+        }
+        const int after = live_blocks;
+        CHECK(after <= before,
+              "%d windows destroyed without SDL_GL_DestroyContext() must not keep their GL strings "
+              "(%d -> %d live blocks)",
+              cycles, before, after);
+
+        /* and the strings of the context that is still alive are untouched by
+         * all of that */
+        const char *still = (const char *)gl.GetString(GL_VERSION);
+        CHECK(still && strstr(still, "WebGL") != NULL, "the remaining context's GL_VERSION is intact");
+
+        SDL_malloc_func original_malloc;
+        SDL_calloc_func original_calloc;
+        SDL_realloc_func original_realloc;
+        SDL_free_func original_free;
+        SDL_GetOriginalMemoryFunctions(&original_malloc, &original_calloc, &original_realloc, &original_free);
+        SDL_SetMemoryFunctions(original_malloc, original_calloc, original_realloc, original_free);
     }
 
     /* --- framebuffer + renderbuffer, drawn into and read back ---------- */

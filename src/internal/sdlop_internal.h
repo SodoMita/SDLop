@@ -559,6 +559,10 @@ void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
  * SDL_EVENT_DISPLAY_ORIENTATION. */
 void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
                                  SDL_DisplayOrientation current);
+/* A backend whose screen has no monitor of its own (the web canvas): the
+ * display bounds, desktop mode and fullscreen list follow this size, and
+ * SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED / USABLE_BOUNDS_CHANGED are sent. */
+void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h);
 /* Update desktop-mode size/refresh (mHz) and content scale after AddDisplay
  * (dynamic-display backends, e.g. Android on rotation/density change). Fires
  * DESKTOP/CURRENT_MODE_CHANGED and CONTENT_SCALE_CHANGED as appropriate. */

@@ -532,6 +532,49 @@ static void test_browser_driver(void)
                     "c4.style.height = '';");
     }
 
+    /* Pointer-lock motion (movementX/Y) is in the same displayed pixels: a
+     * canvas shown at twice its backing size turns the app twice as far as the
+     * mouse actually moved unless the ratio is applied there too. */
+    {
+        dispatch_js(
+            "const c6 = document.getElementById('canvas');"
+            "c6.style.width = (c6.width * 2) + 'px';"
+            "c6.style.height = (c6.height * 2) + 'px';"
+            "Object.defineProperty(document, 'pointerLockElement', {value: c6, configurable: true});"
+            "document.dispatchEvent(new Event('pointerlockchange'));");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        dispatch_js(
+            "const c7 = document.getElementById('canvas');"
+            "const rel = new MouseEvent('mousemove', {bubbles: true});"
+            "Object.defineProperty(rel, 'movementX', {value: 10});"
+            "Object.defineProperty(rel, 'movementY', {value: 6});"
+            "c7.dispatchEvent(rel);");
+        SDL_PumpEvents();
+        float delta_x = -1.0f, delta_y = -1.0f;
+        bool saw_relative = false;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                saw_relative = true;
+                delta_x = e.motion.xrel;
+                delta_y = e.motion.yrel;
+            }
+        }
+        CHECK(saw_relative, "a pointer-lock mousemove reaches the queue");
+        CHECK(delta_x == 5.0f && delta_y == 3.0f,
+              "pointer-lock motion (10,6) on a canvas shown at twice its backing size is "
+              "(%.1f,%.1f), want (5,3)", (double)delta_x, (double)delta_y);
+        dispatch_js(
+            "Object.defineProperty(document, 'pointerLockElement', {value: null, configurable: true});"
+            "document.dispatchEvent(new Event('pointerlockchange'));"
+            "const c8 = document.getElementById('canvas');"
+            "c8.style.width = '';"
+            "c8.style.height = '';");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        LOGF("test_web: pointer-lock motion is scaled by the canvas ratio");
+    }
+
     /* A resize the page makes (its own code, a fullscreen the browser entered,
      * a DPI change) has to reach the app: the window size, the events and the
      * software surface all follow the canvas' new backing store. */
@@ -569,6 +612,67 @@ static void test_browser_driver(void)
         SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
         CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
         while (SDL_PollEvent(&e)) { }
+    }
+
+    /* The page's canvas is the screen: there is no monitor behind it, so the
+     * display has to follow the canvas. It used to keep whatever size the
+     * canvas had when SDL_Init() ran, for the rest of the session - an app
+     * that centers a window on the desktop or picks a fullscreen mode for it
+     * was reading a size that no longer existed. */
+    {
+        const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+        CHECK(display != 0, "SDL_GetPrimaryDisplay() gave 0");
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSize(w, &win_w, &win_h);
+
+        SDL_Rect bounds;
+        SDL_zero(bounds);
+        CHECK(SDL_GetDisplayBounds(display, &bounds), "SDL_GetDisplayBounds: %s", SDL_GetError());
+        CHECK(bounds.w == win_w && bounds.h == win_h,
+              "the display's bounds are %dx%d, the window is %dx%d",
+              bounds.w, bounds.h, win_w, win_h);
+
+        /* nothing covers the canvas, so the usable bounds are the bounds */
+        SDL_zero(bounds);
+        CHECK(SDL_GetDisplayUsableBounds(display, &bounds), "SDL_GetDisplayUsableBounds: %s", SDL_GetError());
+        CHECK(bounds.w == win_w && bounds.h == win_h,
+              "the display's usable bounds are %dx%d, the window is %dx%d",
+              bounds.w, bounds.h, win_w, win_h);
+
+        const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(display);
+        CHECK(mode != NULL, "SDL_GetDesktopDisplayMode: %s", SDL_GetError());
+        const int mode_w = mode ? mode->w : 0, mode_h = mode ? mode->h : 0;
+        CHECK(mode_w == win_w && mode_h == win_h,
+              "the desktop mode is %dx%d, the window is %dx%d", mode_w, mode_h, win_w, win_h);
+
+        /* a resize the page makes */
+        dispatch_js(
+            "const c9 = document.getElementById('canvas');"
+            "c9.width = c9.width + 48;"
+            "c9.height = c9.height + 24;"
+            "window.dispatchEvent(new Event('resize'));");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        SDL_zero(bounds);
+        SDL_GetDisplayBounds(display, &bounds);
+        CHECK(bounds.w == win_w + 48 && bounds.h == win_h + 24,
+              "after a page resize the display's bounds are %dx%d, want %dx%d",
+              bounds.w, bounds.h, win_w + 48, win_h + 24);
+        mode = SDL_GetDesktopDisplayMode(display);
+        CHECK(mode && mode->w == win_w + 48 && mode->h == win_h + 24,
+              "after a page resize the desktop mode is %dx%d, want %dx%d",
+              mode ? mode->w : 0, mode ? mode->h : 0, win_w + 48, win_h + 24);
+
+        /* and a resize SDL makes */
+        CHECK(SDL_SetWindowSize(w, win_w, win_h), "SDL_SetWindowSize(%d,%d): %s", win_w, win_h, SDL_GetError());
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        SDL_zero(bounds);
+        SDL_GetDisplayBounds(display, &bounds);
+        CHECK(bounds.w == win_w && bounds.h == win_h,
+              "after SDL_SetWindowSize the display's bounds are %dx%d, want %dx%d",
+              bounds.w, bounds.h, win_w, win_h);
+        LOGF("test_web: the display follows the canvas' size");
     }
 
     /* GL context creation (WebGL) */

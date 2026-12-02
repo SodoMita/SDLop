@@ -409,6 +409,37 @@ void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation
     }
 }
 
+/* A backend whose "screen" is not a real monitor - the web canvas is the
+ * obvious one - reports its size here when it changes: the bounds, the desktop
+ * mode and the fullscreen list all follow it, and the app hears about it. */
+void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0 || w <= 0 || h <= 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    if (d->bounds.w == w && d->bounds.h == h) {
+        return;
+    }
+    const int old_w = d->bounds.w;
+    const int old_h = d->bounds.h;
+    d->bounds.w = w;
+    d->bounds.h = h;
+    SDLOP_ReflowDisplayBounds();
+    d->desktop_mode.w = w;
+    d->desktop_mode.h = h;
+    /* the desktop mode was added to the fullscreen list as a copy */
+    for (int m = 0; m < d->num_fullscreen_modes; m++) {
+        if (d->fullscreen_modes[m].w == old_w && d->fullscreen_modes[m].h == old_h) {
+            d->fullscreen_modes[m].w = w;
+            d->fullscreen_modes[m].h = h;
+        }
+    }
+    SDLOP_SendDisplayEvent(d->id, SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED, 0, 0);
+    SDLOP_SendDisplayEvent(d->id, SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED, 0, 0);
+}
+
 /* Update a display's desktop mode (size/refresh) and content scale after
  * AddDisplay. Dynamic-display backends (Android: the Activity reports the
  * surface size, panel refresh rate and densityDpi/160 on every surfaceChanged)
@@ -425,7 +456,6 @@ void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refr
         return;
     }
     SDLop_Display *d = &sdlop.displays[i];
-
     SDL_DisplayMode next = d->desktop_mode;
     next.w = w;
     next.h = h;

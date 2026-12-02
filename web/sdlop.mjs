@@ -623,6 +623,18 @@ export class SDLopHost {
                     const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
                     return [(event.clientX - rect.left) * scaleX, (event.clientY - rect.top) * scaleY];
                 };
+                /* Pointer-lock motion is in the same CSS pixels as the
+                 * position: without the ratio the app turns twice as far as the
+                 * mouse moved on a canvas displayed at twice its backing size. */
+                const motion = (event) => {
+                    const canvas = entry.canvas;
+                    const rect = canvas.getBoundingClientRect
+                        ? canvas.getBoundingClientRect()
+                        : { left: 0, top: 0, width: canvas.width, height: canvas.height };
+                    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+                    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+                    return [(event.movementX || 0) * scaleX, (event.movementY || 0) * scaleY];
+                };
                 /* The canvas' backing store can change without SDL asking: this
                  * page's own code, a fullscreen the browser entered or left, a
                  * device-pixel-ratio change. The app has to hear about it, so
@@ -679,7 +691,8 @@ export class SDLopHost {
                 }
                 add("mousemove", (event) => {
                     const [x, y] = position(event);
-                    exportsOf().sdlop_web_on_mouse_move(handle, x, y, event.movementX || 0, event.movementY || 0);
+                    const [dx, dy] = motion(event);
+                    exportsOf().sdlop_web_on_mouse_move(handle, x, y, dx, dy);
                 });
                 const button = (down) => (event) => {
                     const [x, y] = position(event);
@@ -953,8 +966,14 @@ export class SDLopHost {
          * answers false, glDelete* ignores it, glBind*(.., 0)/glUseProgram(0)
          * unbind, glFramebuffer*(.., 0) detaches, and the uniform setters
          * ignore the -1 that a failed glGetUniformLocation returns. */
-        const acceptsMissingObject = kindName === "deleten" || kindName === "uniformv" ||
-            kindName === "uniformm" || name.startsWith("glIs") || name.startsWith("glDelete") ||
+        /* glGetUniformLocation answers -1 for a uniform the compiler optimised
+         * away, and passing that location to any glUniform* is specified to do
+         * nothing - a "this uniform is optional" pattern apps rely on, so those
+         * setters take a missing object (the scalar glUniform1f/2f/3f/4f and
+         * 1i/2i/3i/4i are plain calls, the vector and matrix ones their own
+         * kinds). */
+        const acceptsMissingObject = kindName === "deleten" || name.startsWith("glUniform") ||
+            name.startsWith("glIs") || name.startsWith("glDelete") ||
             name.startsWith("glBind") || name === "glUseProgram" ||
             name === "glFramebufferTexture2D" || name === "glFramebufferRenderbuffer";
         if (missingObject && !acceptsMissingObject) {

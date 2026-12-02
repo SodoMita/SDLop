@@ -446,6 +446,18 @@ static bool web_set_surface_size(SDL_Window *window, int width, int height)
     return true;
 }
 
+/* The page's canvas is the screen: there is no monitor behind it, so the
+ * display follows the canvas' size instead of keeping the size it had when
+ * SDL_Init() ran. */
+static SDL_DisplayID web_display;
+
+static void web_update_display_size(int width, int height)
+{
+    if (web_display) {
+        SDLOP_SetDisplayDesktopSize(web_display, width, height);
+    }
+}
+
 /* A resize the page made (its own code, a fullscreen the browser entered or
  * left, a device-pixel-ratio change) rather than one SDL asked for. */
 void SDLOP_WebOnResize(int win, int width, int height)
@@ -460,6 +472,10 @@ void SDLOP_WebOnResize(int win, int width, int height)
     web_set_surface_size(w, width, height);
     w->w = width;
     w->h = height;
+    if (w == sdlop.windows) {
+        /* the first canvas is the page's screen */
+        web_update_display_size(width, height);
+    }
     SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_RESIZED, width, height);
     SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, width, height);
 }
@@ -481,8 +497,8 @@ static bool web_Init(SDLop_VideoDevice *device)
     }
     int w = sdlop_host_canvas_width();
     int h = sdlop_host_canvas_height();
-    SDLOP_AddDisplay("web", w > 0 ? w : 1280, h > 0 ? h : 720, 60000,
-                     SDL_ORIENTATION_LANDSCAPE, NULL, sdlop.init_done);
+    web_display = SDLOP_AddDisplay("web", w > 0 ? w : 1280, h > 0 ? h : 720, 60000,
+                                   SDL_ORIENTATION_LANDSCAPE, NULL, sdlop.init_done);
     return true;
 }
 
@@ -528,6 +544,9 @@ static void web_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
     }
     if (d->gl_context) {
         sdlop_host_gl_destroy(d->gl_context);
+        /* the window may go without SDL_GL_DestroyContext(): its GL strings
+         * belong to that context and must not outlive it */
+        SDLOP_WebGLStringRelease(d->gl_context);
     }
     if (d->sw_context) {
         sdlop_host_gl_destroy(d->sw_context);
@@ -570,6 +589,9 @@ static bool web_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window)
     WebWindowData *d = (WebWindowData *)window->driverdata;
     if (d) {
         sdlop_host_win_set_size(d->host, window->w, window->h);
+    }
+    if (window == sdlop.windows) {
+        web_update_display_size(window->w, window->h);
     }
     if (!web_set_surface_size(window, window->w, window->h)) {
         return false;
