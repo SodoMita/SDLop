@@ -289,11 +289,11 @@ export class SDLopHost {
         this.jspiRequested = options.jspi === true;
         /* promisingDepth counts live WebAssembly.promising calls (the entry
          * point, a frame, _initialize - one of them may be suspended while
-         * another runs). handlerDepth counts DOM handler calls, which are plain
-         * calls: a sleep on that path has to spin so the events it pushes keep
-         * their order (see canSuspend()). */
+         * another runs); plainDepth counts the calls on the other stacks (DOM
+         * handlers, the scratch arena, GL names). A sleep may only suspend when
+         * the second is zero and the first is not - see canSuspend(). */
         this.promisingDepth = 0;
-        this.handlerDepth = 0;
+        this.plainDepth = 0;
         this.promisingExports = new Map();
         this.framePending = false;
         this.frameAgain = false;
@@ -323,11 +323,17 @@ export class SDLopHost {
     }
 
     /* May the stack C is running on suspend? Only inside one of the runtime's
-     * promising calls, and never from a DOM handler: there SDL_PushEvent() runs
-     * the app's event watchers, and an event whose watcher is left suspended
-     * would be overtaken by the next one. */
+     * promising calls, and never from a plain one: a plain stack cannot suspend
+     * at all (the engine would trap), and on the DOM path it also must not - a
+     * handler runs SDL_PushEvent(), and an event whose watcher was left
+     * suspended would be overtaken by the next one.
+     *
+     * plainDepth is the answer to "is the stack that is running now a plain
+     * one", and it is raised by every call the host makes into the module that
+     * is not one of PROMISING_EXPORTS (see callPlain()), so a promising call
+     * that is merely suspended elsewhere cannot make this say yes. */
     canSuspend() {
-        return this.jspi && this.promisingDepth > 0 && this.handlerDepth === 0 ? 1 : 0;
+        return this.jspi && this.promisingDepth > 0 && this.plainDepth === 0 ? 1 : 0;
     }
 
     /* Called through WebAssembly.Suspending when JSPI is on: returning a promise
@@ -390,6 +396,38 @@ export class SDLopHost {
         return wrapped;
     }
 
+    /* One plain call into the module: a DOM handler, a scratch-arena lookup, a
+     * GL name. While one is on the stack canSuspend() answers no, so a sleep
+     * inside it spins - which the stack requires (it cannot suspend) and the DOM
+     * path requires for order (the handler is pushing events, and the next one
+     * must not jump the queue). */
+    callPlain(fn, args) {
+        this.plainDepth++;
+        try {
+            return fn(...args);
+        } finally {
+            this.plainDepth--;
+        }
+    }
+
+    /* The module's exports as the host calls them: PROMISING_EXPORTS are absent
+     * (promisingExport() owns those), every other function is wrapped in
+     * callPlain(). Built once at load(), so "every plain call is counted" does
+     * not depend on remembering to say so at each call site - there is no other
+     * way to reach an export. */
+    makeExportView() {
+        const raw = this.instance.exports;
+        const view = { memory: raw.memory };
+        for (const name of Object.keys(raw)) {
+            const fn = raw[name];
+            if (typeof fn !== "function" || PROMISING_EXPORTS.has(name)) {
+                continue;
+            }
+            view[name] = (...args) => this.callPlain(fn, args);
+        }
+        return view;
+    }
+
     /* Call a DOM handler (sdlop_web_on_key and friends). These stay plain,
      * synchronous calls: the handler pushes events, and SDL_PushEvent() runs the
      * app's watchers, so a handler whose watch sleeps must not be left suspended
@@ -399,12 +437,10 @@ export class SDLopHost {
      * spins instead, which is what the desktop does to the pushing thread; the
      * event is queued, in order, when the handler returns. */
     callHandler(name, ...args) {
-        const exports = this.instance && this.instance.exports;
-        const fn = exports && exports[name];
+        const fn = this.exports && this.exports[name];
         if (typeof fn !== "function") {
             return undefined;
         }
-        this.handlerDepth++;
         try {
             return fn(...args);
         } catch (error) {
@@ -416,8 +452,6 @@ export class SDLopHost {
                 this.fail(error);
             }
             return undefined;
-        } finally {
-            this.handlerDepth--;
         }
     }
 
@@ -631,7 +665,6 @@ export class SDLopHost {
 
     makeHostModule() {
         const host = this;
-        const exportsOf = () => host.instance.exports;
 
         return {
             sdlop_host_available() {
@@ -1321,7 +1354,7 @@ export class SDLopHost {
              * this context or in another one - must not write over it. The slot
              * has room for the string and its terminator, so nothing is
              * truncated and nothing overruns. */
-            const ptr = this.instance.exports.sdlop_web_gl_string(rendering.id, args[0], text.length);
+            const ptr = this.exports.sdlop_web_gl_string(rendering.id, args[0], text.length);
             if (!ptr) {
                 return 0;
             }
@@ -1689,6 +1722,7 @@ export class SDLopHost {
         }
 
         this.instance = await WebAssembly.instantiate(module, importObject);
+        this.exports = this.makeExportView();
         this.memory = new Memory(() => this.instance.exports.memory);
         if (typeof this.instance.exports._initialize === "function") {
             /* a static constructor can sleep too, so it gets the same rules as
@@ -1767,7 +1801,6 @@ export class SDLopHost {
         if (!win || !doc) {
             return;
         }
-        const exportsOf = () => this.instance.exports;
         const key = (down) => (event) => {
             /* 1 shift, 2 ctrl, 4 alt, 8 meta, 16 caps lock, 32 num lock,
              * 64 scroll lock. The locks are toggles the page keeps for us: its
@@ -1780,13 +1813,13 @@ export class SDLopHost {
                 (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0) |
                 (lock("CapsLock") ? 16 : 0) | (lock("NumLock") ? 32 : 0) |
                 (lock("ScrollLock") ? 64 : 0);
-            const capacity = exportsOf().sdlop_web_scratch_size();
+            const capacity = this.exports.sdlop_web_scratch_size();
             const encoded = new TextEncoder().encode(event.code || "").subarray(0, capacity - 1);
-            const ptr = exportsOf().sdlop_web_scratch(encoded.length);
+            const ptr = this.exports.sdlop_web_scratch(encoded.length);
             this.memory.u8.set(encoded, ptr);
             this.memory.u8[ptr + encoded.length] = 0;
             this.callHandler("sdlop_web_on_key", down, event.repeat ? 1 : 0,
-                           event.keyCode || 0, event.location || 0, mods, ptr);
+                             event.keyCode || 0, event.location || 0, mods, ptr);
         };
         win.addEventListener("keydown", key(1));
         win.addEventListener("keyup", key(0));
@@ -1811,6 +1844,12 @@ export class SDLopHost {
         });
     }
 }
+
+/* The exports the runtime calls through WebAssembly.promising: the only stacks a
+ * sleep may suspend (see SDLopHost.canSuspend()). Every other export is reached
+ * through the host's plain view - SDLopHost.callPlain() - so a call site cannot
+ * forget to say that it is a plain call. */
+const PROMISING_EXPORTS = new Set(["sdlop_web_entry", "sdlop_web_frame", "_initialize"]);
 
 /* ------------------------------------------------------------------ */
 /* public helpers                                                      */

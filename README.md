@@ -493,7 +493,7 @@ reactor** and talks to the page through a small, explicit ABI:
 | piece | file | what it is |
 |---|---|---|
 | toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
-| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 24 host imports (`sdlop_host_*`), `sdlop_host_sleep_ns()` (declared next to the sleep macros in `src/internal/sdlop_platform.h`) and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
+| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 24 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
@@ -544,7 +544,15 @@ Notes:
   page alive. A frame that suspends is not re-entered: the next
   `requestAnimationFrame` is noted and taken after the module resumes. At most
   the app's own call is suspended (one entry point or frame, plus whatever is
-  nested in it); DOM handlers are never left half-way. A sleep lasts at least as
+  nested in it); DOM handlers are never left half-way. "Is this stack plain?"
+  is not a guess that call sites have to remember to declare: the host reaches
+  the module through an export view that marks every call that is not one of the
+  three promising entry points (`web/sdlop.mjs`, `makeExportView()`), so a new
+  listener or lookup cannot forget it. The price of spinning there is that a
+  sleep in a watcher stalls the tab for as long as it sleeps - and a *wait* in a
+  watcher (`SDL_WaitEventTimeout` from an event watch, say) can never see new
+  input, since nothing else runs; the desktop has an input thread that keeps the
+  queue moving, the web does not. A sleep lasts at least as
   long as asked - `setTimeout()` takes whole milliseconds, so the runtime
   re-arms it until its clock agrees, which is the "on or after" that
   `SDLOP_SLEEP_UNTIL_NS` promises. Asyncify is not involved anywhere - there is
@@ -682,8 +690,11 @@ without taking the module down, scalar `glGetVertexAttribfv` answers, the GLES
 spellings, deferred deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
 `SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
 `SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
-still dispatches events immediately and that a frame sleeping 30 ms in
-`SDL_AppIterate` neither nests the module nor stops the loop. `test_web_block` is
+still dispatches events immediately and that a frame sleeping 400 ms in
+`SDL_AppIterate` neither nests the module nor stops the loop - and that a key the
+page dispatches *while that frame is suspended* reaches the app through a DOM
+handler whose event watch sleeps, i.e. the one state where "is this stack plain?"
+decides between spinning and a trap. `test_web_block` is
 the other way round: a classic blocking `main()` (half its frames wait in
 `SDL_Delay`, the rest in `SDL_WaitEventTimeout`) with the page asked whether it
 was alive meanwhile - a 10 ms `setInterval` in the page has to tick while the app
