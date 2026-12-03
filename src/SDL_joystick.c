@@ -579,7 +579,7 @@ static bool sdloP_bad_gamepad(SDL_Gamepad *gamepad)
 
 static SDL_Joystick *sdloP_gamepad_joystick(SDL_JoystickID instance_id);
 
-static char *sdloP_gamepad_mapping(SDL_Joystick *joystick)
+char *SDLOP_GamepadMappingString(SDL_Joystick *joystick)
 {
     static const char *axis_names[SDL_GAMEPAD_AXIS_COUNT] = {
         "leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger"
@@ -1203,102 +1203,29 @@ SDL_GamepadButtonLabel SDL_GetGamepadButtonLabelForType(SDL_GamepadType type, SD
 /* Gamepad: mappings                                                   */
 /* ------------------------------------------------------------------ */
 
-/* Mappings are accepted (an app loading gamecontrollerdb.txt must not
- * fail) but there is no device to apply them to, so none are kept. */
-static bool looks_like_mapping(const char *line)
+/* SDL_GetGamepadMapping() is a per-device accessor built from the live
+ * joystick, not a lookup in the stored table, so it stays here. */
+char *SDL_GetGamepadMapping(SDL_Gamepad *gamepad)
 {
-    /* "GUID,name,bindings..." : at least two commas, not a comment */
-    if (!line || *line == '#' || *line == '\0') {
-        return false;
+    if (!SDLOP_GamepadValid(gamepad)) {
+        return (sdloP_bad_gamepad(gamepad), NULL);
     }
-    const char *c = strchr(line, ',');
-    return c && strchr(c + 1, ',');
+    return SDLOP_GamepadMappingString(gamepad->joystick);
 }
 
-int SDL_AddGamepadMapping(const char *mapping)
-{
-    if (!mapping) {
-        SDL_InvalidParamError("mapping");
-        return -1;
-    }
-    if (!looks_like_mapping(mapping)) {
-        SDL_SetError("Invalid mapping string");
-        return -1;
-    }
-    return 1;
-}
-
-int SDL_AddGamepadMappingsFromIO(SDL_IOStream *src, bool closeio)
-{
-    (void)closeio;
-    /* SDLop implements no SDL_IOStream, so no valid stream can reach here */
-    SDL_InvalidParamError("src");
-    (void)src;
-    return -1;
-}
-
-int SDL_AddGamepadMappingsFromFile(const char *file)
-{
-    if (!file) {
-        SDL_InvalidParamError("file");
-        return -1;
-    }
-    FILE *f = fopen(file, "r");
-    if (!f) {
-        SDL_SetError("Couldn't open %s", file);
-        return -1;
-    }
-    int n = 0;
-    char line[4096];
-    while (fgets(line, sizeof(line), f)) {
-        if (looks_like_mapping(line)) {
-            n++;
-        }
-    }
-    fclose(f);
-    return n;
-}
-
-bool SDL_ReloadGamepadMappings(void)
-{
-    return true;
-}
-
-char **SDL_GetGamepadMappings(int *count)
-{
-    if (count) {
-        *count = 0;
-    }
-    char **list = (char **)SDL_calloc(1, sizeof(char *));
-    if (!list) {
-        SDL_OutOfMemory();
-    }
-    return list;
-}
-
-char *SDL_GetGamepadMappingForGUID(SDL_GUID guid)
+/* The stored mapping table lives in src/SDL_gamepad_mapping.c and asks for a
+ * connected device through this, because `joysticks` is private here. */
+SDL_Joystick *SDLOP_JoystickForGUID(SDL_GUID guid)
 {
     for (SDL_Joystick *j = joysticks; j; j = j->next) {
-        if (j->is_gamepad && SDL_memcmp(&j->guid, &guid, sizeof(guid)) == 0) {
-            return sdloP_gamepad_mapping(j);
+        if (SDL_memcmp(&j->guid, &guid, sizeof(guid)) == 0) {
+            return j;
         }
     }
-    SDL_SetError("Mapping not available");
     return NULL;
 }
 
-char *SDL_GetGamepadMapping(SDL_Gamepad *gamepad)
-{
-    if (!SDLOP_GamepadValid(gamepad)) return (sdloP_bad_gamepad(gamepad), NULL);
-    return sdloP_gamepad_mapping(gamepad->joystick);
-}
-
-bool SDL_SetGamepadMapping(SDL_JoystickID instance_id, const char *mapping)
-{
-    (void)mapping;
-    if (!sdloP_gamepad_joystick(instance_id)) return no_gamepad(instance_id);
-    return SDL_SetError("Changing gamepad mappings is not supported");
-}
+/* The stored mapping table lives in src/SDL_gamepad_mapping.c. */
 
 
 /* ------------------------------------------------------------------ */
@@ -1425,7 +1352,7 @@ SDL_GamepadType SDL_GetRealGamepadTypeForID(SDL_JoystickID instance_id)
 char *SDL_GetGamepadMappingForID(SDL_JoystickID instance_id)
 {
     SDL_Joystick *j = sdloP_gamepad_joystick(instance_id);
-    return j ? sdloP_gamepad_mapping(j) : NULL;
+    return j ? SDLOP_GamepadMappingString(j) : NULL;
 }
 
 SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID instance_id)

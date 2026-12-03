@@ -128,4 +128,26 @@ int SDLOP_JoystickHatIndex(SDL_Joystick *joystick, Uint16 code, bool *is_x);
 SDL_GUID SDLOP_CreateJoystickGUID(Uint16 bus, Uint16 vendor, Uint16 product,
                                   Uint16 version, const char *name);
 
+/* --- gamepad mapping database (src/SDL_gamepad_mapping.c) -------------- *
+ * Priorities mirror SDL3's SDL_GamepadMappingPriority: a mapping loaded from
+ * the environment or a hint should not be able to overrule one the app added
+ * deliberately. Only the two that this tree can reach are named. */
+#define SDLOP_GAMEPAD_MAPPING_PRIORITY_API     3
+#define SDLOP_GAMEPAD_MAPPING_PRIORITY_BUILTIN 0
+
+typedef struct SDLop_GamepadMapping SDLop_GamepadMapping;
+
+/* The mapping string synthesised from a live joystick's own capabilities
+ * (src/SDL_joystick.c). Caller frees. */
+char *SDLOP_GamepadMappingString(SDL_Joystick *joystick);
+
+/* The connected joystick whose GUID matches, or NULL. The joystick list is
+ * private to src/SDL_joystick.c, so the mapping table asks through this rather
+ * than reaching for the global. */
+SDL_Joystick *SDLOP_JoystickForGUID(SDL_GUID guid);
+
+SDLop_GamepadMapping *SDLOP_GamepadMappingForGUID(SDL_GUID guid);
+const char *SDLOP_GamepadMappingText(SDLop_GamepadMapping *mapping);
+void SDLOP_GamepadMappingsQuit(void);
+
 #endif /* sdloP_joystick_internal_h_ */

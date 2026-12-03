@@ -642,6 +642,7 @@ set(SDLop_SOURCES
   src/SDL_thread.c
   src/SDL_misc.c
   src/SDL_joystick.c
+  src/SDL_gamepad_mapping.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
@@ -1047,6 +1048,14 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_sensor_evdev PRIVATE src tests)
     target_compile_options(test_sensor_evdev PRIVATE -UNDEBUG)
     add_test(NAME test_sensor_evdev COMMAND test_sensor_evdev)
+
+    # The gamepad mapping database: no hardware needed, dummy video driver.
+    add_executable(test_gamepad_mapping tests/test_gamepad_mapping.c)
+    target_link_libraries(test_gamepad_mapping PRIVATE sdlop)
+    target_include_directories(test_gamepad_mapping PRIVATE src tests)
+    target_compile_options(test_gamepad_mapping PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME test_gamepad_mapping COMMAND test_gamepad_mapping)
+    set_tests_properties(test_gamepad_mapping PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
 
     # End-to-end evdev joystick/gamepad backend through uinput.
     add_executable(test_evdev_joystick tests/test_evdev_joystick.c tests/uinput_synth.c)

@@ -20,6 +20,7 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDLop.h>
+#include "internal/sdlop_internal.h"   /* SDLOP_KeyboardSetDefaultKeymap() */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
