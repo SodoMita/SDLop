@@ -57,6 +57,10 @@ typedef struct SDLop_JoystickDeviceDesc
     Uint16 sensor_codes[4][3];   /* evdev ABS code carrying each of the 3 values */
     int num_sensors;
     float sensor_rate;       /* Hz, or 0 if unknown */
+    /* A virtual device has no evdev codes to copy. With this set, the add path
+     * fills axis_codes/button_codes with identity codes (0,1,2,...) so the code
+     * that maps evdev codes to gamepad axes has something to walk. */
+    bool identity_codes;
 } SDLop_JoystickDeviceDesc;
 
 /* One sensor a joystick carries. SDL3 keeps three values per sensor
@@ -75,6 +79,28 @@ typedef struct SDLop_JoystickSensorInfo
      * axis list index a sensor axis would have had. */
     Uint16 codes[3];
 } SDLop_JoystickSensorInfo;
+
+/* Per-joystick touchpad state: how many fingers the touchpad accepts and the
+ * current state of each. SDL reports a touchpad as a whole, so the finger
+ * array is indexed [touchpad][finger] through `fingers`. */
+typedef struct SDLop_JoystickTouchpad
+{
+    int num_fingers;
+    struct SDLop_TouchpadFinger {
+        bool down;
+        float x, y, pressure;
+    } *fingers;
+} SDLop_JoystickTouchpad;
+
+/* Everything that exists only for a virtual joystick. */
+typedef struct SDLop_VirtualJoystickState
+{
+    SDL_VirtualJoystickDesc desc;      /* the caller's description, copied */
+    SDL_VirtualJoystickTouchpadDesc *touchpads;
+    SDL_VirtualJoystickSensorDesc *sensor_descs;
+    SDLop_JoystickTouchpad *pad_state; /* num_touchpads entries */
+    int num_touchpads;
+} SDLop_VirtualJoystickState;
 
 /* The real SDL_Joystick object (opaque in the public headers). */
 struct SDL_Joystick
@@ -111,6 +137,12 @@ struct SDL_Joystick
     int num_sensors;
     SDLop_JoystickSensorInfo *sensors;
 
+    /* Touchpads, announced at add time by whichever backend can see them. NULL
+     * for every evdev device today, so SDL_GetNumGamepadTouchpads() returns 0
+     * there without a special case. */
+    int num_touchpads;
+    SDLop_JoystickTouchpad *touchpads;
+
     /* Generic evdev -> gamepad mapping (0xff = unmapped). */
     Uint8 gpad_axis[SDL_GAMEPAD_AXIS_COUNT];
     Uint8 gpad_button[SDL_GAMEPAD_BUTTON_COUNT];
@@ -122,9 +154,17 @@ struct SDL_Joystick
     bool has_rumble;
     bool has_trigger_rumble;
 
+    /* Virtual (SDL_AttachVirtualJoystick) devices. A virtual device is a real
+     * SDL_Joystick driven from the application side rather than a device node:
+     * it carries the description it was created from, and its state is pushed
+     * in by the caller instead of read from evdev. Kept to one pointer so a
+     * physical joystick pays nothing. */
+    struct SDLop_VirtualJoystickState *virtual_state;
+
     void *driverdata;                 /* evdev device (SDLOP_EvdevJoystick *) */
     struct SDL_Joystick *next;
 };
+
 
 struct SDL_Gamepad
 {
@@ -170,6 +210,24 @@ SDLop_JoystickSensorInfo *SDLOP_JoystickSensor(SDL_Joystick *joystick, SDL_Senso
 void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down);
 void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value);
 void SDLOP_JoystickSendDeviceEvent(SDL_Joystick *joystick, SDL_EventType type);
+
+/* Touchpads. A backend (or a virtual device) announces them at add time and
+ * updates individual fingers afterwards. SDL_GetNumGamepadTouchpads() and the
+ * finger accessors read the resulting state, so a device with no touchpad --
+ * every evdev one today -- reports 0 exactly as it did before. */
+void SDLOP_JoystickAddTouchpad(SDL_Joystick *joystick, int num_fingers);
+void SDLOP_JoystickSendTouchpadFinger(SDL_Joystick *joystick, int touchpad, int finger,
+                                      bool down, float x, float y, float pressure);
+int SDLOP_JoystickNumTouchpads(SDL_Joystick *joystick);
+int SDLOP_JoystickNumTouchpadFingers(SDL_Joystick *joystick, int touchpad);
+bool SDLOP_JoystickTouchpadFinger(SDL_Joystick *joystick, int touchpad, int finger,
+                                  bool *down, float *x, float *y, float *pressure);
+
+/* LED and raw effects. Both are optional capabilities: a backend that supports
+ * them installs a callback, and the public functions report SDL_Unsupported()
+ * when none is installed, which is what every evdev device does today. */
+bool SDLOP_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue);
+bool SDLOP_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size);
 
 /* Find the SDL index of an evdev code (-1 when unsupported). */
 int SDLOP_JoystickAxisIndex(SDL_Joystick *joystick, Uint16 code);

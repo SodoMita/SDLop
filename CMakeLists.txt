@@ -1174,6 +1174,13 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_gamepad_sensors PRIVATE src tests)
     target_compile_options(test_gamepad_sensors PRIVATE -Wall -Wextra -UNDEBUG)
     add_test(NAME test_gamepad_sensors COMMAND test_gamepad_sensors)
+
+    # The virtual joystick API: no hardware, no privileges, so it runs everywhere.
+    add_executable(test_virtual_joystick tests/test_virtual_joystick.c)
+    target_link_libraries(test_virtual_joystick PRIVATE sdlop)
+    target_include_directories(test_virtual_joystick PRIVATE src tests)
+    target_compile_options(test_virtual_joystick PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME test_virtual_joystick COMMAND test_virtual_joystick)
     set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30)
 
     # End-to-end evdev joystick/gamepad backend through uinput.

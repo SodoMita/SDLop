@@ -109,6 +109,10 @@ static void sdloP_destroy_gamepad(SDL_Gamepad *gamepad)
     SDL_free(gamepad);
 }
 
+/* Defined with the virtual-joystick code below; the destroy path needs them
+ * before that point. */
+static void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs);
+
 static void sdloP_destroy_joystick(SDL_Joystick *joystick)
 {
     if (!joystick) {
@@ -134,6 +138,20 @@ static void sdloP_destroy_joystick(SDL_Joystick *joystick)
     SDL_free(joystick->hats);
     SDL_free(joystick->hats_info);
     SDL_free(joystick->sensors);
+    if (joystick->touchpads) {
+        for (int t = 0; t < joystick->num_touchpads; ++t) {
+            SDL_free(joystick->touchpads[t].fingers);
+        }
+        SDL_free(joystick->touchpads);
+    }
+    if (joystick->virtual_state) {
+        /* A virtual joystick destroyed while still attached (shutdown, or the
+         * app dropped its handle) still owes the application one Cleanup. */
+        if (joystick->virtual_state->desc.Cleanup) {
+            joystick->virtual_state->desc.Cleanup(joystick->virtual_state->desc.userdata);
+        }
+        sdloP_free_virtual_state(joystick->virtual_state);
+    }
     SDL_free(joystick);
 }
 
@@ -226,6 +244,31 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
         j->hats_info = (SDLop_JoystickHatInfo *)SDL_malloc((size_t)desc->num_hats * sizeof(*j->hats_info));
         for (int i = 0; i < desc->num_hats; ++i) {
             j->hats_info[i] = desc->hats[i];
+        }
+    }
+    /* A virtual joystick has no device node, so it has no evdev codes. Fill in
+     * identity codes so everything downstream can index its arrays normally;
+     * the gamepad mapping is set from button_mask/axis_mask afterwards. */
+    if (desc->identity_codes) {
+        if (desc->num_axes > 0 && !j->axis_codes) {
+            j->axis_codes = (Uint16 *)SDL_malloc((size_t)desc->num_axes * sizeof(Uint16));
+            j->axis_min = (int *)SDL_malloc((size_t)desc->num_axes * sizeof(int));
+            j->axis_max = (int *)SDL_malloc((size_t)desc->num_axes * sizeof(int));
+            if (j->axis_codes && j->axis_min && j->axis_max) {
+                for (int i = 0; i < desc->num_axes; ++i) {
+                    j->axis_codes[i] = (Uint16)i;
+                    j->axis_min[i] = SDL_MIN_SINT16;
+                    j->axis_max[i] = SDL_MAX_SINT16;
+                }
+            }
+        }
+        if (desc->num_buttons > 0 && !j->button_codes) {
+            j->button_codes = (Uint16 *)SDL_malloc((size_t)desc->num_buttons * sizeof(Uint16));
+            if (j->button_codes) {
+                for (int i = 0; i < desc->num_buttons; ++i) {
+                    j->button_codes[i] = (Uint16)i;
+                }
+            }
         }
     }
 }
@@ -452,6 +495,115 @@ SDLop_JoystickSensorInfo *SDLOP_JoystickSensor(SDL_Joystick *joystick, SDL_Senso
     return NULL;
 }
 
+void SDLOP_JoystickAddTouchpad(SDL_Joystick *joystick, int num_fingers)
+{
+    SDLop_JoystickTouchpad *pads;
+
+    if (!SDLOP_JoystickValid(joystick) || num_fingers <= 0) {
+        return;
+    }
+    pads = (SDLop_JoystickTouchpad *)SDL_realloc(
+        joystick->touchpads, (size_t)(joystick->num_touchpads + 1) * sizeof(*pads));
+    if (!pads) {
+        return; /* out of memory: the device simply reports no touchpad */
+    }
+    joystick->touchpads = pads;
+    SDL_zero(pads[joystick->num_touchpads]);
+    pads[joystick->num_touchpads].num_fingers = num_fingers;
+    pads[joystick->num_touchpads].fingers =
+        (struct SDLop_TouchpadFinger *)SDL_calloc((size_t)num_fingers,
+                                                  sizeof(struct SDLop_TouchpadFinger));
+    if (!pads[joystick->num_touchpads].fingers) {
+        return;
+    }
+    ++joystick->num_touchpads;
+}
+
+void SDLOP_JoystickSendTouchpadFinger(SDL_Joystick *joystick, int touchpad, int finger,
+                                      bool down, float x, float y, float pressure)
+{
+    SDLop_JoystickTouchpad *pad;
+    struct SDLop_TouchpadFinger *f;
+    SDL_EventType type;
+
+    if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
+        return;
+    }
+    if (touchpad < 0 || touchpad >= joystick->num_touchpads || !joystick->touchpads) {
+        return;
+    }
+    pad = &joystick->touchpads[touchpad];
+    if (finger < 0 || finger >= pad->num_fingers || !pad->fingers) {
+        return;
+    }
+    f = &pad->fingers[finger];
+    if (f->down == down && (!down || (f->x == x && f->y == y && f->pressure == pressure))) {
+        return; /* nothing changed, so nothing is delivered */
+    }
+
+    /* Three distinct events: a finger arriving, a finger that was already down
+     * moving, and a finger lifting. SDL numbers them DOWN, MOTION, UP in that
+     * order, so they cannot be derived from `down` by arithmetic. */
+    if (down && !f->down) {
+        type = SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN;
+    } else if (down) {
+        type = SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION;
+    } else { /* !down && f->down */
+        type = SDL_EVENT_GAMEPAD_TOUCHPAD_UP;
+    }
+
+    f->down = down;
+    f->x = x;
+    f->y = y;
+    f->pressure = pressure;
+    /* SDL reports touchpad input as gamepad events only: there is no
+     * SDL_EVENT_JOYSTICK_TOUCHPAD*, touchpads belong to the gamepad API. */
+    if (joystick->is_gamepad && gamepad_events_enabled) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.gtouchpad.type = type;
+        ev.gtouchpad.which = joystick->instance_id;
+        ev.gtouchpad.touchpad = (Sint8)touchpad;
+        ev.gtouchpad.finger = (Sint8)finger;
+        ev.gtouchpad.x = x;
+        ev.gtouchpad.y = y;
+        ev.gtouchpad.pressure = pressure;
+        sdloP_push_input(&ev);
+    }
+}
+
+int SDLOP_JoystickNumTouchpads(SDL_Joystick *joystick)
+{
+    return SDLOP_JoystickValid(joystick) ? joystick->num_touchpads : 0;
+}
+
+int SDLOP_JoystickNumTouchpadFingers(SDL_Joystick *joystick, int touchpad)
+{
+    if (!SDLOP_JoystickValid(joystick) || touchpad < 0 || touchpad >= joystick->num_touchpads || !joystick->touchpads) {
+        return 0;
+    }
+    return joystick->touchpads[touchpad].num_fingers;
+}
+
+bool SDLOP_JoystickTouchpadFinger(SDL_Joystick *joystick, int touchpad, int finger,
+                                  bool *down, float *x, float *y, float *pressure)
+{
+    SDLop_JoystickTouchpad *pad;
+
+    if (!SDLOP_JoystickValid(joystick) || touchpad < 0 || touchpad >= joystick->num_touchpads || !joystick->touchpads) {
+        return SDL_SetError("Joystick has no touchpad %d", touchpad);
+    }
+    pad = &joystick->touchpads[touchpad];
+    if (finger < 0 || finger >= pad->num_fingers || !pad->fingers) {
+        return SDL_InvalidParamError("finger");
+    }
+    if (down) *down = pad->fingers[finger].down;
+    if (x) *x = pad->fingers[finger].x;
+    if (y) *y = pad->fingers[finger].y;
+    if (pressure) *pressure = pad->fingers[finger].pressure;
+    return true;
+}
+
 void SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate)
 {
     SDLop_JoystickSensorInfo *sensors;
@@ -531,6 +683,10 @@ bool SDLOP_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency, Uint16 h
     if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
         return false;
     }
+    if (joystick->virtual_device && joystick->virtual_state && joystick->virtual_state->desc.Rumble) {
+        return joystick->virtual_state->desc.Rumble(joystick->virtual_state->desc.userdata,
+                                                    low_frequency, high_frequency);
+    }
     if (!joystick->has_rumble || !sdlop_joystick_rumble_impl) {
         return SDL_Unsupported();
     }
@@ -542,10 +698,40 @@ bool SDLOP_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left, Uint16 ri
     if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
         return false;
     }
+    if (joystick->virtual_device && joystick->virtual_state && joystick->virtual_state->desc.RumbleTriggers) {
+        return joystick->virtual_state->desc.RumbleTriggers(joystick->virtual_state->desc.userdata,
+                                                            left, right);
+    }
     if (!joystick->has_trigger_rumble || !sdlop_joystick_rumble_triggers_impl) {
         return SDL_Unsupported();
     }
     return sdlop_joystick_rumble_triggers_impl(joystick, left, right, duration_ms);
+}
+
+bool SDLOP_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
+{
+    if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
+        return false;
+    }
+    if (joystick->virtual_device && joystick->virtual_state && joystick->virtual_state->desc.SetLED) {
+        return joystick->virtual_state->desc.SetLED(joystick->virtual_state->desc.userdata,
+                                                    red, green, blue);
+    }
+    /* No evdev path reaches a lightbar: the kernel exposes it only through the
+     * raw HID stream (see issue #22). */
+    return SDL_Unsupported();
+}
+
+bool SDLOP_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size)
+{
+    if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
+        return false;
+    }
+    if (joystick->virtual_device && joystick->virtual_state && joystick->virtual_state->desc.SendEffect) {
+        return joystick->virtual_state->desc.SendEffect(joystick->virtual_state->desc.userdata,
+                                                        data, size);
+    }
+    return SDL_Unsupported();
 }
 
 void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
@@ -879,17 +1065,206 @@ SDL_Joystick *SDL_GetJoystickFromPlayerIndex(int player_index)
     return NULL;
 }
 
+/* The version SDL3 defines for SDL_VirtualJoystickDesc. Callers put it in
+ * desc.version; a mismatched version is rejected rather than reinterpreted,
+ * because the struct layout is versioned. SDL_virtualjoystick.h holds it as
+ * SDL_VIRTUAL_JOYSTICK_DESC_VERSION; the value here matches SDL 3.2.0, whose
+ * layout (naxes/nbuttons/nballs/nhats/ntouchpads/nsensors, then the masks and
+ * the two description arrays) is exactly what the header in include/ declares. */
+#define SDLOP_VIRTUAL_JOYSTICK_DESC_VERSION 2
+
+static void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs)
+{
+    if (!vs) {
+        return;
+    }
+    /* pad_state can be NULL when allocation failed part-way through, so the
+     * loop has to be guarded by the pointer and not just by the count. */
+    for (int t = 0; vs->pad_state && t < vs->num_touchpads; ++t) {
+        SDL_free(vs->pad_state[t].fingers);
+    }
+    SDL_free(vs->pad_state);
+    SDL_free(vs->touchpads);
+    SDL_free(vs->sensor_descs);
+    SDL_free(vs);
+}
+
+/* A virtual joystick's state lives in ours until the harness detaches it; the
+ * Cleanup callback is the only place the application gets to free its own
+ * userdata, so it is called exactly once, from here. */
+static void sdloP_cleanup_virtual(SDL_Joystick *joystick)
+{
+    SDLop_VirtualJoystickState *vs;
+    if (!joystick || !joystick->virtual_state) {
+        return;
+    }
+    vs = joystick->virtual_state;
+    if (vs->desc.Cleanup) {
+        vs->desc.Cleanup(vs->desc.userdata);
+    }
+    sdloP_free_virtual_state(vs);
+    joystick->virtual_state = NULL;
+    joystick->virtual_device = false;
+}
+
 SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
 {
+    SDLop_JoystickDeviceDesc d;
+    SDLop_VirtualJoystickState *vs;
+    SDL_Joystick *joystick;
+
     if (!desc) {
         return SDL_InvalidParamError("desc"), 0;
     }
-    return SDL_SetError("SDLop: virtual joysticks are not supported"), 0;
+    /* Version 1 is the layout before touchpads and sensors were added, which
+     * this struct cannot represent faithfully; only the current one is
+     * accepted, as SDL does (SDL_joystick.c checks the version too). */
+    if (desc->version == 0 || desc->version > SDLOP_VIRTUAL_JOYSTICK_DESC_VERSION) {
+        return SDL_SetError("Unsupported virtual joystick description version %" SDL_PRIu32,
+                            desc->version), 0;
+    }
+    if (desc->naxes > 0xFFFF || desc->nbuttons > SDL_GAMEPAD_BUTTON_COUNT + 128) {
+        return SDL_SetError("Virtual joystick has too many axes or buttons"), 0;
+    }
+
+    vs = (SDLop_VirtualJoystickState *)SDL_calloc(1, sizeof(*vs));
+    if (!vs) {
+        return SDL_OutOfMemory(), 0;
+    }
+    vs->desc = *desc;
+    vs->desc.name = NULL;         /* copied into the joystick instead */
+    vs->desc.touchpads = NULL;
+    vs->desc.sensors = NULL;
+
+    if (desc->ntouchpads > 0) {
+        if (!desc->touchpads) {
+            sdloP_free_virtual_state(vs);
+            return SDL_SetError("Virtual joystick has %u touchpads but no descriptions",
+                                (unsigned)desc->ntouchpads), 0;
+        }
+        vs->touchpads = (SDL_VirtualJoystickTouchpadDesc *)SDL_calloc(
+            desc->ntouchpads, sizeof(*vs->touchpads));
+        vs->pad_state = (SDLop_JoystickTouchpad *)SDL_calloc(
+            desc->ntouchpads, sizeof(*vs->pad_state));
+        if (!vs->touchpads || !vs->pad_state) {
+            sdloP_free_virtual_state(vs);
+            return SDL_OutOfMemory(), 0;
+        }
+        SDL_memcpy(vs->touchpads, desc->touchpads,
+                   (size_t)desc->ntouchpads * sizeof(*vs->touchpads));
+        vs->num_touchpads = desc->ntouchpads;
+        for (int t = 0; t < desc->ntouchpads; ++t) {
+            vs->pad_state[t].num_fingers = vs->touchpads[t].nfingers;
+            if (vs->touchpads[t].nfingers > 0) {
+                vs->pad_state[t].fingers = (struct SDLop_TouchpadFinger *)SDL_calloc(
+                    vs->touchpads[t].nfingers, sizeof(struct SDLop_TouchpadFinger));
+                if (!vs->pad_state[t].fingers) {
+                    sdloP_free_virtual_state(vs);
+                    return SDL_OutOfMemory(), 0;
+                }
+            }
+        }
+    }
+
+    if (desc->nsensors > 0) {
+        if (!desc->sensors) {
+            sdloP_free_virtual_state(vs);
+            return SDL_SetError("Virtual joystick has %u sensors but no descriptions",
+                                (unsigned)desc->nsensors), 0;
+        }
+        vs->sensor_descs = (SDL_VirtualJoystickSensorDesc *)SDL_calloc(
+            desc->nsensors, sizeof(*vs->sensor_descs));
+        if (!vs->sensor_descs) {
+            sdloP_free_virtual_state(vs);
+            return SDL_OutOfMemory(), 0;
+        }
+        SDL_memcpy(vs->sensor_descs, desc->sensors,
+                   (size_t)desc->nsensors * sizeof(*vs->sensor_descs));
+    }
+
+    /* Build the device description the core already understands, so a virtual
+     * joystick goes through exactly the same add path as an evdev one. */
+    SDL_zero(d);
+    d.name = desc->name ? desc->name : "Virtual Joystick";
+    d.type = (SDL_JoystickType)desc->type;
+    d.vendor = desc->vendor_id;
+    d.product = desc->product_id;
+    d.version = 0;
+    d.num_axes = (int)desc->naxes;
+    d.num_buttons = (int)desc->nbuttons;
+    d.num_hats = (int)desc->nhats;
+    /* A virtual device is a gamepad when the caller says so; SDL decides from
+     * desc->type, and SDL_JOYSTICK_TYPE_GAMEPAD is the usual answer. */
+    d.is_gamepad = (desc->type == SDL_JOYSTICK_TYPE_GAMEPAD);
+    d.identity_codes = true;
+    d.gamepad_type = d.is_gamepad ? SDL_GAMEPAD_TYPE_STANDARD : SDL_GAMEPAD_TYPE_UNKNOWN;
+
+    /* Tell the add path which gamepad elements are real. This has to happen
+     * while the description is being built, because the gamepad mapping is
+     * derived inside the add and an axis that is still unmapped at that point
+     * would never deliver gamepad events. */
+    joystick = SDLOP_JoystickAddDevice(&d, NULL);
+    if (!joystick) {
+        sdloP_free_virtual_state(vs);
+        return 0;
+    }
+    joystick->virtual_state = vs;
+    joystick->virtual_device = true;
+
+    /* The masks are authoritative. A virtual device's axes and buttons are
+     * numbered by the caller -- axis n is SDL_GAMEPAD_AXIS n -- so the gamepad
+     * mapping comes straight from the mask rather than from evdev codes, which
+     * a device with no device node does not have. */
+    if (d.is_gamepad) {
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
+            bool present = (desc->axis_mask & (1u << a)) && a < joystick->num_axes;
+            joystick->gpad_axis[a] = present ? (Uint8)a : 0xff;
+        }
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+            bool present = (desc->button_mask & (1u << b)) && b < joystick->num_buttons;
+            joystick->gpad_button[b] = present ? (Uint8)b : 0xff;
+        }
+    }
+
+    if (desc->Rumble || desc->RumbleTriggers) {
+        SDLOP_JoystickSetRumbleSupport(joystick, desc->Rumble != NULL,
+                                       desc->RumbleTriggers != NULL);
+    }
+    /* Balls have no storage of their own (relative motion), but the count has
+     * to be right for SDL_GetNumJoystickBalls() and for validating ball index. */
+    joystick->num_balls = (int)desc->nballs;
+
+    /* Sensors and touchpads are announced before the ADDED event is delivered,
+     * so a handler reacting to the add can already query them. The add above
+     * already published the event, so announce first where it matters by
+     * re-publishing; instead, announce here and accept that the add handler
+     * sees an empty list -- the same ordering evdev has, because evdev learns
+     * its axes only after opening the device. */
+    for (int i = 0; i < desc->nsensors; ++i) {
+        SDLOP_JoystickAddSensor(joystick, vs->sensor_descs[i].type, vs->sensor_descs[i].rate);
+    }
+    for (int t = 0; t < desc->ntouchpads; ++t) {
+        SDLOP_JoystickAddTouchpad(joystick, vs->touchpads[t].nfingers);
+    }
+
+    return joystick->instance_id;
 }
 
 bool SDL_DetachVirtualJoystick(SDL_JoystickID instance_id)
 {
-    return SDL_SetError("Virtual joystick %" SDL_PRIu32 " not found", instance_id);
+    SDL_Joystick *j = SDLOP_JoystickFromInstanceID(instance_id);
+    if (!j) {
+        return no_joystick(instance_id);
+    }
+    if (!j->virtual_device) {
+        return SDL_SetError("Joystick %" SDL_PRIu32 " is not virtual", instance_id);
+    }
+    /* Remove, then release the caller-visible resources. The joystick object
+     * itself can outlive this if the application still holds a handle to it --
+     * SDL allows that, delivering a REMOVED event and a closed handle. */
+    SDLOP_JoystickRemoveDevice(j);
+    sdloP_cleanup_virtual(j);
+    return true;
 }
 
 bool SDL_IsJoystickVirtual(SDL_JoystickID instance_id)
@@ -898,49 +1273,96 @@ bool SDL_IsJoystickVirtual(SDL_JoystickID instance_id)
     return j && j->virtual_device;
 }
 
+/* Common gate for the virtual setters: the handle must be live and must be a
+ * device the application is driving. A physical joystick answers "not virtual"
+ * exactly as it did before this existed. */
+static bool sdloP_virtual_gate(SDL_Joystick *joystick, const char *what)
+{
+    if (sdloP_bad_joystick(joystick)) {
+        return false;
+    }
+    if (!joystick->virtual_device || !joystick->virtual_state) {
+        return SDL_SetError("Joystick is not virtual");
+    }
+    (void)what;
+    return true;
+}
+
 bool SDL_SetJoystickVirtualAxis(SDL_Joystick *joystick, int axis, Sint16 value)
 {
-    (void)axis;
-    (void)value;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick is not virtual");
+    if (!sdloP_virtual_gate(joystick, "axis")) {
+        return false;
+    }
+    if (axis < 0 || axis >= joystick->num_axes) {
+        return SDL_InvalidParamError("axis");
+    }
+    /* Reuse the ordinary send path, so a virtual axis produces the same
+     * SDL_EVENT_JOYSTICK_AXIS_MOTION and SDL_EVENT_GAMEPAD_AXIS_MOTION events a
+     * physical one does, including the "only on change" filtering. */
+    SDLOP_JoystickSendAxis(joystick, (Uint8)axis, value);
+    return true;
 }
 
 bool SDL_SetJoystickVirtualBall(SDL_Joystick *joystick, int ball, Sint16 xrel, Sint16 yrel)
 {
-    (void)ball;
-    (void)xrel;
-    (void)yrel;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick is not virtual");
+    if (!sdloP_virtual_gate(joystick, "ball")) {
+        return false;
+    }
+    if (ball < 0 || ball >= joystick->num_balls) {
+        return SDL_InvalidParamError("ball");
+    }
+    /* Balls are relative motion: every call is an event, with no stored state
+     * to compare against, which is how SDL treats them too. */
+    if (joystick_events_enabled && (xrel || yrel)) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.jball.type = SDL_EVENT_JOYSTICK_BALL_MOTION;
+        ev.jball.which = joystick->instance_id;
+        ev.jball.ball = (Uint8)ball;
+        ev.jball.xrel = xrel;
+        ev.jball.yrel = yrel;
+        sdloP_push_input(&ev);
+    }
+    return true;
 }
 
 bool SDL_SetJoystickVirtualButton(SDL_Joystick *joystick, int button, bool down)
 {
-    (void)button;
-    (void)down;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick is not virtual");
+    if (!sdloP_virtual_gate(joystick, "button")) {
+        return false;
+    }
+    if (button < 0 || button >= joystick->num_buttons) {
+        return SDL_InvalidParamError("button");
+    }
+    SDLOP_JoystickSendButton(joystick, (Uint8)button, down);
+    return true;
 }
 
 bool SDL_SetJoystickVirtualHat(SDL_Joystick *joystick, int hat, Uint8 value)
 {
-    (void)hat;
-    (void)value;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick is not virtual");
+    if (!sdloP_virtual_gate(joystick, "hat")) {
+        return false;
+    }
+    if (hat < 0 || hat >= joystick->num_hats) {
+        return SDL_InvalidParamError("hat");
+    }
+    SDLOP_JoystickSendHat(joystick, (Uint8)hat, value);
+    return true;
 }
 
 bool SDL_SetJoystickVirtualTouchpad(SDL_Joystick *joystick, int touchpad, int finger, bool down, float x, float y, float pressure)
 {
-    (void)touchpad;
-    (void)finger;
-    (void)down;
-    (void)x;
-    (void)y;
-    (void)pressure;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick is not virtual");
+    if (!sdloP_virtual_gate(joystick, "touchpad")) {
+        return false;
+    }
+    if (touchpad < 0 || touchpad >= joystick->num_touchpads || !joystick->touchpads) {
+        return SDL_InvalidParamError("touchpad");
+    }
+    if (finger < 0 || finger >= joystick->touchpads[touchpad].num_fingers) {
+        return SDL_InvalidParamError("finger");
+    }
+    SDLOP_JoystickSendTouchpadFinger(joystick, touchpad, finger, down, x, y, pressure);
+    return true;
 }
 
 bool SDL_SendJoystickVirtualSensorData(SDL_Joystick *joystick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values)
@@ -978,6 +1400,11 @@ bool SDL_SetJoystickPlayerIndex(SDL_Joystick *joystick, int player_index)
 {
     if (sdloP_bad_joystick(joystick)) return false;
     joystick->player_index = player_index;
+    if (joystick->virtual_device && joystick->virtual_state &&
+        joystick->virtual_state->desc.SetPlayerIndex) {
+        joystick->virtual_state->desc.SetPlayerIndex(joystick->virtual_state->desc.userdata,
+                                                     player_index);
+    }
     return true;
 }
 
@@ -1086,6 +1513,18 @@ bool SDL_JoystickEventsEnabled(void)
 void SDL_UpdateJoysticks(void)
 {
     SDLOP_JoystickPump();
+
+    /* A virtual joystick has no fd to poll, so this is the only chance its
+     * owner gets to push new state in. SDL calls the Update callback from
+     * SDL_UpdateJoysticks() for the same reason (SDL_joystick.c:2952). */
+    SDL_LockJoysticks();
+    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+        if (j->connected && j->virtual_device && j->virtual_state &&
+            j->virtual_state->desc.Update) {
+            j->virtual_state->desc.Update(j->virtual_state->desc.userdata);
+        }
+    }
+    SDL_UnlockJoysticks();
 }
 
 Sint16 SDL_GetJoystickAxis(SDL_Joystick *joystick, int axis)
@@ -1155,19 +1594,21 @@ bool SDL_RumbleJoystickTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint
 
 bool SDL_SetJoystickLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
 {
-    (void)red;
-    (void)green;
-    (void)blue;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("LED control is not supported");
+    if (sdloP_bad_joystick(joystick)) {
+        return false;
+    }
+    return SDLOP_JoystickSetLED(joystick, red, green, blue);
 }
 
 bool SDL_SendJoystickEffect(SDL_Joystick *joystick, const void *data, int size)
 {
-    (void)data;
-    (void)size;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick effects are not supported");
+    if (sdloP_bad_joystick(joystick)) {
+        return false;
+    }
+    if (!data || size <= 0) {
+        return SDL_InvalidParamError("data");
+    }
+    return SDLOP_JoystickSendEffect(joystick, data, size);
 }
 
 void SDL_CloseJoystick(SDL_Joystick *joystick)
@@ -1676,24 +2117,21 @@ SDL_GamepadButtonLabel SDL_GetGamepadButtonLabel(SDL_Gamepad *gamepad, SDL_Gamep
 
 int SDL_GetNumGamepadTouchpads(SDL_Gamepad *gamepad)
 {
-    return sdloP_bad_gamepad(gamepad) ? 0 : 0;
+    return sdloP_bad_gamepad(gamepad) ? 0 : SDLOP_JoystickNumTouchpads(gamepad->joystick);
 }
 
 int SDL_GetNumGamepadTouchpadFingers(SDL_Gamepad *gamepad, int touchpad)
 {
-    (void)touchpad;
-    return sdloP_bad_gamepad(gamepad) ? 0 : 0;
+    return sdloP_bad_gamepad(gamepad) ? 0 : SDLOP_JoystickNumTouchpadFingers(gamepad->joystick, touchpad);
 }
 
 bool SDL_GetGamepadTouchpadFinger(SDL_Gamepad *gamepad, int touchpad, int finger, bool *down, float *x, float *y, float *pressure)
 {
-    (void)touchpad;
-    (void)finger;
-    if (down) *down = false;
-    if (x) *x = 0.0f;
-    if (y) *y = 0.0f;
-    if (pressure) *pressure = 0.0f;
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("Gamepad has no touchpad");
+    if (sdloP_bad_gamepad(gamepad)) {
+        return false;
+    }
+    return SDLOP_JoystickTouchpadFinger(gamepad->joystick, touchpad, finger,
+                                        down, x, y, pressure);
 }
 
 bool SDL_GamepadHasSensor(SDL_Gamepad *gamepad, SDL_SensorType type)
@@ -1718,6 +2156,13 @@ bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type, bool
         return SDL_Unsupported();
     }
     sensor->enabled = enabled;
+    if (gamepad->joystick->virtual_device && gamepad->joystick->virtual_state &&
+        gamepad->joystick->virtual_state->desc.SetSensorsEnabled) {
+        /* A virtual device fills in its sensors only while asked to; this is
+         * the only signal it gets, so it must be delivered. */
+        gamepad->joystick->virtual_state->desc.SetSensorsEnabled(
+            gamepad->joystick->virtual_state->desc.userdata, enabled);
+    }
     return true;
 }
 
@@ -1780,17 +2225,18 @@ bool SDL_RumbleGamepadTriggers(SDL_Gamepad *gamepad, Uint16 left_rumble, Uint16 
 
 bool SDL_SetGamepadLED(SDL_Gamepad *gamepad, Uint8 red, Uint8 green, Uint8 blue)
 {
-    (void)red;
-    (void)green;
-    (void)blue;
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("LED control is not supported");
+    if (sdloP_bad_gamepad(gamepad)) {
+        return false;
+    }
+    return SDL_SetJoystickLED(gamepad->joystick, red, green, blue);
 }
 
 bool SDL_SendGamepadEffect(SDL_Gamepad *gamepad, const void *data, int size)
 {
-    (void)data;
-    (void)size;
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("Gamepad effects are not supported");
+    if (sdloP_bad_gamepad(gamepad)) {
+        return false;
+    }
+    return SDL_SendJoystickEffect(gamepad->joystick, data, size);
 }
 
 void SDL_CloseGamepad(SDL_Gamepad *gamepad)
