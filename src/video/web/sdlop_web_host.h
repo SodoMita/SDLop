@@ -83,6 +83,17 @@ extern int sdlop_host_battery_charging(void) SDLOP_WEB_IMPORT(sdlop_host_battery
 /* evaluate JavaScript in the page (test hook: synthetic DOM events) */
 extern void sdlop_host_eval(const char *js) SDLOP_WEB_IMPORT(sdlop_host_eval);
 
+/* Sensors. The page's DeviceMotionEvent is the only source: `kind` is an
+ * SDL_SensorType (SDL_SENSOR_ACCEL or SDL_SENSOR_GYRO).
+ *   available()  - 1 if this page can deliver that kind at all (the browser has
+ *                  DeviceMotionEvent; it says nothing about permission, which
+ *                  the runtime asks for when a watch starts and only a user
+ *                  gesture can grant on iOS)
+ *   watch()      - attach or detach the deviceMotion listener for one kind, so
+ *                  the page only runs it while a sensor is open */
+extern int sdlop_host_sensor_available(int kind) SDLOP_WEB_IMPORT(sdlop_host_sensor_available);
+extern int sdlop_host_sensor_watch(int kind, int on) SDLOP_WEB_IMPORT(sdlop_host_sensor_watch);
+
 /* ------------------------------------------------------------------ */
 /* Library -> runtime entry points (called by web/sdlop.mjs)           */
 /* ------------------------------------------------------------------ */
@@ -113,6 +124,14 @@ SDLOP_WEB_EXPORT(sdlop_web_on_pointerlock)
 void SDLOP_WebOnPointerLock(int win, int active);
 SDLOP_WEB_EXPORT(sdlop_web_on_focus)
 void SDLOP_WebOnFocus(int focused);
+/* One DeviceMotionEvent reading, already converted to SDL units: m/s^2 for the
+ * accelerometer (gravity included) and rad/s for the gyroscope, which is what
+ * SDL_SENSOR_ACCEL/SDL_SENSOR_GYRO report everywhere. sensor_ms is the DOM
+ * event's timeStamp (milliseconds on the page's clock) and becomes the event's
+ * sensor_timestamp, so an app can see when the reading was taken rather than
+ * when it was delivered. */
+SDLOP_WEB_EXPORT(sdlop_web_on_sensor)
+void SDLOP_WebOnSensor(int kind, double x, double y, double z, double sensor_ms);
 SDLOP_WEB_EXPORT(sdlop_web_on_beforeunload)
 void SDLOP_WebOnBeforeUnload(void);
 SDLOP_WEB_EXPORT(sdlop_web_on_resize)

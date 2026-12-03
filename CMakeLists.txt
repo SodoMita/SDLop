@@ -166,8 +166,8 @@ if(SDLOP_WEB_BUILD)
       message(WARNING "SDLop: node was not found, the web tests cannot run")
       set(SDLOP_NODE_EXECUTABLE node)
     endif()
-    foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl test_web_rate
-              test_web_dom_sleep)
+    foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl
+              test_web_rate test_web_dom_sleep test_web_sensor)
       add_executable(${t} tests/${t}.c)
       set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${t} PRIVATE sdlop)
@@ -205,6 +205,12 @@ if(SDLOP_WEB_BUILD)
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                      --module test_web_gl.wasm)
+    # the sensors only exist where there is a page: node has no
+    # DeviceMotionEvent, so its half of this test asserts the empty list
+    add_test(NAME test_web_sensor_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_sensor.wasm)
     add_test(NAME test_web_rate_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .

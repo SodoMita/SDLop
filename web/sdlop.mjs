@@ -271,6 +271,14 @@ export class SDLopHost {
         this.frameActive = false;
         this.frameScheduled = false;
 
+        /* sensors: which SDL_SENSOR_* kinds a C sensor is open for, so the
+         * deviceMotion listener only runs while somebody is listening. The
+         * values are the SDL_SensorType numbers (1 accelerometer, 2 gyroscope),
+         * which is what the host ABI carries. */
+        this.sensorWatches = new Set();
+        this.sensorListener = null;
+        this.motionPermission = null;
+
         this.canvases = new Map(); /* handle -> { canvas, listening, locked } */
         this.nextCanvas = 0;
         this.contexts = new Map(); /* handle -> { ctx, canvas, handles } */
@@ -1141,6 +1149,12 @@ export class SDLopHost {
             sdlop_host_eval(ptr) {
                 host.evaluate(host.memory.string(ptr));
             },
+            sdlop_host_sensor_available(kind) {
+                return host.sensorAvailable(kind);
+            },
+            sdlop_host_sensor_watch(kind, on) {
+                return host.sensorWatch(kind, on !== 0);
+            },
         };
     }
 
@@ -1791,6 +1805,108 @@ export class SDLopHost {
 
     done() {
         return this._done;
+    }
+
+    /* ---------- sensors ---------- */
+
+    /* The page, when it has DeviceMotionEvent - the one source of motion data a
+     * browser exposes (node has no window at all, so a node run reports no
+     * sensors, which is what SDL's dummy backend looks like). */
+    sensorPage() {
+        const win = typeof window !== "undefined" ? window : null;
+        if (!win || typeof win.DeviceMotionEvent !== "function") {
+            return null;
+        }
+        return win;
+    }
+
+    sensorAvailable(kind) {
+        const win = this.sensorPage();
+        if (!win) {
+            return 0;
+        }
+        /* one deviceMotion stream feeds both: accelerationIncludingGravity for
+         * the accelerometer, rotationRate for the gyroscope, both part of the
+         * spec (a browser may still leave a field null per event) */
+        return (kind === 1 || kind === 2) ? 1 : 0;
+    }
+
+    /* iOS 13+ gates motion behind a permission that only a user gesture can
+     * grant. Ask when a watch starts; if the page has had no gesture yet the
+     * promise rejects, and the app sees no data until someone calls
+     * host.requestMotionPermission() from a click/keydown handler. */
+    requestMotionPermission() {
+        const win = this.sensorPage();
+        if (!win || typeof win.DeviceMotionEvent.requestPermission !== "function") {
+            return Promise.resolve("granted");
+        }
+        if (!this.motionPermission) {
+            this.motionPermission = Promise.resolve()
+                .then(() => win.DeviceMotionEvent.requestPermission())
+                .catch((error) => String(error && error.message ? error.message : error));
+        }
+        return this.motionPermission.then((state) => {
+            if (state !== "granted") {
+                this.emit("sdlop: motion permission is '" + state + "'; sensors stay silent until " +
+                    "requestMotionPermission() is called from a user gesture");
+            }
+            return state;
+        });
+    }
+
+    onDeviceMotion(event) {
+        const host = this;
+        const stamp = typeof event.timeStamp === "number" ? event.timeStamp : 0;
+        const finite = (value) => (typeof value === "number" && Number.isFinite(value)) ? value : null;
+        if (host.sensorWatches.has(1)) {
+            /* SDL_SENSOR_ACCEL is m/s^2 *including* gravity - the same thing
+             * Android, iOS and the Windows backend report - so the page's
+             * accelerationIncludingGravity is already in the right unit and
+             * frame (x right, y up, z out of the screen). */
+            const a = event.accelerationIncludingGravity;
+            const x = a ? finite(a.x) : null;
+            const y = a ? finite(a.y) : null;
+            const z = a ? finite(a.z) : null;
+            if (x !== null || y !== null || z !== null) {
+                host.callHandler("sdlop_web_on_sensor", 1, x || 0, y || 0, z || 0, stamp);
+            }
+        }
+        if (host.sensorWatches.has(2)) {
+            /* SDL_SENSOR_GYRO is rad/s. DOM rotationRate is degrees/s around the
+             * alpha (z, out of the screen), beta (x, right) and gamma (y, up)
+             * axes, so SDL's x/y/z are beta/gamma/alpha. */
+            const r = event.rotationRate;
+            const degrees = Math.PI / 180;
+            const x = r ? finite(r.beta) : null;
+            const y = r ? finite(r.gamma) : null;
+            const z = r ? finite(r.alpha) : null;
+            if (x !== null || y !== null || z !== null) {
+                host.callHandler("sdlop_web_on_sensor", 2,
+                                 (x || 0) * degrees, (y || 0) * degrees, (z || 0) * degrees, stamp);
+            }
+        }
+    }
+
+    sensorWatch(kind, on) {
+        const win = this.sensorPage();
+        if (!win) {
+            return 0;
+        }
+        if (on) {
+            this.sensorWatches.add(kind);
+            if (!this.sensorListener) {
+                this.sensorListener = (event) => this.onDeviceMotion(event);
+                win.addEventListener("devicemotion", this.sensorListener);
+            }
+            this.requestMotionPermission();
+        } else {
+            this.sensorWatches.delete(kind);
+            if (this.sensorWatches.size === 0 && this.sensorListener) {
+                win.removeEventListener("devicemotion", this.sensorListener);
+                this.sensorListener = null;
+            }
+        }
+        return 1;
     }
 
     /* Attach the window-level listeners. Called by boot() when a DOM exists;

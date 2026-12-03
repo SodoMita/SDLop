@@ -51,7 +51,7 @@ int main(void) {
 | Pointer lock (`zwp_pointer_constraints` + `zwp_relative_pointer`) | ✅ done, tested against a mini compositor |
 | Linux / KMSDRM (dumb buffers, GBM/EGL, VK_KHR_display, hardware cursor) | ✅ done (no DRM device in CI; build-tested) |
 | `dummy` (offscreen) driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
-| Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2 | ✅ done, tested in node + headless Chromium |
+| Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
 | macOS / Cocoa | 🔜 next platform |
@@ -322,7 +322,7 @@ with the same signature as SDL3, and checked by the `api_exports` test.
 | OpenGL / Vulkan | GLX (X11 desktop GL) and EGL contexts (`SDL_GL_*`, `SDL_GL_ExtensionSupported`), `SDL_EGL_*` (current display/config/surface, attribute callbacks; NULL for GLX contexts, as stock), Vulkan WSI (`SDL_Vulkan_*`) |
 | Filesystem | `SDL_GetBasePath`, `SDL_GetPrefPath`, `SDL_GetUserFolder` (XDG), `SDL_CreateDirectory`, `SDL_EnumerateDirectory`, `SDL_GetPathInfo`, `SDL_CopyFile`, `SDL_RenamePath`, `SDL_RemovePath`, `SDL_GetCurrentDirectory` (no `SDL_GlobDirectory`) |
 | Joystick / gamepad | Linux evdev backend (`SDL_joystick_evdev.c`): `/dev/input/event*` enumeration + hotplug (inotify with an mtime-gated fallback, like SDL3), axes/buttons/hats, device events and a generic gamepad mapping; no new dependencies. On Windows the dummy backend is used. With no controller attached the whole `SDL_joystick.h` / `SDL_gamepad.h` API behaves like stock SDL3: empty lists, failing opens, harmless NULL handles, working string/label helpers (`tests/test_evdev_joystick.c` uses uinput) |
-| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput |
+| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). On the web the same two kinds come from the page's `DeviceMotionEvent` (`src/sensor/SDL_sensor.c`, `web/sdlop.mjs`): m/s² with gravity for the accelerometer, rad/s for the gyroscope, delivered as `SDL_EVENT_SENSOR_UPDATE` while a sensor is open. No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput, `tests/test_web_sensor.c` a synthetic event |
 | Misc | assertions (`SDL_assert` handler/report, `SDL_ASSERT` hint), message boxes (zenity, like SDL3 on Wayland), `SDL_OpenURL` (xdg-open), `SDL_GetPowerInfo` (sysfs), GUID strings, system theme (settings portal, `SDL_EVENT_SYSTEM_THEME_CHANGED`) and window progress (Unity launcher API) over a built-in D-Bus client (no libdbus; `SDLOP_NO_DBUS=1` turns it off), file dialogs (`SDL_Show*FileDialog`, `SDL_ShowOpenFolderDialog`: xdg-desktop-portal, else zenity; `SDL_HINT_FILE_DIALOG_DRIVER`; modal to the parent window on X11 and, through xdg-foreign, on Wayland). D-Bus, portals and the zenity dialogs are POSIX-only; Windows builds neither |
 
 Unsupported with an SDL error (like a stock SDL3 build without that feature):
@@ -493,7 +493,7 @@ reactor** and talks to the page through a small, explicit ABI:
 | piece | file | what it is |
 |---|---|---|
 | toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
-| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 24 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
+| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 26 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
@@ -519,10 +519,44 @@ Notes:
   point that never needs to block;
 * raw evdev input is unavailable by design: the `SDLop_*` raw APIs report
   unsupported and standard SDL events come from the DOM;
-* there is no web sensor backend yet: `SDL_GetSensors()` finds nothing and
-  `DeviceMotionEvent` is not wired to `SDL_EVENT_SENSOR_UPDATE`, so an app that
-  uses the sensor API has to fall back to keyboard/pointer input in the browser
-  (the Linux evdev backend is the only one);
+* motion is `DeviceMotionEvent`, and the runtime back-fills the SDL sensor API
+  from it: with `SDL_INIT_SENSOR` a page exposes an accelerometer and a gyroscope
+  (`SDL_GetSensors()` reports two; under node, or in a browser without the API,
+  zero), `SDL_OpenSensor()` starts the DOM listener and closing it stops it, and
+  each reading arrives as `SDL_EVENT_SENSOR_UPDATE` plus in `SDL_GetSensorData()`.
+  Values are converted on the page side into SDL's units and axes: m/s²
+  *including* gravity for the accelerometer (DOM `accelerationIncludingGravity`)
+  and rad/s for the gyroscope (DOM `rotationRate` in °/s, `beta/gamma/alpha` to
+  `x/y/z`). The browser sets the rate - there is no `SDL_SetSensorUpdateRate` in
+  this SDL version - and a reading that the page reports as `null` is skipped
+  rather than reported as zero. iOS 13+ needs
+  `DeviceMotionEvent.requestPermission()` from a user gesture: the runtime asks
+  when a watch starts and, if that was too early, `await
+  host.requestMotionPermission()` from a click handler;
+* sensors keep working in a background tab only as well as `DeviceMotionEvent`
+  does - the browser stops delivering while the page is hidden, so an app should
+  not treat a gap in readings as "still". The API is the ordinary one, so the
+  same code runs on the desktop evdev backend:
+
+  ```c
+  SDL_Init(SDL_INIT_SENSOR | SDL_INIT_VIDEO);
+  int count = 0;
+  SDL_SensorID *ids = SDL_GetSensors(&count);            /* 2 in a page, 0 without */
+  SDL_Sensor *accel = NULL;
+  for (int i = 0; i < count; i++) {
+      if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_ACCEL) {
+          accel = SDL_OpenSensor(ids[i]);
+      }
+  }
+  SDL_free(ids);
+  /* later, from the event loop / SDL_AppEvent */
+  if (event->type == SDL_EVENT_SENSOR_UPDATE) {
+      /* event->sensor.data[0..2] in m/s^2, gravity included */
+  }
+  ```
+
+  (`SDL_OpenSensor()` is what starts the page's `deviceMotion` listener; with
+  none open the runtime does not listen at all.)
 * the callback entry point is driven from `requestAnimationFrame`
   (`sdlop_web_frame()` once per frame); a classic
   `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop works when the
