@@ -643,7 +643,7 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private native void nativeSetDisplayMetrics(int width, int height, float density, float refreshRate);
     private native void nativeSetHDRHeadroom(float headroom);
     private native void nativeMouseRelative(float xrel, float yrel);
-    private static native boolean onNativeSoftReturnKey();
+    static native boolean onNativeSoftReturnKey();
     private static native void onNativeKeyboardFocusLost();
     private static native void onNativeScreenKeyboardShown();
     private native void nativeAccel(float x, float y, float z);
