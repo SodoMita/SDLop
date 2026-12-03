@@ -106,8 +106,10 @@ extern void sdlop_host_eval(const char *js) SDLOP_WEB_IMPORT(sdlop_host_eval);
  *                  the page only runs it while a sensor is open. On iOS 13+ the
  *                  permission request that goes with it cannot be granted
  *                  outside a user gesture, so the runtime re-asks from the
- *                  first pointer/key gesture by itself; the C side needs no
- *                  hook for that, the readings simply start then */
+ *                  first deliberate pointer/touch press by itself (not from a
+ *                  keystroke or a press in a text field, and not at all with
+ *                  loadSDLop({ autoMotionPermission: false })); the C side needs
+ *                  no hook for that, the readings simply start then */
 extern int sdlop_host_sensor_available(int kind) SDLOP_WEB_IMPORT(sdlop_host_sensor_available);
 extern int sdlop_host_sensor_watch(int kind, int on) SDLOP_WEB_IMPORT(sdlop_host_sensor_watch);
 

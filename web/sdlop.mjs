@@ -2029,16 +2029,30 @@ export class SDLopHost {
      * DeviceMotionEvent.requestPermission() unless it is called with transient
      * user activation, which an app that opened its sensors during startup does
      * not have - and there is no SDL call an app could make to get one. So the
-     * runtime waits for a gesture itself: the first pointerdown, mousedown,
-     * touchend or keydown re-asks from inside the handler, and if the user says
-     * yes the devicemotion listener that is already attached starts delivering.
-     * Capture phase and passive, so the page's own handlers cannot swallow or
-     * be slowed by them; removed once the permission is decided or the last
-     * watch closes. */
+     * runtime waits for a gesture itself: the first deliberate pointer/touch
+     * press re-asks from inside the handler, and if the user says yes the
+     * devicemotion listener that is already attached starts delivering.
+     *
+     * Only pointer and touch presses are listened for, and only ones that are
+     * not aimed at a text-entry control (see gestureIsIntentional): a tap or a
+     * key typed into somebody's form field is a user gesture by the spec, but
+     * nobody means "let the game tilt" with it, and an iOS permission prompt
+     * appearing there is the surprise that gets a page blocked. Typing is not in
+     * the list at all - an app that wants tilt enabled from the keyboard calls
+     * host.requestMotionPermission() itself.
+     *
+     * Capture phase and passive (the handlers never call preventDefault), so the
+     * page's own handlers cannot swallow them and cannot be slowed by them.
+     * Removed once the permission is decided or the last watch closes. An app
+     * that does not want a prompt at all - one that will only enable motion from
+     * its own button - passes loadSDLop({ autoMotionPermission: false }). */
     armMotionPermissionRetry() {
         const win = this.sensorPage();
         if (!win || this.motionRetryListeners || typeof win.addEventListener !== "function") {
             return;
+        }
+        if (this.options.autoMotionPermission === false) {
+            return; /* the app drives the prompt itself */
         }
         if (this.motionPermissionState === "granted" || this.motionPermissionState === "denied") {
             return;
@@ -2046,8 +2060,12 @@ export class SDLopHost {
         if (this.sensorWatches.size === 0) {
             return; /* nobody is listening: do not leave listeners behind */
         }
+        const options = { capture: true, passive: true };
         const listeners = [];
-        const fire = () => {
+        const fire = (event) => {
+            if (!this.gestureIsIntentional(event)) {
+                return; /* keep waiting for one that is */
+            }
             this.disarmMotionPermissionRetry();
             /* inside the gesture handler, which is the whole point; the promise
              * never rejects, and a still-undecided answer re-arms below */
@@ -2057,9 +2075,9 @@ export class SDLopHost {
                 }
             });
         };
-        for (const type of ["pointerdown", "mousedown", "touchend", "keydown"]) {
-            const handler = () => fire();
-            win.addEventListener(type, handler, true);
+        for (const type of ["pointerdown", "mousedown", "touchend"]) {
+            const handler = (event) => fire(event);
+            win.addEventListener(type, handler, options);
             listeners.push([type, handler]);
         }
         this.motionRetryListeners = listeners;
@@ -2072,11 +2090,33 @@ export class SDLopHost {
         }
         this.motionRetryListeners = null;
         const win = this.sensorPage();
+        const options = { capture: true };
         for (const [type, handler] of listeners) {
             if (win && typeof win.removeEventListener === "function") {
-                win.removeEventListener(type, handler, true);
+                win.removeEventListener(type, handler, options);
             }
         }
+    }
+
+    /* Did the user mean this event, or did it merely happen to be a gesture?
+     * Text entry is not a request for motion data: skip presses aimed at an
+     * input, a textarea, a select or a contenteditable, and everything inside
+     * one (a listener on window sees the event after it bubbled up from them). */
+    gestureIsIntentional(event) {
+        let node = event && (event.target || event.srcElement);
+        if (node && node.nodeType === 3) { /* TEXT_NODE */
+            node = node.parentNode;
+        }
+        for (; node; node = node.parentNode) {
+            const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+                return false;
+            }
+            if (node.isContentEditable === true) {
+                return false;
+            }
+        }
+        return true;
     }
 
     onDeviceMotion(event) {

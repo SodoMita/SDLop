@@ -16,8 +16,10 @@
        that was made outside a user gesture: the first answer is "prompt", and
        a later call from a gesture has to reach the platform again and succeed.
        "denied" is final and is not asked twice. The retry is automatic: an app
-       that opened its sensors in SDL_AppInit gets one on the first gesture
-       without doing anything.
+       that opened its sensors in SDL_AppInit gets one on the first deliberate
+       pointer/touch press without doing anything - not on a keystroke or a
+       press aimed at a text field, and not at all with
+       loadSDLop({ autoMotionPermission: false }).
 
   The runtime is loaded from the build directory, where webgl_glue.mjs has been
   generated (the source tree has no copy).
@@ -66,6 +68,13 @@ function makeWindow({ motion = null } = {}) {
     }
     return win;
 }
+
+/* A promise that never settles would end the process with code 0 and no
+ * verdict at all - a green test that checked nothing. Fail loudly instead. */
+const watchdog = setTimeout(() => {
+    console.error("test_host_policy: FAIL (timed out: a promise never settled)");
+    process.exit(1);
+}, 20000);
 
 async function main() {
     const buildDir = resolve(process.argv[2] || process.cwd());
@@ -258,6 +267,104 @@ async function main() {
               "closing the last sensor leaves no gesture or devicemotion listener behind");
     }
 
+    /* ---------- 3c. which gestures count, and who may turn the retry off ---------- */
+    {
+        /* Typing is not a request for motion data: no key listener at all, and a
+         * press on a text-entry control does not consume the retry either - the
+         * iOS prompt appearing over somebody's form field is the surprise that
+         * gets a page blocked. */
+        const page = { gesture: false, asks: 0 };
+        const win = makeWindow({
+            motion: () => {
+                page.asks++;
+                return page.gesture ? Promise.resolve("granted")
+                                    : Promise.reject(new Error("requires a user gesture"));
+            },
+        });
+        globalThis.window = win;
+        const host = new runtime.SDLopHost({});
+        host.sensorWatch(1, true);
+        await new Promise((r) => setTimeout(r, 0));
+        check(!win.listeners.has("keydown"),
+              "typing is not listened for, so a keystroke cannot raise the motion prompt");
+        check(typeof win.listeners.get("pointerdown") === "function",
+              "pointer and touch presses still are");
+
+        /* a tap in a form field: a gesture by the spec, not a request for tilt */
+        page.gesture = true;
+        const input = { nodeType: 1, tagName: "INPUT", parentNode: null };
+        win.listeners.get("pointerdown")({ target: input });
+        await new Promise((r) => setTimeout(r, 0));
+        check(page.asks === 1 && host.motionPermissionState === "prompt",
+              "a press inside a text input does not ask (or consume the retry)",
+              `${page.asks} asks, state ${host.motionPermissionState}`);
+        check(typeof win.listeners.get("pointerdown") === "function",
+              "which leaves the retry armed for a deliberate press");
+        const text = { nodeType: 3, parentNode: { nodeType: 1, tagName: "DIV", isContentEditable: true, parentNode: null } };
+        win.listeners.get("pointerdown")({ target: text });
+        await new Promise((r) => setTimeout(r, 0));
+        check(page.asks === 1, "neither does a press inside a contenteditable", String(page.asks));
+
+        /* the page's own canvas: a deliberate press */
+        win.listeners.get("pointerdown")({ target: { nodeType: 1, tagName: "CANVAS", parentNode: null } });
+        await new Promise((r) => setTimeout(r, 0));
+        check(host.motionPermissionState === "granted",
+              "a press on the canvas is deliberate and grants", String(host.motionPermissionState));
+
+        /* an app that wants to drive the prompt itself can turn the retry off */
+        const offPage = { asks: 0 };
+        const offWin = makeWindow({
+            motion: () => {
+                offPage.asks++;
+                return Promise.reject(new Error("requires a user gesture"));
+            },
+        });
+        globalThis.window = offWin;
+        const offHost = new runtime.SDLopHost({ autoMotionPermission: false });
+        offHost.sensorWatch(1, true);
+        await new Promise((r) => setTimeout(r, 0));
+        check(!offWin.listeners.has("pointerdown") && !offWin.listeners.has("touchend"),
+              "autoMotionPermission: false installs no gesture listeners at all");
+        check(offPage.asks === 1,
+              "the runtime still asks once when the watch starts", String(offPage.asks));
+        check((await offHost.requestMotionPermission()) === "prompt",
+              "and an explicit call from the app is still how it asks again");
+
+        /* one tap, one request: the retry's ask is in flight when the app's own
+         * button handler asks too, and the app must not add a second request */
+        const dupePage = { asks: 0, resolvers: [], grant: false };
+        const dupeWin = makeWindow({
+            motion: () => {
+                dupePage.asks++;
+                if (!dupePage.grant) {
+                    return Promise.reject(new Error("requires a user gesture"));
+                }
+                return new Promise((resolve) => dupePage.resolvers.push(resolve));
+            },
+        });
+        globalThis.window = dupeWin;
+        const dupeHost = new runtime.SDLopHost({});
+        dupeHost.sensorWatch(1, true);
+        await new Promise((r) => setTimeout(r, 0));
+        dupePage.grant = true;
+        dupeWin.listeners.get("pointerdown")({ target: { nodeType: 1, tagName: "CANVAS" } });
+        const asksAfterTap = dupePage.asks;
+        const appCall = dupeHost.requestMotionPermission(); /* the app's click handler */
+        check(dupePage.asks === asksAfterTap,
+              "the app's own call during the same tap joins the request in flight",
+              `${dupePage.asks} asks (tap made ${asksAfterTap})`);
+        await new Promise((r) => setTimeout(r, 0)); /* let the tap's request reach the stub */
+        check(dupePage.resolvers.length === 1,
+              "the tap's one request did reach the platform", String(dupePage.resolvers.length));
+        for (const resolve of dupePage.resolvers) {
+            resolve("granted");
+        }
+        const appAnswer = await appCall;
+        check(appAnswer === "granted" && (await dupeHost.requestMotionPermission()) === "granted",
+              "and both callers see the granted answer", String(appAnswer));
+    }
+
+    clearTimeout(watchdog);
     console.log(failures === 0 ? "test_host_policy: PASS" : `test_host_policy: FAIL (${failures} checks)`);
     return failures === 0 ? 0 : 1;
 }

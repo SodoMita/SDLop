@@ -538,12 +538,18 @@ Notes:
   2). iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture,
   so the request made when a watch starts - in `SDL_AppInit`, where there is
   never a gesture - cannot be granted; the runtime therefore retries on the next
-  `pointerdown`/`mousedown`/`touchend`/`keydown` by itself, and the readings
-  start when the user accepts the prompt, with no app-side hook. `await
-  host.requestMotionPermission()` is still there for an app that wants the prompt
-  on a specific "enable tilt" button; it resolves to `"granted"`, `"denied"` or
-  `"prompt"` (a refusal for want of a gesture is not cached as a verdict, and
-  `"denied"` is final);
+  *deliberate* pointer or touch press (`pointerdown`/`mousedown`/`touchend`, in
+  the capture phase) and the readings start when the user accepts the prompt,
+  with no app-side hook. Deliberate is the point: a keystroke never raises the
+  prompt (typing is not a request for motion data), and neither does a press
+  aimed at an `input`/`textarea`/`select` or a `contenteditable`, which would
+  otherwise ask for motion permission over somebody's form field. A page that
+  wants the prompt only from its own button - or never - passes
+  `loadSDLop({ autoMotionPermission: false })` and calls `await
+  host.requestMotionPermission()` from that handler; it resolves to
+  `"granted"`, `"denied"` or `"prompt"` (a refusal for want of a gesture is not
+  cached as a verdict, and `"denied"` is final), and a second call while a
+  request is in flight joins it instead of asking the platform twice;
 
   Two consequences of copying SDL3 exactly, worth knowing before reading the
   numbers as an inertial measurement:
@@ -660,7 +666,12 @@ Notes:
   still maps back through the CSS box. (SDL3 also adopts the CSS size as the
   window size there; SDLop keeps the size the app asked for, so
   `SDL_GetWindowSize()` stays predictable, and the page decides the layout.)
-* the page's `#canvas` is the screen. The web backend registers one root
+* the page's `#canvas` is the screen, and it is measured in **CSS pixels**:
+  `sdlop_host_canvas_width()`/`height()` - and with them the display's size -
+  report the element's CSS box, not its backing store, which on a high-density
+  window is `ratio` times bigger. Before `64d9799` the two were always the same
+  number, so an app that used `SDL_GetDisplayBounds()` as a pixel count needs to
+  scale it by `SDL_GetDisplayContentScale()`. The web backend registers one root
   display, and its bounds, desktop mode, fullscreen list entry and usable bounds
   follow the window that owns that canvas - not the newest window, which is just
   another canvas on the page, and not the size the canvas had at `SDL_Init()`.
@@ -766,8 +777,10 @@ Notes:
 through puppeteer-core). `test_host_policy.mjs` checks the runtime's own
 guard rails without a module or a browser: the `allowEval` gate, the
 `SDL_OpenURL()` scheme allowlist, and the iOS motion-permission state machine
-(a request refused for want of a gesture must not be cached, and the retry it
-arms on the next gesture has to reach the platform and be removed afterwards).
+(a request refused for want of a gesture must not be cached, the retry it arms
+on the next deliberate press has to reach the platform and be removed afterwards,
+a keystroke or a press in a text field must not raise it, and
+`autoMotionPermission: false` must leave nothing armed).
 `test_canvas_size.mjs` does the same for pixel density against a stub DOM: the
 backing store, the CSS box (including a canvas the page lays out itself, which SDL
 must not resize), the unit SDL is told about and the unit mouse events arrive
