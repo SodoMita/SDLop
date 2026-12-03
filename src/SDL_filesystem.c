@@ -168,7 +168,7 @@ static char *cached_user_folders[SDL_FOLDER_COUNT];
 /* Base / pref path                                                    */
 /* ------------------------------------------------------------------ */
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(_WIN32) && !defined(SDLOP_WEB)
 static char *fs_read_symlink(const char *path)
 {
     size_t len = 256;
@@ -227,7 +227,7 @@ static char *fs_search_path_for_binary(const char *bin)
     return NULL;
 }
 #endif
-#endif /* !_WIN32 && !__EMSCRIPTEN__ */
+#endif /* !_WIN32 && !SDLOP_WEB */
 
 char *SDLOP_ReadExePath(void)
 {
@@ -258,8 +258,8 @@ char *SDLOP_ReadExePath(void)
             return NULL;
         }
     }
-#elif defined(__EMSCRIPTEN__)
-    SDL_SetError("Executable path unavailable on Emscripten");
+#elif defined(SDLOP_WEB)
+    SDL_SetError("Executable path unavailable in the web build");
     return NULL;
 #else
     char *result = NULL;

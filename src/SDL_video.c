@@ -19,8 +19,8 @@ static SDLop_VideoDevice *const video_drivers[] = {
 #if SDLop_VIDEO_WINDOWS
     &SDLop_windows_device,
 #endif
-#if SDLop_VIDEO_EMSCRIPTEN
-    &SDLop_emscripten_device,
+#if SDLop_VIDEO_WEB
+    &SDLop_web_device,
 #endif
 #if SDLop_VIDEO_WAYLAND
     &SDLop_wayland_device,
@@ -409,8 +409,48 @@ void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation
     }
 }
 
+/* A backend whose "screen" is not a real monitor - the web canvas is the
+ * obvious one - reports its size here when it changes: the bounds, the desktop
+ * mode and the fullscreen list all follow it, and the app hears about it.
+ *
+ * This is the size-only sibling of SDLOP_SetDisplayDesktopMode() below, which
+ * is the same bookkeeping plus a refresh rate and a content scale, and its own
+ * event set (DESKTOP+CURRENT_MODE and CONTENT_SCALE_CHANGED, where this one
+ * sends DESKTOP+USABLE_BOUNDS). They are deliberately separate rather than one
+ * helper with flags: the canvas has no refresh rate to report and the Android
+ * panel has no usable-bounds notion. */
+void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0 || w <= 0 || h <= 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    if (d->bounds.w == w && d->bounds.h == h) {
+        return;
+    }
+    const int old_w = d->bounds.w;
+    const int old_h = d->bounds.h;
+    d->bounds.w = w;
+    d->bounds.h = h;
+    SDLOP_ReflowDisplayBounds();
+    d->desktop_mode.w = w;
+    d->desktop_mode.h = h;
+    /* the desktop mode was added to the fullscreen list as a copy */
+    for (int m = 0; m < d->num_fullscreen_modes; m++) {
+        if (d->fullscreen_modes[m].w == old_w && d->fullscreen_modes[m].h == old_h) {
+            d->fullscreen_modes[m].w = w;
+            d->fullscreen_modes[m].h = h;
+        }
+    }
+    SDLOP_SendDisplayEvent(d->id, SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED, 0, 0);
+    SDLOP_SendDisplayEvent(d->id, SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED, 0, 0);
+}
+
 /* Update a display's desktop mode (size/refresh) and content scale after
- * AddDisplay. Dynamic-display backends (Android: the Activity reports the
+ * AddDisplay - SDLOP_SetDisplayDesktopSize() above does the same for a backend
+ * whose screen has no refresh rate of its own. Dynamic-display backends
+ * (Android: the Activity reports the
  * surface size, panel refresh rate and densityDpi/160 on every surfaceChanged)
  * call this so SDL_GetDisplayBounds / SDL_GetCurrentDisplayMode /
  * SDL_GetDisplayContentScale stay truthful across rotation and density changes.
@@ -425,7 +465,6 @@ void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refr
         return;
     }
     SDLop_Display *d = &sdlop.displays[i];
-
     SDL_DisplayMode next = d->desktop_mode;
     next.w = w;
     next.h = h;
@@ -583,6 +622,17 @@ SDL_DisplayOrientation SDL_GetCurrentDisplayOrientation(SDL_DisplayID displayID)
 {
     SDLop_Display *d = display_by_id(displayID);
     return d ? d->current_orientation : SDL_ORIENTATION_UNKNOWN;
+}
+
+/* Set a display's content scale without an event: for a backend that knows the
+ * scale when it registers the display (the web canvas: the page's
+ * devicePixelRatio), before any app could have asked. */
+void SDLOP_SetDisplayContentScale(SDL_DisplayID displayID, float content_scale)
+{
+    SDLop_Display *d = display_by_id(displayID);
+    if (d && content_scale > 0.0f) {
+        d->content_scale = content_scale;
+    }
 }
 
 float SDL_GetDisplayContentScale(SDL_DisplayID displayID)
@@ -1956,7 +2006,7 @@ bool SDL_SetWindowFocusable(SDL_Window *window, bool focusable)
 bool SDL_SetWindowFillDocument(SDL_Window *window, bool fill)
 {
     CHECK_WINDOW(window, false);
-    /* emscripten-only in stock SDL3; a no-op everywhere else */
+    /* browser-only in stock SDL3 (SDL_GL_SwapWindow pacing); no-op here */
     (void)fill;
     return true;
 }

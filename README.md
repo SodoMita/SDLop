@@ -51,7 +51,7 @@ int main(void) {
 | Pointer lock (`zwp_pointer_constraints` + `zwp_relative_pointer`) | ✅ done, tested against a mini compositor |
 | Linux / KMSDRM (dumb buffers, GBM/EGL, VK_KHR_display, hardware cursor) | ✅ done (no DRM device in CI; build-tested) |
 | `dummy` (offscreen) driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
-| Web (Emscripten): canvas windows, DOM input, WebGL1/2 | ✅ done, tested in node + headless Chromium 153 |
+| Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
 | macOS / Cocoa | 🔜 next platform |
@@ -322,7 +322,7 @@ with the same signature as SDL3, and checked by the `api_exports` test.
 | OpenGL / Vulkan | GLX (X11 desktop GL) and EGL contexts (`SDL_GL_*`, `SDL_GL_ExtensionSupported`), `SDL_EGL_*` (current display/config/surface, attribute callbacks; NULL for GLX contexts, as stock), Vulkan WSI (`SDL_Vulkan_*`) |
 | Filesystem | `SDL_GetBasePath`, `SDL_GetPrefPath`, `SDL_GetUserFolder` (XDG), `SDL_CreateDirectory`, `SDL_EnumerateDirectory`, `SDL_GetPathInfo`, `SDL_CopyFile`, `SDL_RenamePath`, `SDL_RemovePath`, `SDL_GetCurrentDirectory` (no `SDL_GlobDirectory`) |
 | Joystick / gamepad | Linux evdev backend (`SDL_joystick_evdev.c`): `/dev/input/event*` enumeration + hotplug (inotify with an mtime-gated fallback, like SDL3), axes/buttons/hats, device events and a generic gamepad mapping; no new dependencies. On Windows the dummy backend is used. With no controller attached the whole `SDL_joystick.h` / `SDL_gamepad.h` API behaves like stock SDL3: empty lists, failing opens, harmless NULL handles, working string/label helpers (`tests/test_evdev_joystick.c` uses uinput) |
-| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput |
+| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). On the web the same two kinds come from the page's `DeviceMotionEvent` (`src/sensor/SDL_sensor.c`, `web/sdlop.mjs`), converted exactly as SDL3's emscripten backend converts them (gravity re-normalized to `SDL_STANDARD_GRAVITY`, `rotationRate` in rad/s as `alpha/beta/gamma` -> `x/y/z`) and published from `SDL_UpdateSensors()`. No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput, `tests/test_web_sensor.c` a synthetic event |
 | Misc | assertions (`SDL_assert` handler/report, `SDL_ASSERT` hint), message boxes (zenity, like SDL3 on Wayland), `SDL_OpenURL` (xdg-open), `SDL_GetPowerInfo` (sysfs), GUID strings, system theme (settings portal, `SDL_EVENT_SYSTEM_THEME_CHANGED`) and window progress (Unity launcher API) over a built-in D-Bus client (no libdbus; `SDLOP_NO_DBUS=1` turns it off), file dialogs (`SDL_Show*FileDialog`, `SDL_ShowOpenFolderDialog`: xdg-desktop-portal, else zenity; `SDL_HINT_FILE_DIALOG_DRIVER`; modal to the parent window on X11 and, through xdg-foreign, on Wayland). D-Bus, portals and the zenity dialogs are POSIX-only; Windows builds neither |
 
 Unsupported with an SDL error (like a stock SDL3 build without that feature):
@@ -472,24 +472,369 @@ otherwise) and the `SDL_filesystem.h` helpers (`tests/test_dropin_compat.c`,
 SDL3 function outside SDLop's subset still fails to load with "undefined
 symbol": run it with `LD_BIND_NOW=1` to see all of them at once.
 
-### Web (Emscripten)
+### Web (WebAssembly, no Emscripten)
 
 ```sh
-source /path/to/emsdk/emsdk_env.sh
-emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=RelWithDebInfo
+# zig is picked automatically when it is on PATH (`pip install ziglang`);
+# -DWASI_SDK_PATH=/opt/wasi-sdk or -DSDLOP_WASM_CC=clang also work
+cmake -S . -B build-web -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+      -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web -j
-ctest --test-dir build-web            # runs the .js outputs under node
-tests/run_browser_test.sh build-web   # real DOM+WebGL run in headless chromium
+ctest --test-dir build-web -E _browser       # the .wasm modules under node
+CHROME_PATH=/usr/bin/chromium \
+  ctest --test-dir build-web -R _browser     # real DOM + WebGL runs
 ```
 
-The web build swaps in `src/video/emscripten/` (HTML5 canvas + WebGL via
-`emscripten_webgl_*`, DOM event callbacks feeding the SDL queue) and
-`src/SDL_keyboard_web.c` (static US keymap; no xkbcommon on the web).
-Raw evdev input is unavailable there by design - `SDLop_*` raw APIs report
-unsupported and standard SDL events come from the DOM. `test_web` runs in
-both environments: node (dummy driver + keymap table) and a real browser
-(window on `#canvas`, synthetic `KeyboardEvent`/`MouseEvent`/`WheelEvent`
-through the emscripten callbacks, WebGL context, software-surface blit).
+There is no Emscripten anywhere: no `emcc`, no `emscripten.h`, no JS glue
+generated by a toolchain. The library is compiled to a plain **wasm32-wasi
+reactor** and talks to the page through a small, explicit ABI:
+
+| piece | file | what it is |
+|---|---|---|
+| toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
+| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 27 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
+| video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
+| GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
+| GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
+| JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL wiring and DOM input |
+| static keymap | `src/SDL_keyboard_web.c` | US layout table; no xkbcommon on the web |
+
+Notes:
+
+* the module runs one thread, so `SDL_CreateThread` fails like on any
+  threadless platform, and semaphores are counters. The mutex/once/rwlock/TLS
+  primitives compile to plain code (`src/internal/sdlop_platform.h`,
+  `src/SDL_thread.c`) rather than to wasi-libc's pthread shims, so the link does
+  not depend on how complete those shims are: a toolchain that ships none of
+  them links this build fine, and the built objects reference no `pthread_*`
+  symbol at all. Any wasm32-wasi toolchain with wasi-libc works (zig 0.11
+  through 0.17 are checked; wasi-sdk likewise). Sleeping is the one thing a
+  wasm module cannot do on its own, so `SDL_Delay`/`SDL_WaitEventTimeout` go
+  through one host import and the runtime decides: with **JSPI**
+  (`WebAssembly.Suspending`/`promising`, auto-detected) the sleep really is a
+  timer and suspends the wasm stack, so the page keeps running while the app
+  sleeps; without it the same import spins and blocks the page, as before.
+  Nothing changes in C either way, and `SDL_MAIN_USE_CALLBACKS` stays the entry
+  point that never needs to block;
+* raw evdev input is unavailable by design: the `SDLop_*` raw APIs report
+  unsupported and standard SDL events come from the DOM;
+* motion is `DeviceMotionEvent`, and the runtime back-fills the SDL sensor API
+  from it the way SDL3's own emscripten backend does: with `SDL_INIT_SENSOR` a
+  page exposes two sensors named `Accelerometer` and `Gyroscope` (`SDL_GetSensors()`
+  reports both; under node, or in a browser without the API, none), the
+  non-portable type is the sensor type, `SDL_OpenSensor()` starts the DOM listener
+  and closing the last sensor of a kind stops it, and readings arrive as
+  `SDL_EVENT_SENSOR_UPDATE` plus in `SDL_GetSensorData()` - published from the
+  event pump (`SDL_UpdateSensors()`, which honours `SDL_HINT_AUTO_UPDATE_SENSORS`)
+  rather than straight from the DOM callback, again like SDL3. The numbers are
+  SDL's, not the DOM's: the accelerometer's gravity part is re-normalized to
+  `SDL_STANDARD_GRAVITY` (`accelerationIncludingGravity - acceleration`, scaled),
+  and `rotationRate` becomes rad/s with `alpha/beta/gamma` mapped to `x/y/z`. A
+  reading the page reports as `null` is skipped rather than reported as zero.
+  a browser with `DeviceMotionEvent` reports both sensors whether or not the
+  machine has the hardware - desktop Chrome does, and then no reading ever
+  arrives (SDL3's emscripten backend is the same: its sensor count is a constant
+  2). iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture,
+  so the request made when a watch starts - in `SDL_AppInit`, where there is
+  never a gesture - cannot be granted; the runtime therefore retries on the next
+  *deliberate* pointer or touch press (`pointerdown`/`mousedown`/`touchend`, in
+  the capture phase) and the readings start when the user accepts the prompt,
+  with no app-side hook. Deliberate is the point: a keystroke never raises the
+  prompt (typing is not a request for motion data), and neither does a press
+  aimed at an `input`/`textarea`/`select` or a `contenteditable`, which would
+  otherwise ask for motion permission over somebody's form field. A page that
+  wants the prompt only from its own button - or never - passes
+  `loadSDLop({ autoMotionPermission: false })` and calls `await
+  host.requestMotionPermission()` from that handler; it resolves to
+  `"granted"`, `"denied"` or `"prompt"` (a refusal for want of a gesture is not
+  cached as a verdict, and `"denied"` is final), and a second call while a
+  request is in flight joins it instead of asking the platform twice;
+
+  Two consequences of copying SDL3 exactly, worth knowing before reading the
+  numbers as an inertial measurement:
+
+  * the gyroscope's `x/y/z` are SDL3's mapping of the DOM's `alpha/beta/gamma`,
+    which the DOM defines as rotation about the device's z/x/y axes. The gyro
+    frame therefore differs from the accelerometer frame by that relabelling -
+    it is SDL3's convention, kept so a page and a desktop read alike;
+  * the gravity part is scaled by the *sum* of the absolute components, not by
+    the vector length (SDL3's formula). Along an axis the reading is exactly
+    `SDL_STANDARD_GRAVITY`; an oblique device reads low - about 7.7 m/s² at
+    (-2.5, 0.5, 9.6) instead of 9.81. Tilt thresholds should be tuned against
+    bytes, not against physics;
+* sensors keep working in a background tab only as well as `DeviceMotionEvent`
+  does - the browser stops delivering while the page is hidden, so an app should
+  not treat a gap in readings as "still". The API is the ordinary one, so the
+  same code runs on the desktop evdev backend:
+
+  ```c
+  SDL_Init(SDL_INIT_SENSOR | SDL_INIT_VIDEO);
+  int count = 0;
+  SDL_SensorID *ids = SDL_GetSensors(&count);            /* 2 in a page, 0 without */
+  SDL_Sensor *accel = NULL;
+  for (int i = 0; i < count; i++) {
+      if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_ACCEL) {
+          accel = SDL_OpenSensor(ids[i]);
+      }
+  }
+  SDL_free(ids);
+  /* later, from the event loop / SDL_AppEvent */
+  if (event->type == SDL_EVENT_SENSOR_UPDATE) {
+      /* event->sensor.data[0..2] in m/s^2, gravity included */
+  }
+  ```
+
+  (`SDL_OpenSensor()` is what starts the page's `deviceMotion` listener; with
+  none open the runtime does not listen at all.)
+* the callback entry point is driven from `requestAnimationFrame`
+  (`sdlop_web_frame()` once per frame); a classic
+  `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop works when the
+  browser has JSPI (its sleeps yield, the page stays alive, the module keeps its
+  own stack) and freezes the page where it does not, which is what
+  `tests/test_web_block.c` tells apart. Events are pumped *and dispatched* on
+  every frame, so `SDL_AppEvent` never waits; `SDL_HINT_MAIN_CALLBACK_RATE` caps
+  `SDL_AppIterate` only ("20" runs it 20 times a second, "waitevent" only when
+  there is input - a 1 Hz app still sees input one frame after it happens);
+* **stack switching (JSPI)** is used when the browser has it - Chromium ships
+  it on by default, Firefox and Safari do not yet - and it is opt-out, not
+  opt-in: `loadSDLop({ jspi: false })` (the test shell takes `?jspi=0`) keeps
+  the spin path. The runtime wraps one import, `sdlop_host_sleep_ns`, in
+  `WebAssembly.Suspending`, and the calls it makes into the module through
+  `WebAssembly.promising` are the entry point, each frame and `_initialize` -
+  the stacks a sleep may suspend. It does *not* guess: `SDLOP_SLEEP_NS` asks
+  `sdlop_host_can_suspend()` first and spins (`sdlop_host_sleep_spin_ns`) when
+  the answer is no, so a suspending call is never made from a stack that cannot
+  take it (which would trap, abort the C call half-way and lose whatever it was
+  doing). The answer is no inside a DOM handler, and that is load-bearing:
+  `sdlop_web_on_key` and friends stay plain synchronous calls because they push
+  events and `SDL_PushEvent()` runs the app's event watchers - a press whose
+  debouncing watcher slept as a suspension would let its release, dispatched
+  next, be queued in front of it, and an app tracking `pressed[key]` would be
+  left with the key stuck down (`tests/test_web_dom_sleep.c` checks the order).
+  There the sleep spins, exactly as the desktop blocks the thread that is
+  pushing an event, and the handler completes with its events queued in order.
+  On the app's own stack a sleep does suspend, so a blocking `main()` keeps the
+  page alive. A frame that suspends is not re-entered: the next
+  `requestAnimationFrame` is noted and taken after the module resumes. At most
+  the app's own call is suspended (one entry point or frame, plus whatever is
+  nested in it); DOM handlers are never left half-way. "Is this stack plain?"
+  is not a guess that call sites have to remember to declare: the host reaches
+  the module through an export view that marks every call that is not one of the
+  three promising entry points (`web/sdlop.mjs`, `makeExportView()`), so a new
+  listener or lookup cannot forget it. The price of spinning there is that a
+  sleep in a watcher stalls the tab for as long as it sleeps - and a *wait* in a
+  watcher (`SDL_WaitEventTimeout` from an event watch, say) can never see new
+  input, since nothing else runs; the desktop has an input thread that keeps the
+  queue moving, the web does not. A sleep lasts at least as
+  long as asked - `setTimeout()` takes whole milliseconds, so the runtime
+  re-arms it until its clock agrees, which is the "on or after" that
+  `SDLOP_SLEEP_UNTIL_NS` promises. Asyncify is not involved anywhere - there is
+  no Emscripten in this build;
+* a pump pass runs each due timer at most once: a repeating timer whose callback
+  takes longer than its interval is re-armed for the next frame instead of
+  running again inside the same pump (which would freeze the page). The pass
+  counts passes instead of comparing timestamps, because the browser's clock is
+  coarser than the nanoseconds SDL counts in: `SDL_AddTimerNS(1, ...)` used to
+  slip through the guard twice per pump; timers created *during* a pass wait for
+  the next one, so a callback that keeps adding timers cannot spin;
+* DOM input is in CSS pixels, SDL is in window (logical) units. Mouse
+  coordinates *and* the pointer-lock delta (`movementX`/`movementY`) are scaled
+  by the logical size over the CSS box, so a canvas displayed at twice its
+  logical size (responsive CSS, a stretched fullscreen, a scaled layout) reports
+  `(200,100)` as `(100,50)` instead of putting the pointer outside the window,
+  and a 10 px mouse movement turns the app by 5 px rather than twice as far as
+  the mouse moved. Note it is the *logical* size, not the backing store: on a
+  high-density window those differ by the pixel ratio, and SDL3's emscripten
+  backend divides by the CSS size too;
+* pixel density follows the page, as in SDL3's emscripten backend. The display's
+  desktop mode reports the page's `devicePixelRatio` as its `pixel_density` and
+  `SDL_GetDisplayContentScale()` returns the same number, while the display's
+  bounds stay in CSS pixels. A window created with `SDL_WINDOW_HIGH_PIXEL_DENSITY`
+  gets a backing store of `w*ratio x h*ratio` with the CSS box left at `w x h`,
+  so the compositor maps one canvas pixel to one device pixel instead of
+  upscaling a soft buffer: `SDL_GetWindowSizeInPixels()` is the pixel size,
+  `SDL_GetWindowPixelDensity()` the ratio, and the window surface
+  (`SDL_GetWindowSurface()`) is sized in pixels. A window without the flag stays
+  1:1 and reports a density of 1, which is also how an app detects that it is on
+  a low-density canvas. Re-read on `SDL_SetWindowSize`, because a browser zoom or
+  a move to another display changes the ratio. A page that lays the canvas out
+  itself (`#canvas { width: 100% }`, a grid cell) keeps that layout: the runtime
+  asks SDL3's `external_size` question at window creation (a 1x1 backing store,
+  then read the CSS size back) and leaves `style.width/height` alone when the
+  answer is "the page owns it" - the buffer still grows to `w*ratio`, and input
+  still maps back through the CSS box. (SDL3 also adopts the CSS size as the
+  window size there; SDLop keeps the size the app asked for, so
+  `SDL_GetWindowSize()` stays predictable, and the page decides the layout.)
+* the page's `#canvas` is the screen, and it is measured in **CSS pixels**:
+  `sdlop_host_canvas_width()`/`height()` - and with them the display's size -
+  report the element's CSS box, not its backing store, which on a high-density
+  window is `ratio` times bigger. Before `64d9799` the two were always the same
+  number, so an app that used `SDL_GetDisplayBounds()` as a pixel count needs to
+  scale it by `SDL_GetDisplayContentScale()`. The web backend registers one root
+  display, and its bounds, desktop mode, fullscreen list entry and usable bounds
+  follow the window that owns that canvas - not the newest window, which is just
+  another canvas on the page, and not the size the canvas had at `SDL_Init()`.
+  The display is sized when such a window is created (the ordinary
+  `SDL_CreateWindow(w, h)` path), on a resize the page makes, on
+  `SDL_SetWindowSize`, and it falls back to the canvas' size when that window is
+  destroyed (the element stays in the page). A change sends
+  `SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED` and
+  `SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED`;
+* a resize the page makes - its own code, a fullscreen the browser entered or
+  left, a device-pixel-ratio change - reaches the app as
+  `SDL_EVENT_WINDOW_RESIZED` / `SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED`, and in
+  fullscreen the canvas renders at the display's real pixels instead of
+  stretching its old backing store; SDL's own `SDL_SetWindowSize` does not come
+  back as an event;
+* the page owns the lock keys. The DOM modifier mask in a key event already
+  carries the new Caps/Num/Scroll Lock state, so `SDL_GetModState()` reports it
+  and the library does not toggle it a second time;
+* there are no files, so `fd_seek` answers `ESPIPE` for stdin/stdout/stderr
+  rather than pretending to have seeked;
+* WebGL has no client-side vertex/index arrays: bind a buffer with
+  `glBufferData` and pass byte offsets to `glVertexAttribPointer` /
+  `glDrawElements` (the software-framebuffer presenter does exactly that);
+* pixel transfers honour `GL_UNPACK_ALIGNMENT` / `GL_PACK_ALIGNMENT` like GL:
+  rows are padded to 4 bytes by default, so a 1x2 RGB image is 8 bytes of
+  memory, and `glPixelStorei(..., 1)` means tightly packed rows. The transfer
+  view is the one the type asks for, because WebGL checks the array class and
+  not the bytes: `GL_UNSIGNED_SHORT_5_6_5` goes in as a `Uint16Array`,
+  `GL_FLOAT` as a `Float32Array`, `GL_UNSIGNED_INT_24_8` as a `Uint32Array` -
+  a `Uint8Array` of the same memory is rejected with `GL_INVALID_OPERATION`;
+* the state queries (`glGetIntegerv`/`glGetFloatv`/`glGetBooleanv`) go through
+  `getParameter()`, and any result that is an object - a binding, a framebuffer
+  attachment, `GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING` - comes back as the GL
+  name (`GL_ARRAY_BUFFER_BINDING` -> the name `glGenBuffers` handed out);
+* `glGetString` gives every queried name its own storage *per context*, like GL
+  does: the pointer an app keeps from `glGetString(GL_VERSION)` still reads as a
+  version after `GL_VENDOR`/`GL_RENDERER` were queried, and creating or
+  destroying another context does not move it. Those copies are released when
+  the context goes - `SDL_GL_DestroyContext` *and* the window that owned it
+  being destroyed without that call - so creating and dropping windows does not
+  accumulate them;
+* a window surface and a GL context can be used on the same window, as in stock
+  SDL: the canvas has exactly one WebGL context, so the software presenter
+  blits through the one the app draws with. It saves the app's state before the
+  blit - current program, viewport, the active texture unit and the bindings of
+  that unit and of unit 0 (which it uploads and samples on), the `ARRAY_BUFFER`
+  binding, unpack alignment, the vertex attrib arrays it uses, and the enable
+  bits that would cut a full-screen quad (depth test, blending, scissor,
+  culling, stencil) plus the colour mask - and restores all of it afterwards,
+  along with the context that was current. Presenting therefore neither changes
+  what the app sees nor what its next frame draws with;
+* a uniform location of `-1` ("the shader does not use this uniform") is ignored
+  by every setter - the scalar `glUniform1f/2f/3f/4f` and `glUniform1i/2i/3i/4i`
+  as well as the `*v` and matrix ones - without raising a GL error, as GL says,
+  so the app's next real error is reported on the very next `glGetError()`;
+* a zero or stale object name is `GL_INVALID_VALUE` and the call does nothing,
+  as GL says - it is not handed to WebGL, where passing `null` for a program or
+  shader throws a `TypeError` that would take the whole module (the page) down.
+  `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
+  `glUseProgram(0)` still unbind;
+* `glActiveTexture` selects the unit it is given. The generated table used to
+  translate its parameter as an object name (the parameter is *called*
+  `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing
+  silently sampled unit 0. Object-name arguments are chosen by type now - they
+  are `GLuint`, or a uniform `location` (`GLint`) - so the unit number passes
+  through;
+* a scalar answer to `glGetVertexAttribfv` is written as the `GLfloat` it is
+  (an integer view read back as a float is a denormal such as 5.6e-45);
+* GLES spellings whose WebGL method is named differently are mapped
+  (`glClearDepthf` -> `clearDepth`, `glDepthRangef` -> `depthRange`) instead of
+  becoming silent no-ops;
+* deleting a shader or a program does not free its name while GL keeps the
+  object alive: an attached shader and the current program stay valid (and keep
+  rendering) until they are detached / no longer current, exactly as in
+  Chromium. Buffers, textures, framebuffers and renderbuffers die on the spot;
+* an ES 3 request fails. The generated entry-point table is OpenGL ES 2.0, so
+  a WebGL 2 context would report a version whose API (`glGenVertexArrays`,
+  `glTexImage3D`, ...) the build does not have: the driver says so and never
+  asks the page for a `webgl2` context, rather than advertising a level it
+  cannot serve;
+* strings the library hands the page - window titles, `SDL_OpenURL` - are
+  copied into the runtime's fixed 4096-byte arena with a bound, so a long title
+  is truncated instead of running off the end of it;
+* `SDL_OpenURL()` only opens `http:` and `https:` URLs: a page that runs a
+  module it does not fully trust must not be talked into `javascript:` or
+  `data:` (they execute in the page's own origin). A refused URL makes
+  `SDL_OpenURL()` return `false` with an error. A popup blocker cannot be
+  detected - with `noopener`, `window.open()` returns `null` by spec whether the
+  tab opened or not - so a blocked popup is silent, and the call reports success;
+* `sdlop_host_eval()` - the test hook that evaluates JavaScript in the page - is
+  off unless the host opts in with `loadSDLop({ allowEval: true })`, which
+  `tests/web/shell.html` and `run_node_test.mjs` do. A page that embeds somebody
+  else's module never has to hand it an unrestricted `eval()`;
+* the web build carries its own `SDL_qsort_r` (wasi-libc has no `qsort_r`):
+  the partition is three-way, so 10k equal keys cost ~10k comparisons instead
+  of the ~50M a two-way partition needs;
+* file dialogs, D-Bus theme/progress and the session bus are stubbed out: a
+  browser has none of them.
+
+`tests/web/` is the whole harness: `shell.html` (a `#canvas` and nothing else),
+`run_node_test.mjs` (runs a module under node: no DOM, so the dummy driver) and
+`run_browser_test.mjs` (serves the build directory and drives headless Chromium
+through puppeteer-core). `test_host_policy.mjs` checks the runtime's own
+guard rails without a module or a browser: the `allowEval` gate, the
+`SDL_OpenURL()` scheme allowlist, and the iOS motion-permission state machine
+(a request refused for want of a gesture must not be cached, the retry it arms
+on the next deliberate press has to reach the platform and be removed afterwards,
+a keystroke or a press in a text field must not raise it, and
+`autoMotionPermission: false` must leave nothing armed).
+`test_canvas_size.mjs` does the same for pixel density against a stub DOM: the
+backing store, the CSS box (including a canvas the page lays out itself, which SDL
+must not resize), the unit SDL is told about and the unit mouse events arrive
+in. `test_web_hidpi` runs in Chromium twice, once at 1x and once with
+`--scale 2` (a puppeteer viewport with `deviceScaleFactor: 2`, because headless
+Chromium ignores `--force-device-scale-factor`), so the high-density path is
+measured at both ratios and not just compiled. `test_web` covers both environments - node: dummy
+driver + keymap table + sorting + timers; browser: window on `#canvas`, synthetic
+`KeyboardEvent`/`MouseEvent`/`WheelEvent` injected with `sdlop_host_eval()`
+flowing through the DOM listeners into the SDL queue (including a canvas shown at
+twice its backing size, for absolute positions and for pointer-lock motion), a
+page-made and an SDL-made resize with the display's bounds/mode following them,
+a window created at a size of its own moving the display while a second window
+does not,
+`beforeunload` close request, WebGL
+context + `glGetString`, software-surface blit with the canvas read back to prove
+the pixels arrived (the clear color is read back too, so a
+dispatcher that drops a call cannot pass on `glGetError` alone) - while
+`test_web_gl` drives a whole
+resource workflow (shaders, program, scalar and matrix uniforms, VBO, texture,
+FBO + renderbuffer, draw, `glReadPixels`, state queries incl. object-valued
+ones, row alignment, packed 16-bit uploads, `glGetString` results that survive a
+second context, string slots released with a window destroyed without
+`SDL_GL_DestroyContext` (checked with counting allocators), `-1` uniform
+locations ignored by every setter, a window surface presented on a GL window
+leaving the app's program, viewport, bindings, unpack alignment and vertex
+attrib array - and its current context - exactly as they were (and presenting
+anyway with the app's scissor box, colour mask and depth test in force), stale
+names that answer `GL_INVALID_VALUE`
+without taking the module down, scalar `glGetVertexAttribfv` answers, the GLES
+spellings, deferred deletion, deletes) and `test_web_frames` / `test_web_rate` prove the
+`SDL_MAIN_USE_CALLBACKS` loop (one blit per frame, clean shutdown) and
+`SDL_HINT_MAIN_CALLBACK_RATE` in both environments, including that a 1 Hz loop
+still dispatches events immediately and that a frame sleeping 400 ms in
+`SDL_AppIterate` neither nests the module nor stops the loop - and that a key the
+page dispatches *while that frame is suspended* reaches the app through a DOM
+handler whose event watch sleeps, i.e. the one state where "is this stack plain?"
+decides between spinning and a trap. `test_web_block` is
+the other way round: a classic blocking `main()` (half its frames wait in
+`SDL_Delay`, the rest in `SDL_WaitEventTimeout`) with the page asked whether it
+was alive meanwhile - a 10 ms `setInterval` in the page has to tick while the app
+sleeps, which it cannot do when the module spins, so the test fails without JSPI
+(`--jspi 0`) and passes with it. `test_web_dom_sleep` is the DOM side of the
+same thing: an event watch that sleeps 5 ms, once for an event pushed from C and
+once for a key the page dispatches (the handler the DOM calls must not trap - the
+event has to arrive either way - and its sleep must not let the next event
+overtake it: a press whose watcher sleeps is followed by its release, and the app
+has to see them in that order), plus 20 sub-millisecond sleeps that must not come
+back early. The two web examples are loaded in the browser too
+(`--alive`): the page has to answer after a few seconds, which it cannot do if a
+blocking loop froze the tab - and `--alive` also requires the module to be *still
+running* at that point, so an example that cannot create its window and exits
+during startup fails instead of answering, and an uncaught error in the page
+fails any test. That makes 16 tests in the web build.
 
 The suite is verified against two compositors (13/13 on both):
 
@@ -518,14 +863,27 @@ Highlights:
 ## Examples
 
 - `examples/window.c` — classic SDL3 loop; **compiles unmodified against real
-  SDL3 too** (verified).
+  SDL3 too** (verified). Built for the web (as is `surface_plasma`) it uses
+  `SDL_MAIN_USE_CALLBACKS` instead: a blocking loop only works where the
+  browser can suspend the wasm stack (JSPI), so the callback entry point stays
+  the portable route,
+  and `tests/web/run_browser_test.mjs --alive` loads the examples in Chromium
+  and checks the tab still answers, so the artefacts someone opens first are
+  tested rather than assumed.
+- `examples/snake.c` — complete game, and the end-to-end consumer of the sensor
+  path: `SDL_GetSensors` → `SDL_OpenSensor` → `SDL_GetSensorData` /
+  `SDL_EVENT_SENSOR_UPDATE` → `SDL_CloseSensor`, steering by tilt where a
+  browser (or a phone) has an accelerometer and by arrows/WASD everywhere else.
+  Built for the web with `SDL_MAIN_USE_CALLBACKS`, like the other examples, and
+  loaded in Chromium by `--alive` so the sensor build is exercised, not assumed.
 - `examples/wasd.c` — asyncinput-style: raw callback drives movement, with
   automatic SDL-queue fallback when raw input is unavailable (on X11/Wayland
   run it with `SDLOP_RAW_INPUT=1` for the raw path).
 - `examples/raw_latency.c` — measures kernel→callback latency percentiles
   (asyncinput `read_keys` equivalent).
 - `examples/surface_plasma.c` — software rendering: plasma drawn straight
-  into the zero-copy shm window surface.
+  into the zero-copy shm window surface (on the web: one frame per animation
+  frame, through the same presenter).
 - `examples/gl_triangle.c` — OpenGL ES 2 triangle via EGL (llvmpipe on
   GPU-less systems), with center-pixel read-back.
 - `examples/vulkan_clear.c` — full Vulkan swapchain loop via `SDL_Vulkan_*`,

@@ -14,7 +14,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <time.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SDLOP_WEB)
 #include <sched.h>
 #include <signal.h>
 #endif
@@ -76,11 +76,15 @@ void SDL_DelayNS(Uint64 ns)
     SDLOP_SLEEP_NS(ns);
 }
 
+#if !defined(SDLOP_WEB)
+/* only the thread-based timer loop waits on a deadline; the web build drives
+ * the timers from SDL_PumpEvents() and never needs a timespec */
 static void ns_to_timespec(Uint64 ns, struct timespec *ts)
 {
     ts->tv_sec = (time_t)(ns / 1000000000ull);
     ts->tv_nsec = (long)(ns % 1000000000ull);
 }
+#endif
 
 void SDL_DelayPrecise(Uint64 ns)
 {
@@ -108,16 +112,25 @@ typedef struct SDLOP_Timer
     void *userdata;
     Uint64 interval_ns;
     Uint64 deadline_ns;     /* absolute SDL_GetPerformanceCounter() time */
+    Uint32 ran_in_pass;     /* id of the pump pass this timer last fired in */
+    Uint32 created_in_pass; /* id of the pump pass it was created in */
     bool canceled;
     struct SDLOP_Timer *next;
 } SDLOP_Timer;
+
+/* Identifies one run_due_timers() pass. A timer fires at most once per pass,
+ * and only if it existed when the pass started: comparing a *timestamp* against
+ * the pass start is not enough, because the clock the web build reads is coarser
+ * than a nanosecond - a timer re-armed at "now" inside the same tick has a
+ * deadline equal to the pass start and would pass that test. */
+static Uint32 timer_pass_id;
 
 static SDLOP_STATIC_MUTEX(timer_lock);
 static SDLOP_COND_T timer_cond;
 static bool timer_cond_inited;
 #ifdef _WIN32
 static HANDLE timer_thread;
-#else
+#elif !defined(SDLOP_WEB)
 static pthread_t timer_thread;
 static SDL_ThreadID timer_thread_id; /* 0 = none; used to avoid self-join */
 #endif
@@ -137,6 +150,89 @@ static void insert_sorted(SDLOP_Timer *t)
     *link = t;
 }
 
+/* Run every timer whose deadline has passed, then return.
+ * The timer thread below loops on this; the web build calls it from
+ * SDL_PumpEvents() instead (a single-threaded wasm module has no threads). */
+static void run_due_timers(void)
+{
+    /* One pass must be finite: a repeating timer whose callback takes longer
+     * than its interval is rescheduled at "now", which is already past, so a
+     * plain "while something is due" loop would run it over and over and never
+     * return (which, on the web build, locks the page: the pump is the frame).
+     * The pass therefore fires a given timer at most once (and skips timers
+     * created during the pass); anything rescheduled during it waits for the
+     * next one (1000/frame ms later), which keeps the browser responsive. */
+    const Uint32 pass = ++timer_pass_id;
+    SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
+    if (timer_quit) {
+        SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+        return;
+    }
+    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+    for (;;) {
+        SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
+        Uint64 now = SDL_GetPerformanceCounter();
+        /* the timers are sorted by deadline: skip the ones that are due but
+         * have already had their turn in this pass (or were born during it),
+         * and stop at the first one that is not due yet */
+        SDLOP_Timer *prev = NULL;
+        SDLOP_Timer *t = timers;
+        while (t && t->deadline_ns <= now && (t->ran_in_pass == pass || t->created_in_pass == pass)) {
+            prev = t;
+            t = t->next;
+        }
+        if (!t || t->deadline_ns > now || timer_quit) {
+            SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+            return;
+        }
+        if (prev) {
+            prev->next = t->next;
+        } else {
+            timers = t->next;
+        }
+        t->ran_in_pass = pass;
+        if (t->canceled) {
+            SDL_free(t);
+            SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+            continue;
+        }
+        running = t;
+        SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+
+        Uint64 next_ns;
+        if (t->callback_ns) {
+            next_ns = t->callback_ns(t->userdata, t->id, t->interval_ns);
+        } else {
+            next_ns = (Uint64)t->callback_ms(t->userdata, t->id, (Uint32)(t->interval_ns / 1000000ull)) * 1000000ull;
+        }
+
+        SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
+        running = NULL;
+        if (next_ns && !t->canceled && !timer_quit) {
+            t->interval_ns = next_ns;
+            /* SDL3: the next deadline counts from when the callback was due */
+            t->deadline_ns += next_ns;
+            now = SDL_GetPerformanceCounter();
+            if (t->deadline_ns < now) {
+                t->deadline_ns = now;
+            }
+            insert_sorted(t);
+        } else {
+            SDL_free(t);
+        }
+        SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
+    }
+}
+
+#if defined(SDLOP_WEB)
+/* SDL_PumpEvents() drives the timers in the web build. */
+void SDLOP_WebPumpTimers(void)
+{
+    if (timer_thread_running) {
+        run_due_timers();
+    }
+}
+#else
 static
 #ifdef _WIN32
 unsigned __stdcall
@@ -203,6 +299,7 @@ timer_thread_main(void *arg)
     return NULL;
 #endif
 }
+#endif /* SDLOP_WEB */
 
 static SDL_TimerID add_timer(Uint64 interval_ns, SDL_TimerCallback cb_ms, SDL_NSTimerCallback cb_ns, void *userdata)
 {
@@ -219,8 +316,11 @@ static SDL_TimerID add_timer(Uint64 interval_ns, SDL_TimerCallback cb_ms, SDL_NS
     t->userdata = userdata;
     t->interval_ns = interval_ns;
     t->deadline_ns = SDL_GetPerformanceCounter() + interval_ns;
-
     SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
+    /* a timer created by a callback waits for the next pass: otherwise a
+     * callback that keeps adding sub-millisecond timers would spin forever
+     * inside one pump, which on the web build locks the page */
+    t->created_in_pass = timer_pass_id;
     if (!timer_cond_inited) {
         SDLOP_COND_INIT(&timer_cond);
         timer_cond_inited = true;
@@ -228,7 +328,10 @@ static SDL_TimerID add_timer(Uint64 interval_ns, SDL_TimerCallback cb_ms, SDL_NS
     if (!timer_thread_running) {
         timer_quit = false;
         bool created;
-#ifdef _WIN32
+#if defined(SDLOP_WEB)
+        /* single-threaded: SDLOP_WebPumpTimers() runs the callbacks */
+        created = true;
+#elif defined(_WIN32)
         timer_thread = (HANDLE)_beginthreadex(NULL, 0, timer_thread_main, NULL, 0, NULL);
         created = (timer_thread != NULL);
 #else
@@ -300,7 +403,9 @@ void SDLOP_QuitTimers(void)
     timer_quit = true;
     SDLOP_COND_SIGNAL(&timer_cond);
     SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
-#ifdef _WIN32
+#if defined(SDLOP_WEB)
+    /* no thread: the pump is not running any callback at this point */
+#elif defined(_WIN32)
     if (SDL_GetCurrentThreadID() != SDLOP_ThreadIDOfHandle(timer_thread)) {
         WaitForSingleObject(timer_thread, INFINITE);
         CloseHandle(timer_thread);
@@ -313,7 +418,7 @@ void SDLOP_QuitTimers(void)
     } else {
         pthread_detach(timer_thread); /* SDL_Quit() from a timer callback */
     }
-#endif
+#endif /* SDLOP_WEB */
     SDLOP_MUTEX_LOCK(SDLOP_SM(&timer_lock));
     timer_thread_running = false;
     while (timers) {

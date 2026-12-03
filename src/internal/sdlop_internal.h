@@ -297,7 +297,7 @@ const void *SDLCALL SDLOP_ClipboardTextCallback(void *userdata, const char *mime
 /* Provided by backends */
 extern SDLop_VideoDevice SDLop_android_device;
 extern SDLop_VideoDevice SDLop_windows_device;
-extern SDLop_VideoDevice SDLop_emscripten_device;
+extern SDLop_VideoDevice SDLop_web_device;
 extern SDLop_VideoDevice SDLop_wayland_device;
 extern SDLop_VideoDevice SDLop_x11_device;
 extern SDLop_VideoDevice SDLop_kmsdrm_device;
@@ -328,6 +328,10 @@ typedef struct SDLop_Globals
     /* keyboard state (SDL_GetKeyboardState) */
     bool keystate[SDL_SCANCODE_COUNT];
     SDL_Keymod modstate;
+    /* the driver reports the absolute lock state (Caps Lock, Num Lock, ...)
+     * with every key event, so SDLop must not toggle the locks itself: doing
+     * both flips Caps Lock twice on the press that changes it (web driver) */
+    bool locks_from_driver;
 
     /* focus */
     SDL_Window *keyboard_focus;
@@ -550,11 +554,18 @@ void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event);
  * from the logical size, so a backend on a scaled desktop reports density
  * here rather than growing AddDisplay's signature for every backend). */
 void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
+/* content scale of a display, set without an event (backends that know it at
+ * AddDisplay time: the web canvas and the page's devicePixelRatio). */
+void SDLOP_SetDisplayContentScale(SDL_DisplayID displayID, float content_scale);
 /* Update natural/current orientation after AddDisplay (dynamic-orientation
  * backends, e.g. Android). A current-orientation change sends
  * SDL_EVENT_DISPLAY_ORIENTATION. */
 void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
                                  SDL_DisplayOrientation current);
+/* A backend whose screen has no monitor of its own (the web canvas): the
+ * display bounds, desktop mode and fullscreen list follow this size, and
+ * SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED / USABLE_BOUNDS_CHANGED are sent. */
+void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h);
 /* Update desktop-mode size/refresh (mHz) and content scale after AddDisplay
  * (dynamic-display backends, e.g. Android on rotation/density change). Fires
  * DESKTOP/CURRENT_MODE_CHANGED and CONTENT_SCALE_CHANGED as appropriate. */
@@ -644,6 +655,8 @@ bool SDLOP_HintFlag(const char *name, bool default_value);
  * global one */
 const char *SDLOP_HintFirst(const char *const *names);
 void SDLOP_SendSimpleEvent(SDL_EventType type);  /* type + timestamp only */
+/* web build: run due SDL_AddTimer() callbacks (there is no timer thread) */
+void SDLOP_WebPumpTimers(void);
 const char *SDLOP_GetExeName(void);  /* basename of /proc/self/exe or NULL */
 const char *SDLOP_GetAppID(void);    /* SDL3 SDL_GetAppID() for WM_CLASS / xdg app_id */
 
@@ -758,7 +771,7 @@ void SDLOP_IME_DBus_WindowDestroyed(SDL_Window *window);
 void SDLOP_IME_DBus_Quit(void);
 void SDLOP_Dialog_Quit(void); /* SDL_dialog.c: drops pending portal requests */
 
-/* child processes (SDL_misc.c; not on Emscripten) */
+/* child processes (SDL_misc.c; not in the web build) */
 bool SDLOP_ProgramInPath(const char *prog);
 /* run argv (extra_env: NULL-terminated "NAME=value" overrides); with
  * output, capture stdout (malloc'ed). Exit status, or -1 */

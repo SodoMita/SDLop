@@ -23,6 +23,23 @@
 
 #include "internal/sdlop_internal.h"
 
+#if defined(SDLOP_WEB)
+
+/* A browser has no session bus and wasi has no Unix sockets, so the client
+ * (and everything built on it) compiles to the empty pump below; the desktop
+ * and dialog integrations are stubbed the same way. */
+
+void SDLOP_DBus_Pump(void) {}
+
+int SDLOP_DBus_GetFD(void)
+{
+    return -1; /* never connected: SDL_WaitEvent has no bus socket to poll */
+}
+
+void SDLOP_DBus_Quit(void) {}
+
+#else /* !SDLOP_WEB */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1439,3 +1456,5 @@ void SDLOP_DBus_Quit(void)
     db.fd = -1;
     db.dispatching = dispatching;
 }
+
+#endif /* !SDLOP_WEB */

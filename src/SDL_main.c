@@ -19,6 +19,16 @@
 #define SDL_MAIN_NOIMPL /* types and declarations only, no main() */
 #include <SDL3/SDL_main.h>
 
+#if SDLOP_WEB
+#include "video/web/sdlop_web_host.h"
+/* The application's entry point. Call __main_void(), not main(): wasm symbols
+ * carry their signature, so a reference typed `int main(int, char **)` fails to
+ * bind to an app that defines `int main(void)` (the link fails with "undefined
+ * symbol: main"). clang emits __main_void as an alias of main for both forms
+ * and wasi-libc's shim supplies argc/argv when the app asks for them. */
+extern int __main_void(void);
+#endif
+
 static bool main_ready;
 
 void SDL_SetMainReady(void)
@@ -166,6 +176,99 @@ static void SDLCALL main_callback_rate_changed(void *userdata, const char *name,
     }
 }
 
+#if SDLOP_WEB
+/* ------------------------------------------------------------------ */
+/* Browser main loop                                                    */
+/*                                                                      */
+/* A wasm call cannot yield in the middle of the app's stack frame, so   */
+/* the callback model is driven from the host instead: the app's main()  */
+/* returns as soon as the loop starts, and the runtime calls             */
+/* SDLOP_WebFrame() once per animation frame until the loop finishes.    */
+/* ------------------------------------------------------------------ */
+
+static bool web_loop_active;
+static Uint64 web_next_iteration;   /* when the next iteration is due, 0 = now */
+static Uint64 web_rate_increment;   /* the increment web_next_iteration was set for */
+
+/* SDL_HINT_MAIN_CALLBACK_RATE for the browser loop.
+ *
+ * The desktop loop can sleep between iterations; the page cannot, because the
+ * browser owns the clock. So frames keep coming at the display rate and this
+ * decides per frame whether the app's *iteration* is due:
+ *
+ *   0 / unset     every frame, i.e. as fast as the page can draw
+ *   "30" (Hz)     an iteration every ~33ms of wall clock, phase-preserving
+ *   "waitevent"   only when events arrived since the last iteration
+ *
+ * Note what is *not* rate limited: events. They are pumped and dispatched (i.e.
+ * SDL_AppEvent is called) on every frame, so a 1 Hz app still sees input one
+ * frame after it happens instead of up to a second later. */
+static bool web_iteration_due(bool had_events)
+{
+    if (callback_rate_increment == 0) {
+        web_next_iteration = 0;
+        web_rate_increment = 0;
+        return iterate_after_waitevent ? had_events : true;
+    }
+    const Uint64 now = SDL_GetTicksNS();
+    if (web_rate_increment != callback_rate_increment) {
+        /* the hint changed: restart the cadence instead of dragging the old
+         * one along */
+        web_rate_increment = callback_rate_increment;
+        web_next_iteration = now;
+    }
+    if (web_next_iteration == 0) {
+        web_next_iteration = now;
+    }
+    if (now < web_next_iteration) {
+        return false;
+    }
+    /* keep the phase, but never let a stall (a backgrounded tab, a long
+     * iteration) queue up iterations that then run back to back */
+    do {
+        web_next_iteration += web_rate_increment;
+    } while (web_next_iteration <= now);
+    return true;
+}
+
+void SDLOP_MainFrame(void)
+{
+    if (!web_loop_active) {
+        return;
+    }
+    /* input first, every frame: DOM listeners have filled the queue and the
+     * app's event callback must not wait for the next iteration slot */
+    SDL_PumpEvents();
+    const bool had_events = SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    dispatch_queued_events();
+
+    SDL_AppResult rc = (SDL_AppResult)SDL_GetAtomicInt(&apprc);
+    if (rc == SDL_APP_CONTINUE && web_iteration_due(had_events)) {
+        rc = iterate_main_callbacks(false); /* events were already dispatched */
+    }
+
+    if (rc != SDL_APP_CONTINUE) {
+        web_loop_active = false;
+        SDL_RemoveHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
+        quit_main_callbacks(rc);
+        sdlop_host_exit(rc == SDL_APP_FAILURE ? 1 : 0);
+        return;
+    }
+    sdlop_host_request_frame();
+}
+
+/* Called once by the runtime: run the application's main(). */
+void SDLOP_MainEntry(void)
+{
+    web_loop_active = false;
+    const int rc = __main_void();
+    if (!web_loop_active) {
+        /* a program (or test) that ran to completion: main() returned */
+        sdlop_host_exit(rc);
+    }
+}
+#endif /* SDLOP_WEB */
+
 int SDL_EnterAppMainCallbacks(int argc, char *argv[], SDL_AppInit_func appinit, SDL_AppIterate_func appiter,
                               SDL_AppEvent_func appevent, SDL_AppQuit_func appquit)
 {
@@ -174,6 +277,12 @@ int SDL_EnterAppMainCallbacks(int argc, char *argv[], SDL_AppInit_func appinit, 
     SDL_AppResult rc = init_main_callbacks(argc, argv, appinit, appiter, appevent, appquit);
     if (rc == SDL_APP_CONTINUE) {
         SDL_AddHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
+#if SDLOP_WEB
+        /* hand the loop to the host and return: main() must not block */
+        web_loop_active = true;
+        sdlop_host_request_frame();
+        return 0;
+#else
         Uint64 next_iteration = callback_rate_increment ? (SDL_GetTicksNS() + callback_rate_increment) : 0;
         for (;;) {
             if (iterate_after_waitevent) {
@@ -196,6 +305,7 @@ int SDL_EnterAppMainCallbacks(int argc, char *argv[], SDL_AppInit_func appinit, 
             }
         }
         SDL_RemoveHintCallback(SDL_HINT_MAIN_CALLBACK_RATE, main_callback_rate_changed, NULL);
+#endif
     }
     quit_main_callbacks(rc);
     return (rc == SDL_APP_FAILURE) ? 1 : 0;

@@ -213,3 +213,51 @@ jobs:
             echo "::error title=Windows test failures::$(cat /tmp/annot)"
             exit 1
           fi
+
+  web:
+    # The web target has no Emscripten step at all: a wasm32-wasi module built
+    # by zig, run under node (no DOM) and in headless Chromium (real canvas,
+    # DOM input, WebGL). Both halves are needed - the node run is the only
+    # place the dummy driver path is exercised, the browser run is the only
+    # place the DOM/WebGL ABI is.
+    name: Web (wasm32-wasi + headless Chromium)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain (cmake, ninja, zig)
+        run: |
+          python3 -m pip install --user cmake ninja ziglang
+          mkdir -p "$HOME/.local/bin"
+          # pip ships zig as a python module: wrap it as a plain `zig`
+          printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/.local/bin/zig"
+          chmod +x "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure (zig cc, wasm32-wasi reactor)
+        run: |
+          cmake -S . -B build-web -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+            -DSDLOP_WASM_COMPILER=zig \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build-web -j"$(nproc)"
+
+      - name: Test (node, no DOM - dummy driver)
+        run: ctest --test-dir build-web --output-on-failure -E _browser --timeout 180
+
+      - name: Install puppeteer-core and a browser
+        run: |
+          cd tests/web
+          npm install --no-audit --no-fund
+          # Chrome for Testing: ubuntu-24.04 only ships chromium as a snap
+          npx --yes @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
+
+      - name: Test (headless Chromium - canvas, DOM input, WebGL)
+        env:
+          PUPPETEER_CORE: ${{ github.workspace }}/tests/web/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js
+        run: |
+          export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome -perm -u+x | head -1)"
+          echo "browser: $CHROME_PATH ($("$CHROME_PATH" --version))"
+          ctest --test-dir build-web --output-on-failure -R _browser --timeout 300

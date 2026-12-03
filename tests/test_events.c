@@ -504,7 +504,7 @@ int main(void)
     assert(SDL_GetKeyFromName("Space") == SDLK_SPACE);
     assert(SDL_GetKeyFromName("Return") == SDLK_RETURN);
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32) /* neither has xkb keymaps */
+#if !SDLOP_WEB && !defined(_WIN32) /* neither has xkb keymaps */
     /* --- stock parity: KEYMAP_CHANGED fires for a replaced keymap --- */
     if (have_xkb) {
     static const char minimal_keymap[] =
@@ -543,7 +543,7 @@ int main(void)
     }
     } /* have_xkb */
 
-#endif /* !__EMSCRIPTEN__ && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 */
 
     /* --- destroy --- */
     SDL_WindowID saved_id = SDL_GetWindowID(w);

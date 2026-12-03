@@ -1035,10 +1035,11 @@ void SDLOP_SendKeyboardKey(bool down, bool repeat, SDL_Scancode scancode, Uint16
      * from the compositor, which simply re-assert this state). Repeats are
      * already reflected in the state from the initial press. */
 #if !SDLOP_USE_XKB
-    /* No xkb state: toggle the locks here. */
-    if (down && !repeat) {
+    /* No xkb state: toggle the locks here - unless the driver already reports
+     * the absolute lock state with every key event. */
+    if (down && !repeat && !sdlop.locks_from_driver) {
 #else
-    if (!xkb_st && down && !repeat) {
+    if (!xkb_st && down && !repeat && !sdlop.locks_from_driver) {
         /* no xkb state to track the locks: toggle them here */
 #endif
         if (scancode == SDL_SCANCODE_CAPSLOCK) {

@@ -166,7 +166,23 @@
 /* 0-cost inline POSIX primitives                                      */
 /* ------------------------------------------------------------------ */
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if defined(SDLOP_WEB)
+
+/* The web build has no descriptor inheritance and no sockets: the file APIs
+ * exist (wasi-libc provides them) but the runtime has no filesystem, so they
+ * simply fail at run time. */
+#include <fcntl.h>
+#include <unistd.h>
+
+#define SDLOP_O_CLOEXEC 0
+#define SDLOP_SOCK_CLOEXEC 0
+
+static inline void SDLOP_EnsureCloexec(int fd)
+{
+    (void)fd;
+}
+
+#elif !defined(_WIN32)
 
 #include <errno.h>
 #include <fcntl.h>
@@ -428,6 +444,6 @@ static inline int SDLOP_ShmCreate(const char *name, size_t size)
     return fd;
 }
 
-#endif /* !_WIN32 && !__EMSCRIPTEN__ */
+#endif /* !_WIN32 && !SDLOP_WEB */
 
 #endif /* sdlop_portable_h_ */

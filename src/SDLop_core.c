@@ -7,7 +7,7 @@
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_joystick_internal.h"
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
 #ifndef _WIN32
 #include <sys/eventfd.h>
 #endif
@@ -73,8 +73,8 @@ const char *SDL_GetPlatform(void)
 {
 #if defined(_WIN32)
     return "Windows";
-#elif defined(__EMSCRIPTEN__)
-    return "Emscripten";
+#elif defined(SDLOP_WEB)
+    return "Web";
 #else
     return "Linux";
 #endif
@@ -126,7 +126,7 @@ const char *SDLOP_GetExeName(void)
             const char *base = strrchr(path, '\\');
             SDL_strlcpy(name, base ? base + 1 : path, sizeof(name));
         }
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(SDLOP_WEB)
         char path[1024];
         ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
         if (n > 0) {
@@ -278,7 +278,7 @@ bool SDL_Init(SDL_InitFlags flags)
         sdlop.next_user_event = SDL_EVENT_USER;
         sdlop.repeat_delay_ms = 500;
         sdlop.repeat_interval_ms = 33;
-#if defined(__EMSCRIPTEN__) || defined(_WIN32)
+#if defined(SDLOP_WEB) || defined(_WIN32)
         /* No fd to wake on the web; Windows waits on an auto-reset event
          * instead, so SDL_WaitEvent can block rather than poll. */
         sdlop.wake_fd = -1;

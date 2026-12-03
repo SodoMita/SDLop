@@ -1,15 +1,18 @@
 /*
-  SDLop test: Emscripten build validation. Runs in two environments:
+  SDLop test: web (WebAssembly) build validation. Runs in two environments:
 
-  - node (no DOM): core init via the dummy driver + the static web
+  - node (no DOM): core init through the dummy driver plus the static web
     keymap table (SDL_GetKeyFromScancode, names, key/text generation).
-  - browser (headless chromium): the emscripten driver itself - window
-    creation on #canvas, and synthetic DOM events (KeyboardEvent /
-    MouseEvent / WheelEvent) flowing through the emscripten callbacks
-    into the SDL event queue.
+  - browser (headless chromium): the web driver itself - window creation on
+    #canvas, and synthetic DOM events (KeyboardEvent / MouseEvent / WheelEvent)
+    flowing through the browser listeners into the SDL event queue.
 
-  Results go to stdout (node) and into <pre id="sdlop-test-out">
-  (browser, for chromium --dump-dom).
+  There is no Emscripten here: the browser only provides the host functions in
+  src/video/web/sdlop_web_host.h (synthetic events are injected with
+  sdlop_host_eval(), which evaluates a string in the page).
+
+  Results go to stdout (the runner also collects them, see
+  tests/web/run_browser_test.mjs).
 
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
@@ -17,61 +20,54 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDLop.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#ifndef __EMSCRIPTEN__
+#if defined(SDLOP_WEB)
 #include "internal/sdlop_internal.h"
-#endif
-
-#ifdef __EMSCRIPTEN__
-#include <emscripten.h>
+#include "video/web/sdlop_web_host.h"
 
 static bool has_dom(void)
 {
-    return EM_ASM_INT({ return typeof document !== "undefined" ? 1 : 0; }) != 0;
+    return sdlop_host_available() != 0;
 }
 
-static void emit_to_dom(const char *text)
+/* run JavaScript in the page (the test hook of the runtime) */
+static void dispatch_js(const char *js)
 {
-    MAIN_THREAD_EM_ASM(
-        {
-            let el = document.getElementById("sdlop-test-out");
-            if (!el) {
-                el = document.createElement("pre");
-                el.id = "sdlop-test-out";
-                document.body.appendChild(el);
-            }
-            el.textContent += UTF8ToString($0) + "\n";
-        },
-        text);
+    sdlop_host_eval(js);
 }
-
-#define LOGF(...)                     \
-    do {                              \
-        char _b[512];                 \
-        snprintf(_b, sizeof(_b), __VA_ARGS__); \
-        printf("%s\n", _b);           \
-        if (in_browser) {             \
-            emit_to_dom(_b);          \
-        }                             \
-    } while (0)
 #else
-static bool has_dom(void) { return false; }
-#define LOGF printf
+static bool has_dom(void)
+{
+    return false; /* a desktop test binary: no browser underneath */
+}
+static void dispatch_js(const char *js)
+{
+    (void)js;
+}
 #endif
 
 static int failures = 0;
 static bool in_browser = false;
 
-#define CHECK(cond, ...)                          \
-    do {                                          \
-        if (!(cond)) {                            \
-            LOGF("FAIL %s:%d: ", __FILE__, __LINE__); \
-            LOGF(__VA_ARGS__);                    \
-            failures++;                           \
-        }                                         \
+#define CHECK(cond, ...)                              \
+    do {                                              \
+        if (!(cond)) {                                \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+            printf(__VA_ARGS__);                      \
+            printf("\n");                             \
+            failures++;                               \
+        }                                             \
+    } while (0)
+
+#define LOGF(...)                 \
+    do {                          \
+        printf(__VA_ARGS__);      \
+        printf("\n");             \
     } while (0)
 
 /* ---------- node-safe parts (also run in the browser) ---------- */
@@ -109,7 +105,226 @@ static void test_keymap_table(void)
     CHECK(strcmp(SDL_GetKeyName(SDLK_ESCAPE), "Escape") == 0, "name of ESCAPE");
 }
 
-__attribute__((unused)) /* kept for interactive debugging of the web shell */
+/* Sorting must not go quadratic on equal keys. The comparator counts its
+ * calls, so the bound is exact instead of a timing threshold: a three-way
+ * partition sorts 10k identical values in one pass (~n comparisons), while a
+ * two-way partition puts every one of them on the same side of the pivot and
+ * needs ~n^2/2 (~50M here). */
+static int qsort_int_calls;
+
+static int SDLCALL qsort_int_cb(void *userdata, const void *a, const void *b)
+{
+    (void)userdata;
+    qsort_int_calls++;
+    const int lhs = *(const int *)a;
+    const int rhs = *(const int *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+static int SDLCALL qsort_int_cb_plain(const void *a, const void *b)
+{
+    return qsort_int_cb(NULL, a, b);
+}
+
+static void test_qsort_equal_keys(void)
+{
+    const int n = 10000;
+    int *values = (int *)SDL_malloc((size_t)n * sizeof(int));
+    CHECK(values != NULL, "qsort input buffer");
+    if (!values) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        values[i] = 7; /* every key equal: the worst case for a 2-way partition */
+    }
+    qsort_int_calls = 0;
+    SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    /* The tight bound is a statement about SDLop's own sort, which is what the
+     * web build uses (wasi-libc has no qsort_r): a three-way partition puts the
+     * whole run of equal keys in one pass, ~n comparisons. A native build calls
+     * the libc's qsort_r instead - glibc mergesorts, so it takes n log n
+     * comparisons - and only has to stay out of the quadratic behaviour this
+     * test exists to catch (~50M comparisons for n = 10000). */
+#if defined(SDLOP_WEB)
+    CHECK(qsort_int_calls <= 4 * n, "sorting %d equal ints took %d comparisons (want <= %d)",
+          n, qsort_int_calls, 4 * n);
+#else
+    CHECK(qsort_int_calls <= 100 * n, "sorting %d equal ints took %d comparisons (want <= %d)",
+          n, qsort_int_calls, 100 * n);
+#endif
+    bool all_seven = true;
+    for (int i = 0; i < n; i++) {
+        all_seven = all_seven && values[i] == 7;
+    }
+    CHECK(all_seven, "the equal keys are still there after the sort");
+
+    /* the same for a three-valued input (equal runs, not one run) and for a
+     * reversed one: still n log n, still sorted */
+    for (int i = 0; i < n; i++) {
+        values[i] = (i * 7919) % 3; /* 0,1,2 in a scattered order */
+    }
+    qsort_int_calls = 0;
+    SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    CHECK(qsort_int_calls <= 200 * n, "sorting %d values from 3 distinct keys took %d comparisons",
+          n, qsort_int_calls);
+    bool sorted = true;
+    for (int i = 1; i < n; i++) {
+        sorted = sorted && values[i - 1] <= values[i];
+    }
+    CHECK(sorted, "the 3-valued input comes out sorted");
+
+    for (int i = 0; i < n; i++) {
+        values[i] = n - i; /* reversed: median-of-three keeps this out of trouble */
+    }
+    qsort_int_calls = 0;
+    SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    CHECK(qsort_int_calls <= 200 * n, "sorting %d reversed values took %d comparisons",
+          n, qsort_int_calls);
+    sorted = true;
+    for (int i = 1; i < n; i++) {
+        sorted = sorted && values[i - 1] <= values[i];
+    }
+    CHECK(sorted && values[0] == 1 && values[n - 1] == n, "the reversed input comes out sorted");
+
+    /* SDL_qsort() shares the comparator contract (no userdata) */
+    for (int i = 0; i < 64; i++) {
+        values[i] = (i * 37) % 11;
+    }
+    SDL_qsort(values, 64, sizeof(int), qsort_int_cb_plain);
+    sorted = true;
+    for (int i = 1; i < 64; i++) {
+        sorted = sorted && values[i - 1] <= values[i];
+    }
+    CHECK(sorted, "SDL_qsort sorts a small array");
+    SDL_free(values);
+}
+
+/* A repeating timer with a callback that takes longer than its interval must
+ * not keep the pump busy: on the web build the pump *is* the frame, so a timer
+ * that re-arms itself at "now" would lock the page. One pump pass may fire a
+ * given timer once, then return. */
+static Uint64 timer_last_ns;
+
+static Uint32 SDLCALL slow_timer_cb(void *userdata, SDL_TimerID id, Uint32 interval)
+{
+    (void)id;
+    (void)interval;
+    *(int *)userdata += 1;
+    timer_last_ns = SDL_GetTicksNS();
+    SDL_Delay(20); /* longer than the 1ms interval below */
+    return 1;
+}
+
+static void test_timers_do_not_starve(void)
+{
+    if (!SDL_Init(SDL_INIT_EVENTS)) {
+        CHECK(false, "timer test SDL_Init: %s", SDL_GetError());
+        return;
+    }
+    int fires = 0;
+    timer_last_ns = SDL_GetTicksNS();
+    SDL_TimerID timer = SDL_AddTimer(1, slow_timer_cb, &fires);
+    CHECK(timer != 0, "SDL_AddTimer: %s", SDL_GetError());
+    if (!timer) {
+        SDL_Quit();
+        return;
+    }
+    /* let the deadline pass, then pump once: this must come back */
+    SDL_Delay(5);
+    const Uint64 before = SDL_GetTicksNS();
+    for (int i = 0; i < 5; i++) {
+        SDL_PumpEvents();
+    }
+    const Uint64 pumped_ns = SDL_GetTicksNS() - before;
+    CHECK(pumped_ns < (Uint64)400 * SDL_NS_PER_MS,
+          "5 pumps took %llu ms with a 1ms/20ms timer: the pump is looping",
+          (unsigned long long)(pumped_ns / SDL_NS_PER_MS));
+    CHECK(fires > 0, "a due timer did fire");
+    /* one fire per pump at most: 5 pumps cannot have produced a burst of them
+     * (a lock-up would never get here at all, so this is the secondary check) */
+    CHECK(fires <= 10, "a 1ms timer fired %d times in 5 pumps", fires);
+    CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer");
+    LOGF("test_web: timers: %d fires in 5 pumps (%.1f ms)", fires,
+         (double)pumped_ns / (double)SDL_NS_PER_MS);
+    SDL_Quit();
+}
+
+/* A repeating timer whose interval is shorter than the clock's resolution -
+ * SDL_AddTimerNS(1, ...) - must still fire at most once per pump. The pump
+ * guard cannot compare timestamps for this: a callback re-armed "now" inside
+ * the same clock tick has a deadline equal to the pass start. */
+static Uint64 SDLCALL fast_ns_timer_cb(void *userdata, SDL_TimerID id, Uint64 interval)
+{
+    (void)id;
+    (void)interval;
+    *(int *)userdata += 1;
+    return 1; /* 1ns: due again immediately */
+}
+
+static void test_sub_millisecond_timer(void)
+{
+    if (!SDL_Init(SDL_INIT_EVENTS)) {
+        CHECK(false, "ns timer test SDL_Init: %s", SDL_GetError());
+        return;
+    }
+    int fires = 0;
+    SDL_TimerID timer = SDL_AddTimerNS(1, fast_ns_timer_cb, &fires);
+    CHECK(timer != 0, "SDL_AddTimerNS(1): %s", SDL_GetError());
+    if (!timer) {
+        SDL_Quit();
+        return;
+    }
+    /* let real time pass (a busy sleep, not a pump), so the 1ns deadline is
+     * behind us: the browser's clock is coarser than a nanosecond, which is
+     * exactly what used to let the timer slip through the pump guard twice */
+    SDL_Delay(2);
+#if defined(SDLOP_WEB)
+    /* The pump is what runs the timer on the web (there is no timer thread), so
+     * the count around a pump is the number of times the callback ran in it. */
+    for (int pump = 0; pump < 3; pump++) {
+        const int before = fires;
+        SDL_PumpEvents();
+        const int fired = fires - before;
+        CHECK(fired <= 1, "pump %d ran the 1ns timer %d times (want at most once)", pump, fired);
+        if (pump == 0) {
+            CHECK(fired == 1, "the due 1ns timer fires once in the first pump (%d)", fired);
+        }
+    }
+#else
+    /* Native builds have a timer thread: it fires the 1ns timer whenever it
+     * feels like it, so the number of fires around a pump is not the number
+     * that happened inside it. Only the outcome is checked here - and with a
+     * deadline, because "scheduled within two milliseconds" is not something a
+     * loaded CI box promises (this was the only flaky check in the suite). */
+    for (int pump = 0; pump < 3; pump++) {
+        SDL_PumpEvents();
+    }
+    const Uint64 deadline = SDL_GetTicks() + 2000;
+    while (fires == 0 && SDL_GetTicks() < deadline) {
+        SDL_PumpEvents();
+        SDL_Delay(1);
+    }
+#endif
+    CHECK(fires > 0, "the 1ns timer did fire (%d times)", fires);
+    CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer(ns)");
+    LOGF("test_web: a 1ns repeating timer fired %d times over 3 pumps", fires);
+    SDL_Quit();
+}
+
+/* The WASI side of the runtime has no files: fd_seek must say so instead of
+ * reporting success (a wrong answer here used to write at memory offset 0). */
+static void test_wasi_seek_is_rejected(void)
+{
+    errno = 0;
+    const off_t rc = lseek(STDIN_FILENO, 0, SEEK_SET);
+    CHECK(rc == (off_t)-1, "lseek(stdin) = %lld, want -1", (long long)rc);
+    CHECK(errno == ESPIPE || errno == EBADF || errno == EINVAL,
+          "lseek(stdin) errno = %d (want ESPIPE)", errno);
+    errno = 0;
+    CHECK(lseek(STDOUT_FILENO, 0, SEEK_CUR) == (off_t)-1, "lseek(stdout) = -1");
+}
+
+/* Drain the queue looking for a key event (and the text that follows it). */
 static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 {
     bool found = false;
@@ -128,12 +343,7 @@ static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 
 /* ---------- browser-only parts ---------- */
 
-#ifdef __EMSCRIPTEN__
-static void dispatch_js(const char *js)
-{
-    MAIN_THREAD_EM_ASM({ eval(UTF8ToString($0)); }, js);
-}
-
+#if defined(SDLOP_WEB)
 static int close_requests;
 static int terminations;
 
@@ -150,13 +360,17 @@ static bool SDLCALL close_watch(void *userdata, SDL_Event *e)
 
 static void test_browser_driver(void)
 {
-    setenv("SDL_VIDEODRIVER", "emscripten", 1);
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         CHECK(false, "browser SDL_Init: %s", SDL_GetError());
         return;
     }
-    CHECK(strcmp(SDL_GetCurrentVideoDriver(), "emscripten") == 0,
-          "video driver is '%s'", SDL_GetCurrentVideoDriver());
+    CHECK(strcmp(SDL_GetCurrentVideoDriver(), "web") == 0,
+          "video driver is '%s' (expected the web driver)", SDL_GetCurrentVideoDriver());
+
+    /* the initial display mode comes from the page's canvas */
+    const int page_canvas_w = sdlop_host_canvas_width();
+    const int page_canvas_h = sdlop_host_canvas_height();
+    CHECK(page_canvas_w > 0 && page_canvas_h > 0, "page canvas is %dx%d", page_canvas_w, page_canvas_h);
 
     SDL_Window *w = SDL_CreateWindow("web", 320, 240, 0);
     CHECK(w != NULL, "CreateWindow: %s", SDL_GetError());
@@ -164,16 +378,39 @@ static void test_browser_driver(void)
         SDL_Quit();
         return;
     }
-    CHECK(SDL_GetWindowSize(w, NULL, NULL) && true, "GetWindowSize");
     int cw = 0, ch = 0;
-    MAIN_THREAD_EM_ASM(
-        {
-            const c = document.getElementById("canvas");
-            setValue($0, c.width, "i32");
-            setValue($1, c.height, "i32");
-        },
-        &cw, &ch);
-    CHECK(cw == 320 && ch == 240, "canvas sized to window (%dx%d)", cw, ch);
+    CHECK(SDL_GetWindowSize(w, &cw, &ch) && cw == 320 && ch == 240,
+          "window is 320x240 (got %dx%d)", cw, ch);
+    /* the canvas element itself carries the window size */
+    {
+        const int host = SDLOP_WebWindowHost(w);
+        CHECK(host >= 0, "window has a host canvas (%d)", host);
+        CHECK(sdlop_host_win_width(host) == 320 && sdlop_host_win_height(host) == 240,
+              "canvas sized to window (%dx%d)", sdlop_host_win_width(host), sdlop_host_win_height(host));
+    }
+
+    /* The screen is the canvas, so opening a window is what sizes it: a window
+     * created at 320x240 makes the display 320x240 instead of leaving it at
+     * whatever the page's canvas had before SDL started. */
+    {
+        SDL_Rect page_bounds;
+        SDL_zero(page_bounds);
+        CHECK(SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &page_bounds),
+              "GetDisplayBounds after CreateWindow: %s", SDL_GetError());
+        CHECK(page_bounds.w == 320 && page_bounds.h == 240,
+              "after SDL_CreateWindow(320x240) the display is %dx%d (the page canvas is %dx%d)",
+              page_bounds.w, page_bounds.h, page_canvas_w, page_canvas_h);
+        const SDL_DisplayMode *created_mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+        CHECK(created_mode && created_mode->w == 320 && created_mode->h == 240,
+              "after SDL_CreateWindow(320x240) the desktop mode is %dx%d",
+              created_mode ? created_mode->w : 0, created_mode ? created_mode->h : 0);
+        int num_modes = 0;
+        SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), &num_modes);
+        CHECK(modes && num_modes > 0 && modes[0]->w == 320 && modes[0]->h == 240,
+              "the desktop mode in the fullscreen list follows too (%dx%d)",
+              modes && num_modes > 0 ? modes[0]->w : 0, modes && num_modes > 0 ? modes[0]->h : 0);
+        SDL_free(modes);
+    }
 
     /* closing the browser tab/window is the web close button: it must send
      * the same close request as the other backends, plus TERMINATING (the
@@ -237,6 +474,45 @@ static void test_browser_driver(void)
     SDL_PumpEvents();
     CHECK(poll_key(SDL_SCANCODE_W, false, NULL), "KEY_UP W after text input stops");
 
+    /* Caps Lock is a toggle the page owns: the DOM modifier state of the key
+     * event already carries the new state, so the keydown that turns the lock
+     * on arrives with it on. Toggling it again inside the library flipped it
+     * straight back off. */
+    {
+        SDL_FlushEvents(SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP);
+        dispatch_js("const on = new KeyboardEvent('keydown', {code:'CapsLock', key:'CapsLock', bubbles:true});"
+                    "Object.defineProperty(on, 'getModifierState', {value: (k) => k === 'CapsLock'});"
+                    "window.dispatchEvent(on);");
+        SDL_PumpEvents();
+        bool seen_caps = false;
+        SDL_Event ce;
+        while (SDL_PollEvent(&ce)) {
+            if (ce.type == SDL_EVENT_KEY_DOWN && ce.key.scancode == SDL_SCANCODE_CAPSLOCK) {
+                seen_caps = true;
+                CHECK((ce.key.mod & SDL_KMOD_CAPS) != 0,
+                      "the CapsLock keydown reports CAPS in its modifier mask (0x%x)", (unsigned)ce.key.mod);
+            }
+        }
+        CHECK(seen_caps, "CapsLock keydown reached the queue");
+        CHECK((SDL_GetModState() & SDL_KMOD_CAPS) != 0,
+              "caps lock on after a press the DOM reports as on (0x%x)", (unsigned)SDL_GetModState());
+
+        dispatch_js("const up = new KeyboardEvent('keyup', {code:'CapsLock', key:'CapsLock', bubbles:true});"
+                    "Object.defineProperty(up, 'getModifierState', {value: (k) => k === 'CapsLock'});"
+                    "window.dispatchEvent(up);");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&ce)) { }
+        CHECK((SDL_GetModState() & SDL_KMOD_CAPS) != 0, "caps lock still on after the key-up");
+
+        dispatch_js("const off = new KeyboardEvent('keydown', {code:'CapsLock', key:'CapsLock', bubbles:true});"
+                    "Object.defineProperty(off, 'getModifierState', {value: () => false});"
+                    "window.dispatchEvent(off);");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&ce)) { }
+        CHECK((SDL_GetModState() & SDL_KMOD_CAPS) == 0,
+              "caps lock off after a press the DOM reports as off (0x%x)", (unsigned)SDL_GetModState());
+    }
+
     /* mouse: synthetic events on #canvas */
     dispatch_js("const c = document.getElementById('canvas');"
                 "c.dispatchEvent(new MouseEvent('mousemove', {clientX:100, clientY:50, bubbles:true}));"
@@ -278,6 +554,210 @@ static void test_browser_driver(void)
     }
     CHECK(saw_wheel, "WHEEL y=-120 from DOM deltaY=120");
 
+    /* The canvas is often displayed at another size than its backing store
+     * (responsive CSS, a stretched fullscreen, a device pixel ratio). A DOM
+     * event is in displayed pixels, SDL works in backing-store pixels: without
+     * the ratio an app sees the mouse at the wrong place, and a position past
+     * the backing size looks like it is outside the window. */
+    {
+        dispatch_js(
+            "window.__sdlopMouse = null;"
+            "const c = document.getElementById('canvas');"
+            "c.style.width = (c.width * 2) + 'px';"
+            "c.style.height = (c.height * 2) + 'px';"
+            "const r = c.getBoundingClientRect();"
+            "c.dispatchEvent(new MouseEvent('mousemove',"
+            "  {clientX: r.left + 100, clientY: r.top + 50, bubbles: true}));");
+        SDL_PumpEvents();
+        float scaled_x = -1.0f, scaled_y = -1.0f;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                scaled_x = e.motion.x;
+                scaled_y = e.motion.y;
+            }
+        }
+        CHECK(scaled_x == 50.0f && scaled_y == 25.0f,
+              "a canvas shown at twice its backing size maps client (100,50) to (%.1f,%.1f), want (50,25)",
+              (double)scaled_x, (double)scaled_y);
+        dispatch_js("const c4 = document.getElementById('canvas');"
+                    "c4.style.width = '';"
+                    "c4.style.height = '';");
+    }
+
+    /* Pointer-lock motion (movementX/Y) is in the same displayed pixels: a
+     * canvas shown at twice its backing size turns the app twice as far as the
+     * mouse actually moved unless the ratio is applied there too. */
+    {
+        dispatch_js(
+            "const c6 = document.getElementById('canvas');"
+            "c6.style.width = (c6.width * 2) + 'px';"
+            "c6.style.height = (c6.height * 2) + 'px';"
+            "Object.defineProperty(document, 'pointerLockElement', {value: c6, configurable: true});"
+            "document.dispatchEvent(new Event('pointerlockchange'));");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        dispatch_js(
+            "const c7 = document.getElementById('canvas');"
+            "const rel = new MouseEvent('mousemove', {bubbles: true});"
+            "Object.defineProperty(rel, 'movementX', {value: 10});"
+            "Object.defineProperty(rel, 'movementY', {value: 6});"
+            "c7.dispatchEvent(rel);");
+        SDL_PumpEvents();
+        float delta_x = -1.0f, delta_y = -1.0f;
+        bool saw_relative = false;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                saw_relative = true;
+                delta_x = e.motion.xrel;
+                delta_y = e.motion.yrel;
+            }
+        }
+        CHECK(saw_relative, "a pointer-lock mousemove reaches the queue");
+        CHECK(delta_x == 5.0f && delta_y == 3.0f,
+              "pointer-lock motion (10,6) on a canvas shown at twice its backing size is "
+              "(%.1f,%.1f), want (5,3)", (double)delta_x, (double)delta_y);
+        dispatch_js(
+            "Object.defineProperty(document, 'pointerLockElement', {value: null, configurable: true});"
+            "document.dispatchEvent(new Event('pointerlockchange'));"
+            "const c8 = document.getElementById('canvas');"
+            "c8.style.width = '';"
+            "c8.style.height = '';");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        LOGF("test_web: pointer-lock motion is scaled by the canvas ratio");
+    }
+
+    /* A resize the page makes (its own code, a fullscreen the browser entered,
+     * a DPI change) has to reach the app: the window size, the events and the
+     * software surface all follow the canvas' new backing store. */
+    {
+        int w0 = 0, h0 = 0;
+        SDL_GetWindowSize(w, &w0, &h0);
+        CHECK(w0 > 0 && h0 > 0, "window size %dx%d", w0, h0);
+        dispatch_js(
+            "const c5 = document.getElementById('canvas');"
+            "c5.width = c5.width + 32;"
+            "c5.height = c5.height + 16;"
+            "window.dispatchEvent(new Event('resize'));");
+        SDL_PumpEvents();
+        bool saw_resized = false, saw_pixel_size = false;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_WINDOW_RESIZED && e.window.data1 == w0 + 32 && e.window.data2 == h0 + 16) {
+                saw_resized = true;
+            }
+            if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && e.window.data1 == w0 + 32 &&
+                e.window.data2 == h0 + 16) {
+                saw_pixel_size = true;
+            }
+        }
+        int w1 = 0, h1 = 0;
+        SDL_GetWindowSize(w, &w1, &h1);
+        CHECK(w1 == w0 + 32 && h1 == h0 + 16,
+              "a page resize moved the window from %dx%d to %dx%d (want %dx%d)", w0, h0, w1, h1, w0 + 32, h0 + 16);
+        CHECK(saw_resized, "WINDOW_RESIZED %dx%d from a page resize", w0 + 32, h0 + 16);
+        CHECK(saw_pixel_size, "WINDOW_PIXEL_SIZE_CHANGED %dx%d from a page resize", w0 + 32, h0 + 16);
+        SDL_Surface *resized = SDL_GetWindowSurface(w);
+        CHECK(resized && resized->w == w1 && resized->h == h1,
+              "the software surface follows the resize (%dx%d)", resized ? resized->w : 0, resized ? resized->h : 0);
+        /* no feedback loop: SDL's own resize must not come back as an event */
+        SDL_FlushEvents(SDL_EVENT_WINDOW_RESIZED, SDL_EVENT_WINDOW_RESIZED);
+        SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
+        while (SDL_PollEvent(&e)) { }
+    }
+
+    /* The page's canvas is the screen: there is no monitor behind it, so the
+     * display has to follow the canvas. It used to keep whatever size the
+     * canvas had when SDL_Init() ran, for the rest of the session - an app
+     * that centers a window on the desktop or picks a fullscreen mode for it
+     * was reading a size that no longer existed. */
+    {
+        const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+        CHECK(display != 0, "SDL_GetPrimaryDisplay() gave 0");
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSize(w, &win_w, &win_h);
+
+        SDL_Rect bounds;
+        SDL_zero(bounds);
+        CHECK(SDL_GetDisplayBounds(display, &bounds), "SDL_GetDisplayBounds: %s", SDL_GetError());
+        CHECK(bounds.w == win_w && bounds.h == win_h,
+              "the display's bounds are %dx%d, the window is %dx%d",
+              bounds.w, bounds.h, win_w, win_h);
+
+        /* nothing covers the canvas, so the usable bounds are the bounds */
+        SDL_zero(bounds);
+        CHECK(SDL_GetDisplayUsableBounds(display, &bounds), "SDL_GetDisplayUsableBounds: %s", SDL_GetError());
+        CHECK(bounds.w == win_w && bounds.h == win_h,
+              "the display's usable bounds are %dx%d, the window is %dx%d",
+              bounds.w, bounds.h, win_w, win_h);
+
+        const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(display);
+        CHECK(mode != NULL, "SDL_GetDesktopDisplayMode: %s", SDL_GetError());
+        const int mode_w = mode ? mode->w : 0, mode_h = mode ? mode->h : 0;
+        CHECK(mode_w == win_w && mode_h == win_h,
+              "the desktop mode is %dx%d, the window is %dx%d", mode_w, mode_h, win_w, win_h);
+
+        /* An extra window is another canvas on the page, not the screen: the
+         * driver used to compare against sdlop.windows, whose head is the
+         * *newest* window (SDLOP_AddWindow() prepends), so the second window's
+         * size drove the display and the page's canvas never did. */
+        SDL_Window *extra = SDL_CreateWindow("extra canvas", 200, 120, 0);
+        CHECK(extra != NULL, "second window: %s", SDL_GetError());
+        if (extra) {
+            SDL_zero(bounds);
+            SDL_GetDisplayBounds(display, &bounds);
+            CHECK(bounds.w == win_w && bounds.h == win_h,
+                  "a second window does not move the display (%dx%d, want the screen's %dx%d)",
+                  bounds.w, bounds.h, win_w, win_h);
+            CHECK(SDL_SetWindowSize(extra, 500, 400), "resize the second window: %s", SDL_GetError());
+            SDL_PumpEvents();
+            while (SDL_PollEvent(&e)) { }
+            SDL_zero(bounds);
+            SDL_GetDisplayBounds(display, &bounds);
+            CHECK(bounds.w == win_w && bounds.h == win_h,
+                  "SDL_SetWindowSize(second window) leaves the display at %dx%d (want %dx%d)",
+                  bounds.w, bounds.h, win_w, win_h);
+        }
+
+        /* a resize the page makes */
+        dispatch_js(
+            "const c9 = document.getElementById('canvas');"
+            "c9.width = c9.width + 48;"
+            "c9.height = c9.height + 24;"
+            "window.dispatchEvent(new Event('resize'));");
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        SDL_zero(bounds);
+        SDL_GetDisplayBounds(display, &bounds);
+        CHECK(bounds.w == win_w + 48 && bounds.h == win_h + 24,
+              "after a page resize the display's bounds are %dx%d, want %dx%d",
+              bounds.w, bounds.h, win_w + 48, win_h + 24);
+        mode = SDL_GetDesktopDisplayMode(display);
+        CHECK(mode && mode->w == win_w + 48 && mode->h == win_h + 24,
+              "after a page resize the desktop mode is %dx%d, want %dx%d",
+              mode ? mode->w : 0, mode ? mode->h : 0, win_w + 48, win_h + 24);
+
+        /* and a resize SDL makes */
+        CHECK(SDL_SetWindowSize(w, win_w, win_h), "SDL_SetWindowSize(%d,%d): %s", win_w, win_h, SDL_GetError());
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&e)) { }
+        SDL_zero(bounds);
+        SDL_GetDisplayBounds(display, &bounds);
+        CHECK(bounds.w == win_w && bounds.h == win_h,
+              "after SDL_SetWindowSize the display's bounds are %dx%d, want %dx%d",
+              bounds.w, bounds.h, win_w, win_h);
+        if (extra) {
+            /* destroying an extra window must not disturb the screen either */
+            SDL_DestroyWindow(extra);
+            SDL_zero(bounds);
+            SDL_GetDisplayBounds(display, &bounds);
+            CHECK(bounds.w == win_w && bounds.h == win_h,
+                  "destroying a second window leaves the display at %dx%d (want %dx%d)",
+                  bounds.w, bounds.h, win_w, win_h);
+        }
+        LOGF("test_web: the display follows the page canvas, not the newest window");
+    }
+
     /* GL context creation (WebGL) */
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_Window *gw = SDL_CreateWindow("webgl", 64, 64, SDL_WINDOW_OPENGL);
@@ -294,10 +774,85 @@ static void test_browser_driver(void)
             LOGF("WebGL version: %s", ver ? ver : "(null)");
             CHECK(ver && strstr(ver, "WebGL") != NULL, "version mentions WebGL");
         }
+        /* one draw through the generated glue: clear + read back a pixel */
+        typedef void (*PFN_glClearColor)(float, float, float, float);
+        typedef void (*PFN_glClear)(unsigned int);
+        typedef void (*PFN_glFinish)(void);
+        typedef unsigned char (*PFN_glGetError)(void);
+        PFN_glClearColor clear_color = (PFN_glClearColor)SDL_GL_GetProcAddress("glClearColor");
+        PFN_glClear clear = (PFN_glClear)SDL_GL_GetProcAddress("glClear");
+        PFN_glFinish finish = (PFN_glFinish)SDL_GL_GetProcAddress("glFinish");
+        PFN_glGetError get_error = (PFN_glGetError)SDL_GL_GetProcAddress("glGetError");
+        CHECK(clear_color && clear && finish && get_error, "clear/glGetError procs");
+        typedef void (*PFN_glReadPixels)(int, int, int, int, unsigned int, unsigned int, void *);
+        PFN_glReadPixels read_pixels = (PFN_glReadPixels)SDL_GL_GetProcAddress("glReadPixels");
+        CHECK(read_pixels != NULL, "glReadPixels proc");
+        if (clear_color && clear && finish && get_error && read_pixels) {
+            clear_color(0.0f, 0.0f, 1.0f, 1.0f);
+            clear(0x4000 /*GL_COLOR_BUFFER_BIT*/);
+            finish();
+            CHECK(get_error() == 0, "no GL error after a clear");
+            /* glGetError() alone would not catch a dispatcher that drops the
+             * call: ask the framebuffer what color it is */
+            unsigned char px[4] = { 9, 9, 9, 9 };
+            read_pixels(0, 0, 1, 1, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, px);
+            CHECK(px[0] < 40 && px[1] < 40 && px[2] > 200,
+                  "glClearColor(0,0,1,1) + glClear left (%u,%u,%u)",
+                  (unsigned)px[0], (unsigned)px[1], (unsigned)px[2]);
+        }
         SDL_GL_DestroyContext(ctx);
     }
     if (gw) {
         SDL_DestroyWindow(gw);
+    }
+
+    /* An ES 3 request must not succeed: the entry-point table this build
+     * links against is OpenGL ES 2.0 (src/video/web/webgl_api.def), so a
+     * "WebGL 2" context would answer glGetString(GL_VERSION) with a version
+     * whose API - glGenVertexArrays(), glTexImage3D(), ... - is not there.
+     * The driver refuses instead, and does not even ask the page for a
+     * webgl2 context. */
+    {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        /* count what the driver asks the page for */
+        dispatch_js("window.__sdlopWebgl2Requests = 0;"
+                    "window.__sdlopGetContext = HTMLCanvasElement.prototype.getContext;"
+                    "HTMLCanvasElement.prototype.getContext = function(type, attrs) {"
+                    "  if (type === 'webgl2') { window.__sdlopWebgl2Requests++; }"
+                    "  return window.__sdlopGetContext.call(this, type, attrs); };");
+        SDL_Window *es3_win = SDL_CreateWindow("es3", 32, 32, SDL_WINDOW_OPENGL);
+        SDL_GLContext es3 = es3_win ? SDL_GL_CreateContext(es3_win) : NULL;
+        const char *es3_error = SDL_GetError();
+        CHECK(es3 == NULL, "an ES 3 request fails: it has no ES 3 entry points");
+        CHECK(es3_error && strstr(es3_error, "ES 3") != NULL,
+              "the failure names the missing API level ('%s')", es3_error ? es3_error : "");
+        CHECK(strstr(es3_error, "WebGL 2") == NULL || strstr(es3_error, "not supported") != NULL,
+              "the failure is not worded as an available WebGL 2 context");
+        if (es3) {
+            SDL_GL_DestroyContext(es3);
+        }
+        if (es3_win) {
+            SDL_DestroyWindow(es3_win);
+        }
+        /* and the page was never asked for a webgl2 context either: the
+         * driver does not advertise the level it cannot serve */
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " if (window.__sdlopWebgl2Requests === 0) {"
+            "  log.push('test_web: an ES 3 request never asks the page for a webgl2 context');"
+            " } else {"
+            "  log.push('FAIL es3: the driver asked the page for ' +"
+            "           window.__sdlopWebgl2Requests + ' webgl2 context(s)');"
+            " }"
+            "})()");
+        dispatch_js("HTMLCanvasElement.prototype.getContext = window.__sdlopGetContext;"
+                    "delete window.__sdlopGetContext;");
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
     }
 
     /* software surface path: blit through the internal WebGL context */
@@ -306,12 +861,80 @@ static void test_browser_driver(void)
     if (s) {
         SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGB(s, 255, 0, 255));
         CHECK(SDL_UpdateWindowSurface(w), "UpdateWindowSurface: %s", SDL_GetError());
+        /* ... and the pixels really reach the canvas: the presenter is a real
+         * shader + VBO + texture now, not a no-op. Read the canvas back in the
+         * same JS task, while the drawing buffer is still there. */
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " var canvas = document.getElementById('canvas');"
+            " var gl = canvas && (canvas.getContext('webgl') || canvas.getContext('webgl2'));"
+            " if (!gl) { log.push('FAIL presenter: the canvas has no WebGL context'); return; }"
+            " var px = new Uint8Array(4);"
+            " gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+            " if (px[0] > 200 && px[1] < 60 && px[2] > 200) {"
+            "  log.push('test_web: presenter drew the blitted magenta');"
+            " } else {"
+            "  log.push('FAIL presenter: canvas centre is ' + px[0] + ',' + px[1] + ',' + px[2] + ', want 255,0,255');"
+            " }"
+            "})()");
     }
+
+    /* A title longer than the runtime's string arena (4096 bytes, shared by
+     * every string the library hands the page) must be truncated: copying it
+     * whole walked off the end of the arena. */
+    {
+        const int len = 9000;
+        char *long_title = (char *)SDL_malloc((size_t)len + 1);
+        CHECK(long_title != NULL, "long title buffer");
+        if (long_title) {
+            memset(long_title, 'T', (size_t)len);
+            long_title[len] = '\0';
+            CHECK(SDL_SetWindowTitle(w, long_title),
+                  "SetWindowTitle with %d characters: %s", len, SDL_GetError());
+            dispatch_js(
+                "(function () {"
+                " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+                " var t = document.title || '';"
+                " var all_t = t.length > 0 && /^T+$/.test(t);"
+                " if (t.length === 4095 && all_t) {"
+                "  log.push('test_web: a 9000 character title arrives truncated to 4095');"
+                " } else {"
+                "  log.push('FAIL title: document.title holds ' + t.length +"
+                "           ' characters (all T:' + all_t + '), want 4095');"
+                " }"
+                "})()");
+
+            /* the same on the window-creation path, and the window still
+             * tears down cleanly afterwards */
+            SDL_Window *long_win = SDL_CreateWindow(long_title, 32, 32, 0);
+            CHECK(long_win != NULL, "CreateWindow with a %d character title: %s",
+                  len, SDL_GetError());
+            if (long_win) {
+                dispatch_js(
+                    "(function () {"
+                    " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+                    " var t = document.title || '';"
+                    " if (t.length === 4095 && /^T+$/.test(t)) {"
+                    "  log.push('test_web: a long title at window creation is truncated too');"
+                    " } else {"
+                    "  log.push('FAIL title: created window left ' + t.length +"
+                    "           ' characters of title, want 4095');"
+                    " }"
+                    "})()");
+                SDL_DestroyWindow(long_win);
+            }
+            SDL_free(long_title);
+        }
+    }
+
+    /* the page shows the title */
+    CHECK(SDL_SetWindowTitle(w, "SDLop web test"), "SetWindowTitle: %s", SDL_GetError());
 
     SDL_DestroyWindow(w);
     SDL_Quit();
 }
-#endif /* __EMSCRIPTEN__ */
+#endif /* SDLOP_WEB */
 
 int main(void)
 {
@@ -323,22 +946,28 @@ int main(void)
           "raw counters initially zero (web always zero)");
     CHECK(!SDLop_GetRawInputStats(NULL), "NULL stats output rejected");
     SDL_ClearError();
-#ifndef __EMSCRIPTEN__
-    /* headless compositors never deliver a keymap; the table checks need
-     * one, exactly like a session with a real keyboard layout */
+
+#if !defined(SDLOP_WEB)
+    /* headless compositors never deliver a keymap; the table checks need one,
+     * exactly like a session with a real keyboard layout (the web build always
+     * has its static table) */
     SDLOP_KeyboardSetDefaultKeymap();
 #endif
     in_browser = has_dom();
     LOGF("test_web: environment = %s", in_browser ? "browser" : "node");
 
     test_keymap_table();
+    test_qsort_equal_keys();
+    test_timers_do_not_starve();
+    test_sub_millisecond_timer();
+    test_wasi_seek_is_rejected();
 
     if (!in_browser) {
-        /* node: core through the dummy driver */
+        /* no DOM: core through the dummy driver */
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             CHECK(false, "node SDL_Init: %s", SDL_GetError());
         } else {
-#ifdef __EMSCRIPTEN__
+#if defined(SDLOP_WEB)
             CHECK(strcmp(SDL_GetCurrentVideoDriver(), "dummy") == 0,
                   "node falls back to dummy ('%s')", SDL_GetCurrentVideoDriver());
 #endif
@@ -349,7 +978,7 @@ int main(void)
         }
     }
 
-#ifdef __EMSCRIPTEN__
+#if defined(SDLOP_WEB)
     if (in_browser) {
         test_browser_driver();
     }

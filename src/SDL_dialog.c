@@ -54,6 +54,16 @@ static const char *validate_list(const char *list)
     return NULL;
 }
 
+#if defined(SDLOP_WEB)
+
+/* The portal and zenity need a session bus / a child process, neither of which
+ * a browser page has; the public API below reports the dialog as unsupported
+ * (a page-side <input type=file> would have to be driven from JS). */
+
+void SDLOP_Dialog_Quit(void) {}
+
+#else /* !SDLOP_WEB */
+
 /* "png;jpg" -> "*.[pP][nN][gG]" ... one glob per pattern, case-insensitive
  * (stock); "*" stays "*". Calls fn for each glob. */
 static void for_each_glob(const char *list, void (*fn)(const char *glob, void *ud), void *ud)
@@ -434,7 +444,7 @@ void SDLOP_Dialog_Quit(void)
 /* zenity                                                              */
 /* ------------------------------------------------------------------ */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 typedef struct
 {
     SDL_DialogFileCallback callback;
@@ -607,7 +617,9 @@ static bool zenity_show(SDL_FileDialogType type, SDL_DialogFileCallback callback
     }
     return true;
 }
-#endif /* !__EMSCRIPTEN__ && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 */
+
+#endif /* !SDLOP_WEB */
 
 /* ------------------------------------------------------------------ */
 /* public API                                                          */
@@ -640,7 +652,7 @@ void SDL_ShowFileDialogWithProperties(SDL_FileDialogType type, SDL_DialogFileCal
         callback(userdata, NULL, -1);
         return;
     }
-#ifdef __EMSCRIPTEN__
+#ifdef SDLOP_WEB
     SDL_SetError("SDL not built with dialog support");
     callback(userdata, NULL, -1);
 #else

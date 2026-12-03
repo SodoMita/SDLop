@@ -34,9 +34,33 @@ add_compile_definitions(_GNU_SOURCE)
 add_compile_options(-Wall -Wextra)
 
 # ---------------------------------------------------------------------------
-# Web (Emscripten) build: canvas + WebGL driver, no xkbcommon/evdev/wayland
+# Web build (WebAssembly / wasm32-wasi): canvas + WebGL driver.
+#
+# No Emscripten: the library is compiled to a plain wasm32-wasi module with
+# any LLVM wasm toolchain (see cmake/wasm32-wasi.cmake) and the browser side
+# lives in web/sdlop.mjs. No xkbcommon/evdev/wayland, no GL headers - the GL
+# entry points are generated imports (tools/gen_webgl.py).
 # ---------------------------------------------------------------------------
-if(EMSCRIPTEN)
+if(SDLOP_WEB_BUILD)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+  set(SDLOP_WEB_GENERATED ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  add_custom_command(
+    OUTPUT ${SDLOP_WEB_GENERATED}/webgl_glue.h
+           ${SDLOP_WEB_GENERATED}/webgl_glue.c
+           ${SDLOP_WEB_GENERATED}/webgl_glue.mjs
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_webgl.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/webgl_api.def
+            ${SDLOP_WEB_GENERATED}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_webgl.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/webgl_api.def
+    COMMENT "Generating the WebGL glue"
+    VERBATIM)
+  add_custom_target(sdlop_webgl_glue DEPENDS
+    ${SDLOP_WEB_GENERATED}/webgl_glue.h
+    ${SDLOP_WEB_GENERATED}/webgl_glue.c
+    ${SDLOP_WEB_GENERATED}/webgl_glue.mjs)
+
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
@@ -52,6 +76,10 @@ if(EMSCRIPTEN)
     src/SDL_dropevents.c
     src/SDL_thread.c
     src/SDL_misc.c
+    src/SDL_dbus.c
+    src/SDL_desktop.c
+    src/SDL_dialog.c
+    src/SDL_ime_dbus.c
     src/SDL_joystick.c
     src/SDL_joystick_dummy_backend.c
     src/SDL_haptic.c
@@ -59,6 +87,7 @@ if(EMSCRIPTEN)
     src/sensor/SDL_sensor.c
     src/SDL_filesystem.c
     src/SDL_main.c
+    src/internal/sdlop_platform.c
     src/SDL_rect.c
     src/SDL_pixels.c
     src/SDL_blit.c
@@ -73,43 +102,187 @@ if(EMSCRIPTEN)
     src/SDL_surface.c
     src/SDL_gl.c
     src/SDL_vulkan.c
-    src/video/emscripten/sdlop_emscripten.c
+    src/video/web/sdlop_web.c
+    ${SDLOP_WEB_GENERATED}/webgl_glue.c
     src/video/dummy/sdlop_dummy.c)
 
   add_library(sdlop STATIC ${SDLop_WEB_SOURCES})
   add_library(SDLop::SDLop ALIAS sdlop)
+  add_dependencies(sdlop sdlop_webgl_glue)
   target_include_directories(sdlop PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  target_include_directories(sdlop PRIVATE src)
-  target_compile_definitions(sdlop PUBLIC SDLop_VIDEO_EMSCRIPTEN=1)
+  target_include_directories(sdlop PRIVATE src ${SDLOP_WEB_GENERATED})
+  target_compile_definitions(sdlop PUBLIC SDLOP_WEB=1 SDLop_VIDEO_WEB=1)
   target_link_libraries(sdlop PUBLIC m)
+
+  # The browser runtime: web/*.mjs plus the generated WebGL glue, so a module
+  # in this build tree can be loaded with ./web/sdlop.mjs. Copied per file so
+  # that editing the runtime only re-copies what changed (a `file(COPY)` would
+  # only run at configure time).
+  file(GLOB SDLOP_WEB_RUNTIME_FILES CONFIGURE_DEPENDS
+       ${CMAKE_CURRENT_SOURCE_DIR}/web/*.mjs)
+  set(SDLOP_WEB_RUNTIME_OUTPUTS "")
+  foreach(runtime_file ${SDLOP_WEB_RUNTIME_FILES})
+    get_filename_component(runtime_name ${runtime_file} NAME)
+    set(runtime_dest ${CMAKE_CURRENT_BINARY_DIR}/web/${runtime_name})
+    add_custom_command(OUTPUT ${runtime_dest}
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${runtime_file} ${runtime_dest}
+      DEPENDS ${runtime_file}
+      COMMENT "Copying web/${runtime_name}"
+      VERBATIM)
+    list(APPEND SDLOP_WEB_RUNTIME_OUTPUTS ${runtime_dest})
+  endforeach()
+  add_custom_target(sdlop_web_runtime ALL DEPENDS ${SDLOP_WEB_RUNTIME_OUTPUTS})
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/tests/web/shell.html
+                 ${CMAKE_CURRENT_BINARY_DIR}/shell.html COPYONLY)
+  add_custom_command(TARGET sdlop_webgl_glue POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${SDLOP_WEB_GENERATED}/webgl_glue.mjs
+            ${CMAKE_CURRENT_BINARY_DIR}/web/webgl_glue.mjs)
+
+  # A wasm module is a reactor: no _start, the host calls the exported
+  # sdlop_web_entry(). That wrapper lives in the video driver object (see
+  # src/video/web/sdlop_web.c): it is an export, so the linker keeps it, and it
+  # calls into SDL_main.c, which pulls the rest of the library in. Without a
+  # reference from an object file the archive member would simply never be
+  # linked - the host is the only caller.
+  set(SDLOP_WEB_LINK_OPTIONS
+      -mexec-model=reactor -Wl,-z,stack-size=1048576)
+  # zig/clang emit debug info by default and it dwarfs the code (2.3 MB vs
+  # 190 KB for test_web): drop it from the shipping configurations, keep it
+  # when the user asked for a debug build. (Single-config generators only -
+  # that is what the toolchain file is used with.)
+  if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
+    list(APPEND SDLOP_WEB_LINK_OPTIONS -Wl,--strip-debug)
+  endif()
 
   if(SDLop_BUILD_TESTS)
     enable_testing()
-    foreach(t test_ring test_events test_surface test_web)
+    # the runners are node programs (the scripts are executable, but running
+    # them through the interpreter also works when the bit is lost, e.g. in a
+    # source zip)
+    find_program(SDLOP_NODE_EXECUTABLE NAMES node nodejs)
+    if(NOT SDLOP_NODE_EXECUTABLE)
+      message(WARNING "SDLop: node was not found, the web tests cannot run")
+      set(SDLOP_NODE_EXECUTABLE node)
+    endif()
+    foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl
+              test_web_rate test_web_dom_sleep test_web_sensor test_web_hidpi)
       add_executable(${t} tests/${t}.c)
+      set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${t} PRIVATE sdlop)
-      target_include_directories(${t} PRIVATE src)
+      target_include_directories(${t} PRIVATE src ${SDLOP_WEB_GENERATED})
       target_compile_options(${t} PRIVATE -UNDEBUG)
-      target_link_options(${t} PRIVATE
-        -sENVIRONMENT=node,web -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1)
-      if(t STREQUAL "test_ring")
-        # SPSC ring test uses a worker thread
-        target_compile_options(${t} PRIVATE -pthread)
-        target_link_options(${t} PRIVATE -pthread -sPTHREAD_POOL_SIZE=2)
-      endif()
-      add_test(NAME ${t} COMMAND node ${t}.js)
+      target_link_options(${t} PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+      # node (no DOM: the dummy driver) and a real browser, both through the
+      # same runtime
+      add_test(NAME ${t}
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_node_test.mjs ${t}.wasm)
     endforeach()
+    # test_ring is a pure container test: it never touches the video driver, so
+    # the module has no sdlop_web_entry. Export the plain C entry point so the
+    # runner can call it directly.
+    target_link_options(test_ring PRIVATE -Wl,--export=__main_void)
+    add_test(NAME test_web_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .)
+    # The module is single-threaded, so nothing in it may reference pthread_*:
+    # that is what keeps the build free of wasi-libc's pthread shims (and lets a
+    # toolchain that ships none of them link). Runs on the objects, because the
+    # final link would hide a reference behind a libc that does define them.
+    add_test(NAME test_web_no_pthread
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/check_no_pthread.mjs .)
+    # Policies that protect the page rather than the module: sdlop_host_eval()
+    # is opt-in, SDL_OpenURL() only opens http(s), and the iOS motion-permission
+    # state machine does not cache a request that was refused for want of a
+    # gesture. Pure JavaScript, so it needs no wasm module.
+    add_test(NAME test_host_policy
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_host_policy.mjs .)
+    # Canvas sizing and pixel density: the backing store, the CSS box, the unit
+    # SDL is told about and the unit mouse events arrive in - the half of the
+    # HiDPI path that lives in the runtime, checked against a stub DOM.
+    add_test(NAME test_canvas_size
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_canvas_size.mjs .)
+    # the SDL_MAIN_USE_CALLBACKS loop needs the host's requestAnimationFrame,
+    # which only a browser has: run that one there as well
+    add_test(NAME test_web_frames_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_frames.wasm)
+    # the GL object names only exist where there is a WebGL context
+    add_test(NAME test_web_gl_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_gl.wasm)
+    # the sensors only exist where there is a page: node has no
+    # DeviceMotionEvent, so its half of this test asserts the empty list
+    # ... and the same module at devicePixelRatio 2, where a backend that
+    # ignores it reports density 1 while the page says 2: the high-density path
+    # is checked, not just compiled
+    add_test(NAME test_web_hidpi_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_hidpi.wasm)
+    add_test(NAME test_web_hidpi_scale2_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_hidpi.wasm --scale 2)
+    add_test(NAME test_web_sensor_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_sensor.wasm)
+    add_test(NAME test_web_rate_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_rate.wasm)
+    # A classic blocking main() (no SDL_MAIN_USE_CALLBACKS): only the browser can
+    # show that SDL_Delay() suspends the wasm stack instead of freezing the tab,
+    # so this one has no node test. --alive asks the page a question while the
+    # loop sleeps, --finish then wants the module to exit cleanly.
+    add_executable(test_web_block tests/test_web_block.c)
+    set_target_properties(test_web_block PROPERTIES SUFFIX ".wasm")
+    target_include_directories(test_web_block PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_link_libraries(test_web_block PRIVATE sdlop m)
+    target_link_options(test_web_block PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    # a sleep on a DOM callback path: the watch runs inside SDL_PushEvent() from
+    # sdlop_web_on_key(), so with JSPI that handler has to be called through
+    # WebAssembly.promising as well (without it the sleep spins instead)
+    add_test(NAME test_web_dom_sleep_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_dom_sleep.wasm)
+    add_test(NAME test_web_block_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_block.wasm --alive 2 --finish --timeout 60)
+    set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
+                         test_web_rate_browser test_web_dom_sleep_browser
+                         test_web_block_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)
-    foreach(ex window surface_plasma)
+    # The examples are what someone opens first on the web target, so they use
+    # SDL_MAIN_USE_CALLBACKS there: a blocking main() loop freezes the tab.
+    foreach(ex window surface_plasma snake)
       add_executable(${ex} examples/${ex}.c)
+      set_target_properties(${ex} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${ex} PRIVATE sdlop m)
-      target_link_options(${ex} PRIVATE
-        -sALLOW_MEMORY_GROWTH=1 -sASYNCIFY
-        "-sASYNCIFY_IGNORE_INDIRECT=1")
+      target_link_options(${ex} PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
     endforeach()
+    # ... and that is tested, not assumed: load each example in a browser, wait
+    # a few seconds and ask the page a question. A blocked module never answers.
+    foreach(ex window surface_plasma snake)
+      add_test(NAME example_${ex}_browser
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                       --module ${ex}.wasm --alive 3)
+    endforeach()
+    set_tests_properties(example_window_browser example_surface_plasma_browser
+                         example_snake_browser PROPERTIES TIMEOUT 180)
   endif()
 
   return()
@@ -1349,7 +1522,7 @@ if(SDLop_BUILD_TESTS)
   # ABI parity gate: builds tools/abi_probe.c against these headers and against
   # stock SDL3 headers (-DSDL3_REFERENCE_INCLUDE=/path/to/SDL3/include) and
   # diffs every size/offset/enum value. Skipped when no reference is provided.
-  if (SDL3_REFERENCE_INCLUDE AND NOT EMSCRIPTEN)
+  if (SDL3_REFERENCE_INCLUDE)
     # Invoked through `sh` so a lost exec bit cannot turn the gate into a
     # CTest failure (or worse, a vacuous pass); the mode is preserved too.
     add_test(NAME abi_check COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_abi_check.sh ${SDL3_REFERENCE_INCLUDE})
@@ -1358,7 +1531,7 @@ if(SDLop_BUILD_TESTS)
   # Developer tools (not CTests). SDLop_BUILD_TOOLS=OFF skips them; the
   # injectors are also skipped (with a message) when wayland-client,
   # libxkbcommon or the vendored virtual-input protocol XMLs are missing.
-  if (SDLop_BUILD_TOOLS AND NOT EMSCRIPTEN)
+  if (SDLop_BUILD_TOOLS)
     # Manual, externally driven trace tool: waits for a compositor-side input
     # script after READY-INPUT.
     add_executable(behaviour_probe_wayland tools/behaviour_probe_wayland.c)
@@ -1388,13 +1561,13 @@ if(SDLop_BUILD_TESTS)
   endif()
 
   # Options gate: SDLOP_* options are read through hints (settable from code)
-  if (SDLop_BUILD_TESTS AND NOT EMSCRIPTEN)
+  if (SDLop_BUILD_TESTS)
     add_test(NAME options_check COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/options_check.sh ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
 
   # Export gate: every function declared in include/SDL3 is exported by the
   # shared library and nothing undeclared is exported.
-  if (SDLop_BUILD_TESTS AND NOT EMSCRIPTEN)
+  if (SDLop_BUILD_TESTS)
     add_test(NAME api_exports_check
              COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/api_exports_check.sh
                      $<TARGET_FILE:sdlop_shared> ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1405,7 +1578,7 @@ if(SDLop_BUILD_TESTS)
   # when both -DSDL3_REFERENCE_INCLUDE and -DSDL3_REFERENCE_LIB are given, the
   # outputs must match exactly; otherwise it runs as a smoke test.
   # (Windows has no run_surface_diff.sh: sh scripts are POSIX-only here.)
-  if (SDLop_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT WIN32)
+  if (SDLop_BUILD_TESTS AND NOT WIN32)
     add_executable(surface_diff tests/surface_diff.c)
     target_link_libraries(surface_diff PRIVATE sdlop)
     if (SDL3_REFERENCE_INCLUDE AND SDL3_REFERENCE_LIB)
@@ -1427,13 +1600,13 @@ if(SDLop_BUILD_TESTS)
 
   # API subset gate: every SDL_* symbol exported by SDLop must also be exported
   # by stock SDL3 (strict-subset property). Skipped when no reference .so given.
-  if (SDL3_REFERENCE_LIB AND NOT EMSCRIPTEN)
+  if (SDL3_REFERENCE_LIB)
     add_test(NAME api_subset_check
              COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/api_subset_check.sh
                      $<TARGET_FILE:sdlop_shared> ${SDL3_REFERENCE_LIB})
   endif()
 
-  if (SDLOP_SANITIZERS AND NOT EMSCRIPTEN)
+  if (SDLOP_SANITIZERS)
     # llvmpipe/lavapipe leak inside libLLVM under LSan (verified: leak frames are
     # entirely Mesa/LLVM internals); disable leak detection for the GPU tests
     # only - every other test keeps full leak checking

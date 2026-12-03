@@ -1,0 +1,2305 @@
+/*
+  SDLop web runtime - the browser side of the wasm build.
+
+  The library is a plain wasm32-wasi module: it needs no Emscripten glue and
+  no C library on the host. This file provides everything the module imports:
+
+    wasi_snapshot_preview1  the few WASI calls a single-threaded module makes
+                            (stdout/stderr, clocks, randomness, exit)
+    sdlop_web               canvas / DOM / WebGL context driving, i.e. what
+                            src/video/web/sdlop_web_host.h declares
+    gl                      every WebGL entry point in webgl_glue.mjs,
+                            forwarded to the current rendering context
+
+  and calls back into the module's exports (sdlop_web_entry, sdlop_web_frame
+  and the sdlop_web_on_* input entry points).
+
+  Usage:
+
+      import { boot } from "./sdlop.mjs";
+      await boot({ wasm: "test_web.wasm" });
+
+  The import objects are built from the module's own import list, so a
+  mismatch between the C side and this file can never silently rot: a missing
+  handler throws at load time.
+
+  This software is provided 'as-is', without any express or implied
+  warranty (zlib license, see LICENSE).
+*/
+
+import { glEntryPoints } from "./webgl_glue.mjs";
+import { GLHandles, GLLifecycle } from "./gl_handles.mjs";
+
+/* SDL_SENSOR_ACCEL reports m/s^2 with the gravity part at exactly this
+ * magnitude (SDL3's SDL_STANDARD_GRAVITY), whatever the device's idea of 1 g is
+ * - SDL3's emscripten backend re-normalizes it the same way. */
+const SDL_STANDARD_GRAVITY = 9.80665;
+
+const WASI_ESUCCESS = 0;
+const WASI_EBADF = 8;
+const WASI_ENOSYS = 52;
+const WASI_ENOTSUP = 58;
+const WASI_ESPIPE = 70;
+
+const GL_BYTE = 0x1400, GL_UNSIGNED_BYTE = 0x1401, GL_SHORT = 0x1402;
+const GL_UNSIGNED_SHORT = 0x1403, GL_INT = 0x1404, GL_UNSIGNED_INT = 0x1405;
+const GL_FLOAT = 0x1406;
+const GL_RED = 0x1903, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
+const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
+const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
+const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
+const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
+const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
+const GL_HALF_FLOAT = 0x140B;
+const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
+const GL_INVALID_VALUE = 0x0501;
+
+/* GLES entry points whose WebGL method is named differently. Deriving the
+ * method from the C name (drop "gl", lowercase the next letter) gets these
+ * wrong: glClearDepthf would look for ctx.clearDepthf, which does not exist, so
+ * the call would be a warned no-op and the app would keep the default depth
+ * state. glGetString is special for a different reason (see dispatchGLInner).
+ */
+const GL_METHOD_ALIASES = {
+    glClearDepthf: "clearDepth",
+    glDepthRangef: "depthRange",
+};
+
+/* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
+function pixelSize(format, type) {
+    let components;
+    switch (format) {
+    case GL_RGBA:
+        components = 4;
+        break;
+    case GL_RGB:
+        components = 3;
+        break;
+    case GL_LUMINANCE_ALPHA:
+        components = 2;
+        break;
+    case GL_RED:
+    case GL_ALPHA:
+    case GL_LUMINANCE:
+        components = 1;
+        break;
+    default:
+        components = 4;
+        break;
+    }
+    switch (type) {
+    case GL_UNSIGNED_BYTE:
+        return components;
+    case GL_FLOAT:
+        return components * 4;
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+        return 2;
+    case GL_UNSIGNED_SHORT:
+    case GL_SHORT:
+        return components * 2;
+    case GL_INT:
+    case GL_UNSIGNED_INT:
+        return components * 4;
+    default:
+        return components;
+    }
+}
+
+/* Bytes a width x height image of `pixelBytes`-sized pixels occupies in memory.
+ * GL rows are padded to GL_UNPACK_ALIGNMENT / GL_PACK_ALIGNMENT (4 by default),
+ * which is why a 1x2 RGB image is 8 bytes and not 6: sizing the view as
+ * width * height * pixelSize under-reads and the upload is rejected with
+ * GL_INVALID_OPERATION. */
+function paddedImageSize(width, height, pixelBytes, alignment) {
+    if (width <= 0 || height <= 0 || pixelBytes <= 0) {
+        return 0;
+    }
+    const rowBytes = width * pixelBytes;
+    const align = alignment > 0 ? alignment : 1;
+    const stride = Math.ceil(rowBytes / align) * align;
+    return stride * height;
+}
+
+/* The view GL wants for a pixel transfer of `type`. WebGL checks the array
+ * class, not just the bytes: a GL_UNSIGNED_SHORT_5_6_5 upload has to be a
+ * Uint16Array, and handing over a Uint8Array view of the same memory is
+ * rejected with GL_INVALID_OPERATION even though the bytes are right. */
+function pixelViewClass(type) {
+    switch (type) {
+    case GL_UNSIGNED_SHORT:
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+    case GL_HALF_FLOAT:
+        return "u16";
+    case GL_UNSIGNED_INT:
+    case GL_UNSIGNED_INT_24_8:
+    case GL_UNSIGNED_INT_2_10_10_10_REV:
+    case GL_UNSIGNED_INT_10F_11F_11F_REV:
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
+        return "u32";
+    case GL_FLOAT:
+        return "f32";
+    default:
+        return "u8";
+    }
+}
+
+/* Byte length -> element count for that view, or an error the dispatcher
+ * turns into a named failure when the pointer cannot be viewed that way. */
+function pixelViewCount(kind, bytes) {
+    const unit = kind === "u8" ? 1 : kind === "u16" ? 2 : 4;
+    if (bytes % unit !== 0) {
+        throw new Error(`pixel transfer of ${bytes} bytes is not a whole number of ${kind} elements`);
+    }
+    return bytes / unit;
+}
+
+export class SDLopExit extends Error {
+    constructor(code) {
+        super(`SDLop exited with code ${code}`);
+        this.code = code;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* memory helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+class Memory {
+    constructor(getMemory) {
+        this.getMemory = getMemory;
+        this._buffer = null;
+        this._u8 = null;
+        this.decoder = new TextDecoder("utf-8");
+        this.encoder = new TextEncoder();
+    }
+
+    refresh() {
+        const buffer = this.getMemory().buffer;
+        if (buffer !== this._buffer) {
+            this._buffer = buffer;
+            this._u8 = new Uint8Array(buffer);
+        }
+    }
+
+    get u8() {
+        this.refresh();
+        return this._u8;
+    }
+
+    bytes(ptr, len) {
+        return this.u8.subarray(ptr, ptr + len);
+    }
+
+    /* The view a pixel transfer of `bytes` bytes needs for a GL type: GL
+     * rejects a Uint8Array where it expects a Uint16Array (RGB565) and so on. */
+    pixels(ptr, bytes, type) {
+        const kind = pixelViewClass(type);
+        const count = pixelViewCount(kind, bytes);
+        if (kind === "u8") {
+            return this.u8.subarray(ptr, ptr + bytes);
+        }
+        const size = kind === "u16" ? 2 : 4;
+        if (ptr % size !== 0) {
+            throw new Error(`pixel data at ${ptr} is not ${size}-byte aligned for its GL type`);
+        }
+        if (kind === "u16") {
+            return this.u16(ptr, count);
+        }
+        return kind === "u32" ? this.u32(ptr, count) : this.f32(ptr, count);
+    }
+
+    u32(ptr, count = 1) {
+        this.refresh();
+        return new Uint32Array(this._buffer, ptr, count);
+    }
+
+    i32(ptr, count = 1) {
+        this.refresh();
+        return new Int32Array(this._buffer, ptr, count);
+    }
+
+    f32(ptr, count = 1) {
+        this.refresh();
+        return new Float32Array(this._buffer, ptr, count);
+    }
+
+    u16(ptr, count = 1) {
+        this.refresh();
+        return new Uint16Array(this._buffer, ptr, count);
+    }
+
+    string(ptr) {
+        if (!ptr) {
+            return "";
+        }
+        const mem = this.u8;
+        let end = ptr;
+        while (end < mem.length && mem[end] !== 0) {
+            end++;
+        }
+        return this.decoder.decode(mem.subarray(ptr, end));
+    }
+
+    u64(ptr, value) {
+        this.refresh();
+        new BigUint64Array(this._buffer, ptr, 1)[0] = BigInt(value);
+    }
+
+    writeString(ptr, text, max) {
+        const mem = this.u8;
+        const encoded = this.encoder.encode(text);
+        const n = Math.min(encoded.length, Math.max(0, max - 1));
+        mem.set(encoded.subarray(0, n), ptr);
+        mem[ptr + n] = 0;
+        return n;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* the host runtime                                                    */
+/* ------------------------------------------------------------------ */
+
+export class SDLopHost {
+    constructor(options = {}) {
+        this.options = options;
+        this.instance = null;
+        this.memory = null;
+        this.log = [];
+        this.logPartial = "";
+        this.exitCode = null;
+        this.ready = false;
+        this.frames = 0;
+        this.frameActive = false;
+        this.frameScheduled = false;
+
+        /* sensors: which SDL_SENSOR_* kinds a C sensor is open for, so the
+         * deviceMotion listener only runs while somebody is listening. The
+         * values are the SDL_SensorType numbers (1 accelerometer, 2 gyroscope),
+         * which is what the host ABI carries. */
+        this.sensorWatches = new Set();
+        this.sensorListener = null;
+        /* "granted" / "denied" once the platform has decided for good, null
+         * while undecided; the error text of a refused attempt is kept apart,
+         * because "asked too early" is not a verdict */
+        this.motionPermissionState = null;
+        this.motionPermissionError = null;
+        this.motionPermissionPromise = null;
+        /* one-shot gesture listeners armed while the permission is still
+         * undecided: see armMotionPermissionRetry() */
+        this.motionRetryListeners = null;
+
+        this.canvases = new Map(); /* handle -> { canvas, listening, locked } */
+        this.nextCanvas = 0;
+        this.contexts = new Map(); /* handle -> { ctx, canvas, handles } */
+        this.nextContext = 0;
+        this.currentContext = 0;
+
+        /* JSPI: WebAssembly.Suspending/promising let an import suspend the wasm
+         * stack, so SDL_Delay() can yield to the browser instead of spinning
+         * (a classic blocking main() then behaves like on the desktop). Opt out
+         * with { jspi: false } (or ?jspi=0 in the test shell); without the API
+         * the sleep import spins and nothing else changes. */
+        const jspiApi = typeof WebAssembly === "object" &&
+            typeof WebAssembly.Suspending === "function" &&
+            typeof WebAssembly.promising === "function";
+        this.jspi = jspiApi && options.jspi !== false;
+        this.jspiRequested = options.jspi === true;
+        /* promisingDepth counts live WebAssembly.promising calls (the entry
+         * point, a frame, _initialize - one of them may be suspended while
+         * another runs); plainDepth counts the calls on the other stacks (DOM
+         * handlers, the scratch arena, GL names). A sleep may only suspend when
+         * the second is zero and the first is not - see canSuspend(). */
+        this.promisingDepth = 0;
+        this.plainDepth = 0;
+        this.promisingExports = new Map();
+        this.framePending = false;
+        this.frameAgain = false;
+
+        this._onExit = null;
+        this._onLog = null;
+        this._done = new Promise((resolve) => {
+            this._resolveDone = resolve;
+        });
+    }
+
+    /* ---------- sleeping ---------- */
+
+    /* The no-JSPI sleep: block this thread, which is the page - what this
+     * driver always did, now in the runtime because the C side calls the
+     * import either way. */
+    spin(ns) {
+        const ms = Number(ns) / 1e6;
+        if (!(ms > 0)) {
+            return;
+        }
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const end = clock() + ms;
+        while (clock() < end) {
+            /* spin */
+        }
+    }
+
+    /* May the stack C is running on suspend? Only inside one of the runtime's
+     * promising calls, and never from a plain one: a plain stack cannot suspend
+     * at all (the engine would trap), and on the DOM path it also must not - a
+     * handler runs SDL_PushEvent(), and an event whose watcher was left
+     * suspended would be overtaken by the next one.
+     *
+     * plainDepth is the answer to "is the stack that is running now a plain
+     * one", and it is raised by every call the host makes into the module that
+     * is not one of PROMISING_EXPORTS (see callPlain()), so a promising call
+     * that is merely suspended elsewhere cannot make this say yes. */
+    canSuspend() {
+        return this.jspi && this.promisingDepth > 0 && this.plainDepth === 0 ? 1 : 0;
+    }
+
+    /* Called through WebAssembly.Suspending when JSPI is on: returning a promise
+     * suspends the wasm stack, so the delay really is a timer. It lasts at least
+     * ns: setTimeout() takes whole milliseconds (so a fractional delay can fire
+     * early) and a timer may fire a hair before the clock says the time is up,
+     * so re-arm until the clock agrees - SDLOP_SLEEP_UNTIL_NS promises "on or
+     * after", and the desktop implementation loops the same way. */
+    sleepSuspending(ns) {
+        if (!this.jspi) {
+            /* unreachable (canSuspend() is false without JSPI): a promise here
+             * would lose the sleep instead of taking it */
+            this.spin(ns);
+            return Promise.resolve();
+        }
+        const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const deadline = clock() + Number(ns) / 1e6;
+        return (async () => {
+            for (;;) {
+                const left = deadline - clock();
+                if (!(left > 0)) {
+                    return;
+                }
+                await new Promise((resolve) => setTimeout(resolve, left));
+            }
+        })();
+    }
+
+    /* A promise for a promising call, with a synchronous throw turned into a
+     * rejection (JSPI suspends on that promise, so it must always exist). The
+     * count stays up until it settles, including while it is suspended. */
+    invokePromising(call, ...args) {
+        /* the count has to be up before the call: the module asks
+         * sdlop_host_can_suspend() from inside it, starting with the very first
+         * sleep */
+        this.promisingDepth++;
+        let promise;
+        try {
+            promise = Promise.resolve(call(...args));
+        } catch (error) {
+            promise = Promise.reject(error);
+        }
+        const settle = () => {
+            this.promisingDepth--;
+        };
+        promise.then(settle, settle);
+        return promise;
+    }
+
+    /* Wrap a module export once: with JSPI the entry points must be called
+     * through WebAssembly.promising, or a sleep inside them throws SuspendError.
+     * The wrapper is cached - a new one per animation frame would be waste. */
+    promisingExport(name) {
+        if (this.promisingExports.has(name)) {
+            return this.promisingExports.get(name);
+        }
+        const fn = this.instance && this.instance.exports[name];
+        const wrapped = typeof fn === "function" ? WebAssembly.promising(fn) : null;
+        this.promisingExports.set(name, wrapped);
+        return wrapped;
+    }
+
+    /* One plain call into the module: a DOM handler, a scratch-arena lookup, a
+     * GL name. While one is on the stack canSuspend() answers no, so a sleep
+     * inside it spins - which the stack requires (it cannot suspend) and the DOM
+     * path requires for order (the handler is pushing events, and the next one
+     * must not jump the queue). */
+    callPlain(fn, args) {
+        this.plainDepth++;
+        try {
+            return fn(...args);
+        } finally {
+            this.plainDepth--;
+        }
+    }
+
+    /* The module's exports as the host calls them: PROMISING_EXPORTS are absent
+     * (promisingExport() owns those), every other function is wrapped in
+     * callPlain(). Built once at load(), so "every plain call is counted" does
+     * not depend on remembering to say so at each call site - there is no other
+     * way to reach an export. */
+    makeExportView() {
+        const raw = this.instance.exports;
+        const view = { memory: raw.memory };
+        for (const name of Object.keys(raw)) {
+            const fn = raw[name];
+            if (typeof fn !== "function" || PROMISING_EXPORTS.has(name)) {
+                continue;
+            }
+            view[name] = (...args) => this.callPlain(fn, args);
+        }
+        return view;
+    }
+
+    /* Call a DOM handler (sdlop_web_on_key and friends). These stay plain,
+     * synchronous calls: the handler pushes events, and SDL_PushEvent() runs the
+     * app's watchers, so a handler whose watch sleeps must not be left suspended
+     * - the next event would be queued in front of it (a press whose debounce
+     * sleeps, then its release: the app would see the release first and its key
+     * state would be stuck). Deep inside, canSuspend() answers "no" and the sleep
+     * spins instead, which is what the desktop does to the pushing thread; the
+     * event is queued, in order, when the handler returns. */
+    callHandler(name, ...args) {
+        const fn = this.exports && this.exports[name];
+        if (typeof fn !== "function") {
+            return undefined;
+        }
+        try {
+            return fn(...args);
+        } catch (error) {
+            /* a handler may call SDL_ExitProcess(): that is an exit, not a
+             * runtime error */
+            if (error instanceof SDLopExit) {
+                this.finish(error.code);
+            } else {
+                this.fail(error);
+            }
+            return undefined;
+        }
+    }
+
+    /* ---------- output ---------- */
+
+    emit(text) {
+        const parts = (this.logPartial + text).split("\n");
+        this.logPartial = parts.pop();
+        for (const line of parts) {
+            this.log.push(line);
+            if (typeof this._onLog === "function") {
+                this._onLog(line);
+            } else if (typeof console !== "undefined") {
+                console.log(line);
+            }
+        }
+    }
+
+    /* Print whatever is still buffered (a trailing line without a newline).
+     * Called when the application finishes. */
+    flushLog() {
+        if (!this.logPartial) {
+            return;
+        }
+        const line = this.logPartial;
+        this.logPartial = "";
+        this.log.push(line);
+        if (typeof this._onLog === "function") {
+            this._onLog(line);
+        } else if (typeof console !== "undefined") {
+            console.log(line);
+        }
+    }
+
+    /* ---------- wasi ---------- */
+
+    makeWasi() {
+        const host = this;
+        const mem = () => host.memory;
+        const iovs = (ptr, count) => {
+            const out = [];
+            const view = mem().u32(ptr, count * 2);
+            for (let i = 0; i < count; i++) {
+                out.push([view[i * 2], view[i * 2 + 1]]);
+            }
+            return out;
+        };
+        const stdout = (fd, text) => {
+            if (fd === 2 && typeof console !== "undefined" && typeof host._onLog !== "function") {
+                console.error(text);
+            }
+            host.emit(text);
+        };
+        return {
+            args_sizes_get(argcPtr, sizePtr) {
+                mem().u32(argcPtr)[0] = 1;
+                mem().u32(sizePtr)[0] = 5; /* "app\0" */
+                return WASI_ESUCCESS;
+            },
+            args_get(argvPtr, bufPtr) {
+                mem().u32(argvPtr)[0] = bufPtr;
+                host.memory.writeString(bufPtr, "app", 5);
+                return WASI_ESUCCESS;
+            },
+            environ_sizes_get(countPtr, sizePtr) {
+                mem().u32(countPtr)[0] = 0;
+                mem().u32(sizePtr)[0] = 0;
+                return WASI_ESUCCESS;
+            },
+            environ_get() {
+                return WASI_ESUCCESS;
+            },
+            clock_res_get(clockId, resPtr) {
+                host.memory.u64(resPtr, 1000);
+                return WASI_ESUCCESS;
+            },
+            clock_time_get(clockId, precision, timePtr) {
+                const now = clockId === 0
+                    ? Date.now() * 1e6
+                    : (globalThis.performance ? performance.now() : Date.now()) * 1e6;
+                host.memory.u64(timePtr, Math.round(now));
+                return WASI_ESUCCESS;
+            },
+            random_get(ptr, len) {
+                const bytes = host.memory.bytes(ptr, len);
+                const cryptoObj = globalThis.crypto;
+                if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+                    for (let i = 0; i < len; i += 65536) {
+                        cryptoObj.getRandomValues(bytes.subarray(i, Math.min(i + 65536, len)));
+                    }
+                } else {
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = (Math.random() * 256) | 0;
+                    }
+                }
+                return WASI_ESUCCESS;
+            },
+            fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+                let written = 0;
+                for (const [ptr, len] of iovs(iovsPtr, iovsLen)) {
+                    stdout(fd, host.memory.decoder.decode(host.memory.bytes(ptr, len)));
+                    written += len;
+                }
+                mem().u32(nwrittenPtr)[0] = written;
+                return WASI_ESUCCESS;
+            },
+            fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
+                mem().u32(nreadPtr)[0] = 0; /* stdin is always at EOF */
+                return WASI_ESUCCESS;
+            },
+            fd_close() {
+                return WASI_ESUCCESS;
+            },
+            fd_seek(fd, offset, whence, outPtr) {
+                /* WASM passes the i64 offset as ONE BigInt argument, so the
+                 * signature is (fd, offset: i64, whence: i32, outPtr: i32).
+                 * Nothing here is a file: stdin/stdout/stderr are character
+                 * devices, so the honest answer is ESPIPE - seeking a
+                 * character device. (The old five-argument version took the
+                 * offset halves, got `undefined` for outPtr and cheerfully
+                 * wrote a zero-length result at memory offset 0.) */
+                if (!outPtr) {
+                    return WASI_EBADF;
+                }
+                return fd <= 2 ? WASI_ESPIPE : WASI_EBADF;
+            },
+            fd_fdstat_get(fd, outPtr) {
+                const view = host.memory.bytes(outPtr, 24);
+                view.fill(0);
+                view[0] = fd <= 2 ? 2 : 0; /* filetype: character device */
+                return fd <= 2 ? WASI_ESUCCESS : WASI_EBADF;
+            },
+            fd_fdstat_set_flags() {
+                return WASI_ESUCCESS;
+            },
+            fd_filestat_get() {
+                return WASI_EBADF;
+            },
+            fd_prestat_get() {
+                return WASI_EBADF;
+            },
+            fd_prestat_dir_name() {
+                return WASI_EBADF;
+            },
+            fd_readdir() {
+                return WASI_EBADF;
+            },
+            fd_sync() {
+                return WASI_ESUCCESS;
+            },
+            fd_datasync() {
+                return WASI_ESUCCESS;
+            },
+            path_open() {
+                return WASI_ENOSYS; /* the web build has no filesystem */
+            },
+            path_filestat_get() {
+                return WASI_ENOSYS;
+            },
+            poll_oneoff(inPtr, outPtr, nsubs, neventsPtr) {
+                /* no sleeping: report "no events" so a sleep returns at once
+                 * (a blocking sleep would freeze the page) */
+                mem().u32(neventsPtr)[0] = 0;
+                return WASI_ESUCCESS;
+            },
+            sched_yield() {
+                return WASI_ESUCCESS;
+            },
+            proc_exit(code) {
+                throw new SDLopExit(code >>> 0);
+            },
+            proc_raise() {
+                return WASI_ENOSYS;
+            },
+            sock_accept() {
+                return WASI_ENOTSUP;
+            },
+            sock_recv() {
+                return WASI_ENOTSUP;
+            },
+            sock_send() {
+                return WASI_ENOTSUP;
+            },
+            sock_shutdown() {
+                return WASI_ENOTSUP;
+            },
+        };
+    }
+
+    /* ---------- DOM ---------- */
+
+    doc() {
+        return typeof document !== "undefined" ? document : null;
+    }
+
+    win() {
+        return typeof window !== "undefined" ? window : null;
+    }
+
+    canvasFor(handle) {
+        const entry = this.canvases.get(handle);
+        return entry ? entry.canvas : null;
+    }
+
+    /* A canvas' size has two units: the backing store (canvas.width/height, in
+     * device pixels) and the CSS box it is displayed in. SDL measures a window
+     * and a display in logical units - the CSS box - and draws into the backing
+     * store, which is the same thing times the window's pixel ratio. A page that
+     * sizes its own canvas (the test shell has width="640" and no CSS at all) is
+     * its own ratio. */
+    canvasLogicalSize(canvas) {
+        if (!canvas) {
+            return [0, 0];
+        }
+        let ratio = 1;
+        for (const entry of this.canvases.values()) {
+            if (entry.canvas === canvas && entry.pixelRatio > 0) {
+                ratio = entry.pixelRatio;
+                break;
+            }
+        }
+        const cssW = canvas.clientWidth;
+        const cssH = canvas.clientHeight;
+        return [
+            (typeof cssW === "number" && cssW > 0) ? cssW : Math.round(canvas.width / ratio),
+            (typeof cssH === "number" && cssH > 0) ? cssH : Math.round(canvas.height / ratio),
+        ];
+    }
+
+    /* SDL3's emscripten backend asks one question at window creation: does the
+     * page lay the canvas out itself? It gives the element a 1x1 backing store
+     * and reads the CSS size back - a page that styles the canvas (`width: 100%`,
+     * a grid cell) still reports its own box, a canvas nobody styles collapses to
+     * 1x1. `wdata->external_size` is that answer, and SDL3 writes the CSS size
+     * (to show a high-density buffer at the logical size) only when it is false;
+     * otherwise it would override the page and jump a full-width canvas to a
+     * fixed box. Probing through getBoundingClientRect() matches SDL3's
+     * emscripten_get_element_css_size(): border and padding are part of the box a
+     * page asks for. */
+    probeExternalSize(canvas) {
+        if (!canvas) {
+            return false;
+        }
+        const width = canvas.width;
+        const height = canvas.height;
+        canvas.width = 1;
+        canvas.height = 1;
+        let cssW = canvas.clientWidth;
+        let cssH = canvas.clientHeight;
+        if (typeof canvas.getBoundingClientRect === "function") {
+            const rect = canvas.getBoundingClientRect();
+            if (rect) {
+                cssW = rect.width;
+                cssH = rect.height;
+            }
+        }
+        canvas.width = width;
+        canvas.height = height;
+        return (typeof cssW === "number" && Math.floor(cssW) !== 1) ||
+               (typeof cssH === "number" && Math.floor(cssH) !== 1);
+    }
+
+    /* Evaluating JavaScript in the page is a test hook, not something a game
+     * needs, and it is unrestricted by nature: a module that the page does not
+     * trust (a mod, a downloaded map, somebody else's wasm) would otherwise run
+     * arbitrary script in the host page. Opt in with loadSDLop({ allowEval:
+     * true }); the test shell does. */
+    evaluate(js) {
+        if (!this.options.allowEval) {
+            this.emit("sdlop: sdlop_host_eval is disabled; pass allowEval: true to loadSDLop()\n");
+            return undefined;
+        }
+        /* eslint-disable-next-line no-eval */
+        return (0, eval)(js);
+    }
+
+    /* window.open() with no scheme check would let a module open javascript: or
+     * data: URLs in a new tab - the tab is same-origin, so that is a way to run
+     * script in the page that embeds us. Only http(s) leaves the sandbox. */
+    openURL(url) {
+        const win = typeof window !== "undefined" ? window : null;
+        if (!win || typeof win.open !== "function") {
+            return false;
+        }
+        let parsed;
+        try {
+            const base = typeof location !== "undefined" && location.href ? location.href : undefined;
+            parsed = new URL(String(url), base);
+        } catch (error) {
+            this.emit("sdlop: SDL_OpenURL: not a URL: " + String(url) + "\n");
+            return false;
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            this.emit("sdlop: SDL_OpenURL: refusing the '" + parsed.protocol + "' scheme (http/https only)\n");
+            return false;
+        }
+        win.open(parsed.href, "_blank", "noopener");
+        return true;
+    }
+
+    /* ---------- sdlop_web imports ---------- */
+
+    makeHostModule() {
+        const host = this;
+
+        return {
+            sdlop_host_available() {
+                const doc = host.doc();
+                return doc && doc.getElementById("canvas") ? 1 : 0;
+            },
+            sdlop_host_canvas_width() {
+                const doc = host.doc();
+                const canvas = doc ? doc.getElementById("canvas") : null;
+                /* see sdlop_host_canvas_height(): logical, not backing-store */
+                return canvas ? host.canvasLogicalSize(canvas)[0] : 0;
+            },
+            sdlop_host_canvas_height() {
+                const doc = host.doc();
+                const canvas = doc ? doc.getElementById("canvas") : null;
+                /* the canvas' *logical* size: what SDL measures a display and a
+                 * window in. The backing store may be larger (high-density
+                 * windows), but that is pixels, not CSS pixels. */
+                return canvas ? host.canvasLogicalSize(canvas)[1] : 0;
+            },
+            sdlop_host_device_pixel_ratio() {
+                const win = host.win();
+                const ratio = win && typeof win.devicePixelRatio === "number" ? win.devicePixelRatio : 1;
+                return ratio > 0 ? ratio : 1;
+            },
+            sdlop_host_win_create() {
+                const doc = host.doc();
+                if (!doc || typeof doc.createElement !== "function") {
+                    return -1;
+                }
+                let canvas = null;
+                let id = null;
+                if (host.nextCanvas === 0) {
+                    canvas = doc.getElementById("canvas");
+                    id = "canvas";
+                }
+                if (!canvas) {
+                    id = `sdlop-canvas-${host.nextCanvas}`;
+                    canvas = doc.createElement("canvas");
+                    canvas.id = id;
+                    canvas.width = 1280;
+                    canvas.height = 720;
+                    canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+                    (doc.body || doc.documentElement).appendChild(canvas);
+                }
+                /* probed before anything sizes this canvas, and only once:
+                 * SDL3 asks the same question in CreateWindow */
+                const externalSize = host.probeExternalSize(canvas);
+                const handle = host.nextCanvas++;
+                host.canvases.set(handle, {
+                    canvas,
+                    externalSize,
+                    listening: false,
+                    locked: false,
+                    id,
+                    /* the *logical* size SDL has been told about, and the
+                     * pixel ratio the backing store was sized by: anything else
+                     * that changes canvas.width/height is a resize the app has
+                     * to hear about */
+                    sdlSize: [canvas.width, canvas.height],
+                    pixelRatio: 1,
+                });
+                return handle;
+            },
+            sdlop_host_win_destroy(handle) {
+                const entry = host.canvases.get(handle);
+                if (!entry) {
+                    return;
+                }
+                if (entry.listening) {
+                    for (const [target, type, fn] of entry.handlers || []) {
+                        if (target && target.removeEventListener) {
+                            target.removeEventListener(type, fn);
+                        }
+                    }
+                    entry.handlers = [];
+                }
+                for (const observer of entry.observers || []) {
+                    if (observer && observer.disconnect) {
+                        observer.disconnect();
+                    }
+                }
+                entry.observers = [];
+                if (handle !== 0 && entry.canvas.remove) {
+                    entry.canvas.remove();
+                }
+                host.canvases.delete(handle);
+            },
+            sdlop_host_win_width(handle) {
+                const canvas = host.canvasFor(handle);
+                return canvas ? canvas.width : 0;
+            },
+            sdlop_host_win_height(handle) {
+                const canvas = host.canvasFor(handle);
+                return canvas ? canvas.height : 0;
+            },
+            sdlop_host_win_set_size(handle, width, height, pixelRatio) {
+                const canvas = host.canvasFor(handle);
+                const entry = host.canvases.get(handle);
+                const ratio = (typeof pixelRatio === "number" && pixelRatio > 0) ? pixelRatio : 1;
+                if (canvas) {
+                    /* SDL3's emscripten backend: the backing store is the
+                     * logical size times the ratio, the CSS box the logical
+                     * size, so the compositor maps one canvas pixel to one
+                     * device pixel on a high-density display. */
+                    canvas.width = Math.round(width * ratio);
+                    canvas.height = Math.round(height * ratio);
+                    /* SDL3 only touches the CSS size when the ratio is not 1
+                     * *and* the page has not laid the canvas out itself
+                     * (wdata->external_size): the compositor has to be told to
+                     * show the big buffer at the logical size, but a page that
+                     * styles its own canvas (width: 100%, a grid cell) keeps its
+                     * layout, and input still maps back through the CSS box
+                     * because position()/motion() divide by it. */
+                    if (canvas.style && !(entry && entry.externalSize)) {
+                        canvas.style.width = ratio !== 1 ? width + "px" : "";
+                        canvas.style.height = ratio !== 1 ? height + "px" : "";
+                    }
+                }
+                if (entry) {
+                    /* SDL asked for this size: it is the baseline, not a
+                     * resize it needs to be told about */
+                    entry.sdlSize = [width, height];
+                    entry.pixelRatio = ratio;
+                }
+            },
+            sdlop_host_win_listen(handle) {
+                const entry = host.canvases.get(handle);
+                if (!entry || entry.listening || !entry.canvas.addEventListener) {
+                    return;
+                }
+                entry.listening = true;
+                entry.handlers = [];
+                const add = (type, fn, options) => {
+                    entry.canvas.addEventListener(type, fn, options);
+                    entry.handlers.push([entry.canvas, type, fn]);
+                };
+                const addOn = (target, type, fn) => {
+                    if (!target || !target.addEventListener) {
+                        return;
+                    }
+                    target.addEventListener(type, fn);
+                    entry.handlers.push([target, type, fn]);
+                };
+                /* A DOM event is in CSS pixels relative to the canvas box and
+                 * SDL reports window coordinates in logical units, which is the
+                 * same thing whenever the page shows the canvas at the size SDL
+                 * asked for. It does not when the page displays the canvas at
+                 * another size (responsive CSS, a stretched fullscreen): 200,100
+                 * in a canvas shown at twice its logical size is (100,50) to the
+                 * app. Note this is the *logical* size over the CSS box, not the
+                 * backing store over the CSS box: on a high-density window the
+                 * backing store is twice the logical size, and SDL3's emscripten
+                 * backend divides by the CSS size too (SDL_emscriptenevents.c,
+                 * xscale = window->w / client_w). */
+                const scaleFor = () => {
+                    const canvas = entry.canvas;
+                    const rect = canvas.getBoundingClientRect
+                        ? canvas.getBoundingClientRect()
+                        : { left: 0, top: 0, width: entry.sdlSize ? entry.sdlSize[0] : canvas.width,
+                            height: entry.sdlSize ? entry.sdlSize[1] : canvas.height };
+                    const logical = entry.sdlSize || [canvas.width, canvas.height];
+                    const scaleX = rect.width > 0 ? logical[0] / rect.width : 1;
+                    const scaleY = rect.height > 0 ? logical[1] / rect.height : 1;
+                    return [scaleX, scaleY, rect];
+                };
+                const position = (event) => {
+                    const [scaleX, scaleY, rect] = scaleFor();
+                    return [(event.clientX - rect.left) * scaleX, (event.clientY - rect.top) * scaleY];
+                };
+                /* Pointer-lock motion is in the same CSS pixels as the
+                 * position: without the ratio the app turns twice as far as the
+                 * mouse moved on a canvas displayed at twice its logical size. */
+                const motion = (event) => {
+                    const [scaleX, scaleY] = scaleFor();
+                    return [(event.movementX || 0) * scaleX, (event.movementY || 0) * scaleY];
+                };
+                /* The canvas' backing store can change without SDL asking: this
+                 * page's own code, a fullscreen the browser entered or left, a
+                 * device-pixel-ratio change. The app has to hear about it, so
+                 * anything that moves canvas.width/height is reported through
+                 * sdlop_web_on_resize(). SDL's own resizes go through
+                 * sdlop_host_win_set_size(), which moves the baseline first, so
+                 * they do not come back as an event. */
+                const syncSize = () => {
+                    const canvas = entry.canvas;
+                    if (!canvas || !entry.sdlSize) {
+                        return;
+                    }
+                    const ratio = entry.pixelRatio > 0 ? entry.pixelRatio : 1;
+                    const logical = [Math.round(canvas.width / ratio), Math.round(canvas.height / ratio)];
+                    if (logical[0] === entry.sdlSize[0] && logical[1] === entry.sdlSize[1]) {
+                        return;
+                    }
+                    entry.sdlSize = logical;
+                    host.callHandler("sdlop_web_on_resize", handle, logical[0], logical[1]);
+                };
+                /* in fullscreen the browser owns the size: render at the
+                 * display's real pixels instead of stretching the old backing
+                 * store, and tell SDL the new size */
+                const fitFullscreen = () => {
+                    const doc = host.doc();
+                    if (!doc || doc.fullscreenElement !== entry.canvas) {
+                        return;
+                    }
+                    const rect = entry.canvas.getBoundingClientRect();
+                    const win = host.win();
+                    const dpr = win && win.devicePixelRatio ? win.devicePixelRatio : 1;
+                    if (rect.width > 0 && rect.height > 0) {
+                        entry.canvas.width = Math.round(rect.width * dpr);
+                        entry.canvas.height = Math.round(rect.height * dpr);
+                    }
+                    syncSize();
+                };
+                addOn(host.win(), "resize", () => {
+                    fitFullscreen();
+                    syncSize();
+                });
+                addOn(host.doc(), "fullscreenchange", () => {
+                    fitFullscreen();
+                    syncSize();
+                });
+                const win = host.win();
+                if (win && typeof win.ResizeObserver === "function") {
+                    /* display-size changes (CSS, layout, a fullscreen the
+                     * browser entered) do not fire a window resize */
+                    const observer = new win.ResizeObserver(() => {
+                        fitFullscreen();
+                        syncSize();
+                    });
+                    observer.observe(entry.canvas);
+                    (entry.observers || (entry.observers = [])).push(observer);
+                }
+                add("mousemove", (event) => {
+                    const [x, y] = position(event);
+                    const [dx, dy] = motion(event);
+                    host.callHandler("sdlop_web_on_mouse_move", handle, x, y, dx, dy);
+                });
+                const button = (down) => (event) => {
+                    const [x, y] = position(event);
+                    host.callHandler("sdlop_web_on_mouse_button", handle, down, event.button, x, y);
+                };
+                add("mousedown", button(1));
+                add("mouseup", button(0));
+                add("wheel", (event) => {
+                    if (event.preventDefault) {
+                        event.preventDefault();
+                    }
+                    host.callHandler("sdlop_web_on_wheel", handle, event.deltaX || 0,
+                                   event.deltaY || 0, event.deltaMode || 0);
+                }, { passive: false });
+            },
+            sdlop_host_win_fullscreen(handle, on) {
+                const canvas = host.canvasFor(handle);
+                const doc = host.doc();
+                try {
+                    if (on && canvas && canvas.requestFullscreen) {
+                        canvas.requestFullscreen().catch(() => {});
+                    } else if (!on && doc && doc.exitFullscreen && doc.fullscreenElement) {
+                        doc.exitFullscreen().catch(() => {});
+                    }
+                } catch (error) {
+                    /* needs a user gesture: ignore, the window stays as it is */
+                }
+            },
+            sdlop_host_win_pointer_lock(handle, on) {
+                const canvas = host.canvasFor(handle);
+                const doc = host.doc();
+                try {
+                    if (on) {
+                        if (canvas && canvas.requestPointerLock) {
+                            const result = canvas.requestPointerLock();
+                            if (result && typeof result.catch === "function") {
+                                result.catch(() => {});
+                            }
+                            return 1;
+                        }
+                        return 0;
+                    }
+                    if (doc && doc.exitPointerLock) {
+                        doc.exitPointerLock();
+                    }
+                    return 1;
+                } catch (error) {
+                    return -1;
+                }
+            },
+            sdlop_host_set_title(ptr) {
+                const doc = host.doc();
+                if (doc) {
+                    doc.title = host.memory.string(ptr);
+                }
+            },
+            sdlop_host_gl_create(handle, major, alpha, depth, stencil, antialias) {
+                const canvas = host.canvasFor(handle);
+                if (!canvas || !canvas.getContext) {
+                    return 0;
+                }
+                const attributes = {
+                    alpha: !!alpha,
+                    depth: !!depth,
+                    stencil: !!stencil,
+                    antialias: !!antialias,
+                    premultipliedAlpha: false,
+                    preserveDrawingBuffer: false,
+                    failIfMajorPerformanceCaveat: false,
+                };
+                let ctx = null;
+                try {
+                    /* Ask for exactly what the caller requested. Falling back
+                     * from webgl2 to webgl would hand an app that asked for an
+                     * ES 3 context one that only has the ES 2 API, with no way
+                     * to notice: failing here is the honest answer. */
+                    ctx = canvas.getContext(major >= 2 ? "webgl2" : "webgl", attributes);
+                } catch (error) {
+                    ctx = null;
+                }
+                if (!ctx) {
+                    if (major >= 2) {
+                        console.warn("sdlop: this page cannot create a WebGL 2 context");
+                    }
+                    return 0;
+                }
+                const id = ++host.nextContext;
+                /* each context owns its object names: WebGL objects cannot be
+                 * shared with another context */
+                host.contexts.set(id, {
+                    id,
+                    ctx,
+                    canvas,
+                    handles: new GLHandles(),
+                    /* GL error this runtime owes the app (a name that does not
+                     * name a live object is GL_INVALID_VALUE, which WebGL
+                     * cannot be asked for because it throws instead) */
+                    error: 0,
+                    /* glPixelStorei state: rows of uploaded and read-back
+                     * images are padded to these (GL's defaults are 4) */
+                    pack: 4,
+                    unpack: 4,
+                });
+                host.contexts.get(id).lifecycle =
+                    new GLLifecycle(host.contexts.get(id).handles);
+                /* a fresh context becomes current, like emscripten/EGL do */
+                host.currentContext = id;
+                return id;
+            },
+            sdlop_host_gl_destroy(id) {
+                const entry = host.contexts.get(id);
+                if (!entry) {
+                    return;
+                }
+                const lose = entry.ctx.getExtension && entry.ctx.getExtension("WEBGL_lose_context");
+                if (lose && lose.loseContext) {
+                    lose.loseContext();
+                }
+                host.contexts.delete(id);
+                if (host.currentContext === id) {
+                    host.currentContext = 0;
+                }
+            },
+            sdlop_host_gl_make_current(id) {
+                if (id === 0) {
+                    host.currentContext = 0;
+                    return 1;
+                }
+                if (!host.contexts.has(id)) {
+                    return 0;
+                }
+                host.currentContext = id;
+                return 1;
+            },
+            sdlop_host_gl_get_current() {
+                return host.currentContext || 0;
+            },
+            /* SDLOP_SLEEP_NS: the C macros ask can_suspend() first, then call
+             * one of these two. sdlop_host_sleep_ns is the one wrapped in
+             * WebAssembly.Suspending in load(); a promise from it suspends the
+             * wasm stack, which is only legal inside a promising call - hence
+             * the question. */
+            sdlop_host_can_suspend() {
+                return host.canSuspend();
+            },
+            sdlop_host_sleep_ns(ns) {
+                return host.sleepSuspending(ns);
+            },
+            sdlop_host_sleep_spin_ns(ns) {
+                host.spin(ns);
+            },
+            /* A canvas has exactly one WebGL context, so an app that asked for
+             * SDL_WINDOW_OPENGL and the software presenter that blits
+             * SDL_GetWindowSurface() share it - the presenter's handle is a
+             * second name for the same GL context, with its own object names.
+             * Everything the blit touches is therefore the app's state: snapshot
+             * it here, hand the presenter a clean slate, and put it back in
+             * present_end(). Jobs are done on the raw context, so the objects
+             * are the same objects the app's names refer to. */
+            sdlop_host_present_begin(id, attrib0, attrib1) {
+                const entry = host.contexts.get(id);
+                if (!entry) {
+                    return 0;
+                }
+                const g = entry.ctx;
+                const attribs = [];
+                for (const index of [attrib0, attrib1]) {
+                    if (index < 0) {
+                        continue;
+                    }
+                    attribs.push({
+                        index,
+                        buffer: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),
+                        size: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_SIZE),
+                        type: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_TYPE),
+                        normalized: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_NORMALIZED),
+                        stride: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_STRIDE),
+                        offset: g.getVertexAttribOffset(index, g.VERTEX_ATTRIB_ARRAY_POINTER),
+                        enabled: g.getVertexAttrib(index, g.VERTEX_ATTRIB_ARRAY_ENABLED),
+                    });
+                }
+                /* a full-screen quad must not inherit the app's enables: a
+                 * depth test, a scissor box or a cull face left over from the
+                 * app would clip or drop the presented frame */
+                /* the presenter samples and uploads on texture unit 0, so the
+                 * app's active unit *and* unit 0 both have to come back */
+                const activeTexture = g.getParameter(g.ACTIVE_TEXTURE);
+                const activeTextureBinding = g.getParameter(g.TEXTURE_BINDING_2D);
+                g.activeTexture(g.TEXTURE0);
+                const unit0Texture = g.getParameter(g.TEXTURE_BINDING_2D);
+                const caps = [g.DEPTH_TEST, g.BLEND, g.SCISSOR_TEST, g.CULL_FACE, g.STENCIL_TEST];
+                entry.present = {
+                    program: g.getParameter(g.CURRENT_PROGRAM),
+                    viewport: g.getParameter(g.VIEWPORT),
+                    unpack: g.getParameter(g.UNPACK_ALIGNMENT),
+                    activeTexture,
+                    activeTextureBinding,
+                    unit0Texture,
+                    arrayBuffer: g.getParameter(g.ARRAY_BUFFER_BINDING),
+                    /* WebGL names GL_COLOR_WRITEMASK "COLOR_WRITEMASK" (and has
+                     * no COLOR_MASK at all) */
+                    colorMask: g.getParameter(g.COLOR_WRITEMASK !== undefined ? g.COLOR_WRITEMASK : 0x0C23),
+                    caps: caps.map((cap) => [cap, g.isEnabled(cap)]),
+                    attribs,
+                };
+                for (const [cap] of entry.present.caps) {
+                    g.disable(cap);
+                }
+                g.colorMask(true, true, true, true);
+                g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+                host.currentContext = id;
+                return 1;
+            },
+            sdlop_host_present_end(id, previous) {
+                const entry = host.contexts.get(id);
+                const state = entry && entry.present;
+                if (!state) {
+                    return 0;
+                }
+                const g = entry.ctx;
+                for (const a of state.attribs) {
+                    if (a.buffer) {
+                        g.bindBuffer(g.ARRAY_BUFFER, a.buffer);
+                        g.vertexAttribPointer(a.index, a.size, a.type, a.normalized, a.stride, a.offset);
+                    }
+                    if (a.enabled) {
+                        g.enableVertexAttribArray(a.index);
+                    } else {
+                        g.disableVertexAttribArray(a.index);
+                    }
+                }
+                g.bindBuffer(g.ARRAY_BUFFER, state.arrayBuffer);
+                g.activeTexture(g.TEXTURE0);
+                g.bindTexture(g.TEXTURE_2D, state.unit0Texture);
+                g.activeTexture(state.activeTexture);
+                if (state.activeTexture !== g.TEXTURE0) {
+                    g.bindTexture(g.TEXTURE_2D, state.activeTextureBinding);
+                }
+                g.viewport(state.viewport[0], state.viewport[1], state.viewport[2], state.viewport[3]);
+                g.pixelStorei(g.UNPACK_ALIGNMENT, state.unpack);
+                g.colorMask(state.colorMask[0], state.colorMask[1], state.colorMask[2], state.colorMask[3]);
+                for (const [cap, enabled] of state.caps) {
+                    if (enabled) {
+                        g.enable(cap);
+                    } else {
+                        g.disable(cap);
+                    }
+                }
+                g.useProgram(state.program);
+                entry.present = null;
+                /* the presenter's handle was current during the blit: the app's
+                 * context goes back, or its names would stop resolving */
+                host.currentContext = previous && host.contexts.has(previous) ? previous : 0;
+                return 1;
+            },
+            sdlop_host_request_frame() {
+                host.frameActive = true;
+                host.scheduleFrame();
+            },
+            sdlop_host_exit(code) {
+                host.finish(code);
+            },
+            sdlop_host_open_url(ptr) {
+                return host.openURL(host.memory.string(ptr)) ? 1 : 0;
+            },
+            sdlop_host_battery_level() {
+                return host.battery && typeof host.battery.level === "number" ? host.battery.level : -1;
+            },
+            sdlop_host_battery_charging() {
+                return host.battery && host.battery.charging ? 1 : 0;
+            },
+            sdlop_host_eval(ptr) {
+                host.evaluate(host.memory.string(ptr));
+            },
+            sdlop_host_sensor_available(kind) {
+                return host.sensorAvailable(kind);
+            },
+            sdlop_host_sensor_watch(kind, on) {
+                return host.sensorWatch(kind, on !== 0);
+            },
+        };
+    }
+
+    /* ---------- WebGL imports ---------- */
+
+    /* A GL entry point the WebGL context does not have would otherwise be a
+     * silent no-op (returning 0), which is very hard to debug from the app: say
+     * it once per name. */
+    warnMissingGL(name, why) {
+        if (!this.missingGL) {
+            this.missingGL = new Set();
+        }
+        if (this.missingGL.has(name)) {
+            return;
+        }
+        this.missingGL.add(name);
+        console.warn("sdlop: " + name + " is not available: " + why);
+    }
+
+    /* the current rendering context: { ctx, canvas, handles } (null when the
+     * C side has not made one current) */
+    glEntry() {
+        return this.contexts.get(this.currentContext) || null;
+    }
+
+    glContext() {
+        const entry = this.glEntry();
+        return entry ? entry.ctx : null;
+    }
+
+    makeGLModule() {
+        const host = this;
+        const module = {};
+        for (const entry of glEntryPoints) {
+            module[entry.name] = (...args) => host.dispatchGL(entry, args);
+        }
+        return module;
+    }
+
+    dispatchGL(entry, args) {
+        /* A JS exception from a WebGL call (a wrong argument, a lost context)
+         * would otherwise abort the module with no clue which entry point blew
+         * up: name it, then let the exception do its thing. */
+        try {
+            return this.dispatchGLInner(entry, args);
+        } catch (error) {
+            console.error("sdlop: " + entry.name + " failed: " + (error && error.message ? error.message : error));
+            throw error;
+        }
+    }
+
+    dispatchGLInner(entry, args) {
+        const { name, kind, handles } = entry;
+        const rendering = this.glEntry();
+        if (!rendering) {
+            /* no context made current: GL calls are no-ops, object names cannot
+             * be created (so every create returns 0) and glGetUniformLocation
+             * keeps GL's -1 for "no such uniform" */
+            return kind.startsWith("location") ? -1 : 0;
+        }
+        const ctx = rendering.ctx;
+        const registry = rendering.handles;
+        const lifecycle = rendering.lifecycle;
+        const mem = this.memory;
+        /* Translate the object names first, so that every handler below -
+         * plain, plainstr, uniform*, getlog, getattached, ... - sees the WebGL
+         * object where the C side passed the GLuint. `rawNames` keeps the
+         * numbers for glDelete* (the registry entry has to go as well). */
+        let rawNames = null;
+        let missingObject = false;
+        if (handles) {
+            rawNames = args.slice();
+            for (const index of handles) {
+                args[index] = registry.deref(args[index]);
+                if (args[index] === null || args[index] === undefined) {
+                    /* 0 ("no object"), a name that never was, or one whose
+                     * object is gone */
+                    missingObject = true;
+                }
+            }
+        }
+        /* WebGL has no glGetString: the string entry points are getParameter()
+         * with the corresponding enum (GL_VERSION, GL_VENDOR, ...) */
+        /* the C entry points are glXxx(), the WebGL methods are xxx(): the
+         * dispatcher works on the stripped name */
+        const method = GL_METHOD_ALIASES[name] ||
+            (name.startsWith("gl") ? name.charAt(2).toLowerCase() + name.slice(3) : name);
+        const fn = name === "glGetString" ? ctx.getParameter : ctx[method];
+        /* Kinds with their own marshalling (gen, getobjiv, teximage2d, ...) do
+         * not go through `call`, so a missing method must not abort them: it
+         * turns into a warned no-op instead. */
+        const call = typeof fn === "function"
+            ? (...a) => fn.apply(ctx, a)
+            : () => {
+                this.warnMissingGL(name, "the WebGL context has no such method");
+                return 0;
+            };
+        /* A query can answer with a WebGL object (a binding, an attachment):
+         * the C side must get the GL name it handed out, not 0. */
+        const numeric = (value) => {
+            if (value && typeof value === "object" && typeof value.length !== "number") {
+                return registry.intern(value);
+            }
+            if (typeof value === "boolean") {
+                return value ? 1 : 0;
+            }
+            return typeof value === "number" ? value : 0;
+        };
+        const [kindName, kindArg] = kind.split(":");
+        /* A zero or stale object name is GL_INVALID_VALUE and the call does
+         * nothing (GL 2.0 / ES 2.0 "Errors"). Handing the null to WebGL instead
+         * throws "parameter 1 is not of type 'WebGLProgram'", which the runtime
+         * cannot recover from: the whole module dies. The exceptions are the
+         * calls where GL defines "names nothing" as ordinary input: glIs*
+         * answers false, glDelete* ignores it, glBind*(.., 0)/glUseProgram(0)
+         * unbind, glFramebuffer*(.., 0) detaches, and the uniform setters
+         * ignore the -1 that a failed glGetUniformLocation returns. */
+        /* glGetUniformLocation answers -1 for a uniform the compiler optimised
+         * away, and passing that location to any glUniform* is specified to do
+         * nothing - a "this uniform is optional" pattern apps rely on, so those
+         * setters take a missing object (the scalar glUniform1f/2f/3f/4f and
+         * 1i/2i/3i/4i are plain calls, the vector and matrix ones their own
+         * kinds). */
+        const acceptsMissingObject = kindName === "deleten" || name.startsWith("glUniform") ||
+            name.startsWith("glIs") || name.startsWith("glDelete") ||
+            name.startsWith("glBind") || name === "glUseProgram" ||
+            name === "glFramebufferTexture2D" || name === "glFramebufferRenderbuffer";
+        if (missingObject && !acceptsMissingObject) {
+            rendering.error = GL_INVALID_VALUE;
+            return kindName.startsWith("location") ? -1 : 0;
+        }
+        switch (kindName) {
+        case "plain": {
+            if (name === "glGetError") {
+                const pending = rendering.error | 0;
+                if (pending) {
+                    /* the error this runtime owed the app, before the ones the
+                     * context itself is holding */
+                    rendering.error = 0;
+                    return pending;
+                }
+            }
+            if (name === "glPixelStorei") {
+                /* the alignment decides how the pixel transfers below are
+                 * sized: glPixelStorei(GL_UNPACK_ALIGNMENT, 1) means "rows are
+                 * tightly packed", the default 4 means they are not */
+                const value = args[1] > 0 ? args[1] : 1;
+                if (args[0] === GL_UNPACK_ALIGNMENT) {
+                    rendering.unpack = value;
+                } else if (args[0] === GL_PACK_ALIGNMENT) {
+                    rendering.pack = value;
+                }
+            }
+            const result = call(...args);
+            /* Object lifetimes GL does not end at glDelete* time: an attached
+             * shader and the current program outlive their delete, so their
+             * names have to keep working until the object really goes away
+             * (web/gl_handles.mjs, GLLifecycle). Everything else - buffers,
+             * textures, framebuffers, renderbuffers - dies on the spot in the
+             * "deleten" case. */
+            switch (name) {
+            case "glAttachShader":
+                lifecycle.attachShader(rawNames[0], rawNames[1]);
+                break;
+            case "glDetachShader":
+                lifecycle.detachShader(rawNames[0], rawNames[1]);
+                break;
+            case "glUseProgram":
+                lifecycle.useProgram(rawNames[0]);
+                break;
+            case "glDeleteShader":
+                lifecycle.deleteShader(rawNames[0]);
+                break;
+            case "glDeleteProgram":
+                lifecycle.deleteProgram(rawNames[0]);
+                break;
+            default:
+                break;
+            }
+            return result;
+        }
+        case "create": {
+            /* ctx.createShader()/createProgram()/...: hand out a name */
+            const creator = ctx["create" + kindArg];
+            if (typeof creator !== "function") {
+                this.warnMissingGL(name, "the WebGL context cannot create " + kindArg);
+                return 0;
+            }
+            return registry.intern(creator.apply(ctx, args));
+        }
+        case "location": {
+            /* glGetUniformLocation: the last argument is a C string, the
+             * result is a WebGLUniformLocation (or null -> -1, like GL) */
+            const last = args.length - 1;
+            const copy = args.slice();
+            copy[last] = mem.string(args[last]);
+            const location = ctx.getUniformLocation(copy[0], copy[1]);
+            return location ? registry.intern(location) : -1;
+        }
+        case "plainstr": {
+            const last = args.length - 1;
+            const copy = args.slice();
+            copy[last] = mem.string(args[last]);
+            return call(...copy);
+        }
+        case "getstring": {
+            const value = call(...args);
+            const text = value === null || value === undefined ? "" : String(value);
+            /* One slot per (context, name): an application keeps the pointer it
+             * got from glGetString(GL_VERSION), so a later GL_VENDOR query - in
+             * this context or in another one - must not write over it. The slot
+             * has room for the string and its terminator, so nothing is
+             * truncated and nothing overruns. */
+            const ptr = this.exports.sdlop_web_gl_string(rendering.id, args[0], text.length);
+            if (!ptr) {
+                return 0;
+            }
+            mem.writeString(ptr, text, text.length + 1);
+            return ptr;
+        }
+        case "intparam":
+        case "floatparam":
+        case "boolparam": {
+            /* There is no getIntegerv/getFloatv/getBooleanv on a WebGL
+             * context: all three are getParameter(). The result is a number, an
+             * array (ranges, viewport, ...) or - for the binding queries such
+             * as GL_ARRAY_BUFFER_BINDING or GL_TEXTURE_BINDING_2D - a WebGL
+             * object, which has to come back as its GL name. */
+            const out = args[1];
+            let value = ctx.getParameter(args[0]);
+            if (value && typeof value === "object" && typeof value.length !== "number") {
+                value = registry.intern(value);
+            }
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            if (kindName === "boolparam") {
+                /* GLboolean is one byte, not a Uint32 */
+                const view = mem.bytes(out, values.length);
+                for (let i = 0; i < values.length; i++) {
+                    view[i] = values[i] ? 1 : 0;
+                }
+            } else if (kindName === "floatparam") {
+                const view = mem.f32(out, values.length);
+                for (let i = 0; i < values.length; i++) {
+                    view[i] = Number(values[i]);
+                }
+            } else {
+                const view = mem.i32(out, values.length);
+                for (let i = 0; i < values.length; i++) {
+                    view[i] = Number(values[i]) | 0;
+                }
+            }
+            return 0;
+        }
+        case "gen": {
+            const count = args[0];
+            const out = args[1];
+            const view = mem.u32(out, count);
+            const creator = name.includes("Framebuffer")
+                ? "createFramebuffer"
+                : name.includes("Renderbuffer")
+                    ? "createRenderbuffer"
+                    : name.includes("Buffer")
+                        ? "createBuffer"
+                        : "createTexture";
+            for (let i = 0; i < count; i++) {
+                view[i] = registry.intern(ctx[creator]());
+            }
+            return 0;
+        }
+        case "deleten": {
+            const count = args[0];
+            const view = mem.u32(args[1], count);
+            const names = Array.from(view);
+            const deleter = name.includes("Framebuffer")
+                ? "deleteFramebuffer"
+                : name.includes("Renderbuffer")
+                    ? "deleteRenderbuffer"
+                    : name.includes("Buffer")
+                        ? "deleteBuffer"
+                        : "deleteTexture";
+            for (const objectName of names) {
+                const object = registry.deref(objectName);
+                if (object) {
+                    ctx[deleter](object);
+                }
+                registry.release(objectName);
+            }
+            return 0;
+        }
+        case "shadersource": {
+            const [shader, count, stringsPtr, lengthsPtr] = args;
+            const pointers = mem.u32(stringsPtr, count);
+            const lengths = lengthsPtr ? mem.i32(lengthsPtr, count) : null;
+            let source = "";
+            for (let i = 0; i < count; i++) {
+                if (lengths && lengths[i] >= 0) {
+                    source += mem.decoder.decode(mem.bytes(pointers[i], lengths[i]));
+                } else {
+                    source += mem.string(pointers[i]);
+                }
+            }
+            ctx.shaderSource(shader, source);
+            return 0;
+        }
+        case "getlog":
+        case "getsource": {
+            const [object, bufferSize, lengthPtr, logPtr] = args;
+            const text = kindName === "getlog"
+                ? (name.includes("Program") ? ctx.getProgramInfoLog(object) : ctx.getShaderInfoLog(object))
+                : ctx.getShaderSource(object);
+            const value = text === null || text === undefined ? "" : String(text);
+            const written = mem.writeString(logPtr, value, Math.max(0, bufferSize));
+            if (lengthPtr) {
+                mem.i32(lengthPtr)[0] = written;
+            }
+            return 0;
+        }
+        case "getattached": {
+            const [program, maxCount, countPtr, shadersPtr] = args;
+            const list = ctx.getAttachedShaders(program) || [];
+            const n = Math.min(list.length, maxCount);
+            const view = mem.u32(shadersPtr, n);
+            for (let i = 0; i < n; i++) {
+                view[i] = registry.intern(list[i]);
+            }
+            if (countPtr) {
+                mem.i32(countPtr)[0] = n;
+            }
+            return 0;
+        }
+        case "getobjiv": {
+            const [object, pname, out] = args;
+            const value = name.includes("Program")
+                ? ctx.getProgramParameter(object, pname)
+                : ctx.getShaderParameter(object, pname);
+            mem.i32(out)[0] = typeof value === "number" ? value : (value ? 1 : 0);
+            return 0;
+        }
+        case "getbufferiv": {
+            const value = ctx.getBufferParameter(args[0], args[1]);
+            mem.i32(args[2])[0] = typeof value === "number" ? value : 0;
+            return 0;
+        }
+        case "getrenderbufiv": {
+            const value = ctx.getRenderbufferParameter(args[0], args[1]);
+            mem.i32(args[2])[0] = typeof value === "number" ? value : 0;
+            return 0;
+        }
+        case "getfbattachiv": {
+            /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME answers with the attached
+             * renderbuffer/texture, the other parameters with numbers or
+             * booleans */
+            const value = ctx.getFramebufferAttachmentParameter(args[0], args[1], args[2]);
+            mem.i32(args[3])[0] = numeric(value);
+            return 0;
+        }
+        case "getprecision": {
+            const value = ctx.getShaderPrecisionFormat(args[0], args[1]) || { rangeMin: 0, rangeMax: 0, precision: 0 };
+            const range = mem.i32(args[2], 2);
+            range[0] = value.rangeMin;
+            range[1] = value.rangeMax;
+            mem.i32(args[3])[0] = value.precision;
+            return 0;
+        }
+        case "getattribfv":
+        case "getattribiv": {
+            const value = ctx.getVertexAttrib(args[0], args[1]);
+            if (value && typeof value.length === "number") {
+                const view = kindName === "getattribfv" ? mem.f32(args[2], value.length) : mem.i32(args[2], value.length);
+                for (let i = 0; i < value.length; i++) {
+                    view[i] = value[i];
+                }
+            } else if (kindName === "getattribfv") {
+                /* a scalar answer to a glGetVertexAttribfv query: the caller
+                 * reads it back as a float, so it has to be stored as one
+                 * (writing 4 through an integer view reads back 5.6e-45) */
+                mem.f32(args[2])[0] = numeric(value);
+            } else {
+                /* a number, or the bound buffer of
+                 * GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */
+                mem.i32(args[2])[0] = numeric(value);
+            }
+            return 0;
+        }
+        case "getattribptr": {
+            mem.u32(args[2])[0] = ctx.getVertexAttribOffset(args[0], args[1]) >>> 0;
+            return 0;
+        }
+        case "bufferdata": {
+            const [target, size, dataPtr, usage] = args;
+            const data = dataPtr && size > 0 ? mem.bytes(dataPtr, size) : size;
+            ctx.bufferData(target, data, usage);
+            return 0;
+        }
+        case "buffersubdata": {
+            const [target, offset, size, dataPtr] = args;
+            ctx.bufferSubData(target, offset, mem.bytes(dataPtr, size));
+            return 0;
+        }
+        case "teximage2d":
+        case "texsubimage2d": {
+            const copy = args.slice();
+            const last = copy.length - 1;
+            const pixelsPtr = copy[last];
+            /* glTexSubImage2D takes xoffset/yoffset after level */
+            const width = args[kindName === "teximage2d" ? 3 : 4];
+            const height = args[kindName === "teximage2d" ? 4 : 5];
+            const format = args[last - 2];
+            const type = args[last - 1];
+            const bytes = pixelsPtr
+                ? paddedImageSize(width, height, pixelSize(format, type), rendering.unpack)
+                : 0;
+            copy[last] = pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null;
+            return call(...copy);
+        }
+        case "cteximage2d":
+        case "ctexsubimage2d": {
+            const copy = args.slice();
+            const last = copy.length - 1;
+            const dataPtr = copy[last];
+            const imageSize = args[last - 1];
+            copy[last] = dataPtr && imageSize > 0 ? mem.bytes(dataPtr, imageSize) : null;
+            return call(...copy);
+        }
+        case "readpixels": {
+            const [x, y, width, height, format, type, pixelsPtr] = args;
+            const bytes = paddedImageSize(width, height, pixelSize(format, type), rendering.pack);
+            ctx.readPixels(x, y, width, height, format, type,
+                pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null);
+            return 0;
+        }
+        case "drawelements": {
+            const [mode, count, type, indicesPtr] = args;
+            /* WebGL has no client-side arrays: the pointer is a byte offset
+             * into the bound GL_ELEMENT_ARRAY_BUFFER (upload the indices with
+             * glBufferData first, like any WebGL app). */
+            ctx.drawElements(mode, count, type, indicesPtr >>> 0);
+            return 0;
+        }
+        case "uniformv": {
+            const components = parseInt(kindArg, 10); /* "1f" .. "4i" */
+            const isInt = kindArg.endsWith("i");
+            const count = args[1];
+            const ptr = args[2];
+            const n = count * components;
+            const view = isInt ? mem.i32(ptr, n) : mem.f32(ptr, n);
+            return call(args[0], view);
+        }
+        case "uniformm": {
+            /* C: (location, count, transpose, value)
+             * WebGL: uniformMatrixNfv(location, transpose, value) */
+            const size = parseInt(kindArg, 10); /* 2..4 */
+            const count = args[1];
+            const view = mem.f32(args[3], count * size * size);
+            args[3] = view;
+            return call(args[0], !!args[2], args[3]);
+        }
+        case "attribv": {
+            const components = parseInt(kindArg, 10);
+            return call(args[0], mem.f32(args[1], components));
+        }
+        default:
+            return 0;
+        }
+    }
+
+    /* ---------- frames ---------- */
+
+    scheduleFrame() {
+        if (this.frameScheduled || this.exitCode !== null) {
+            return;
+        }
+        this.frameScheduled = true;
+        const run = () => {
+            this.frameScheduled = false;
+            if (this.exitCode !== null) {
+                return;
+            }
+            if (this.framePending) {
+                /* a frame is suspended in SDL_Delay/SDL_WaitEvent: calling in
+                 * again would re-enter the module on top of it */
+                this.frameAgain = true;
+                return;
+            }
+            try {
+                if (!this.jspi) {
+                    this.instance.exports.sdlop_web_frame();
+                    return;
+                }
+                const call = this.promisingExport("sdlop_web_frame");
+                if (!call) {
+                    return;
+                }
+                this.framePending = true;
+                this.invokePromising(call).then(() => {
+                    this.framePending = false;
+                    if (this.frameAgain && this.exitCode === null) {
+                        this.frameAgain = false;
+                        this.scheduleFrame();
+                    }
+                }, (error) => {
+                    this.framePending = false;
+                    this.fail(error);
+                });
+            } catch (error) {
+                this.fail(error);
+            }
+        };
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(run);
+        } else {
+            setTimeout(run, 16);
+        }
+    }
+
+    /* ---------- lifecycle ---------- */
+
+    finish(code) {
+        if (this.exitCode !== null) {
+            return;
+        }
+        this.exitCode = code >>> 0;
+        this.frameActive = false;
+        this.flushLog();
+        if (typeof globalThis === "object") {
+            globalThis.__sdlop = this;
+        }
+        this._resolveDone(this.exitCode);
+        if (typeof this._onExit === "function") {
+            this._onExit(this.exitCode);
+        }
+    }
+
+    fail(error) {
+        this.error = error;
+        if (typeof console !== "undefined") {
+            console.error("SDLop runtime error:", error);
+        }
+        this.finish(1);
+    }
+
+    /* ---------- loading ---------- */
+
+    async load(module) {
+        const importObject = {
+            wasi_snapshot_preview1: this.makeWasi(),
+            sdlop_web: this.makeHostModule(),
+            gl: this.makeGLModule(),
+        };
+
+        const needed = WebAssembly.Module.imports(module);
+        for (const { module: name, name: field } of needed) {
+            const provider = importObject[name];
+            if (!provider) {
+                throw new Error(`web runtime: unknown import module "${name}" (${field})`);
+            }
+            if (typeof provider[field] !== "function") {
+                if (name === "wasi_snapshot_preview1") {
+                    /* not implemented: report "no such syscall" instead of
+                     * refusing to start (file APIs, sockets, ...) */
+                    provider[field] = () => WASI_ENOSYS;
+                } else {
+                    throw new Error(`web runtime: missing import ${name}.${field}`);
+                }
+            }
+        }
+
+        if (this.jspi) {
+            /* the one import that may suspend; everything else stays a plain
+             * synchronous call, so GL and DOM work exactly as before. Wrapped
+             * after the import check above - a WebAssembly.Suspending object is
+             * what the engine wants there, but it is not a function. */
+            const hostModule = importObject.sdlop_web;
+            hostModule.sdlop_host_sleep_ns =
+                new WebAssembly.Suspending(hostModule.sdlop_host_sleep_ns);
+        } else if (this.jspiRequested) {
+            this.emit("SDLop web runtime: this browser has no WebAssembly.Suspending " +
+                      "(JSPI), so SDL_Delay() spins and blocks the page\n");
+        }
+
+        this.instance = await WebAssembly.instantiate(module, importObject);
+        this.exports = this.makeExportView();
+        this.memory = new Memory(() => this.instance.exports.memory);
+        if (typeof this.instance.exports._initialize === "function") {
+            /* a static constructor can sleep too, so it gets the same rules as
+             * the entry point: a promising call, which may suspend */
+            if (this.jspi) {
+                await this.invokePromising(this.promisingExport("_initialize"));
+            } else {
+                this.instance.exports._initialize();
+            }
+        }
+        this.ready = true;
+        return this;
+    }
+
+    /* Run the application. Resolves with the exit code once main() returns
+     * (SDL_MAIN_USE_CALLBACKS apps finish when their iteration loop does). */
+    async start() {
+        if (!this.ready) {
+            throw new Error("load() first");
+        }
+        /* sdlop_web_entry is the host entry point (SDL_main.c). Modules that do
+         * not use the video driver (pure unit tests) have no such export: run
+         * their plain C entry point instead, which was linked with
+         * -Wl,--export=__main_void for exactly this. */
+        const exported = this.instance.exports;
+        const entry = exported.sdlop_web_entry || exported.__main_void || exported.main || exported._start;
+        if (typeof entry !== "function") {
+            throw new Error("web runtime: the module exports no entry point (sdlop_web_entry, __main_void, main or _start)");
+        }
+        /* battery state, when the browser exposes it (SDL_GetPowerInfo) */
+        const navigatorObj = typeof navigator !== "undefined" ? navigator : null;
+        if (navigatorObj && typeof navigatorObj.getBattery === "function") {
+            navigatorObj.getBattery().then((battery) => {
+                this.battery = battery;
+            }).catch(() => {});
+        }
+        try {
+            /* with JSPI the call has to go through WebAssembly.promising: that
+             * is what makes a sleep inside it suspend instead of throwing
+             * SuspendError. A blocking main() therefore keeps this promise
+             * pending while the page carries on (frames, input, timers). */
+            const call = this.jspi ? WebAssembly.promising(entry) : entry;
+            const rc = this.jspi ? await this.invokePromising(call) : call();
+            if (entry !== exported.sdlop_web_entry && typeof rc === "number" && this.exitCode === null) {
+                /* a plain C main() that returned: its int is the exit code */
+                this.finish(rc);
+            }
+        } catch (error) {
+            if (error instanceof SDLopExit) {
+                this.finish(error.code);
+            } else {
+                this.fail(error);
+            }
+            return this.done();
+        }
+        if (typeof globalThis === "object") {
+            globalThis.__sdlop = this;
+        }
+        /* a plain main() that returned is a finished program; a callbacks app
+         * keeps running through requestAnimationFrame */
+        if (!this.frameActive && this.exitCode === null) {
+            this.finish(0);
+        }
+        return this.done();
+    }
+
+    done() {
+        return this._done;
+    }
+
+    /* ---------- sensors ---------- */
+
+    /* The page, when it has DeviceMotionEvent - the one source of motion data a
+     * browser exposes (node has no window at all, so a node run reports no
+     * sensors, which is what SDL's dummy backend looks like). */
+    sensorPage() {
+        const win = typeof window !== "undefined" ? window : null;
+        if (!win || typeof win.DeviceMotionEvent !== "function") {
+            return null;
+        }
+        return win;
+    }
+
+    sensorAvailable(kind) {
+        const win = this.sensorPage();
+        if (!win) {
+            return 0;
+        }
+        /* one deviceMotion stream feeds both: accelerationIncludingGravity for
+         * the accelerometer, rotationRate for the gyroscope, both part of the
+         * spec (a browser may still leave a field null per event) */
+        return (kind === 1 || kind === 2) ? 1 : 0;
+    }
+
+    /* iOS 13+ gates motion behind a permission that only a user gesture can
+     * grant, so the request made when a watch starts usually fails. Ask again on
+     * the next call instead of caching that failure, and - because an app opens
+     * its sensors in SDL_AppInit, long before any gesture exists - arm a one-shot
+     * retry on the next pointer/key event so the request is finally made from
+     * inside a gesture handler, which is what WebKit requires. An app can still
+     * call host.requestMotionPermission() itself to put the prompt on a specific
+     * "enable tilt" button; the automatic retry just means it does not have to.
+     *
+     * Resolves to a permission state, never to an error message:
+     *   "granted" - readings will arrive
+     *   "denied"  - the platform said no for good; do not ask again
+     *   "prompt"  - not decided (no gesture yet, or the request failed); ask
+     *               again later. The reason is in motionPermissionError. */
+    requestMotionPermission() {
+        const win = this.sensorPage();
+        if (!win || typeof win.DeviceMotionEvent.requestPermission !== "function") {
+            return Promise.resolve("granted"); /* no gate on this platform */
+        }
+        if (this.motionPermissionState === "granted" || this.motionPermissionState === "denied") {
+            return Promise.resolve(this.motionPermissionState);
+        }
+        if (!this.motionPermissionPromise) {
+            this.motionPermissionPromise = Promise.resolve()
+                .then(() => win.DeviceMotionEvent.requestPermission())
+                .then((state) => (state === "granted" || state === "denied") ? state : "prompt",
+                      (error) => {
+                          /* "requires a user gesture" is not a verdict: keep the
+                           * state at "prompt" so the next call tries again (and
+                           * keep the text for the log) */
+                          this.motionPermissionError = String(error && error.message ? error.message : error);
+                          return "prompt";
+                      })
+                .then((state) => {
+                    this.motionPermissionState = state;
+                    this.motionPermissionPromise = null;
+                    if (state === "prompt") {
+                        /* no verdict yet (no gesture): try again on the next
+                         * one instead of leaving the app to notice */
+                        this.armMotionPermissionRetry();
+                    } else {
+                        this.disarmMotionPermissionRetry();
+                    }
+                    if (state !== "granted") {
+                        this.emit("sdlop: motion permission is '" + state + "'" +
+                            (this.motionPermissionError ? " (" + this.motionPermissionError + ")" : "") +
+                            (state === "prompt" ? "; retrying on the next user gesture\n"
+                                                : "; sensor readings stay silent\n"));
+                    }
+                    return state;
+                });
+        }
+        return this.motionPermissionPromise;
+    }
+
+    /* Ask again on the next user gesture. iOS rejects
+     * DeviceMotionEvent.requestPermission() unless it is called with transient
+     * user activation, which an app that opened its sensors during startup does
+     * not have - and there is no SDL call an app could make to get one. So the
+     * runtime waits for a gesture itself: the first deliberate pointer/touch
+     * press re-asks from inside the handler, and if the user says yes the
+     * devicemotion listener that is already attached starts delivering.
+     *
+     * Only pointer and touch presses are listened for, and only ones that are
+     * not aimed at a text-entry control (see gestureIsIntentional): a tap or a
+     * key typed into somebody's form field is a user gesture by the spec, but
+     * nobody means "let the game tilt" with it, and an iOS permission prompt
+     * appearing there is the surprise that gets a page blocked. Typing is not in
+     * the list at all - an app that wants tilt enabled from the keyboard calls
+     * host.requestMotionPermission() itself.
+     *
+     * Capture phase and passive (the handlers never call preventDefault), so the
+     * page's own handlers cannot swallow them and cannot be slowed by them.
+     * Removed once the permission is decided or the last watch closes. An app
+     * that does not want a prompt at all - one that will only enable motion from
+     * its own button - passes loadSDLop({ autoMotionPermission: false }). */
+    armMotionPermissionRetry() {
+        const win = this.sensorPage();
+        if (!win || this.motionRetryListeners || typeof win.addEventListener !== "function") {
+            return;
+        }
+        if (this.options.autoMotionPermission === false) {
+            return; /* the app drives the prompt itself */
+        }
+        if (this.motionPermissionState === "granted" || this.motionPermissionState === "denied") {
+            return;
+        }
+        if (this.sensorWatches.size === 0) {
+            return; /* nobody is listening: do not leave listeners behind */
+        }
+        const options = { capture: true, passive: true };
+        const listeners = [];
+        const fire = (event) => {
+            if (!this.gestureIsIntentional(event)) {
+                return; /* keep waiting for one that is */
+            }
+            this.disarmMotionPermissionRetry();
+            /* inside the gesture handler, which is the whole point; the promise
+             * never rejects, and a still-undecided answer re-arms below */
+            Promise.resolve(this.requestMotionPermission()).then((state) => {
+                if (state === "prompt") {
+                    this.armMotionPermissionRetry();
+                }
+            });
+        };
+        for (const type of ["pointerdown", "mousedown", "touchend"]) {
+            const handler = (event) => fire(event);
+            win.addEventListener(type, handler, options);
+            listeners.push([type, handler]);
+        }
+        this.motionRetryListeners = listeners;
+    }
+
+    disarmMotionPermissionRetry() {
+        const listeners = this.motionRetryListeners;
+        if (!listeners) {
+            return;
+        }
+        this.motionRetryListeners = null;
+        const win = this.sensorPage();
+        const options = { capture: true };
+        for (const [type, handler] of listeners) {
+            if (win && typeof win.removeEventListener === "function") {
+                win.removeEventListener(type, handler, options);
+            }
+        }
+    }
+
+    /* Did the user mean this event, or did it merely happen to be a gesture?
+     * Text entry is not a request for motion data: skip presses aimed at an
+     * input, a textarea, a select or a contenteditable, and everything inside
+     * one (a listener on window sees the event after it bubbled up from them). */
+    gestureIsIntentional(event) {
+        let node = event && (event.target || event.srcElement);
+        if (node && node.nodeType === 3) { /* TEXT_NODE */
+            node = node.parentNode;
+        }
+        for (; node; node = node.parentNode) {
+            const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+                return false;
+            }
+            if (node.isContentEditable === true) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    onDeviceMotion(event) {
+        const host = this;
+        const finite = (value) => (typeof value === "number" && Number.isFinite(value)) ? value : null;
+        if (host.sensorWatches.has(1)) {
+            /* SDL_SENSOR_ACCEL is m/s^2 with the gravity part at exactly
+             * SDL_STANDARD_GRAVITY, and SDL3's emscripten backend gets there
+             * from the two DOM fields: the gravity vector is
+             * accelerationIncludingGravity - acceleration, and the reading is
+             * that vector scaled to SDL's gravity plus the linear acceleration.
+             * Do the same conversion here so a browser reading and a desktop
+             * reading mean the same thing. */
+            const raw = event.accelerationIncludingGravity;
+            const linear = event.acceleration;
+            const gravity = SDL_STANDARD_GRAVITY;
+            if (raw) {
+                const x = finite(raw.x) || 0;
+                const y = finite(raw.y) || 0;
+                const z = finite(raw.z) || 0;
+                /* browsers without a linear-acceleration sensor report null for
+                 * acceleration; treating it as zero keeps the gravity part at
+                 * SDL_STANDARD_GRAVITY instead of dividing by zero */
+                const lx = (linear && finite(linear.x)) || 0;
+                const ly = (linear && finite(linear.y)) || 0;
+                const lz = (linear && finite(linear.z)) || 0;
+                const gx = x - lx;
+                const gy = y - ly;
+                const gz = z - lz;
+                const total = Math.abs(gx) + Math.abs(gy) + Math.abs(gz);
+                if (total > 0) {
+                    host.callHandler("sdlop_web_on_sensor", 1,
+                        lx + (gx / total) * gravity,
+                        ly + (gy / total) * gravity,
+                        lz + (gz / total) * gravity);
+                }
+            }
+        }
+        if (host.sensorWatches.has(2)) {
+            /* SDL_SENSOR_GYRO is rad/s. SDL3's emscripten backend maps the DOM's
+             * rotationRateAlpha/Beta/Gamma straight onto x/y/z and converts
+             * degrees to radians - SDL_emscriptensensor.c, the gyroscope
+             * callback: data[0] = rotationRateAlpha * PI / 180, data[1] = beta,
+             * data[2] = gamma, no axis swap, even though the DOM defines the
+             * DeviceMotion axes in a different frame from the accelerometer
+             * (README records the caveat). Follow it, so the same page reading
+             * means the same SDL values as in SDL3. */
+            const r = event.rotationRate;
+            const degrees = Math.PI / 180;
+            const x = r ? finite(r.alpha) : null;
+            const y = r ? finite(r.beta) : null;
+            const z = r ? finite(r.gamma) : null;
+            if (x !== null || y !== null || z !== null) {
+                host.callHandler("sdlop_web_on_sensor", 2,
+                                 (x || 0) * degrees, (y || 0) * degrees, (z || 0) * degrees);
+            }
+        }
+    }
+
+    sensorWatch(kind, on) {
+        const win = this.sensorPage();
+        if (!win) {
+            return 0;
+        }
+        if (on) {
+            this.sensorWatches.add(kind);
+            if (!this.sensorListener) {
+                this.sensorListener = (event) => this.onDeviceMotion(event);
+                win.addEventListener("devicemotion", this.sensorListener);
+            }
+            /* fire and forget: requestMotionPermission() resolves to a state,
+             * it never rejects */
+            this.requestMotionPermission();
+        } else {
+            this.sensorWatches.delete(kind);
+            if (this.sensorWatches.size === 0) {
+                if (this.sensorListener) {
+                    win.removeEventListener("devicemotion", this.sensorListener);
+                    this.sensorListener = null;
+                }
+                this.disarmMotionPermissionRetry();
+            }
+        }
+        return 1;
+    }
+
+    /* Attach the window-level listeners. Called by boot() when a DOM exists;
+     * kept separate so a test can drive the host without them. */
+    installWindowListeners() {
+        const win = typeof window !== "undefined" ? window : null;
+        const doc = this.doc();
+        if (!win || !doc) {
+            return;
+        }
+        const key = (down) => (event) => {
+            /* 1 shift, 2 ctrl, 4 alt, 8 meta, 16 caps lock, 32 num lock,
+             * 64 scroll lock. The locks are toggles the page keeps for us: its
+             * modifier state is already updated when the event arrives, so it
+             * is the absolute truth and the library must not toggle them
+             * again (see SDLOP_WebOnKey). */
+            const lock = (name) => typeof event.getModifierState === "function" &&
+                event.getModifierState(name);
+            const mods = (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) |
+                (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0) |
+                (lock("CapsLock") ? 16 : 0) | (lock("NumLock") ? 32 : 0) |
+                (lock("ScrollLock") ? 64 : 0);
+            const capacity = this.exports.sdlop_web_scratch_size();
+            const encoded = new TextEncoder().encode(event.code || "").subarray(0, capacity - 1);
+            const ptr = this.exports.sdlop_web_scratch(encoded.length);
+            this.memory.u8.set(encoded, ptr);
+            this.memory.u8[ptr + encoded.length] = 0;
+            this.callHandler("sdlop_web_on_key", down, event.repeat ? 1 : 0,
+                             event.keyCode || 0, event.location || 0, mods, ptr);
+        };
+        win.addEventListener("keydown", key(1));
+        win.addEventListener("keyup", key(0));
+        win.addEventListener("focus", () => this.callHandler("sdlop_web_on_focus", 1));
+        win.addEventListener("blur", () => this.callHandler("sdlop_web_on_focus", 0));
+        win.addEventListener("beforeunload", (event) => {
+            this.callHandler("sdlop_web_on_beforeunload");
+            if (event && typeof event.preventDefault === "function") {
+                event.preventDefault();
+                event.returnValue = "";
+            }
+        });
+        doc.addEventListener("pointerlockchange", () => {
+            const lockedCanvas = doc.pointerLockElement || null;
+            for (const [handle, entry] of this.canvases) {
+                const locked = entry.canvas === lockedCanvas;
+                if (locked !== entry.locked) {
+                    entry.locked = locked;
+                    this.callHandler("sdlop_web_on_pointerlock", handle, locked ? 1 : 0);
+                }
+            }
+        });
+    }
+}
+
+/* The exports the runtime calls through WebAssembly.promising: the only stacks a
+ * sleep may suspend (see SDLopHost.canSuspend()). Every other export is reached
+ * through the host's plain view - SDLopHost.callPlain() - so a call site cannot
+ * forget to say that it is a plain call. */
+const PROMISING_EXPORTS = new Set(["sdlop_web_entry", "sdlop_web_frame", "_initialize"]);
+
+/* ------------------------------------------------------------------ */
+/* public helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+export async function loadSDLop(options = {}) {
+    const source = options.wasm;
+    if (!source) {
+        throw new Error("loadSDLop: pass { wasm: 'app.wasm' }");
+    }
+    const host = new SDLopHost(options);
+    if (typeof options.onLog === "function") {
+        host._onLog = options.onLog;
+    }
+    let module;
+    if (typeof source === "string" || source instanceof URL) {
+        if (typeof WebAssembly.instantiateStreaming === "function" && typeof fetch === "function") {
+            const response = await fetch(source);
+            if (!response.ok) {
+                throw new Error(`fetch ${source}: ${response.status} ${response.statusText}`);
+            }
+            module = await WebAssembly.compileStreaming(response);
+        } else {
+            const bytes = await (await import("node:fs/promises")).readFile(source);
+            module = await WebAssembly.compile(bytes);
+        }
+    } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+        module = await WebAssembly.compile(source);
+    } else {
+        module = source; /* an already compiled WebAssembly.Module */
+    }
+    await host.load(module);
+    return host;
+}
+
+export async function boot(options = {}) {
+    const host = await loadSDLop(options);
+    host.installWindowListeners();
+    const code = await host.start();
+    return code;
+}
+
+export default boot;
