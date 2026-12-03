@@ -139,8 +139,19 @@ static void test_qsort_equal_keys(void)
     }
     qsort_int_calls = 0;
     SDL_qsort_r(values, (size_t)n, sizeof(int), qsort_int_cb, NULL);
+    /* The tight bound is a statement about SDLop's own sort, which is what the
+     * web build uses (wasi-libc has no qsort_r): a three-way partition puts the
+     * whole run of equal keys in one pass, ~n comparisons. A native build calls
+     * the libc's qsort_r instead - glibc mergesorts, so it takes n log n
+     * comparisons - and only has to stay out of the quadratic behaviour this
+     * test exists to catch (~50M comparisons for n = 10000). */
+#if defined(SDLOP_WEB)
     CHECK(qsort_int_calls <= 4 * n, "sorting %d equal ints took %d comparisons (want <= %d)",
           n, qsort_int_calls, 4 * n);
+#else
+    CHECK(qsort_int_calls <= 100 * n, "sorting %d equal ints took %d comparisons (want <= %d)",
+          n, qsort_int_calls, 100 * n);
+#endif
     bool all_seven = true;
     for (int i = 0; i < n; i++) {
         all_seven = all_seven && values[i] == 7;
@@ -267,6 +278,9 @@ static void test_sub_millisecond_timer(void)
      * behind us: the browser's clock is coarser than a nanosecond, which is
      * exactly what used to let the timer slip through the pump guard twice */
     SDL_Delay(2);
+#if defined(SDLOP_WEB)
+    /* The pump is what runs the timer on the web (there is no timer thread), so
+     * the count around a pump is the number of times the callback ran in it. */
     for (int pump = 0; pump < 3; pump++) {
         const int before = fires;
         SDL_PumpEvents();
@@ -276,6 +290,14 @@ static void test_sub_millisecond_timer(void)
             CHECK(fired == 1, "the due 1ns timer fires once in the first pump (%d)", fired);
         }
     }
+#else
+    /* Native builds have a timer thread: it fires the 1ns timer whenever it
+     * feels like it, so the number of fires around a pump is not the number
+     * that happened inside it. Only the outcome is checked here. */
+    for (int pump = 0; pump < 3; pump++) {
+        SDL_PumpEvents();
+    }
+#endif
     CHECK(fires > 0, "the 1ns timer did fire");
     CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer(ns)");
     LOGF("test_web: a 1ns repeating timer fired %d times over 3 pumps", fires);
