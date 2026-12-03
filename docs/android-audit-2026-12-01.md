@@ -409,3 +409,87 @@ header stubs; `android_vulkan_window.c` (Android) and `keyboard_demo.c` +
 and the `JNI_FN(...)` implementation list match exactly (12 natives, `comm`
 diff empty). **No JDK/NDK/emulator in this environment: the Java changes are
 verified by full-file review + the native-symbol cross-check only.**
+
+## Fifth pass (2026-12-01) — what else is safe to copy from SDL3
+
+Follow-up to the fourth pass: a systematic sweep of the remaining SDL3 Android
+surface for patterns that are *safe* to port (small, additive, no state-machine
+risk) versus ones that are not. Reference files re-fetched from `main`;
+`SDL_androidevents.c` now lives in `src/video/android/` (moved from
+`src/core/android/`).
+
+**Ported (all high-confidence):**
+
+1. **Touch fidelity from `SDLSurface.onTouch` (:353–420) — P2 stuck-finger fix.**
+   SDL3's loop reports only the `actionIndex` pointer for
+   `ACTION_POINTER_DOWN/UP`, but **every** pointer for all other actions —
+   including `ACTION_CANCEL`. SDLop's `handleTouch` sent CANCEL to one finger
+   only, so when the system takes over a gesture (back swipe, notification
+   shade) the remaining fingers stayed down in SDL's touch state — stuck keys
+   for an on-screen keyboard. `handleTouch` now has SDL3's exact loop shape
+   (behavior for DOWN/UP/MOVE/POINTER_* is unchanged; CANCEL/UP now reach all
+   pointers). Also copied SDL3's pressure clamp (`getPressure()` may exceed
+   1.0 on some devices). The native pump already mapped
+   `ACTION_CANCEL → SDL_EVENT_FINGER_CANCELED` per finger, so no C change.
+
+2. **Library-load guard from `SDLActivity.mBrokenLibraries` (:418–470) — P3
+   crash-path UX.** A missing/ABI-mismatched `.so` previously died with
+   `ExceptionInInitializerError` from the static `System.loadLibrary`. Now the
+   static block catches `UnsatisfiedLinkError`, records the message, `onCreate`
+   shows SDL3's "error occurred… reinstall" AlertDialog with an Exit button and
+   returns before creating any view/listener/thread, and the four lifecycle
+   callbacks that call native unconditionally (`onPause`, `onResume`,
+   `onDestroy`, `onWindowFocusChanged`) skip native when broken — SDL3 guards
+   the same callbacks. Surface/touch/sensor callbacks cannot fire (nothing was
+   created/registered). Deliberate adaptations: no ReLinker fallback (external
+   dependency; SDLop ships one small `.so`), no `nativeGetVersion` handshake
+   (no version plumbing), and the dialog's `OnClickListener` is a **static
+   nested class with an explicit Activity field** — SDL3's anonymous listener
+   would trip the build-tools 30.0.3 d8 `MethodParameters` NPE.
+
+3. **App lifecycle events from `SDL_androidevents.c` (:113–177) — P3 spec
+   gap.** SDLop's enum and `SDL_main.c`'s immediate-dispatch watch
+   (`should_dispatch_immediately`) already supported
+   `SDL_EVENT_{WILL,DID}_ENTER_{BACKGROUND,FOREGROUND}`, `SDL_EVENT_LOW_MEMORY`
+   and `SDL_EVENT_TERMINATING`, but the Android backend never emitted them.
+   Copied SDL3's exact mapping into the existing pump cases:
+   - PAUSE → `WILL_ENTER_BACKGROUND` + `DID_ENTER_BACKGROUND` (SDL3
+     `Android_OnPause` fires both back-to-back; Android has no "will" hook).
+   - RESUME → `WILL_ENTER_FOREGROUND` + `DID_ENTER_FOREGROUND`.
+   - final DESTROY → quit, then `TERMINATING` (SDL3 `Android_OnDestroy` order).
+     Deliberate divergence: no `SDL_FlushEvents` first — SDLop's poll-style
+     apps still need the preceding `WINDOW_HIDDEN` to quiesce the renderer.
+   - New `onTrimMemory` override → `nativeLowMemory` JNI →
+     `SDLOP_ANDROID_EVENT_LOWMEMORY` → `SDL_EVENT_LOW_MEMORY` (SDL3 reports
+     every trim level). New `android_SendAppEvent()` helper = SDL3's
+     `SDL_SendAppEvent` (data-less event; `SDL_PushEvent` stamps the timestamp).
+
+**Examined and deliberately NOT copied (unsafe or needs deferred groundwork):**
+- `handleNativeState()` dedup state machine, multi-window `onStart`/`onStop`,
+  `onDestroy` quit+join — SDLop's lifecycle is intentionally simpler
+  (process-persistent main loop); porting SDL3's machine is a behavioral
+  rewrite that needs a device to validate.
+- ReLinker loader fallback (external dependency) and C/Java version handshake
+  (needs version plumbing on both sides).
+- Java-side touch normalization (`getNormalizedX` = x/view width) and
+  per-device `touchDevId` — depends on correct window-pixel-size reporting,
+  which is still deferred with the display-bounds work.
+- Mouse/stylus/pen tool-type routing in `onTouch` — SDLop has no mouse/pen
+  backend path; treating them as fingers is the current documented behavior.
+- Historical motion samples — **not actually an SDL3 pattern** in
+  `SDLSurface.onTouch` (verified: no `getHistorical*` there); nothing to copy.
+- `onApplyWindowInsets` producer — the pump's INSETS case is still a
+  documented no-op; a producer without a consumer adds nothing.
+- Display size/density/refresh reporting in `surfaceChanged` — touches
+  `desktop_mode`/`fullscreen_modes` internals (the deferred display work).
+- Clipboard, IME/`SDLInputConnection`, GL/EGL, dialogs, power, haptics,
+  filesystem paths — whole feature backends, out of scope for pattern copying
+  (clipboard additionally needs UI-thread callable care).
+
+**Verification:** all 50 Android TUs compile clean (0 errors / 0 warnings,
+same flags as prior passes; NDK stubs recreated after the sandbox dropped
+`build-audit/` again). Round-5 changes are Android-only files, so desktop
+builds are unaffected. Java `native` declarations match the **compiled** JNI
+symbols exactly (13 natives, `nm` cross-check); `sdlop_android.o` references
+`SDL_PushEvent`. **No JDK/NDK/emulator: Java verified by full-file review +
+symbol cross-check only.**

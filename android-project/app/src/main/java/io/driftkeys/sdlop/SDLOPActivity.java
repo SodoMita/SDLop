@@ -1,6 +1,8 @@
 package io.driftkeys.sdlop;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.res.Configuration;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -42,8 +44,21 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private SensorManager sensorManager;
     private Sensor accelerometer;
 
+    /* SDL3-style load guard (SDLActivity.mBrokenLibraries): a missing or
+     * ABI-mismatched .so must not turn every later native call into an
+     * UnsatisfiedLinkError crash. Record the failure here, show an error
+     * dialog in onCreate, and skip all native calls in the lifecycle
+     * callbacks below. No ReLinker fallback: SDLop ships one small .so. */
+    private static boolean brokenLibraries;
+    private static String libraryErrorMsg = "";
     static {
-        System.loadLibrary("driftkeys_sdlop");
+        try {
+            System.loadLibrary("driftkeys_sdlop");
+        } catch (UnsatisfiedLinkError e) {
+            brokenLibraries = true;
+            libraryErrorMsg = e.toString();
+            Log.e(TAG, "loadLibrary failed: " + e);
+        }
     }
 
     /* Named *static* nested class with an explicit back-reference, instead
@@ -92,9 +107,39 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         }
     }
 
+    /* Static nested OnClickListener with an explicit Activity field for the
+     * load-failure dialog - SDL3 uses an anonymous DialogInterface.OnClickListener
+     * here, but that hits the d8 MethodParameters NPE described above, so the
+     * same explicit-field workaround as TouchSurfaceView applies. */
+    private static class ExitDialogListener implements DialogInterface.OnClickListener {
+        private final Activity activity;
+
+        ExitDialogListener(Activity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void onClick(DialogInterface dialog, int which) {
+            activity.finish();
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (brokenLibraries) {
+            // Same UX as SDL3: explain, offer Exit, and never touch native code.
+            // No SurfaceView is created and no listener registered, so the
+            // surface/touch/sensor callbacks cannot fire either.
+            new AlertDialog.Builder(this)
+                    .setTitle("SDLop Error")
+                    .setMessage("An error occurred while trying to start the application. "
+                            + "Please try again and/or reinstall.\n\nError: " + libraryErrorMsg)
+                    .setPositiveButton("Exit", new ExitDialogListener(this))
+                    .setCancelable(false)
+                    .show();
+            return;
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         surfaceView = new TouchSurfaceView(this);
@@ -125,19 +170,27 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
 
     private boolean handleTouch(MotionEvent event) {
         final int action = event.getActionMasked();
-        final int pointerIndex = event.getActionIndex();
-        final int pointerId = event.getPointerId(pointerIndex);
-        final float x = event.getX(pointerIndex);
-        final float y = event.getY(pointerIndex);
-        final float pressure = event.getPressure(pointerIndex);
-        nativeTouch(action, pointerId, x, y, pressure);
-        // Additional simultaneous pointers beyond the action pointer (MOVE batches all of them).
-        if (action == MotionEvent.ACTION_MOVE) {
-            for (int i = 0; i < event.getPointerCount(); i++) {
-                if (i == pointerIndex) continue;
-                nativeTouch(action, event.getPointerId(i), event.getX(i), event.getY(i), event.getPressure(i));
+        final int pointerCount = event.getPointerCount();
+        final boolean pointerAction =
+                action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP;
+        // SDL3's SDLSurface.onTouch loop: POINTER_DOWN/UP report only the pointer
+        // at actionIndex; every other action (DOWN/UP/MOVE/CANCEL) reports ALL
+        // pointers. CANCEL-to-all matters: when the system takes over a gesture
+        // (back swipe, notification shade) the whole gesture is canceled, and
+        // releasing only one finger would leave the others stuck down in SDL's
+        // touch state - stuck keys for an on-screen keyboard.
+        int i = pointerAction ? event.getActionIndex() : 0;
+        do {
+            float pressure = event.getPressure(i);
+            if (pressure > 1.0f) {
+                // getPressure() may exceed 1.0 on some devices; SDL3 clamps too.
+                pressure = 1.0f;
             }
-        }
+            nativeTouch(action, event.getPointerId(i), event.getX(i), event.getY(i), pressure);
+            if (pointerAction) {
+                break;
+            }
+        } while (++i < pointerCount);
         return true;
     }
 
@@ -164,7 +217,9 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        nativeWindowFocusChanged(hasFocus);
+        if (!brokenLibraries) {
+            nativeWindowFocusChanged(hasFocus);
+        }
     }
 
     @Override
@@ -173,7 +228,9 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         if (sensorManager != null && accelerometer != null) {
             unregisterSensorListener(sensorManager, this, accelerometer);
         }
-        nativePause();
+        if (!brokenLibraries) {
+            nativePause();
+        }
     }
 
     @Override
@@ -184,7 +241,9 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
             // and far cheaper than SENSOR_DELAY_FASTEST.
             registerSensorListener(sensorManager, this, accelerometer, SensorManager.SENSOR_DELAY_GAME);
         }
-        nativeResume();
+        if (!brokenLibraries) {
+            nativeResume();
+        }
     }
 
     @Override
@@ -194,8 +253,21 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // density, etc.). Only a final finish should quit the native loop -
         // recreation keeps it alive so the new Activity's surface rebinds to
         // the same SDL_Window without a costly teardown/re-init.
-        nativeDestroy(isFinishing());
+        if (!brokenLibraries) {
+            nativeDestroy(isFinishing());
+        }
         super.onDestroy();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // SDL3's SDLActivity.onTrimMemory reports every trim level as
+        // SDL_EVENT_LOW_MEMORY so the app can drop caches before the OS
+        // starts killing background processes.
+        if (!brokenLibraries) {
+            nativeLowMemory();
+        }
     }
 
     @Override
@@ -286,5 +358,6 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private native void nativeWindowFocusChanged(boolean hasFocus);
     private native void nativePause();
     private native void nativeResume();
+    private native void nativeLowMemory();
     private native void nativeDestroy(boolean finishing);
 }

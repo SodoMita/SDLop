@@ -126,6 +126,17 @@ static void android_HandleResize(int w, int h)
     }
 }
 
+/* SDL3's SDL_SendAppEvent: a data-less app-lifecycle event. SDL_PushEvent
+ * stamps the timestamp, and SDL_main's event watch dispatches these to
+ * callback-style apps immediately (they can arrive while the app is
+ * backgrounded and not polling its queue). */
+static void android_SendAppEvent(SDL_EventType type)
+{
+    SDL_Event event = { 0 };
+    event.type = type;
+    SDL_PushEvent(&event);
+}
+
 /* Map the Activity's natural orientation + display rotation to an SDL
  * orientation. Identical to SDL3's onNativeRotationChanged: a landscape-natural
  * device is offset by 90 degrees, then rotation%360 selects the quadrant. */
@@ -225,12 +236,20 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                     sdlop_android.window->flags |= SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
                 }
+                /* SDL3's Android_OnPause fires WILL + DID back-to-back (Android
+                 * has no separate "will" callback). Apps save state / drop
+                 * caches here; callback-style apps get them immediately. */
+                android_SendAppEvent(SDL_EVENT_WILL_ENTER_BACKGROUND);
+                android_SendAppEvent(SDL_EVENT_DID_ENTER_BACKGROUND);
                 break;
             case SDLOP_ANDROID_EVENT_RESUME:
                 if (sdlop_android.window) {
                     sdlop_android.window->flags &= ~SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_SHOWN, 0, 0);
                 }
+                /* SDL3's Android_OnResume: WILL then DID foreground. */
+                android_SendAppEvent(SDL_EVENT_WILL_ENTER_FOREGROUND);
+                android_SendAppEvent(SDL_EVENT_DID_ENTER_FOREGROUND);
                 break;
             case SDLOP_ANDROID_EVENT_DESTROY:
                 /* Activity destroyed. data1 carries Activity.isFinishing():
@@ -247,7 +266,17 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 }
                 if (ev->data1) {
                     SDLOP_SendQuitEvent();
+                    /* SDL3's Android_OnDestroy: quit, then SDL_EVENT_TERMINATING
+                     * (its event watch delivers TERMINATING to callback-style
+                     * apps even though the queue is about to be abandoned).
+                     * Unlike SDL3 we do not flush the queue first: poll-style
+                     * apps here still need the WINDOW_HIDDEN above to quiesce
+                     * the renderer before they see QUIT. */
+                    android_SendAppEvent(SDL_EVENT_TERMINATING);
                 }
+                break;
+            case SDLOP_ANDROID_EVENT_LOWMEMORY:
+                android_SendAppEvent(SDL_EVENT_LOW_MEMORY);
                 break;
             case SDLOP_ANDROID_EVENT_TOUCH:
                 android_HandleTouch(ev);

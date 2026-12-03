@@ -267,6 +267,18 @@ JNIEXPORT void JNICALL JNI_FN(nativeResume)(JNIEnv *env, jobject thiz)
     SDLOP_Android_PushEvent(&ev);
 }
 
+/* SDL3's SDLActivity.onTrimMemory -> nativeLowMemory: the OS is asking the
+ * process to free memory. Forwarded to the main thread, which fires
+ * SDL_EVENT_LOW_MEMORY (SDL_main's event watch dispatches it to callback-style
+ * apps immediately, even while backgrounded and not polling). */
+JNIEXPORT void JNICALL JNI_FN(nativeLowMemory)(JNIEnv *env, jobject thiz)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_LOWMEMORY;
+    SDLOP_Android_PushEvent(&ev);
+}
+
 JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)
 {
     SDLOP_AndroidEvent ev = { 0 };

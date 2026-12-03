@@ -47,7 +47,8 @@ typedef enum SDLOP_AndroidEventType
     SDLOP_ANDROID_EVENT_INSETS,          /* data1=bottom inset (navigation bar), px */
     SDLOP_ANDROID_EVENT_ACCEL,           /* x,y,pressure reused as accel x,y,z (m/s^2);
                                            * see SDL_ANDROID_SensorDriver in SDL_sensor.c */
-    SDLOP_ANDROID_EVENT_ORIENTATION      /* data1=natural SDL_ORIENTATION_*, data2=rotation deg (0/90/180/270) */
+    SDLOP_ANDROID_EVENT_ORIENTATION,     /* data1=natural SDL_ORIENTATION_*, data2=rotation deg (0/90/180/270) */
+    SDLOP_ANDROID_EVENT_LOWMEMORY        /* no payload; Activity.onTrimMemory -> SDL_EVENT_LOW_MEMORY */
 } SDLOP_AndroidEventType;
 
 typedef struct SDLOP_AndroidEvent
