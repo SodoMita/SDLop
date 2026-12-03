@@ -30,6 +30,42 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
+# ---------------------------------------------------------------------------
+# Subsystem switches, the same shape as SDL's own build:
+#
+#   cmake -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF ...
+#
+# A disabled subsystem drops its sources and its backend, and compiles to the
+# "no devices" stub instead of disappearing: the public API stays callable and
+# linked, reporting an empty device list, which is what SDL does with its dummy
+# driver when a subsystem is off. That keeps a build with -DSDL_JOYSTICK=OFF a
+# valid SDL3 drop-in for an application that merely queries joysticks.
+#
+# Names match SDL's so a build script can pass the same flags to either library.
+# Dependencies are enforced, not silently ignored: Haptic needs Joystick (it
+# borrows joystick-private state), which SDL states as a hard error too.
+# ---------------------------------------------------------------------------
+option(SDL_JOYSTICK "Enable the joystick subsystem" ON)
+option(SDL_HAPTIC   "Enable the haptic subsystem (requires SDL_JOYSTICK)" ON)
+option(SDL_SENSOR   "Enable the sensor subsystem" ON)
+option(SDL_VIDEO    "Enable the video subsystem" ON)
+option(SDL_DIALOG   "Enable the dialog subsystem" ON)
+option(SDL_VULKAN   "Enable Vulkan support" ON)
+option(SDL_OPENGL   "Enable OpenGL support" ON)
+# Video drivers. The driver sources are the bulk of the library, so these are
+# the options that actually shrink a build. Names follow SDL's.
+option(SDL_WAYLAND  "Use the Wayland video driver" ON)
+option(SDL_X11      "Use the X11 video driver" ON)
+option(SDL_KMSDRM   "Use the KMS/DRM video driver" ON)
+option(SDL_FBDEV    "Use the fbdev video driver" ON)
+
+if(SDL_HAPTIC AND NOT SDL_JOYSTICK)
+  message(FATAL_ERROR "SDL_HAPTIC requires SDL_JOYSTICK, which is not enabled")
+endif()
+if((SDL_VULKAN OR SDL_OPENGL) AND NOT SDL_VIDEO)
+  message(FATAL_ERROR "SDL_VULKAN and SDL_OPENGL require SDL_VIDEO, which is not enabled")
+endif()
+
 add_compile_definitions(_GNU_SOURCE)
 add_compile_options(-Wall -Wextra)
 
@@ -313,7 +349,7 @@ if(ANDROID)
     src/SDL_thread.c
     src/SDL_misc.c
     src/SDL_joystick.c
-    src/SDL_joystick_evdev.c
+    src/SDL_gamepad_mapping.c
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
@@ -402,17 +438,44 @@ if(NOT WIN32)
   # Everything in this block needs pkg-config and POSIX system libraries; the
   # Windows build links only Win32 system libraries (see the WIN32 block below).
   find_package(PkgConfig REQUIRED)
+# Each driver's headers are only required when that driver is being built, so
+# -DSDL_WAYLAND=OFF really does build without wayland-client installed.
+if(SDL_WAYLAND)
   pkg_check_modules(WAYLAND_CLIENT REQUIRED wayland-client)
-pkg_check_modules(XKBCOMMON REQUIRED xkbcommon)
-pkg_check_modules(EGL REQUIRED egl)
-pkg_check_modules(GBM REQUIRED gbm)
-pkg_check_modules(LIBDRM REQUIRED libdrm)
-option(SDLOP_VIDEO_X11 "Build the X11 video driver (needs xcb headers; libraries are dlopen'ed)" ON)
-if(SDLOP_VIDEO_X11)
+else()
+  message(STATUS "SDL_WAYLAND=OFF - not requiring wayland-client")
+endif()
+if(SDL_VIDEO)
+  pkg_check_modules(XKBCOMMON REQUIRED xkbcommon)
+else()
+  # sdlop_xkb_dyn.h falls back to SDLOP_HAVE_XKBCOMMON 0 without the headers,
+  # so a video-less build does not need them at all.
+  message(STATUS "SDL_VIDEO=OFF - not requiring xkbcommon")
+  pkg_check_modules(XKBCOMMON xkbcommon)
+endif()
+if(SDL_OPENGL)
+  pkg_check_modules(EGL REQUIRED egl)
+else()
+  message(STATUS "SDL_OPENGL=OFF - not requiring egl")
+endif()
+if(SDL_KMSDRM)
+  pkg_check_modules(GBM REQUIRED gbm)
+  pkg_check_modules(LIBDRM REQUIRED libdrm)
+else()
+  message(STATUS "SDL_KMSDRM=OFF - not requiring gbm/libdrm")
+endif()
+# X11 keeps its older name SDLOP_VIDEO_X11 as an alias for SDL_X11, so existing
+# build scripts that pass -DSDLOP_VIDEO_X11=OFF keep working.
+if(DEFINED SDLOP_VIDEO_X11)
+  set(SDL_X11 ${SDLOP_VIDEO_X11})
+endif()
+set(SDLOP_VIDEO_X11 ${SDL_X11})
+if(SDL_X11)
   pkg_check_modules(X11_XCB xcb xcb-shm xcb-xkb xcb-xinput xcb-randr xcb-render xkbcommon-x11)
   if(NOT X11_XCB_FOUND)
     message(STATUS "xcb headers not found - building without the X11 driver")
     set(SDLOP_VIDEO_X11 OFF)
+    set(SDL_X11 OFF)
   endif()
 endif()
 # GLES2 / Vulkan / wayland-server: optional, for tests/examples/benchmarks
@@ -420,207 +483,216 @@ pkg_check_modules(GLESV2 glesv2)
 find_package(Vulkan QUIET)
 pkg_check_modules(WAYLAND_SERVER wayland-server)
 
-find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner REQUIRED)
-pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
-pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
-pkg_get_variable(WAYLAND_CLIENT_DIR wayland-client pkgdatadir)
-
-set(WL_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/wayland-gen)
-file(MAKE_DIRECTORY ${WL_GEN_DIR})
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/wayland-client-protocol.h ${WL_GEN_DIR}/wayland-client-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
-          ${WAYLAND_CLIENT_DIR}/wayland.xml
-          ${WL_GEN_DIR}/wayland-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} code
-          ${WAYLAND_CLIENT_DIR}/wayland.xml
-          ${WL_GEN_DIR}/wayland-client-protocol.c
-  DEPENDS ${WAYLAND_CLIENT_DIR}/wayland.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/xdg-shell-client-protocol.h ${WL_GEN_DIR}/xdg-shell-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
-          ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
-          ${WL_GEN_DIR}/xdg-shell-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
-          ${WL_GEN_DIR}/xdg-shell-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/pointer-constraints-client-protocol.h ${WL_GEN_DIR}/pointer-constraints-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
-          ${WL_GEN_DIR}/pointer-constraints-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
-          ${WL_GEN_DIR}/pointer-constraints-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/relative-pointer-client-protocol.h ${WL_GEN_DIR}/relative-pointer-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
-          ${WL_GEN_DIR}/relative-pointer-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
-          ${WL_GEN_DIR}/relative-pointer-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml)
-
-# optional window-management protocols (bound when the compositor offers
-# them): server-side decorations, idle inhibit, keyboard-shortcuts inhibit,
-# activation/attention
-set(SDLOP_WL_EXTRA_PROTOCOLS
-  "xdg-decoration|unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
-  "idle-inhibit|unstable/idle-inhibit/idle-inhibit-unstable-v1.xml"
-  "keyboard-shortcuts-inhibit|unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml"
-  "xdg-activation|staging/xdg-activation/xdg-activation-v1.xml"
-  "viewporter|stable/viewporter/viewporter.xml"
-  "primary-selection|unstable/primary-selection/primary-selection-unstable-v1.xml")
-set(SDLOP_WL_EXTRA_OUTPUTS)
-foreach(entry ${SDLOP_WL_EXTRA_PROTOCOLS})
-  string(REPLACE "|" ";" parts "${entry}")
-  list(GET parts 0 proto_name)
-  list(GET parts 1 proto_xml)
-  add_custom_command(
-    OUTPUT ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
-            ${WAYLAND_PROTOCOLS_DIR}/${proto_xml}
-            ${WL_GEN_DIR}/${proto_name}-client-protocol.h
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-            ${WAYLAND_PROTOCOLS_DIR}/${proto_xml}
-            ${WL_GEN_DIR}/${proto_name}-protocol.c
-    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/${proto_xml})
-  list(APPEND SDLOP_WL_EXTRA_OUTPUTS
-    ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c)
-endforeach()
-
-# protocols newer than some distributions' wayland-protocols, vendored
-# like stock SDL3 does (src/video/wayland/protocols)
-set(SDLOP_WL_VENDORED_DIR ${CMAKE_SOURCE_DIR}/src/video/wayland/protocols)
-set(SDLOP_WL_VENDORED_PROTOCOLS
-  fractional-scale-v1
-  text-input-unstable-v3
-  tablet-v2
-  cursor-shape-v1
-  xdg-toplevel-icon-v1
-  xdg-dialog-v1
-  alpha-modifier-v1
-  pointer-warp-v1
-  pointer-gestures-unstable-v1
-  xdg-foreign-unstable-v2)
-foreach(proto_name ${SDLOP_WL_VENDORED_PROTOCOLS})
-  set(proto_xml ${SDLOP_WL_VENDORED_DIR}/${proto_name}.xml)
-  add_custom_command(
-    OUTPUT ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header ${proto_xml} ${WL_GEN_DIR}/${proto_name}-client-protocol.h
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${proto_xml} ${WL_GEN_DIR}/${proto_name}-protocol.c
-    DEPENDS ${proto_xml})
-  add_custom_command(
-    OUTPUT ${WL_GEN_DIR}/${proto_name}-server-protocol.h ${WL_GEN_DIR}/${proto_name}-server-protocol.c
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header ${proto_xml} ${WL_GEN_DIR}/${proto_name}-server-protocol.h
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${proto_xml} ${WL_GEN_DIR}/${proto_name}-server-protocol.c
-    DEPENDS ${proto_xml})
-  list(APPEND SDLOP_WL_EXTRA_OUTPUTS
-    ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c
-    ${WL_GEN_DIR}/${proto_name}-server-protocol.h ${WL_GEN_DIR}/${proto_name}-server-protocol.c)
-endforeach()
-
-# server-side codegen (used only by tests/test_pointer_lock's mini compositor)
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/xdg-shell-server-protocol.h ${WL_GEN_DIR}/xdg-shell-server-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
-          ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
-          ${WL_GEN_DIR}/xdg-shell-server-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
-          ${WL_GEN_DIR}/xdg-shell-server-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/viewporter-server-protocol.h ${WL_GEN_DIR}/viewporter-server-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
-          ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml
-          ${WL_GEN_DIR}/viewporter-server-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml
-          ${WL_GEN_DIR}/viewporter-server-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/pointer-constraints-server-protocol.h ${WL_GEN_DIR}/pointer-constraints-server-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
-          ${WL_GEN_DIR}/pointer-constraints-server-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
-          ${WL_GEN_DIR}/pointer-constraints-server-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/primary-selection-server-protocol.h ${WL_GEN_DIR}/primary-selection-server-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/primary-selection/primary-selection-unstable-v1.xml
-          ${WL_GEN_DIR}/primary-selection-server-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/primary-selection/primary-selection-unstable-v1.xml
-          ${WL_GEN_DIR}/primary-selection-server-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/primary-selection/primary-selection-unstable-v1.xml)
-
-add_custom_command(
-  OUTPUT ${WL_GEN_DIR}/relative-pointer-server-protocol.h ${WL_GEN_DIR}/relative-pointer-server-protocol.c
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
-          ${WL_GEN_DIR}/relative-pointer-server-protocol.h
-  COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
-          ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
-          ${WL_GEN_DIR}/relative-pointer-server-protocol.c
-  DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml)
-
-# wlr virtual-pointer / zwp virtual-keyboard (vendored XMLs, not part of
-# wayland-protocols): used only by test_virtual_input and the developer
-# tools, generated on demand when one of them is built
-set(SDLOP_WL_VIRTUAL_POINTER_XML ${CMAKE_SOURCE_DIR}/tests/protocols/wlr-virtual-pointer-unstable-v1.xml)
-set(SDLOP_WL_VIRTUAL_KEYBOARD_XML ${CMAKE_SOURCE_DIR}/tests/protocols/virtual-keyboard-unstable-v1.xml)
-if (EXISTS ${SDLOP_WL_VIRTUAL_POINTER_XML} AND EXISTS ${SDLOP_WL_VIRTUAL_KEYBOARD_XML})
-  set(SDLOP_WL_VIRTUAL_INPUT_PROTOCOLS ON)
-  add_custom_command(
-    OUTPUT ${WL_GEN_DIR}/wlr-virtual-pointer-client-protocol.h ${WL_GEN_DIR}/wlr-virtual-pointer-protocol.c
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header ${SDLOP_WL_VIRTUAL_POINTER_XML}
-            ${WL_GEN_DIR}/wlr-virtual-pointer-client-protocol.h
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${SDLOP_WL_VIRTUAL_POINTER_XML}
-            ${WL_GEN_DIR}/wlr-virtual-pointer-protocol.c
-    DEPENDS ${SDLOP_WL_VIRTUAL_POINTER_XML})
-  add_custom_command(
-    OUTPUT ${WL_GEN_DIR}/virtual-keyboard-client-protocol.h ${WL_GEN_DIR}/virtual-keyboard-protocol.c
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header ${SDLOP_WL_VIRTUAL_KEYBOARD_XML}
-            ${WL_GEN_DIR}/virtual-keyboard-client-protocol.h
-    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${SDLOP_WL_VIRTUAL_KEYBOARD_XML}
-            ${WL_GEN_DIR}/virtual-keyboard-protocol.c
-    DEPENDS ${SDLOP_WL_VIRTUAL_KEYBOARD_XML})
+# wayland-scanner and the protocol descriptions are only needed to generate the
+# Wayland driver's protocol glue, so SDL_WAYLAND=OFF must not require them.
+if(SDL_WAYLAND)
+  find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner REQUIRED)
+  pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
+  pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+  pkg_get_variable(WAYLAND_CLIENT_DIR wayland-client pkgdatadir)
 else()
-  set(SDLOP_WL_VIRTUAL_INPUT_PROTOCOLS OFF)
+  message(STATUS "SDL_WAYLAND=OFF - skipping wayland-scanner and protocol generation")
 endif()
 
-add_custom_target(sdlop_wayland_protocols
-  DEPENDS ${WL_GEN_DIR}/wayland-client-protocol.h
-          ${WL_GEN_DIR}/xdg-shell-client-protocol.h
-          ${WL_GEN_DIR}/xdg-shell-protocol.c
-          ${WL_GEN_DIR}/pointer-constraints-client-protocol.h
-          ${WL_GEN_DIR}/pointer-constraints-protocol.c
-          ${WL_GEN_DIR}/relative-pointer-client-protocol.h
-          ${WL_GEN_DIR}/relative-pointer-protocol.c
-          ${WL_GEN_DIR}/xdg-shell-server-protocol.h
-          ${WL_GEN_DIR}/xdg-shell-server-protocol.c
-          ${WL_GEN_DIR}/pointer-constraints-server-protocol.h
-          ${WL_GEN_DIR}/pointer-constraints-server-protocol.c
-          ${WL_GEN_DIR}/relative-pointer-server-protocol.h
-          ${WL_GEN_DIR}/relative-pointer-server-protocol.c
-          ${WL_GEN_DIR}/primary-selection-server-protocol.h
-          ${WL_GEN_DIR}/primary-selection-server-protocol.c
-          ${SDLOP_WL_EXTRA_OUTPUTS})
+# --- Wayland protocol generation (only when the driver is built) ---
+if(SDL_WAYLAND)
+  set(WL_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/wayland-gen)
+  file(MAKE_DIRECTORY ${WL_GEN_DIR})
 
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/wayland-client-protocol.h ${WL_GEN_DIR}/wayland-client-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
+            ${WAYLAND_CLIENT_DIR}/wayland.xml
+            ${WL_GEN_DIR}/wayland-client-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} code
+            ${WAYLAND_CLIENT_DIR}/wayland.xml
+            ${WL_GEN_DIR}/wayland-client-protocol.c
+    DEPENDS ${WAYLAND_CLIENT_DIR}/wayland.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/xdg-shell-client-protocol.h ${WL_GEN_DIR}/xdg-shell-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
+            ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
+            ${WL_GEN_DIR}/xdg-shell-client-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
+            ${WL_GEN_DIR}/xdg-shell-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/pointer-constraints-client-protocol.h ${WL_GEN_DIR}/pointer-constraints-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+            ${WL_GEN_DIR}/pointer-constraints-client-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+            ${WL_GEN_DIR}/pointer-constraints-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/relative-pointer-client-protocol.h ${WL_GEN_DIR}/relative-pointer-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+            ${WL_GEN_DIR}/relative-pointer-client-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+            ${WL_GEN_DIR}/relative-pointer-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml)
+
+  # optional window-management protocols (bound when the compositor offers
+  # them): server-side decorations, idle inhibit, keyboard-shortcuts inhibit,
+  # activation/attention
+  set(SDLOP_WL_EXTRA_PROTOCOLS
+    "xdg-decoration|unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
+    "idle-inhibit|unstable/idle-inhibit/idle-inhibit-unstable-v1.xml"
+    "keyboard-shortcuts-inhibit|unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml"
+    "xdg-activation|staging/xdg-activation/xdg-activation-v1.xml"
+    "viewporter|stable/viewporter/viewporter.xml"
+    "primary-selection|unstable/primary-selection/primary-selection-unstable-v1.xml")
+  set(SDLOP_WL_EXTRA_OUTPUTS)
+  foreach(entry ${SDLOP_WL_EXTRA_PROTOCOLS})
+    string(REPLACE "|" ";" parts "${entry}")
+    list(GET parts 0 proto_name)
+    list(GET parts 1 proto_xml)
+    add_custom_command(
+      OUTPUT ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header
+              ${WAYLAND_PROTOCOLS_DIR}/${proto_xml}
+              ${WL_GEN_DIR}/${proto_name}-client-protocol.h
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+              ${WAYLAND_PROTOCOLS_DIR}/${proto_xml}
+              ${WL_GEN_DIR}/${proto_name}-protocol.c
+      DEPENDS ${WAYLAND_PROTOCOLS_DIR}/${proto_xml})
+    list(APPEND SDLOP_WL_EXTRA_OUTPUTS
+      ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c)
+  endforeach()
+
+  # protocols newer than some distributions' wayland-protocols, vendored
+  # like stock SDL3 does (src/video/wayland/protocols)
+  set(SDLOP_WL_VENDORED_DIR ${CMAKE_SOURCE_DIR}/src/video/wayland/protocols)
+  set(SDLOP_WL_VENDORED_PROTOCOLS
+    fractional-scale-v1
+    text-input-unstable-v3
+    tablet-v2
+    cursor-shape-v1
+    xdg-toplevel-icon-v1
+    xdg-dialog-v1
+    alpha-modifier-v1
+    pointer-warp-v1
+    pointer-gestures-unstable-v1
+    xdg-foreign-unstable-v2)
+  foreach(proto_name ${SDLOP_WL_VENDORED_PROTOCOLS})
+    set(proto_xml ${SDLOP_WL_VENDORED_DIR}/${proto_name}.xml)
+    add_custom_command(
+      OUTPUT ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header ${proto_xml} ${WL_GEN_DIR}/${proto_name}-client-protocol.h
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${proto_xml} ${WL_GEN_DIR}/${proto_name}-protocol.c
+      DEPENDS ${proto_xml})
+    add_custom_command(
+      OUTPUT ${WL_GEN_DIR}/${proto_name}-server-protocol.h ${WL_GEN_DIR}/${proto_name}-server-protocol.c
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header ${proto_xml} ${WL_GEN_DIR}/${proto_name}-server-protocol.h
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${proto_xml} ${WL_GEN_DIR}/${proto_name}-server-protocol.c
+      DEPENDS ${proto_xml})
+    list(APPEND SDLOP_WL_EXTRA_OUTPUTS
+      ${WL_GEN_DIR}/${proto_name}-client-protocol.h ${WL_GEN_DIR}/${proto_name}-protocol.c
+      ${WL_GEN_DIR}/${proto_name}-server-protocol.h ${WL_GEN_DIR}/${proto_name}-server-protocol.c)
+  endforeach()
+
+  # server-side codegen (used only by tests/test_pointer_lock's mini compositor)
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/xdg-shell-server-protocol.h ${WL_GEN_DIR}/xdg-shell-server-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
+            ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
+            ${WL_GEN_DIR}/xdg-shell-server-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml
+            ${WL_GEN_DIR}/xdg-shell-server-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/viewporter-server-protocol.h ${WL_GEN_DIR}/viewporter-server-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
+            ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml
+            ${WL_GEN_DIR}/viewporter-server-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml
+            ${WL_GEN_DIR}/viewporter-server-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/pointer-constraints-server-protocol.h ${WL_GEN_DIR}/pointer-constraints-server-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+            ${WL_GEN_DIR}/pointer-constraints-server-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+            ${WL_GEN_DIR}/pointer-constraints-server-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/primary-selection-server-protocol.h ${WL_GEN_DIR}/primary-selection-server-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/primary-selection/primary-selection-unstable-v1.xml
+            ${WL_GEN_DIR}/primary-selection-server-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/primary-selection/primary-selection-unstable-v1.xml
+            ${WL_GEN_DIR}/primary-selection-server-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/primary-selection/primary-selection-unstable-v1.xml)
+
+  add_custom_command(
+    OUTPUT ${WL_GEN_DIR}/relative-pointer-server-protocol.h ${WL_GEN_DIR}/relative-pointer-server-protocol.c
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+            ${WL_GEN_DIR}/relative-pointer-server-protocol.h
+    COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code
+            ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+            ${WL_GEN_DIR}/relative-pointer-server-protocol.c
+    DEPENDS ${WAYLAND_PROTOCOLS_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml)
+
+  # wlr virtual-pointer / zwp virtual-keyboard (vendored XMLs, not part of
+  # wayland-protocols): used only by test_virtual_input and the developer
+  # tools, generated on demand when one of them is built
+  set(SDLOP_WL_VIRTUAL_POINTER_XML ${CMAKE_SOURCE_DIR}/tests/protocols/wlr-virtual-pointer-unstable-v1.xml)
+  set(SDLOP_WL_VIRTUAL_KEYBOARD_XML ${CMAKE_SOURCE_DIR}/tests/protocols/virtual-keyboard-unstable-v1.xml)
+  if (EXISTS ${SDLOP_WL_VIRTUAL_POINTER_XML} AND EXISTS ${SDLOP_WL_VIRTUAL_KEYBOARD_XML})
+    set(SDLOP_WL_VIRTUAL_INPUT_PROTOCOLS ON)
+    add_custom_command(
+      OUTPUT ${WL_GEN_DIR}/wlr-virtual-pointer-client-protocol.h ${WL_GEN_DIR}/wlr-virtual-pointer-protocol.c
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header ${SDLOP_WL_VIRTUAL_POINTER_XML}
+              ${WL_GEN_DIR}/wlr-virtual-pointer-client-protocol.h
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${SDLOP_WL_VIRTUAL_POINTER_XML}
+              ${WL_GEN_DIR}/wlr-virtual-pointer-protocol.c
+      DEPENDS ${SDLOP_WL_VIRTUAL_POINTER_XML})
+    add_custom_command(
+      OUTPUT ${WL_GEN_DIR}/virtual-keyboard-client-protocol.h ${WL_GEN_DIR}/virtual-keyboard-protocol.c
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} client-header ${SDLOP_WL_VIRTUAL_KEYBOARD_XML}
+              ${WL_GEN_DIR}/virtual-keyboard-client-protocol.h
+      COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${SDLOP_WL_VIRTUAL_KEYBOARD_XML}
+              ${WL_GEN_DIR}/virtual-keyboard-protocol.c
+      DEPENDS ${SDLOP_WL_VIRTUAL_KEYBOARD_XML})
+  else()
+    set(SDLOP_WL_VIRTUAL_INPUT_PROTOCOLS OFF)
+  endif()
+
+  add_custom_target(sdlop_wayland_protocols
+    DEPENDS ${WL_GEN_DIR}/wayland-client-protocol.h
+            ${WL_GEN_DIR}/xdg-shell-client-protocol.h
+            ${WL_GEN_DIR}/xdg-shell-protocol.c
+            ${WL_GEN_DIR}/pointer-constraints-client-protocol.h
+            ${WL_GEN_DIR}/pointer-constraints-protocol.c
+            ${WL_GEN_DIR}/relative-pointer-client-protocol.h
+            ${WL_GEN_DIR}/relative-pointer-protocol.c
+            ${WL_GEN_DIR}/xdg-shell-server-protocol.h
+            ${WL_GEN_DIR}/xdg-shell-server-protocol.c
+            ${WL_GEN_DIR}/pointer-constraints-server-protocol.h
+            ${WL_GEN_DIR}/pointer-constraints-server-protocol.c
+            ${WL_GEN_DIR}/relative-pointer-server-protocol.h
+            ${WL_GEN_DIR}/relative-pointer-server-protocol.c
+            ${WL_GEN_DIR}/primary-selection-server-protocol.h
+            ${WL_GEN_DIR}/primary-selection-server-protocol.c
+            ${SDLOP_WL_EXTRA_OUTPUTS})
+
+endif()
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
@@ -672,31 +744,62 @@ set(SDLop_SOURCES
   src/video/sdlop_gl_offload.c
   src/video/sdlop_vk_offload.c
   src/video/sdlop_egl_dyn.c
-  src/video/wayland/sdlop_wayland.c
-  src/video/wayland/sdlop_wayland_clipboard.c
-  src/video/wayland/sdlop_wayland_textinput.c
-  src/video/wayland/sdlop_wayland_tablet.c
-  src/video/wayland/sdlop_wayland_dyn.c
-  src/video/wayland/sdlop_wayland_gl.c
-  src/video/wayland/sdlop_wayland_vulkan.c
-  src/video/wayland/sdlop_wayland_protos.c
-  src/video/kmsdrm/sdlop_kmsdrm.c
-  src/video/kmsdrm/sdlop_kmsdrm_atomic.c
-  src/video/kmsdrm/sdlop_kmsdrm_dyn.c
-  src/video/kmsdrm/sdlop_kmsdrm_gl.c
-  src/video/kmsdrm/sdlop_kmsdrm_vulkan.c
   src/video/sdlop_xcursor.c
-  src/video/fbdev/sdlop_fbdev.c
   src/video/dummy/sdlop_dummy.c
 )
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+
+if(SDL_WAYLAND)
+  list(APPEND SDLop_SOURCES
+    src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_clipboard.c
+    src/video/wayland/sdlop_wayland_textinput.c
+    src/video/wayland/sdlop_wayland_tablet.c
+    src/video/wayland/sdlop_wayland_dyn.c
+    src/video/wayland/sdlop_wayland_gl.c
+    src/video/wayland/sdlop_wayland_vulkan.c
+    src/video/wayland/sdlop_wayland_protos.c)
+endif()
+if(SDL_KMSDRM)
+  list(APPEND SDLop_SOURCES
+    src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_atomic.c
+    src/video/kmsdrm/sdlop_kmsdrm_dyn.c
+    src/video/kmsdrm/sdlop_kmsdrm_gl.c
+    src/video/kmsdrm/sdlop_kmsdrm_vulkan.c)
+endif()
+if(SDL_FBDEV)
+  list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev.c)
+endif()
+# Which joystick backend gets compiled. SDL_JOYSTICK=OFF still keeps the core
+# (src/SDL_joystick.c) so the public API stays callable and linked -- that is
+# what SDL does with its dummy driver when a subsystem is disabled -- but the
+# evdev backend is not built at all.
+if(SDL_JOYSTICK AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND SDLop_SOURCES src/SDL_joystick_evdev.c)
 else()
   list(APPEND SDLop_SOURCES src/SDL_joystick_dummy_backend.c)
 endif()
 
-set(SDLop_VIDEO_DEFS SDLop_VIDEO_WAYLAND=1 SDLop_VIDEO_KMSDRM=1 SDLop_VIDEO_FBDEV=1)
-if(SDLOP_VIDEO_X11)
+# The subsystem switches reach the C code as SDL's own DISABLED macros, so a
+# source file can ask "is this subsystem off?" exactly as it would in SDL3.
+set(SDLop_SUBSYSTEM_DEFS)
+foreach(_sub JOYSTICK HAPTIC SENSOR VIDEO DIALOG)
+  if(NOT SDL_${_sub})
+    list(APPEND SDLop_SUBSYSTEM_DEFS SDL_${_sub}_DISABLED=1)
+  endif()
+endforeach()
+
+set(SDLop_VIDEO_DEFS SDLop_VIDEO_DUMMY=1)
+if(SDL_WAYLAND)
+  list(APPEND SDLop_VIDEO_DEFS SDLop_VIDEO_WAYLAND=1)
+endif()
+if(SDL_KMSDRM)
+  list(APPEND SDLop_VIDEO_DEFS SDLop_VIDEO_KMSDRM=1)
+endif()
+if(SDL_FBDEV)
+  list(APPEND SDLop_VIDEO_DEFS SDLop_VIDEO_FBDEV=1)
+endif()
+if(SDL_X11)
   list(APPEND SDLop_SOURCES
     src/video/x11/sdlop_x11.c
     src/video/x11/sdlop_x11_dyn.c
@@ -797,7 +900,7 @@ set(SDLop_LIB_INCS
 
 add_library(sdlop STATIC ${SDLop_SOURCES})
 add_library(SDLop::SDLop ALIAS sdlop)
-if(NOT WIN32)
+if(SDL_WAYLAND AND NOT WIN32)
   add_dependencies(sdlop sdlop_wayland_protocols)
 endif()
 
@@ -810,10 +913,10 @@ target_include_directories(sdlop PRIVATE
   ${WL_GEN_DIR}
   ${SDLop_LIB_INCS})
 target_link_libraries(sdlop PUBLIC ${SDLop_LIB_DEPS})
-target_compile_definitions(sdlop PUBLIC ${SDLop_VIDEO_DEFS})
+target_compile_definitions(sdlop PUBLIC ${SDLop_VIDEO_DEFS} ${SDLop_SUBSYSTEM_DEFS})
 
 add_library(sdlop_shared SHARED ${SDLop_SOURCES})
-if(NOT WIN32)
+if(SDL_WAYLAND AND NOT WIN32)
   add_dependencies(sdlop_shared sdlop_wayland_protocols)
 endif()
 set_target_properties(sdlop_shared PROPERTIES OUTPUT_NAME SDLop)
@@ -1090,7 +1193,7 @@ if(SDLop_BUILD_TESTS)
     # X11 driver integration test (needs a running X server, e.g. xvfb-run;
     # skips without DISPLAY). Only the *test* links xcb/xcb-xtest - it drives
     # input through XTest and verifies state from its own connection.
-    if(SDLOP_VIDEO_X11)
+    if(SDL_X11)
       pkg_check_modules(X11_TEST_DEPS xcb xcb-xtest)
       if(X11_TEST_DEPS_FOUND)
         add_executable(test_x11 tests/test_x11.c)
