@@ -76,11 +76,15 @@ extern void sdlop_host_request_frame(void) SDLOP_WEB_IMPORT(sdlop_host_request_f
 /* entry point returned: hand the process exit code to the host */
 extern void sdlop_host_exit(int code) SDLOP_WEB_IMPORT(sdlop_host_exit);
 
-extern void sdlop_host_open_url(const char *url) SDLOP_WEB_IMPORT(sdlop_host_open_url);
+/* open a URL in a new tab: 1 when the page accepted it, 0 when it refused
+ * (unsupported scheme, or the browser blocked the call) */
+extern int sdlop_host_open_url(const char *url) SDLOP_WEB_IMPORT(sdlop_host_open_url);
 /* battery state: 0..1, or < 0 when the browser does not expose it */
 extern double sdlop_host_battery_level(void) SDLOP_WEB_IMPORT(sdlop_host_battery_level);
 extern int sdlop_host_battery_charging(void) SDLOP_WEB_IMPORT(sdlop_host_battery_charging);
-/* evaluate JavaScript in the page (test hook: synthetic DOM events) */
+/* evaluate JavaScript in the page (test hook: synthetic DOM events). Only a
+ * host loaded with loadSDLop({ allowEval: true }) runs it: a page that embeds a
+ * third-party module should not hand it an unrestricted eval(). */
 extern void sdlop_host_eval(const char *js) SDLOP_WEB_IMPORT(sdlop_host_eval);
 
 /* Sensors. The page's DeviceMotionEvent is the only source: `kind` is an

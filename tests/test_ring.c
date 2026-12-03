@@ -27,6 +27,7 @@
 static uint64_t storage[CAPACITY];
 static SDLOP_Ring ring;
 
+#if !SDLOP_WEB
 static int SDLCALL producer(void *arg)
 {
     (void)arg;
@@ -37,6 +38,7 @@ static int SDLCALL producer(void *arg)
     }
     return 0;
 }
+#endif /* !SDLOP_WEB: the web build drains the ring on one thread */
 
 int main(void)
 {

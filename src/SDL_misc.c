@@ -539,8 +539,11 @@ bool SDL_OpenURL(const char *url)
     }
 #if defined(SDLOP_WEB)
     /* an over-long URL is truncated rather than allowed to run off the end
-     * of the shared scratch arena */
-    sdlop_host_open_url(SDLOP_WebCopyString(url));
+     * of the shared scratch arena. The runtime only opens http(s) URLs: a page
+     * that embeds the module must not be talked into javascript: or data: */
+    if (!sdlop_host_open_url(SDLOP_WebCopyString(url))) {
+        return SDL_SetError("Unsupported URL scheme (only http: and https: are opened)");
+    }
     return true;
 #elif defined(_WIN32)
     wchar_t wurl[2048];

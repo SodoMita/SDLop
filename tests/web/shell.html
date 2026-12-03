@@ -38,6 +38,9 @@
     const app = await loadSDLop({
       wasm,
       jspi,
+      /* the tests drive synthetic DOM events through sdlop_host_eval(); a page
+       * that runs a module it does not trust leaves this off (the default) */
+      allowEval: true,
       onLog(line) {
         test.log.push(line);
         out.textContent += line + "\n";

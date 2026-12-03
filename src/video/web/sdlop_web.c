@@ -434,6 +434,18 @@ static bool web_set_surface_size(SDL_Window *window, int width, int height)
     if (!window || !window->surface) {
         return true;
     }
+    if (width <= 0 || height <= 0) {
+        /* Nothing to show: free the pixels and drop the pointer. realloc(p, 0)
+         * is allowed to free and return NULL, which would leave a dangling
+         * pointer behind. (No caller reaches this today - zero-sized resizes are
+         * rejected earlier - but the arithmetic below must not rely on it.) */
+        SDL_free(window->surface->pixels);
+        window->surface->pixels = NULL;
+        window->surface->w = 0;
+        window->surface->h = 0;
+        window->surface->pitch = 0;
+        return true;
+    }
     void *pixels = realloc(window->surface->pixels, (size_t)width * 4u * (size_t)height);
     if (!pixels) {
         return SDL_OutOfMemory();

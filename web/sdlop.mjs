@@ -282,7 +282,12 @@ export class SDLopHost {
          * which is what the host ABI carries. */
         this.sensorWatches = new Set();
         this.sensorListener = null;
-        this.motionPermission = null;
+        /* "granted" / "denied" once the platform has decided for good, null
+         * while undecided; the error text of a refused attempt is kept apart,
+         * because "asked too early" is not a verdict */
+        this.motionPermissionState = null;
+        this.motionPermissionError = null;
+        this.motionPermissionPromise = null;
 
         this.canvases = new Map(); /* handle -> { canvas, listening, locked } */
         this.nextCanvas = 0;
@@ -669,9 +674,42 @@ export class SDLopHost {
         return entry ? entry.canvas : null;
     }
 
+    /* Evaluating JavaScript in the page is a test hook, not something a game
+     * needs, and it is unrestricted by nature: a module that the page does not
+     * trust (a mod, a downloaded map, somebody else's wasm) would otherwise run
+     * arbitrary script in the host page. Opt in with loadSDLop({ allowEval:
+     * true }); the test shell does. */
     evaluate(js) {
+        if (!this.options.allowEval) {
+            this.emit("sdlop: sdlop_host_eval is disabled; pass allowEval: true to loadSDLop()\n");
+            return undefined;
+        }
         /* eslint-disable-next-line no-eval */
-        (0, eval)(js);
+        return (0, eval)(js);
+    }
+
+    /* window.open() with no scheme check would let a module open javascript: or
+     * data: URLs in a new tab - the tab is same-origin, so that is a way to run
+     * script in the page that embeds us. Only http(s) leaves the sandbox. */
+    openURL(url) {
+        const win = typeof window !== "undefined" ? window : null;
+        if (!win || typeof win.open !== "function") {
+            return false;
+        }
+        let parsed;
+        try {
+            const base = typeof location !== "undefined" && location.href ? location.href : undefined;
+            parsed = new URL(String(url), base);
+        } catch (error) {
+            this.emit("sdlop: SDL_OpenURL: not a URL: " + String(url) + "\n");
+            return false;
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            this.emit("sdlop: SDL_OpenURL: refusing the '" + parsed.protocol + "' scheme (http/https only)\n");
+            return false;
+        }
+        win.open(parsed.href, "_blank", "noopener");
+        return true;
     }
 
     /* ---------- sdlop_web imports ---------- */
@@ -1139,11 +1177,7 @@ export class SDLopHost {
                 host.finish(code);
             },
             sdlop_host_open_url(ptr) {
-                const url = host.memory.string(ptr);
-                const win = typeof window !== "undefined" ? window : null;
-                if (win && typeof win.open === "function") {
-                    win.open(url, "_blank", "noopener");
-                }
+                return host.openURL(host.memory.string(ptr)) ? 1 : 0;
             },
             sdlop_host_battery_level() {
                 return host.battery && typeof host.battery.level === "number" ? host.battery.level : -1;
@@ -1837,26 +1871,47 @@ export class SDLopHost {
     }
 
     /* iOS 13+ gates motion behind a permission that only a user gesture can
-     * grant. Ask when a watch starts; if the page has had no gesture yet the
-     * promise rejects, and the app sees no data until someone calls
-     * host.requestMotionPermission() from a click/keydown handler. */
+     * grant, so the request made when a watch starts usually fails. Ask again on
+     * the next call instead of caching that failure: the app is expected to call
+     * host.requestMotionPermission() from a click/keydown handler after the
+     * first "prompt" answer.
+     *
+     * Resolves to a permission state, never to an error message:
+     *   "granted" - readings will arrive
+     *   "denied"  - the platform said no for good; do not ask again
+     *   "prompt"  - not decided (no gesture yet, or the request failed); ask
+     *               again later. The reason is in motionPermissionError. */
     requestMotionPermission() {
         const win = this.sensorPage();
         if (!win || typeof win.DeviceMotionEvent.requestPermission !== "function") {
-            return Promise.resolve("granted");
+            return Promise.resolve("granted"); /* no gate on this platform */
         }
-        if (!this.motionPermission) {
-            this.motionPermission = Promise.resolve()
+        if (this.motionPermissionState === "granted" || this.motionPermissionState === "denied") {
+            return Promise.resolve(this.motionPermissionState);
+        }
+        if (!this.motionPermissionPromise) {
+            this.motionPermissionPromise = Promise.resolve()
                 .then(() => win.DeviceMotionEvent.requestPermission())
-                .catch((error) => String(error && error.message ? error.message : error));
+                .then((state) => (state === "granted" || state === "denied") ? state : "prompt",
+                      (error) => {
+                          /* "requires a user gesture" is not a verdict: keep the
+                           * state at "prompt" so the next call tries again (and
+                           * keep the text for the log) */
+                          this.motionPermissionError = String(error && error.message ? error.message : error);
+                          return "prompt";
+                      })
+                .then((state) => {
+                    this.motionPermissionState = state;
+                    this.motionPermissionPromise = null;
+                    if (state !== "granted") {
+                        this.emit("sdlop: motion permission is '" + state + "'" +
+                            (this.motionPermissionError ? " (" + this.motionPermissionError + ")" : "") +
+                            "; sensors stay silent until requestMotionPermission() is called from a user gesture\n");
+                    }
+                    return state;
+                });
         }
-        return this.motionPermission.then((state) => {
-            if (state !== "granted") {
-                this.emit("sdlop: motion permission is '" + state + "'; sensors stay silent until " +
-                    "requestMotionPermission() is called from a user gesture");
-            }
-            return state;
-        });
+        return this.motionPermissionPromise;
     }
 
     onDeviceMotion(event) {
@@ -1924,6 +1979,8 @@ export class SDLopHost {
                 this.sensorListener = (event) => this.onDeviceMotion(event);
                 win.addEventListener("devicemotion", this.sensorListener);
             }
+            /* fire and forget: requestMotionPermission() resolves to a state,
+             * it never rejects */
             this.requestMotionPermission();
         } else {
             this.sensorWatches.delete(kind);

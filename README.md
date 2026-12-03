@@ -532,9 +532,24 @@ Notes:
   `SDL_STANDARD_GRAVITY` (`accelerationIncludingGravity - acceleration`, scaled),
   and `rotationRate` becomes rad/s with `alpha/beta/gamma` mapped to `x/y/z`. A
   reading the page reports as `null` is skipped rather than reported as zero.
-  iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture: the
-  runtime asks when a watch starts and, if that was too early, `await
-  host.requestMotionPermission()` from a click handler;
+  iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture, so
+  the request made when a watch starts usually fails; `await
+  host.requestMotionPermission()` from a click handler then asks again and
+  resolves to `"granted"`, `"denied"` or `"prompt"` (a refusal for want of a
+  gesture is not cached as a verdict, and `"denied"` is final);
+
+  Two consequences of copying SDL3 exactly, worth knowing before reading the
+  numbers as an inertial measurement:
+
+  * the gyroscope's `x/y/z` are SDL3's mapping of the DOM's `alpha/beta/gamma`,
+    which the DOM defines as rotation about the device's z/x/y axes. The gyro
+    frame therefore differs from the accelerometer frame by that relabelling -
+    it is SDL3's convention, kept so a page and a desktop read alike;
+  * the gravity part is scaled by the *sum* of the absolute components, not by
+    the vector length (SDL3's formula). Along an axis the reading is exactly
+    `SDL_STANDARD_GRAVITY`; an oblique device reads low - about 7.7 m/s² at
+    (-2.5, 0.5, 9.6) instead of 9.81. Tilt thresholds should be tuned against
+    bytes, not against physics;
 * sensors keep working in a background tab only as well as `DeviceMotionEvent`
   does - the browser stops delivering while the page is hidden, so an app should
   not treat a gap in readings as "still". The API is the ordinary one, so the
@@ -700,6 +715,14 @@ Notes:
 * strings the library hands the page - window titles, `SDL_OpenURL` - are
   copied into the runtime's fixed 4096-byte arena with a bound, so a long title
   is truncated instead of running off the end of it;
+* `SDL_OpenURL()` only opens `http:` and `https:` URLs: a page that runs a
+  module it does not fully trust must not be talked into `javascript:` or
+  `data:` (they execute in the page's own origin). A refused URL makes
+  `SDL_OpenURL()` return `false` with an error;
+* `sdlop_host_eval()` - the test hook that evaluates JavaScript in the page - is
+  off unless the host opts in with `loadSDLop({ allowEval: true })`, which
+  `tests/web/shell.html` and `run_node_test.mjs` do. A page that embeds somebody
+  else's module never has to hand it an unrestricted `eval()`;
 * the web build carries its own `SDL_qsort_r` (wasi-libc has no `qsort_r`):
   the partition is three-way, so 10k equal keys cost ~10k comparisons instead
   of the ~50M a two-way partition needs;
@@ -709,7 +732,10 @@ Notes:
 `tests/web/` is the whole harness: `shell.html` (a `#canvas` and nothing else),
 `run_node_test.mjs` (runs a module under node: no DOM, so the dummy driver) and
 `run_browser_test.mjs` (serves the build directory and drives headless Chromium
-through puppeteer-core). `test_web` covers both environments - node: dummy
+through puppeteer-core). `test_host_policy.mjs` checks the runtime's own
+guard rails without a module or a browser: the `allowEval` gate, the
+`SDL_OpenURL()` scheme allowlist, and the iOS motion-permission state machine
+(a request refused for want of a gesture must not be cached). `test_web` covers both environments - node: dummy
 driver + keymap table + sorting + timers; browser: window on `#canvas`, synthetic
 `KeyboardEvent`/`MouseEvent`/`WheelEvent` injected with `sdlop_host_eval()`
 flowing through the DOM listeners into the SDL queue (including a canvas shown at
@@ -789,9 +815,15 @@ Highlights:
   `SDL_MAIN_USE_CALLBACKS` instead: a blocking loop only works where the
   browser can suspend the wasm stack (JSPI), so the callback entry point stays
   the portable route,
-  and `tests/web/run_browser_test.mjs --alive` loads both examples in Chromium
-  and checks the tab still answers, so the two artefacts someone opens first
-  are tested rather than assumed.
+  and `tests/web/run_browser_test.mjs --alive` loads the examples in Chromium
+  and checks the tab still answers, so the artefacts someone opens first are
+  tested rather than assumed.
+- `examples/snake.c` — complete game, and the end-to-end consumer of the sensor
+  path: `SDL_GetSensors` → `SDL_OpenSensor` → `SDL_GetSensorData` /
+  `SDL_EVENT_SENSOR_UPDATE` → `SDL_CloseSensor`, steering by tilt where a
+  browser (or a phone) has an accelerometer and by arrows/WASD everywhere else.
+  Built for the web with `SDL_MAIN_USE_CALLBACKS`, like the other examples, and
+  loaded in Chromium by `--alive` so the sensor build is exercised, not assumed.
 - `examples/wasd.c` — asyncinput-style: raw callback drives movement, with
   automatic SDL-queue fallback when raw input is unavailable (on X11/Wayland
   run it with `SDLOP_RAW_INPUT=1` for the raw path).

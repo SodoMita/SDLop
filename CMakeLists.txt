@@ -194,6 +194,13 @@ if(SDLOP_WEB_BUILD)
     add_test(NAME test_web_no_pthread
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/check_no_pthread.mjs .)
+    # Policies that protect the page rather than the module: sdlop_host_eval()
+    # is opt-in, SDL_OpenURL() only opens http(s), and the iOS motion-permission
+    # state machine does not cache a request that was refused for want of a
+    # gesture. Pure JavaScript, so it needs no wasm module.
+    add_test(NAME test_host_policy
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_host_policy.mjs .)
     # the SDL_MAIN_USE_CALLBACKS loop needs the host's requestAnimationFrame,
     # which only a browser has: run that one there as well
     add_test(NAME test_web_frames_browser
@@ -243,7 +250,7 @@ if(SDLOP_WEB_BUILD)
   if(SDLop_BUILD_EXAMPLES)
     # The examples are what someone opens first on the web target, so they use
     # SDL_MAIN_USE_CALLBACKS there: a blocking main() loop freezes the tab.
-    foreach(ex window surface_plasma)
+    foreach(ex window surface_plasma snake)
       add_executable(${ex} examples/${ex}.c)
       set_target_properties(${ex} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${ex} PRIVATE sdlop m)
@@ -251,14 +258,14 @@ if(SDLOP_WEB_BUILD)
     endforeach()
     # ... and that is tested, not assumed: load each example in a browser, wait
     # a few seconds and ask the page a question. A blocked module never answers.
-    foreach(ex window surface_plasma)
+    foreach(ex window surface_plasma snake)
       add_test(NAME example_${ex}_browser
                COMMAND ${SDLOP_NODE_EXECUTABLE}
                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                        --module ${ex}.wasm --alive 3)
     endforeach()
     set_tests_properties(example_window_browser example_surface_plasma_browser
-                         PROPERTIES TIMEOUT 180)
+                         example_snake_browser PROPERTIES TIMEOUT 180)
   endif()
 
   return()

@@ -34,7 +34,8 @@ async function main(argv) {
         return 2;
     }
     const bytes = await readFile(path);
-    const app = await runtime.loadSDLop({ wasm: bytes });
+    /* the tests use sdlop_host_eval() to fake DOM events */
+    const app = await runtime.loadSDLop({ wasm: bytes, allowEval: true });
     const code = await app.start();
     if (app.error) {
         console.error(app.error);

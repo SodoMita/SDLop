@@ -1040,6 +1040,7 @@ void SDL_qsort(void *base, size_t nmemb, size_t size, SDL_CompareCallback compar
     }
 }
 
+#if !defined(SDLOP_WEB)
 typedef struct
 {
     SDL_CompareCallback_r compare;
@@ -1051,8 +1052,7 @@ static int qsort_r_tramp(const void *a, const void *b, void *arg)
     QsortCtx *ctx = (QsortCtx *)arg;
     return ctx->compare(ctx->userdata, a, b);
 }
-
-#if defined(SDLOP_WEB)
+#else
 /* wasi-libc has no qsort_r(): an in-place quicksort does the same job (SDL3
  * carries a fallback for the same reason).
  *

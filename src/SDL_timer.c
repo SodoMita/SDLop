@@ -76,11 +76,15 @@ void SDL_DelayNS(Uint64 ns)
     SDLOP_SLEEP_NS(ns);
 }
 
+#if !defined(SDLOP_WEB)
+/* only the thread-based timer loop waits on a deadline; the web build drives
+ * the timers from SDL_PumpEvents() and never needs a timespec */
 static void ns_to_timespec(Uint64 ns, struct timespec *ts)
 {
     ts->tv_sec = (time_t)(ns / 1000000000ull);
     ts->tv_nsec = (long)(ns % 1000000000ull);
 }
+#endif
 
 void SDL_DelayPrecise(Uint64 ns)
 {
