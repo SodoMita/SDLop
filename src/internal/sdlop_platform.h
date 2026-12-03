@@ -69,6 +69,90 @@
  * calls this unconditionally. */
 static inline void SDLOP_ReleaseTimerHandles(void) { }
 
+/* --- single thread (web) ----------------------------------------- */
+
+#if defined(SDLOP_WEB)
+/* A wasm module built for wasi runs one thread (SDL_CreateThread() fails), so
+ * none of these can ever wait for another thread:
+ *
+ *   * a mutex is a no-op - the one thread is always the owner, so a recursive
+ *     mutex is recursive by definition and a trylock always succeeds;
+ *   * once runs its function the first time it is called;
+ *   * an rw lock is a no-op for the same reason;
+ *   * a condition wait reports the timeout, because nothing can signal while
+ *     the caller is inside it (the same answer the web semaphore gives).
+ *
+ * Defining them here also keeps wasi-libc's pthread shims out of the link:
+ * the build then uses nothing from the C library beyond the plain wasi surface
+ * instead of asking it for pthread_mutex_init(), pthread_once(),
+ * pthread_key_create() and friends. Those are optional single-threaded stubs in
+ * wasi-libc; a toolchain whose libc lacks them fails to link an app that calls
+ * these primitives (reported against this PR as "undefined symbol:
+ * pthread_mutex_init" on a zig 0.13 build). */
+typedef struct SDLOP_MUTEX_T
+{
+    int unused; /* only there so SDLOP_SM(&mutex) has an address */
+} SDLOP_MUTEX_T;
+
+#define SDLOP_MUTEX_INIT_ONCE(m)      ((void)(m))
+#define SDLOP_MUTEX_INIT_PLAIN(m)     ((void)(m))
+#define SDLOP_MUTEX_INIT_RECURSIVE(m) ((void)(m))
+#define SDLOP_MUTEX_DESTROY(m)        ((void)(m))
+#define SDLOP_MUTEX_LOCK(m)           ((void)(m))
+#define SDLOP_MUTEX_UNLOCK(m)         ((void)(m))
+/* there is no other thread to lose the race to */
+#define SDLOP_MUTEX_TRYLOCK(m)        (((void)(m)), true)
+
+typedef struct SDLOP_StaticMutex
+{
+    SDLOP_MUTEX_T id;
+} SDLOP_StaticMutex;
+#define SDLOP_STATIC_MUTEX(name) SDLOP_StaticMutex name = { { 0 } }
+#define SDLOP_SM(m)              (&(m)->id)
+
+typedef struct SDLOP_ONCE_T
+{
+    bool done;
+} SDLOP_ONCE_T;
+#define SDLOP_ONCE_INIT { false }
+static inline void SDLOP_OnceRun(SDLOP_ONCE_T *once, void (*fn)(void))
+{
+    if (!once->done) {
+        once->done = true;
+        fn();
+    }
+}
+#define SDLOP_ONCE(once, fn) SDLOP_OnceRun((once), (fn))
+
+typedef struct SDLOP_RWLOCK_T
+{
+    int unused;
+} SDLOP_RWLOCK_T;
+#define SDLOP_RWLOCK_INIT_ONCE(r)   ((void)(r))
+#define SDLOP_RWLOCK_DESTROY(r)     ((void)(r))
+#define SDLOP_RWLOCK_RDLOCK(r)      ((void)(r))
+#define SDLOP_RWLOCK_WRLOCK(r)      ((void)(r))
+#define SDLOP_RWLOCK_RDLOCK_TRY(r)  (((void)(r)), true)
+#define SDLOP_RWLOCK_WRLOCK_TRY(r)  (((void)(r)), true)
+#define SDLOP_RWLOCK_UNLOCK(r)      ((void)(r))
+
+typedef struct SDLOP_COND_T
+{
+    int unused;
+} SDLOP_COND_T;
+#define SDLOP_COND_CLOCK                CLOCK_MONOTONIC
+#define SDLOP_COND_INIT(c)              ((void)(c))
+#define SDLOP_COND_DESTROY(c)           ((void)(c))
+#define SDLOP_COND_SIGNAL(c)            ((void)(c))
+#define SDLOP_COND_BROADCAST(c)         ((void)(c))
+#define SDLOP_COND_WAIT(c, m)           (((void)(c)), ((void)(m)), ETIMEDOUT)
+#define SDLOP_COND_WAIT_UNTIL(c, m, ts) (((void)(c)), ((void)(m)), ((void)(ts)), ETIMEDOUT)
+#define SDLOP_COND_TIMEDOUT             ETIMEDOUT
+
+#define SDLOP_YIELD() ((void)0)
+
+#else /* POSIX primitives, below */
+
 /* --- mutex ------------------------------------------------------- */
 
 typedef pthread_mutex_t SDLOP_MUTEX_T;
@@ -83,6 +167,7 @@ typedef pthread_mutex_t SDLOP_MUTEX_T;
 #define SDLOP_MUTEX_DESTROY(m) pthread_mutex_destroy(m)
 #define SDLOP_MUTEX_LOCK(m)    pthread_mutex_lock(m)
 #define SDLOP_MUTEX_UNLOCK(m)  pthread_mutex_unlock(m)
+#define SDLOP_MUTEX_TRYLOCK(m) (pthread_mutex_trylock(m) == 0)
 
 /* Non-recursive is available too, for the few locks that never nest. */
 #define SDLOP_MUTEX_INIT_PLAIN(m) pthread_mutex_init((m), NULL)
@@ -183,6 +268,10 @@ typedef pthread_cond_t SDLOP_COND_T;
 #define SDLOP_COND_WAIT(c, m)          pthread_cond_wait((c), (m))
 #define SDLOP_COND_WAIT_UNTIL(c, m, ts) pthread_cond_timedwait((c), (m), (ts))
 #define SDLOP_COND_TIMEDOUT            ETIMEDOUT
+
+#define SDLOP_YIELD() sched_yield()
+
+#endif /* !SDLOP_WEB */
 
 /* --- semaphore --------------------------------------------------- */
 
@@ -472,8 +561,6 @@ static inline Uint32 SDLOP_SemValue(sem_t *sem)
         }                                                                \
     } while (0)
 #endif
-
-#define SDLOP_YIELD() sched_yield()
 
 /* --- thread id from a handle ------------------------------------- */
 

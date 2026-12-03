@@ -20,6 +20,22 @@
 # The resulting module is a wasm32-wasi *reactor*: the host runtime
 # (web/sdlop.mjs) instantiates it, calls _initialize, then calls the exported
 # sdlop_web_entry(). See docs/web.md.
+#
+# Toolchain requirements: a C11 compiler, wasm-ld, and a wasi-libc. Nothing
+# newer is needed than what first shipped wasm32-wasi support (zig 0.11 or
+# wasi-sdk 20 both work); the build only uses the plain wasi-libc surface -
+# clock_time_get, fd_read/fd_write/poll_oneoff, args/environ - and deliberately
+# does not touch wasi-libc's optional pthread shims (pthread_mutex_init,
+# pthread_once, pthread_key_create, ...). A module runs on one thread, so the
+# mutex/once/TLS primitives compile to plain code in src/internal/sdlop_platform.h
+# and src/SDL_thread.c instead, and SDL_CreateThread() reports that threads are
+# unsupported. That keeps the link independent of how complete a wasi-libc's
+# single-threaded pthread stubs happen to be, which is what a toolchain too old
+# to ship them fails on ("undefined symbol: pthread_mutex_init" and friends).
+#
+# Checked: zig 0.11.0 through 0.17.1 (`pip install ziglang==...`). The web
+# objects reference no pthread symbol at all - grep the built .obj files for
+# `pthread_` to re-check.
 
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR wasm32)

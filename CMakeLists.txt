@@ -187,6 +187,13 @@ if(SDLOP_WEB_BUILD)
     add_test(NAME test_web_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .)
+    # The module is single-threaded, so nothing in it may reference pthread_*:
+    # that is what keeps the build free of wasi-libc's pthread shims (and lets a
+    # toolchain that ships none of them link). Runs on the objects, because the
+    # final link would hide a reference behind a libc that does define them.
+    add_test(NAME test_web_no_pthread
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/check_no_pthread.mjs .)
     # the SDL_MAIN_USE_CALLBACKS loop needs the host's requestAnimationFrame,
     # which only a browser has: run that one there as well
     add_test(NAME test_web_frames_browser

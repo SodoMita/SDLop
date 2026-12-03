@@ -28,7 +28,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SDLOP_WEB)
 #include <pthread.h>
 #if defined(SDLOP_HAVE_PTHREAD_NP_H) && SDLOP_HAVE_PTHREAD_NP_H
 #include <pthread_np.h>
@@ -220,7 +220,7 @@ bool SDL_TryLockMutex(SDL_Mutex *mutex)
 #ifdef _WIN32
     return TryEnterCriticalSection(&mutex->id) != 0;
 #else
-    return pthread_mutex_trylock(&mutex->id) == 0;
+    return SDLOP_MUTEX_TRYLOCK(&mutex->id) == 0;
 #endif
 }
 
@@ -523,6 +523,24 @@ static void tls_init(void)
 {
     tls_key = FlsAlloc(tls_thread_exit);
 }
+#elif defined(SDLOP_WEB)
+/* One thread, so thread-local storage is a single slot. This also keeps
+ * pthread_key_create()/pthread_once() out of the link, exactly like the
+ * primitives in sdlop_platform.h. */
+typedef int sdlop_tls_key;
+static void *tls_slot;
+static void tls_ensure_init(void)
+{
+}
+static void *tls_get(void)
+{
+    return tls_slot;
+}
+static int tls_set(void *value)
+{
+    tls_slot = value;
+    return 0;
+}
 #else
 typedef pthread_key_t sdlop_tls_key;
 static sdlop_tls_key tls_key;
@@ -534,6 +552,7 @@ static void tls_init(void)
 }
 #endif
 
+#if !defined(SDLOP_WEB)
 static void tls_ensure_init(void)
 {
 #ifdef _WIN32
@@ -560,6 +579,7 @@ static int tls_set(void *value)
     return pthread_setspecific(tls_key, value);
 #endif
 }
+#endif /* !SDLOP_WEB */
 
 static void tls_run_destructors(TLSData *storage)
 {
@@ -584,6 +604,9 @@ static void tls_run_destructors(TLSData *storage)
     }
 }
 
+#if !defined(SDLOP_WEB)
+/* Only pthread_key_create() calls this: on the web the single slot lives until
+ * SDLOP_ThreadsQuit() drops it. */
 static void tls_thread_exit(void *ptr)
 {
     TLSData *storage = (TLSData *)ptr;
@@ -596,6 +619,7 @@ static void tls_thread_exit(void *ptr)
     tls_set(NULL);
     SDL_free(storage);
 }
+#endif /* !SDLOP_WEB */
 
 void *SDL_GetTLS(SDL_TLSID *id)
 {
@@ -757,6 +781,9 @@ struct SDL_Thread
 #ifdef _WIN32
     HANDLE handle;
     unsigned handle_id;
+#elif defined(SDLOP_WEB)
+    int handle; /* nothing is ever created, but the field stays for the
+                   join/detach paths to have something to carry */
 #else
     pthread_t handle;
 #endif
@@ -835,6 +862,9 @@ SDL_ThreadID SDL_GetCurrentThreadID(void)
 {
 #ifdef _WIN32
     return (SDL_ThreadID)GetCurrentThreadId();
+#elif defined(SDLOP_WEB)
+    /* one thread, one id (SDL3 says the value is opaque, only != is defined) */
+    return (SDL_ThreadID)1;
 #else
     return (SDL_ThreadID)pthread_self();
 #endif
@@ -847,7 +877,7 @@ static void free_thread(SDL_Thread *thread)
     SDL_free(thread);
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SDLOP_WEB)
 static void set_current_thread_name(const char *name)
 {
     if (!name) {
@@ -889,7 +919,7 @@ static void set_current_thread_name(const char *name)
     (void)name;
 #endif
 }
-#else
+#elif defined(_WIN32)
 /* The CRT's _beginthreadex, as passed in by <SDL3/SDL_thread.h>. SDL3 keeps
  * this typedef private to its Windows thread code; so does this file. */
 typedef uintptr_t (__cdecl * SDLop_BeginThreadEx)(void *security, unsigned stacksize,
@@ -897,6 +927,7 @@ typedef uintptr_t (__cdecl * SDLop_BeginThreadEx)(void *security, unsigned stack
                                                   void *arglist, unsigned initflag, unsigned *threadaddr);
 #endif
 
+#if !defined(SDLOP_WEB) /* only pthread_create() ever starts it */
 static
 #ifdef _WIN32
 unsigned __stdcall
@@ -974,10 +1005,20 @@ run_thread(void *arg)
 #endif
 }
 
+#endif /* !SDLOP_WEB */
+
 SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_FunctionPointer pfnBeginThread,
                                                   SDL_FunctionPointer pfnEndThread)
 {
-#ifndef _WIN32
+#if defined(SDLOP_WEB)
+    /* A wasm module runs on the host's single thread; there is no worker to run
+     * this function on, so report it the way stock SDL does on a platform
+     * without threads instead of pretending. */
+    (void)pfnBeginThread;
+    (void)pfnEndThread;
+    SDL_SetError("SDL threads are not supported on the web");
+    return NULL;
+#elif !defined(_WIN32)
     /* The POSIX side creates threads with pthread_create, so the C runtime
      * hooks SDL3 passes on Windows have nothing to do. */
     if (pfnBeginThread || pfnEndThread) {
@@ -1055,7 +1096,7 @@ SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_Fu
         return NULL;
     }
     ResumeThread(thread->handle);
-#else
+#elif !defined(SDLOP_WEB)
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
@@ -1123,7 +1164,7 @@ void SDL_WaitThread(SDL_Thread *thread, int *status)
 #ifdef _WIN32
     WaitForSingleObject(thread->handle, INFINITE);
     CloseHandle(thread->handle);
-#else
+#elif !defined(SDLOP_WEB)
     pthread_join(thread->handle, NULL);
 #endif
     if (status) {
@@ -1144,6 +1185,9 @@ void SDL_DetachThread(SDL_Thread *thread)
        so reading it before the CAS is race-free. (utils b0e7d28) */
 #ifdef _WIN32
     const HANDLE handle = thread->handle;
+#elif defined(SDLOP_WEB)
+    const int handle = thread->handle;
+    (void)handle; /* no thread to join or detach */
 #else
     const pthread_t handle = thread->handle;
 #endif
@@ -1158,7 +1202,7 @@ void SDL_DetachThread(SDL_Thread *thread)
         /* After this point the thread may self-free; don't touch `thread`. */
 #ifdef _WIN32
         CloseHandle(handle); /* Win32 has no detach: closing the handle is it */
-#else
+#elif !defined(SDLOP_WEB)
         pthread_detach(handle);
 #endif
     } else if (SDL_GetAtomicInt(&thread->state) == SDL_THREAD_DETACHED) {
@@ -1170,7 +1214,7 @@ void SDL_DetachThread(SDL_Thread *thread)
 #ifdef _WIN32
         WaitForSingleObject(handle, INFINITE);
         CloseHandle(handle);
-#else
+#elif !defined(SDLOP_WEB)
         pthread_join(handle, NULL);
 #endif
         free_thread(thread);
@@ -1179,7 +1223,13 @@ void SDL_DetachThread(SDL_Thread *thread)
 
 bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
 {
-#ifdef _WIN32
+#ifdef SDLOP_WEB
+    /* The browser schedules the one thread; there is nothing to ask for. The
+     * other non-Linux POSIX branch below would call sched_get_priority_min()/
+     * pthread_setschedparam(), neither of which wasi has. */
+    (void)priority;
+    return true;
+#elif defined(_WIN32)
     /* SDL3's Windows mapping: the hint asks for REALTIME_PRIORITY_CLASS-like
      * behaviour, which needs a privilege SDL3 does not take either; it maps
      * the four levels onto the Win32 thread priorities directly. */

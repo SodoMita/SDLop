@@ -503,7 +503,13 @@ reactor** and talks to the page through a small, explicit ABI:
 Notes:
 
 * the module runs one thread, so `SDL_CreateThread` fails like on any
-  threadless platform, and semaphores are counters. Sleeping is the one thing a
+  threadless platform, and semaphores are counters. The mutex/once/rwlock/TLS
+  primitives compile to plain code (`src/internal/sdlop_platform.h`,
+  `src/SDL_thread.c`) rather than to wasi-libc's pthread shims, so the link does
+  not depend on how complete those shims are: a toolchain that ships none of
+  them links this build fine, and the built objects reference no `pthread_*`
+  symbol at all. Any wasm32-wasi toolchain with wasi-libc works (zig 0.11
+  through 0.17 are checked; wasi-sdk likewise). Sleeping is the one thing a
   wasm module cannot do on its own, so `SDL_Delay`/`SDL_WaitEventTimeout` go
   through one host import and the runtime decides: with **JSPI**
   (`WebAssembly.Suspending`/`promising`, auto-detected) the sleep really is a
@@ -513,6 +519,10 @@ Notes:
   point that never needs to block;
 * raw evdev input is unavailable by design: the `SDLop_*` raw APIs report
   unsupported and standard SDL events come from the DOM;
+* there is no web sensor backend yet: `SDL_GetSensors()` finds nothing and
+  `DeviceMotionEvent` is not wired to `SDL_EVENT_SENSOR_UPDATE`, so an app that
+  uses the sensor API has to fall back to keyboard/pointer input in the browser
+  (the Linux evdev backend is the only one);
 * the callback entry point is driven from `requestAnimationFrame`
   (`sdlop_web_frame()` once per frame); a classic
   `while (!done) { SDL_PollEvent(&e); SDL_Delay(16); }` loop works when the
