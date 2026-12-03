@@ -279,6 +279,81 @@ JNIEXPORT void JNICALL JNI_FN(nativeLowMemory)(JNIEnv *env, jobject thiz)
     SDLOP_Android_PushEvent(&ev);
 }
 
+/* SDL3's SDLSurface routes TOOL_TYPE_MOUSE motion/buttons (onTouch +
+ * onGenericMotionEvent) to onNativeMouse. Absolute surface-pixel coordinates;
+ * the pump diffs the button state into press/release like SDL_androidmouse.c. */
+JNIEXPORT void JNICALL JNI_FN(nativeMouse)(JNIEnv *env, jobject thiz, jint buttons, jint action,
+                                           jfloat x, jfloat y)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_MOUSE;
+    ev.action = action;
+    ev.data1 = buttons;
+    ev.x = x;
+    ev.y = y;
+    SDLOP_Android_PushEvent(&ev);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeMouseWheel)(JNIEnv *env, jobject thiz, jfloat x, jfloat y)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_MOUSE_WHEEL;
+    ev.x = x;
+    ev.y = y;
+    SDLOP_Android_PushEvent(&ev);
+}
+
+/* SDL3's onNativePen: stylus/eraser touch + hover. data1 carries the SDL pen
+ * input flags computed in Java (barrel buttons >> 4, tip/eraser bit), data2 the
+ * SDL_PenDeviceType. The pump registers the pen and emits SDL_EVENT_PEN_*. */
+JNIEXPORT void JNICALL JNI_FN(nativePen)(JNIEnv *env, jobject thiz, jint penId, jint deviceType,
+                                         jint buttons, jint action, jfloat x, jfloat y, jfloat pressure)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_PEN;
+    ev.action = action;
+    ev.pointer_id = penId;
+    ev.data1 = buttons;
+    ev.data2 = deviceType;
+    ev.x = x;
+    ev.y = y;
+    ev.pressure = pressure;
+    SDLOP_Android_PushEvent(&ev);
+}
+
+/* Physical keyboard: SDL3's onNativeKeyDown/Up. The pump maps the Android
+ * keycode to an SDL scancode (ported SDL3 table) and feeds SDLOP_SendKeyboardKey,
+ * which also emits text via the active keymap when text input is on. */
+JNIEXPORT void JNICALL JNI_FN(nativeKey)(JNIEnv *env, jobject thiz, jboolean down, jint keycode, jint repeat)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_KEY;
+    ev.down = down;
+    ev.data1 = keycode;
+    ev.data2 = repeat;
+    SDLOP_Android_PushEvent(&ev);
+}
+
+/* SDL3's nativeSetScreenResolution: surface size + density(dpi/160) + refresh.
+ * The pump updates the display desktop mode / bounds / content scale so display
+ * queries stay truthful across rotation and density changes. */
+JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayMetrics)(JNIEnv *env, jobject thiz, jint w, jint h,
+                                                       jfloat density, jfloat refreshRate)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_DISPLAY_METRICS;
+    ev.data1 = w;
+    ev.data2 = h;
+    ev.x = density;
+    ev.y = refreshRate;
+    SDLOP_Android_PushEvent(&ev);
+}
+
 JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)
 {
     SDLOP_AndroidEvent ev = { 0 };

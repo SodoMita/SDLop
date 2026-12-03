@@ -552,6 +552,11 @@ void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
  * SDL_EVENT_DISPLAY_ORIENTATION. */
 void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
                                  SDL_DisplayOrientation current);
+/* Update desktop-mode size/refresh (mHz) and content scale after AddDisplay
+ * (dynamic-display backends, e.g. Android on rotation/density change). Fires
+ * DESKTOP/CURRENT_MODE_CHANGED and CONTENT_SCALE_CHANGED as appropriate. */
+void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refresh_mhz,
+                                 float content_scale);
 void SDLOP_SendDisplayEvent(SDL_DisplayID displayID, SDL_EventType type, Sint32 data1, Sint32 data2);
 bool SDLOP_GetDisplayBoundsById(SDL_DisplayID displayID, SDL_Rect *rect);
 int SDLOP_GetDisplayIndexById(SDL_DisplayID displayID); /* -1 when absent */

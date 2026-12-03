@@ -493,3 +493,85 @@ builds are unaffected. Java `native` declarations match the **compiled** JNI
 symbols exactly (13 natives, `nm` cross-check); `sdlop_android.o` references
 `SDL_PushEvent`. **No JDK/NDK/emulator: Java verified by full-file review +
 symbol cross-check only.**
+
+## Sixth pass (2026-12-01) — fill the input + display-data gaps (no root)
+
+Follow-up to the capability assessment: mouse, physical keyboard and stylus now
+work through the Java bridge **without root** (the evdev path remains the
+root-only alternative), and display data is live instead of static. All four
+subsystems reuse SDLop's existing shared send APIs and follow SDL3's Android
+patterns. New JNI: `nativeMouse`, `nativeMouseWheel`, `nativePen`, `nativeKey`,
+`nativeSetDisplayMetrics` (18 natives total). New ring events: `MOUSE`,
+`MOUSE_WHEEL`, `PEN`, `DISPLAY_METRICS` (`KEY` repurposed from a no-op).
+
+**1. Mouse (`SDLSurface.onTouch` tool routing + `SDL_androidmouse.c`).** Java
+routes `TOOL_TYPE_MOUSE` events (touch path *and* `onGenericMotionEvent`:
+hover move/enter/exit, `ACTION_BUTTON_PRESS/RELEASE`, `ACTION_SCROLL`) to
+`nativeMouse`/`nativeMouseWheel`. The pump's `android_HandleMouse` is SDL3's
+`Android_OnMouse`: it diffs the button state into press/release (works across
+Android variants that report buttons as DOWN/UP, BUTTON_PRESS/RELEASE or
+HOVER_ENTER/EXIT), maps PRIMARY→LEFT, SECONDARY→RIGHT, TERTIARY→MIDDLE,
+FORWARD→X1, BACK→X2, and registers the global mouse (id 0) on first input.
+Wheel via `AXIS_VSCROLL`/`AXIS_HSCROLL`. Surface pixels == window pixels on
+Android, so coordinates pass straight to the window-relative mouse API. The
+shared layer's touch→mouse synthesis still applies to fingers; a real mouse now
+produces genuine `SDL_EVENT_MOUSE_*` with all buttons + wheel + hover.
+
+**2. Physical keyboard (`SDL_androidkeyboard.c`).** Ported SDL3's full
+Android-keycode→SDL-scancode table verbatim into
+`src/video/android/sdlop_android_keymap.h` (281 entries; every scancode exists in
+SDLop's `SDL_scancode.h`). `TouchSurfaceView.onKeyDown/onKeyUp` → `nativeKey` →
+`android_HandleKey` → `SDLOP_SendKeyboardKey`, which also emits text through the
+active keymap when text input is on (so no separate IME is needed for physical
+keys). Registers the global keyboard (id 0) on first input. **Repeat handling:**
+Wayland/X11 always pass `repeat=false` and rely on SDLop's internal repeat
+(active on Android because raw input is off); Android *also* sends OS auto-repeat
+(`repeatCount>0`), so `handleKey` consumes those and forwards only the initial
+press/release — avoiding double repeats. **Back** keeps Android's default
+(finish → native quit), matching SDL3 with `SDL_ANDROID_TRAP_BACK_BUTTON` unset.
+
+**3. Stylus/pen (`SDLSurface.onTouch` pen branch + `SDL_androidpen.c`).** Java
+routes `TOOL_TYPE_STYLUS`/`ERASER` (touch + hover) to `nativePen` with SDL3's
+exact button-state encoding (`getButtonState()>>4` for barrel buttons, bit 0 =
+stylus tip / bit 30 = eraser tip, middle → button 3) and `SDL_PEN_DEVICE_TYPE_DIRECT`.
+The pump's `android_HandlePen` is SDL3's `Android_OnPen`: register the pen by
+handle (`pointer_id+1`) on first sight, send motion + pressure axis, diff barrel
+buttons against `SDLOP_GetPenStatus`, and map action to proximity (hover
+enter/exit) and touch (down/up, eraser-aware). Now produces real
+`SDL_EVENT_PEN_*`. Like SDL3's own Android port, only the pressure axis is
+reported (tilt/rotation/distance are a TODO upstream too).
+
+**4. Display data (`SDL_androidvideo.c` / `SDLSurface.surfaceChanged`).**
+`surfaceChanged` now reports size + `densityDpi/160` + `Display.getRefreshRate()`
+via `nativeSetDisplayMetrics`. New shared helper `SDLOP_SetDisplayDesktopMode()`
+updates the desktop mode (size/refresh), bounds and content scale, keeps the
+single fullscreen mode in sync, reflows bounds, and fires
+`DESKTOP_MODE_CHANGED`/`CURRENT_MODE_CHANGED`/`CONTENT_SCALE_CHANGED` (SDLop has
+no `DISPLAY_RESIZED` event — mode-changed is the signal, as in SDL3). The pump
+also keeps the window's `display_scale` in sync and fires
+`WINDOW_DISPLAY_SCALE_CHANGED`. So `SDL_GetDisplayBounds`,
+`SDL_GetCurrentDisplayMode`, `SDL_GetDisplayContentScale` and
+`SDL_GetWindowDisplayScale` are now truthful and stay correct across rotation
+and density changes (previously static 1.0 scale / 60 Hz / stale bounds).
+
+**Still deferred (documented, not guessed):**
+- **Relative mouse mode** — needs API 26 `requestPointerCapture` +
+  `AXIS_RELATIVE_X/Y` (SDL3's `SDLGenericMotionListener_API26/29`); absolute mouse
+  is fully ported, relative is the one remaining mouse extra.
+- **IME / on-screen keyboard / text composition** — `SDLInputConnection` /
+  `SDLDummyEdit` is a whole feature backend; physical-key text works via the
+  keymap, but soft-keyboard composition is not bridged.
+- **Pen tilt/rotation/distance axes** — SDL3's Android port only sends pressure.
+- **Multi-display / hotplug / HDR headroom / full mode list** — SDL3's Android
+  Java also presents a single display; these need `DisplayManager` plumbing.
+- Per-device mouse/keyboard IDs — SDL3 uses the single default device on Android
+  too; matched (id 0), not a gap.
+
+**Verification:** all 50 Android TUs compile clean (0 errors / 0 warnings, same
+flags; NDK stubs + Vulkan headers recreated after the sandbox dropped
+`build-audit/` again); desktop `src/SDL_video.c` and both demos
+(`android_vulkan_window.c`, `keyboard_demo.c`) compile clean. Java `native`
+declarations match the **compiled** JNI symbols exactly (18, `nm` cross-check);
+the pump references every expected `SDLOP_Send*`/`SDLOP_Add*`/pen helper, and
+`SDLOP_SetDisplayDesktopMode` is exported. **No JDK/NDK/emulator: Java verified by
+full-file review + symbol cross-check only.**

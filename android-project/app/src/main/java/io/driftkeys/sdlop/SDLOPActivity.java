@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
 import android.view.Display;
+import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -38,6 +39,8 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
      * SDLActivity) for the natural-orientation computation below. */
     private static final int SDL_ORIENTATION_LANDSCAPE = 1;
     private static final int SDL_ORIENTATION_PORTRAIT = 3;
+    /* SDL_PenDeviceType.SDL_PEN_DEVICE_TYPE_DIRECT (pen touches the display). */
+    private static final int SDL_PEN_DEVICE_TYPE_DIRECT = 1;
     private static final int SENSOR_RETRY_COUNT = 3;
     private SurfaceView surfaceView;
     private Thread nativeThread;
@@ -83,6 +86,21 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         @Override
         public boolean onTouchEvent(MotionEvent event) {
             return owner.handleTouch(event);
+        }
+
+        @Override
+        public boolean onKeyDown(int keyCode, KeyEvent event) {
+            return owner.handleKey(event);
+        }
+
+        @Override
+        public boolean onKeyUp(int keyCode, KeyEvent event) {
+            return owner.handleKey(event);
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(MotionEvent event) {
+            return owner.handleGenericMotion(event);
         }
     }
 
@@ -181,16 +199,90 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // touch state - stuck keys for an on-screen keyboard.
         int i = pointerAction ? event.getActionIndex() : 0;
         do {
+            final int toolType = event.getToolType(i);
+            final float x = event.getX(i);
+            final float y = event.getY(i);
             float pressure = event.getPressure(i);
             if (pressure > 1.0f) {
                 // getPressure() may exceed 1.0 on some devices; SDL3 clamps too.
                 pressure = 1.0f;
             }
-            nativeTouch(action, event.getPointerId(i), event.getX(i), event.getY(i), pressure);
+            if (toolType == MotionEvent.TOOL_TYPE_MOUSE) {
+                // SDL3 routes mouse-tool events to the mouse path, not touch.
+                nativeMouse(event.getButtonState(), action, x, y);
+            } else if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+                nativePen(event.getPointerId(i), SDL_PEN_DEVICE_TYPE_DIRECT,
+                        penButtonState(event, toolType), action, x, y, pressure);
+            } else {
+                // TOOL_TYPE_FINGER / TOOL_TYPE_UNKNOWN
+                nativeTouch(action, event.getPointerId(i), x, y, pressure);
+            }
             if (pointerAction) {
                 break;
             }
         } while (++i < pointerCount);
+        return true;
+    }
+
+    /* SDL3's SDLSurface pen button mapping: barrel buttons live in
+     * getButtonState() bits 5+ (BUTTON_STYLUS_PRIMARY/SECONDARY); >>4 aligns them
+     * to SDL_PEN_INPUT_BUTTON_1/2. Bit 0 = stylus tip (SDL_PEN_INPUT_DOWN), bit 30
+     * = eraser tip (SDL_PEN_INPUT_ERASER_TIP); middle button -> SDL button 3. */
+    private static int penButtonState(MotionEvent event, int toolType) {
+        int state = (event.getButtonState() >> 4)
+                | (1 << (toolType == MotionEvent.TOOL_TYPE_STYLUS ? 0 : 30));
+        if ((event.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0) {
+            state |= 0x08;
+        }
+        return state;
+    }
+
+    /* Mouse hover/wheel/buttons and stylus hover arrive here (no touch contact).
+     * SDL3 handles these in its SDLGenericMotionListener; absolute mode only -
+     * relative mouse (API 26 pointer capture) is intentionally not ported. */
+    private boolean handleGenericMotion(MotionEvent event) {
+        final int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL) {
+            nativeMouseWheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                    event.getAxisValue(MotionEvent.AXIS_HSCROLL));
+            return true;
+        }
+        final int toolType = event.getToolType(0);
+        final float x = event.getX(0);
+        final float y = event.getY(0);
+        if (toolType == MotionEvent.TOOL_TYPE_MOUSE) {
+            nativeMouse(event.getButtonState(), action, x, y);
+            return true;
+        }
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            float pressure = event.getPressure(0);
+            if (pressure > 1.0f) {
+                pressure = 1.0f;
+            }
+            nativePen(event.getPointerId(0), SDL_PEN_DEVICE_TYPE_DIRECT,
+                    penButtonState(event, toolType), action, x, y, pressure);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleKey(KeyEvent event) {
+        final int keyCode = event.getKeyCode();
+        // Back keeps Android's default (finish the Activity -> native quit),
+        // matching SDL3 with SDL_ANDROID_TRAP_BACK_BUTTON unset. Other physical
+        // keys become SDL key events (and text via the keymap when input is on).
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            return false;
+        }
+        // Android delivers OS auto-repeat as repeated ACTION_DOWN with a rising
+        // repeatCount. SDLop's window-system path generates its own key repeat
+        // (like Wayland/X11, which always pass repeat=false), so consume the OS
+        // repeats here to avoid double repeats; forward only initial press/release.
+        if (event.getRepeatCount() > 0) {
+            return true;
+        }
+        final boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        nativeKey(down, keyCode, 0);
         return true;
     }
 
@@ -206,6 +298,12 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         nativeSurfaceChanged(width, height);
         // A resize is usually a rotation; refresh the display orientation too.
         nativeSetDisplayOrientation(getNaturalOrientation(), getCurrentRotation());
+        // SDL3-style display metrics: real density (densityDpi/160) and panel
+        // refresh rate, so content scale / refresh / bounds stay truthful across
+        // rotation and density changes instead of the static 1.0 / 60 Hz defaults.
+        Display display = getWindowManager().getDefaultDisplay();
+        float density = getResources().getDisplayMetrics().densityDpi / 160.0f;
+        nativeSetDisplayMetrics(width, height, density, display.getRefreshRate());
     }
 
     @Override
@@ -354,6 +452,11 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private native void nativeSetDisplayOrientation(int natural, int rotation);
     private native void nativeSurfaceDestroyed();
     private native void nativeTouch(int action, int pointerId, float x, float y, float pressure);
+    private native void nativeMouse(int buttons, int action, float x, float y);
+    private native void nativeMouseWheel(float x, float y);
+    private native void nativePen(int penId, int deviceType, int buttons, int action, float x, float y, float pressure);
+    private native void nativeKey(boolean down, int keyCode, int repeat);
+    private native void nativeSetDisplayMetrics(int width, int height, float density, float refreshRate);
     private native void nativeAccel(float x, float y, float z);
     private native void nativeWindowFocusChanged(boolean hasFocus);
     private native void nativePause();

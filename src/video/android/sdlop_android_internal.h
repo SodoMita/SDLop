@@ -43,12 +43,16 @@ typedef enum SDLOP_AndroidEventType
     SDLOP_ANDROID_EVENT_RESUME,
     SDLOP_ANDROID_EVENT_DESTROY,         /* data1=isFinishing (1=final quit, 0=recreate) */
     SDLOP_ANDROID_EVENT_TOUCH,           /* action,pointer_id,x,y,pressure (pixels) */
-    SDLOP_ANDROID_EVENT_KEY,             /* down,keycode,unicode */
+    SDLOP_ANDROID_EVENT_KEY,             /* down, data1=android keycode, data2=repeat count */
     SDLOP_ANDROID_EVENT_INSETS,          /* data1=bottom inset (navigation bar), px */
     SDLOP_ANDROID_EVENT_ACCEL,           /* x,y,pressure reused as accel x,y,z (m/s^2);
                                            * see SDL_ANDROID_SensorDriver in SDL_sensor.c */
     SDLOP_ANDROID_EVENT_ORIENTATION,     /* data1=natural SDL_ORIENTATION_*, data2=rotation deg (0/90/180/270) */
-    SDLOP_ANDROID_EVENT_LOWMEMORY        /* no payload; Activity.onTrimMemory -> SDL_EVENT_LOW_MEMORY */
+    SDLOP_ANDROID_EVENT_LOWMEMORY,       /* no payload; Activity.onTrimMemory -> SDL_EVENT_LOW_MEMORY */
+    SDLOP_ANDROID_EVENT_MOUSE,           /* action, data1=button state, x,y (pixels); TOOL_TYPE_MOUSE */
+    SDLOP_ANDROID_EVENT_MOUSE_WHEEL,     /* x=AXIS_VSCROLL, y=AXIS_HSCROLL */
+    SDLOP_ANDROID_EVENT_PEN,             /* action, pointer_id, data1=pen button state, data2=device type, x,y,pressure */
+    SDLOP_ANDROID_EVENT_DISPLAY_METRICS  /* data1=w data2=h, x=density(dpi/160), y=refresh rate (Hz) */
 } SDLOP_AndroidEventType;
 
 typedef struct SDLOP_AndroidEvent

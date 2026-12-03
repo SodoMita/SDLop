@@ -12,6 +12,7 @@
   warranty (zlib license, see LICENSE).
 */
 #include "sdlop_android_internal.h"
+#include "sdlop_android_keymap.h"
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <time.h>
@@ -72,6 +73,19 @@ void SDLop_AndroidSetRenderingActive(bool active)
 #define ACTION_CANCEL 3
 #define ACTION_POINTER_DOWN 5
 #define ACTION_POINTER_UP 6
+#define ACTION_HOVER_MOVE 7
+#define ACTION_SCROLL 8
+#define ACTION_HOVER_ENTER 9
+#define ACTION_HOVER_EXIT 10
+#define ACTION_BUTTON_PRESS 11
+#define ACTION_BUTTON_RELEASE 12
+
+/* android.view.MotionEvent.BUTTON_* (mouse button state bits) */
+#define MOUSE_BUTTON_PRIMARY 1
+#define MOUSE_BUTTON_SECONDARY 2
+#define MOUSE_BUTTON_TERTIARY 4
+#define MOUSE_BUTTON_BACK 8
+#define MOUSE_BUTTON_FORWARD 16
 
 static void android_HandleTouch(const SDLOP_AndroidEvent *ev)
 {
@@ -111,6 +125,144 @@ static void android_HandleTouch(const SDLOP_AndroidEvent *ev)
     default:
         break;
     }
+}
+
+/* SDL3's Android_OnMouse (SDL_androidmouse.c): derive press/release from
+ * button-state changes so we work across Android variants that report buttons
+ * as DOWN/UP, BUTTON_PRESS/RELEASE, or HOVER_ENTER/EXIT. Surface pixels ==
+ * window pixels on Android, so coordinates pass straight to the window-relative
+ * mouse API. SDLop's mouse sends drive the global mouse (which = 0). */
+static int android_mouse_last_state;
+
+static Uint8 android_TranslateMouseButton(int state)
+{
+    if (state & MOUSE_BUTTON_PRIMARY)   return SDL_BUTTON_LEFT;
+    if (state & MOUSE_BUTTON_SECONDARY) return SDL_BUTTON_RIGHT;
+    if (state & MOUSE_BUTTON_TERTIARY)  return SDL_BUTTON_MIDDLE;
+    if (state & MOUSE_BUTTON_FORWARD)   return SDL_BUTTON_X1;
+    if (state & MOUSE_BUTTON_BACK)      return SDL_BUTTON_X2;
+    return 0;
+}
+
+static void android_HandleMouse(const SDLOP_AndroidEvent *ev)
+{
+    if (!sdlop_android.window) {
+        return;
+    }
+    /* No mouse hotplug notifications on Android: register on first input, like
+     * SDL3's SDL_AddMouse(SDL_DEFAULT_MOUSE_ID). Idempotent. */
+    SDLOP_AddMouse(0, "Android mouse");
+    const Uint64 now = SDLOP_MonotonicNS();
+    const int state = ev->data1;
+    switch (ev->action) {
+    case ACTION_MOVE:
+    case ACTION_HOVER_MOVE:
+        SDLOP_SendMouseMotion(ev->x, ev->y, 0.0f, 0.0f, now);
+        break;
+    case ACTION_SCROLL:
+        SDLOP_SendMouseWheel(ev->x, ev->y, now);
+        break;
+    case ACTION_UP:
+    case ACTION_DOWN:
+    case ACTION_BUTTON_PRESS:
+    case ACTION_BUTTON_RELEASE:
+    case ACTION_HOVER_ENTER:
+    case ACTION_HOVER_EXIT: {
+        const int press = state & ~android_mouse_last_state;
+        const int release = android_mouse_last_state & ~state;
+        static const int buttons[] = {
+            MOUSE_BUTTON_PRIMARY, MOUSE_BUTTON_SECONDARY, MOUSE_BUTTON_TERTIARY,
+            MOUSE_BUTTON_BACK, MOUSE_BUTTON_FORWARD
+        };
+        SDLOP_SendMouseMotion(ev->x, ev->y, 0.0f, 0.0f, now);
+        for (int i = 0; i < (int)(sizeof(buttons) / sizeof(buttons[0])); i++) {
+            if (press & buttons[i]) {
+                SDLOP_SendMouseButton(true, android_TranslateMouseButton(buttons[i]), ev->x, ev->y, now);
+            }
+            if (release & buttons[i]) {
+                SDLOP_SendMouseButton(false, android_TranslateMouseButton(buttons[i]), ev->x, ev->y, now);
+            }
+        }
+        android_mouse_last_state = state;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* SDL3's Android_OnPen (SDL_androidpen.c). Pen handle = pointer_id + 1 (0 is
+ * invalid). Register on first sight, send motion + pressure axis, diff barrel
+ * buttons against SDL_GetPenStatus, and map action to proximity/touch. Like
+ * SDL3's Android port, only the pressure axis is reported (tilt/etc. a TODO). */
+static void android_HandlePen(const SDLOP_AndroidEvent *ev)
+{
+    SDL_Window *window = sdlop_android.window;
+    if (!window) {
+        return;
+    }
+    void *handle = (void *)(size_t)(ev->pointer_id + 1);
+    const Uint64 now = SDLOP_MonotonicNS();
+    SDL_PenID pen = SDLOP_FindPenByHandle(handle);
+    if (!pen) {
+        SDLop_PenInfo info;
+        memset(&info, 0, sizeof(info));
+        info.capabilities = SDLOP_PEN_CAPABILITY_PRESSURE | SDLOP_PEN_CAPABILITY_ERASER;
+        info.num_buttons = 2;
+        info.subtype = SDLOP_PEN_TYPE_PEN;
+        info.device_type = (SDL_PenDeviceType)ev->data2;
+        info.max_tilt = -1.0f;
+        pen = SDLOP_AddPen("Android pen", &info, handle, window, true, now);
+        if (!pen) {
+            return;
+        }
+    }
+    SDLOP_SendPenMotion(now, pen, window, ev->x, ev->y);
+    SDLOP_SendPenAxis(now, pen, window, SDL_PEN_AXIS_PRESSURE, ev->pressure);
+
+    const int button = ev->data1;
+    const SDL_PenInputFlags current = SDLOP_GetPenStatus(pen, NULL, 0);
+    const int diff = (int)(current ^ (SDL_PenInputFlags)button);
+    for (Uint8 i = 1; i <= 5; i++) {
+        const int mask = (1 << i);
+        if (diff & mask) {
+            SDLOP_SendPenButton(now, pen, window, i, (button & mask) != 0);
+        }
+    }
+    /* The tip/eraser bit is always set in `button`; use the action to decide
+     * down/up (getButtonState does not report tip contact state). */
+    switch (ev->action) {
+    case ACTION_HOVER_ENTER:
+        SDLOP_SendPenProximity(now, pen, window, true);
+        break;
+    case ACTION_CANCEL:
+    case ACTION_HOVER_EXIT:
+        SDLOP_SendPenProximity(now, pen, window, false);
+        break;
+    case ACTION_DOWN:
+    case ACTION_POINTER_DOWN:
+        SDLOP_SendPenTouch(now, pen, window, (button & SDL_PEN_INPUT_ERASER_TIP) != 0, true);
+        break;
+    case ACTION_UP:
+    case ACTION_POINTER_UP:
+        SDLOP_SendPenTouch(now, pen, window, (button & SDL_PEN_INPUT_ERASER_TIP) != 0, false);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Physical keyboard: map the Android keycode via the ported SDL3 table and feed
+ * the shared keyboard path (which also emits text through the active keymap when
+ * text input is on). Register the keyboard on first input (no hotplug notify). */
+static void android_HandleKey(const SDLOP_AndroidEvent *ev)
+{
+    SDLOP_AddKeyboard(0, "Android keyboard");
+    const SDL_Scancode sc = android_TranslateKeycode(ev->data1);
+    if (sc == SDL_SCANCODE_UNKNOWN) {
+        return;
+    }
+    SDLOP_SendKeyboardKey(ev->down, ev->data2 != 0, sc, 0, SDLOP_MonotonicNS());
 }
 
 static void android_HandleResize(int w, int h)
@@ -282,8 +434,33 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 android_HandleTouch(ev);
                 break;
             case SDLOP_ANDROID_EVENT_KEY:
-                /* Physical-keyboard / back-button input: not needed by a
-                 * touch-driven overlay keyboard; intentionally unhandled. */
+                android_HandleKey(ev);
+                break;
+            case SDLOP_ANDROID_EVENT_MOUSE:
+                android_HandleMouse(ev);
+                break;
+            case SDLOP_ANDROID_EVENT_MOUSE_WHEEL:
+                if (sdlop_android.window) {
+                    SDLOP_AddMouse(0, "Android mouse");
+                    SDLOP_SendMouseWheel(ev->x, ev->y, SDLOP_MonotonicNS());
+                }
+                break;
+            case SDLOP_ANDROID_EVENT_PEN:
+                android_HandlePen(ev);
+                break;
+            case SDLOP_ANDROID_EVENT_DISPLAY_METRICS:
+                if (sdlop_android.display_id) {
+                    const int refresh_mhz = (int)(ev->y * 1000.0f + 0.5f);
+                    SDLOP_SetDisplayDesktopMode(sdlop_android.display_id, ev->data1, ev->data2,
+                                                refresh_mhz, ev->x);
+                    /* SDLop stores the window display scale separately; keep it
+                     * in sync with the display content scale (Android: one window). */
+                    if (sdlop_android.window && ev->x > 0.0f &&
+                        sdlop_android.window->display_scale != ev->x) {
+                        sdlop_android.window->display_scale = ev->x;
+                        SDLOP_SendWindowEvent(sdlop_android.window, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, 0, 0);
+                    }
+                }
                 break;
             case SDLOP_ANDROID_EVENT_INSETS:
                 /* Reserved for navigation-bar / display-cutout insets. No Java
