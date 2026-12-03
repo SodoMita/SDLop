@@ -554,6 +554,9 @@ void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event);
  * from the logical size, so a backend on a scaled desktop reports density
  * here rather than growing AddDisplay's signature for every backend). */
 void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
+/* content scale of a display, set without an event (backends that know it at
+ * AddDisplay time: the web canvas and the page's devicePixelRatio). */
+void SDLOP_SetDisplayContentScale(SDL_DisplayID displayID, float content_scale);
 /* Update natural/current orientation after AddDisplay (dynamic-orientation
  * backends, e.g. Android). A current-orientation change sends
  * SDL_EVENT_DISPLAY_ORIENTATION. */

@@ -411,7 +411,14 @@ void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation
 
 /* A backend whose "screen" is not a real monitor - the web canvas is the
  * obvious one - reports its size here when it changes: the bounds, the desktop
- * mode and the fullscreen list all follow it, and the app hears about it. */
+ * mode and the fullscreen list all follow it, and the app hears about it.
+ *
+ * This is the size-only sibling of SDLOP_SetDisplayDesktopMode() below, which
+ * is the same bookkeeping plus a refresh rate and a content scale, and its own
+ * event set (DESKTOP+CURRENT_MODE and CONTENT_SCALE_CHANGED, where this one
+ * sends DESKTOP+USABLE_BOUNDS). They are deliberately separate rather than one
+ * helper with flags: the canvas has no refresh rate to report and the Android
+ * panel has no usable-bounds notion. */
 void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h)
 {
     const int i = SDLOP_GetDisplayIndexById(displayID);
@@ -441,7 +448,9 @@ void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h)
 }
 
 /* Update a display's desktop mode (size/refresh) and content scale after
- * AddDisplay. Dynamic-display backends (Android: the Activity reports the
+ * AddDisplay - SDLOP_SetDisplayDesktopSize() above does the same for a backend
+ * whose screen has no refresh rate of its own. Dynamic-display backends
+ * (Android: the Activity reports the
  * surface size, panel refresh rate and densityDpi/160 on every surfaceChanged)
  * call this so SDL_GetDisplayBounds / SDL_GetCurrentDisplayMode /
  * SDL_GetDisplayContentScale stay truthful across rotation and density changes.
@@ -613,6 +622,17 @@ SDL_DisplayOrientation SDL_GetCurrentDisplayOrientation(SDL_DisplayID displayID)
 {
     SDLop_Display *d = display_by_id(displayID);
     return d ? d->current_orientation : SDL_ORIENTATION_UNKNOWN;
+}
+
+/* Set a display's content scale without an event: for a backend that knows the
+ * scale when it registers the display (the web canvas: the page's
+ * devicePixelRatio), before any app could have asked. */
+void SDLOP_SetDisplayContentScale(SDL_DisplayID displayID, float content_scale)
+{
+    SDLop_Display *d = display_by_id(displayID);
+    if (d && content_scale > 0.0f) {
+        d->content_scale = content_scale;
+    }
 }
 
 float SDL_GetDisplayContentScale(SDL_DisplayID displayID)

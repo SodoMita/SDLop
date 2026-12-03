@@ -5,9 +5,14 @@
   Usage: tests/web/run_browser_test.mjs [build-dir] [--module test_web.wasm]
                                         [--keep-open] [--verbose]
                                         [--alive <seconds>] [--finish] [--jspi <0|1>]
+                                        [--scale <factor>]
 
   --jspi 0 runs with the spin path even in a browser that has JSPI (and
   --jspi 1 asks for it); the default is to use it when available.
+
+  --scale 2 asks Chromium for devicePixelRatio 2 (--force-device-scale-factor),
+  which is how the HiDPI test sees the high-density path on a machine whose own
+  screen is 1x.
 
   With --alive the module is not expected to exit: after that many seconds the
   runner asks the page to evaluate an expression. A blocking while() loop in a
@@ -75,6 +80,8 @@ function parseArgs(argv) {
             options.finish = true;
         } else if (arg === "--jspi") {
             options.jspi = argv[++i] !== "0";
+        } else if (arg === "--scale") {
+            options.scale = parseFloat(argv[++i]);
         } else if (arg === "--verbose") {
             options.verbose = true;
         } else if (arg.startsWith("-")) {
@@ -192,19 +199,25 @@ async function main() {
         : "";
     const url = `http://127.0.0.1:${port}/shell.html?wasm=${encodeURIComponent(options.module)}${jspiQuery}`;
 
+    const browserArgs = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--enable-unsafe-swiftshader",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--no-first-run",
+        "--disable-extensions",
+    ];
+    if (options.scale > 0) {
+        /* a device pixel ratio the test can count on: the C side reads the same
+         * number back through sdlop_host_device_pixel_ratio() */
+        browserArgs.push(`--force-device-scale-factor=${options.scale}`);
+    }
     const browser = await puppeteer.launch({
         executablePath: chrome,
         headless: true,
-        args: [
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--enable-unsafe-swiftshader",
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
-            "--no-first-run",
-            "--disable-extensions",
-        ],
+        args: browserArgs,
     });
 
     let code = 1;

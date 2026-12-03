@@ -38,13 +38,20 @@ extern int sdlop_host_available(void) SDLOP_WEB_IMPORT(sdlop_host_available);
 /* size of the page's #canvas, used for the initial display mode */
 extern int sdlop_host_canvas_width(void) SDLOP_WEB_IMPORT(sdlop_host_canvas_width);
 extern int sdlop_host_canvas_height(void) SDLOP_WEB_IMPORT(sdlop_host_canvas_height);
+/* devicePixelRatio of the page (1 when the browser has none): the display's
+ * pixel density, and the ratio a HIGH_PIXEL_DENSITY window's backing store is
+ * sized by, exactly as SDL3's emscripten backend does it. */
+extern double sdlop_host_device_pixel_ratio(void) SDLOP_WEB_IMPORT(sdlop_host_device_pixel_ratio);
 
 /* canvases: the first handle is the page's #canvas, later ones are created */
 extern int sdlop_host_win_create(void) SDLOP_WEB_IMPORT(sdlop_host_win_create);
 extern void sdlop_host_win_destroy(int win) SDLOP_WEB_IMPORT(sdlop_host_win_destroy);
 extern int sdlop_host_win_width(int win) SDLOP_WEB_IMPORT(sdlop_host_win_width);
 extern int sdlop_host_win_height(int win) SDLOP_WEB_IMPORT(sdlop_host_win_height);
-extern void sdlop_host_win_set_size(int win, int w, int h) SDLOP_WEB_IMPORT(sdlop_host_win_set_size);
+/* Size a canvas: the backing store becomes w*pixel_ratio x h*pixel_ratio (the
+ * pixels the app draws) and the CSS box stays w x h (what the compositor
+ * scales, at most 1:1 when the ratio is the page's). */
+extern void sdlop_host_win_set_size(int win, int w, int h, double pixel_ratio) SDLOP_WEB_IMPORT(sdlop_host_win_set_size);
 /* attach DOM input listeners for a canvas (idempotent) */
 extern void sdlop_host_win_listen(int win) SDLOP_WEB_IMPORT(sdlop_host_win_listen);
 extern void sdlop_host_win_fullscreen(int win, int on) SDLOP_WEB_IMPORT(sdlop_host_win_fullscreen);
@@ -76,8 +83,10 @@ extern void sdlop_host_request_frame(void) SDLOP_WEB_IMPORT(sdlop_host_request_f
 /* entry point returned: hand the process exit code to the host */
 extern void sdlop_host_exit(int code) SDLOP_WEB_IMPORT(sdlop_host_exit);
 
-/* open a URL in a new tab: 1 when the page accepted it, 0 when it refused
- * (unsupported scheme, or the browser blocked the call) */
+/* Open a URL in a new tab: 1 when the runtime handed it to window.open(), 0
+ * when it refused it (only http(s) is passed on). A popup blocker cannot be
+ * detected from here: with "noopener" window.open() returns null by spec, so a
+ * blocked popup is indistinguishable from an opened one. */
 extern int sdlop_host_open_url(const char *url) SDLOP_WEB_IMPORT(sdlop_host_open_url);
 /* battery state: 0..1, or < 0 when the browser does not expose it */
 extern double sdlop_host_battery_level(void) SDLOP_WEB_IMPORT(sdlop_host_battery_level);
@@ -129,13 +138,14 @@ void SDLOP_WebOnPointerLock(int win, int active);
 SDLOP_WEB_EXPORT(sdlop_web_on_focus)
 void SDLOP_WebOnFocus(int focused);
 /* One DeviceMotionEvent reading, already converted to SDL units: m/s^2 for the
- * accelerometer (gravity included) and rad/s for the gyroscope, which is what
- * SDL_SENSOR_ACCEL/SDL_SENSOR_GYRO report everywhere. sensor_ms is the DOM
- * event's timeStamp (milliseconds on the page's clock) and becomes the event's
- * sensor_timestamp, so an app can see when the reading was taken rather than
- * when it was delivered. */
+ * accelerometer (with the gravity part at SDL_STANDARD_GRAVITY) and rad/s for
+ * the gyroscope, which is what SDL_SENSOR_ACCEL/SDL_SENSOR_GYRO report
+ * everywhere. The reading is stored, not published: the driver hands it to
+ * SDL_UpdateSensors() on the next event pump, and that is what stamps it
+ * (SDL_GetTicksNS(), like SDL3's emscripten backend) - the DOM's timeStamp is
+ * on a different clock (milliseconds since navigation), so it is not carried. */
 SDLOP_WEB_EXPORT(sdlop_web_on_sensor)
-void SDLOP_WebOnSensor(int kind, double x, double y, double z, double sensor_ms);
+void SDLOP_WebOnSensor(int kind, double x, double y, double z);
 SDLOP_WEB_EXPORT(sdlop_web_on_beforeunload)
 void SDLOP_WebOnBeforeUnload(void);
 SDLOP_WEB_EXPORT(sdlop_web_on_resize)

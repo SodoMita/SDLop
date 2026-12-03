@@ -1394,10 +1394,8 @@ void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_
  * pump, which is where SDL3's emscripten backend hands them over too. The
  * values are already in SDL units and axes (m/s^2 with the gravity part
  * re-normalized to SDL_STANDARD_GRAVITY, rad/s for the gyroscope). */
-void SDLOP_WebOnSensor(int kind, double x, double y, double z, double sensor_ms)
+void SDLOP_WebOnSensor(int kind, double x, double y, double z)
 {
-    (void)sensor_ms; /* SDL3's emscripten backend stamps the reading when it is
-                      * published, not when the DOM event fired */
     if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
         return; /* not a kind this backend reports */
     }

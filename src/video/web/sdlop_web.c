@@ -35,6 +35,10 @@ typedef struct WebWindowData
     GLuint sw_prog;
     GLuint sw_vbo;     /* the presenter's quad: WebGL has no client arrays */
     bool pointer_locked;
+    /* the page's devicePixelRatio when the window asked for a high-density
+     * buffer (SDL_WINDOW_HIGH_PIXEL_DENSITY), else 1: the canvas backing store
+     * is w*ratio x h*ratio and the CSS box stays the logical w x h. */
+    float pixel_ratio;
 } WebWindowData;
 
 static int swap_interval;
@@ -457,10 +461,41 @@ static bool web_set_surface_size(SDL_Window *window, int width, int height)
     return true;
 }
 
+/* The pixels the app draws in, i.e. the canvas backing store: the logical size
+ * times the window's pixel ratio (1 unless HIGH_PIXEL_DENSITY, SDL3's rule). */
+static void web_window_pixel_size(const SDL_Window *window, int *w, int *h)
+{
+    const WebWindowData *d = window ? (const WebWindowData *)window->driverdata : NULL;
+    const float ratio = (d && d->pixel_ratio > 0.0f) ? d->pixel_ratio : 1.0f;
+    *w = (int)(window->w * ratio + 0.5f);
+    *h = (int)(window->h * ratio + 0.5f);
+}
+
+/* SDL3's window surfaces are sized in pixels, not in logical units. */
+static bool web_sync_surface_size(SDL_Window *window)
+{
+    int pw = 0, ph = 0;
+    web_window_pixel_size(window, &pw, &ph);
+    if (window->surface && (window->surface->w != pw || window->surface->h != ph)) {
+        return web_set_surface_size(window, pw, ph);
+    }
+    return true;
+}
+
+static void web_send_pixel_size(SDL_Window *window)
+{
+    int pw = 0, ph = 0;
+    web_window_pixel_size(window, &pw, &ph);
+    SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, pw, ph);
+}
+
 /* The page's canvas is the screen: there is no monitor behind it, so the
  * display follows the canvas' size instead of keeping the size it had when
  * SDL_Init() ran. */
 static SDL_DisplayID web_display;
+/* the page's devicePixelRatio at SDL_Init(): a window created with
+ * SDL_WINDOW_HIGH_PIXEL_DENSITY sizes its backing store by it */
+static float web_device_pixel_ratio = 1.0f;
 
 static void web_update_display_size(int width, int height)
 {
@@ -490,14 +525,16 @@ void SDLOP_WebOnResize(int win, int width, int height)
     if (w->w == width && w->h == height) {
         return; /* the size SDL already knows: nothing happened */
     }
-    web_set_surface_size(w, width, height);
     w->w = width;
     w->h = height;
+    if (!web_sync_surface_size(w)) {
+        return;
+    }
     if (web_is_screen_window(w)) {
         web_update_display_size(width, height);
     }
     SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_RESIZED, width, height);
-    SDLOP_SendWindowEvent(w, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, width, height);
+    web_send_pixel_size(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -517,8 +554,28 @@ static bool web_Init(SDLop_VideoDevice *device)
     }
     int w = sdlop_host_canvas_width();
     int h = sdlop_host_canvas_height();
-    web_display = SDLOP_AddDisplay("web", w > 0 ? w : 1280, h > 0 ? h : 720, 60000,
-                                   SDL_ORIENTATION_LANDSCAPE, NULL, sdlop.init_done);
+    if (w <= 0) {
+        w = 1280;
+    }
+    if (h <= 0) {
+        h = 720;
+    }
+    web_display = SDLOP_AddDisplay("web", w, h, 60000, SDL_ORIENTATION_LANDSCAPE, NULL,
+                                   sdlop.init_done);
+    /* SDL3's emscripten backend: the desktop mode's pixel density is the page's
+     * devicePixelRatio, and the display's content scale is the same number. The
+     * bounds stay in CSS pixels - the canvas' logical size - so a window and a
+     * display are measured in the same unit. */
+    web_device_pixel_ratio = (float)sdlop_host_device_pixel_ratio();
+    if (!(web_device_pixel_ratio > 0.0f)) {
+        web_device_pixel_ratio = 1.0f;
+    }
+    if (web_display) {
+        /* both without events: nothing has asked yet, and SDL3 does not send a
+         * DISPLAY event for the density it starts with */
+        SDLOP_SetDisplayPixelDensity(web_display, web_device_pixel_ratio);
+        SDLOP_SetDisplayContentScale(web_display, web_device_pixel_ratio);
+    }
     return true;
 }
 
@@ -544,9 +601,16 @@ static bool web_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
     }
     d->host = host;
     d->owns_canvas = (host != 0); /* handle 0 is the page's #canvas */
+    /* SDL3: only a window that asked for it gets a high-density buffer; the
+     * others stay 1:1 and the compositor may upscale them. */
+    d->pixel_ratio = (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) ? web_device_pixel_ratio : 1.0f;
+    /* SDL_GetWindowDisplayScale(): the scale of the output the window is on,
+     * which on the web is the page's ratio (SDL3's emscripten backend reports
+     * the same number for the display and for its windows) */
+    window->display_scale = web_device_pixel_ratio;
     window->driverdata = d;
 
-    sdlop_host_win_set_size(host, window->w, window->h);
+    sdlop_host_win_set_size(host, window->w, window->h, d->pixel_ratio);
     sdlop_host_win_listen(host);
     if (web_is_screen_window(window)) {
         /* this window owns the page's canvas - it *is* the screen, and opening
@@ -619,16 +683,24 @@ static bool web_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window)
     (void)device;
     WebWindowData *d = (WebWindowData *)window->driverdata;
     if (d) {
-        sdlop_host_win_set_size(d->host, window->w, window->h);
+        /* follow the page if the ratio changed under us (a window dragged to
+         * another display, a browser zoom): SDL3 re-reads it here too */
+        if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
+            const float ratio = (float)sdlop_host_device_pixel_ratio();
+            if (ratio > 0.0f) {
+                d->pixel_ratio = ratio;
+            }
+        }
+        sdlop_host_win_set_size(d->host, window->w, window->h, d->pixel_ratio);
     }
     if (web_is_screen_window(window)) {
         web_update_display_size(window->w, window->h);
     }
-    if (!web_set_surface_size(window, window->w, window->h)) {
+    if (!web_sync_surface_size(window)) {
         return false;
     }
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
-    SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, window->w, window->h);
+    web_send_pixel_size(window);
     return true;
 }
 
@@ -715,7 +787,9 @@ static int web_GetEventFD(SDLop_VideoDevice *device)
 static bool web_CreateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface **surface)
 {
     (void)device;
-    SDL_Surface *s = SDL_CreateSurface(window->w, window->h, SDL_PIXELFORMAT_ARGB8888);
+    int pw = 0, ph = 0;
+    web_window_pixel_size(window, &pw, &ph);
+    SDL_Surface *s = SDL_CreateSurface(pw, ph, SDL_PIXELFORMAT_ARGB8888);
     if (!s) {
         return false;
     }
@@ -834,7 +908,9 @@ static bool web_UpdateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *w
         glBindTexture(GL_TEXTURE_2D, d->sw_tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s->w, s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, s->pixels);
-        glViewport(0, 0, window->w, window->h);
+        /* the drawing buffer is the canvas' backing store, so the viewport is
+         * the window's pixel size (== s->w at any pixel ratio) */
+        glViewport(0, 0, s->w, s->h);
         glUseProgram(d->sw_prog);
         /* fullscreen quad from the VBO, v flipped (surface row 0 = top) */
         glBindBuffer(GL_ARRAY_BUFFER, d->sw_vbo);
@@ -914,6 +990,14 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
     return (void *)(intptr_t)gl;
 }
 
+/* Drawable size: what SDL_GetWindowSizeInPixels() and SDL_GetWindowPixelDensity()
+ * report, i.e. the canvas backing store. */
+static void web_GetWindowSizeInPixels(SDLop_VideoDevice *device, SDL_Window *window, int *w, int *h)
+{
+    (void)device;
+    web_window_pixel_size(window, w, h);
+}
+
 static bool web_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *context)
 {
     (void)device;
@@ -969,6 +1053,7 @@ static bool web_GL_GetSwapInterval(SDLop_VideoDevice *device, int *interval)
 
 SDLop_VideoDevice SDLop_web_device = {
     .name = "web",
+    .GetWindowSizeInPixels = web_GetWindowSizeInPixels,
     .Init = web_Init,
     .Quit = web_Quit,
     .CreateWindow = web_CreateWindow,

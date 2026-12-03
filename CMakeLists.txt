@@ -167,7 +167,7 @@ if(SDLOP_WEB_BUILD)
       set(SDLOP_NODE_EXECUTABLE node)
     endif()
     foreach(t test_ring test_events test_surface test_web test_web_frames test_web_gl
-              test_web_rate test_web_dom_sleep test_web_sensor)
+              test_web_rate test_web_dom_sleep test_web_sensor test_web_hidpi)
       add_executable(${t} tests/${t}.c)
       set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${t} PRIVATE sdlop)
@@ -201,6 +201,12 @@ if(SDLOP_WEB_BUILD)
     add_test(NAME test_host_policy
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_host_policy.mjs .)
+    # Canvas sizing and pixel density: the backing store, the CSS box, the unit
+    # SDL is told about and the unit mouse events arrive in - the half of the
+    # HiDPI path that lives in the runtime, checked against a stub DOM.
+    add_test(NAME test_canvas_size
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_canvas_size.mjs .)
     # the SDL_MAIN_USE_CALLBACKS loop needs the host's requestAnimationFrame,
     # which only a browser has: run that one there as well
     add_test(NAME test_web_frames_browser
@@ -214,6 +220,17 @@ if(SDLOP_WEB_BUILD)
                      --module test_web_gl.wasm)
     # the sensors only exist where there is a page: node has no
     # DeviceMotionEvent, so its half of this test asserts the empty list
+    # ... and the same module at devicePixelRatio 2, where a backend that
+    # ignores it reports density 1 while the page says 2: the high-density path
+    # is checked, not just compiled
+    add_test(NAME test_web_hidpi_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_hidpi.wasm)
+    add_test(NAME test_web_hidpi_scale2_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_hidpi.wasm --scale 2)
     add_test(NAME test_web_sensor_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .

@@ -494,7 +494,7 @@ reactor** and talks to the page through a small, explicit ABI:
 |---|---|---|
 | toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
 | C <-> JS contract | `src/video/web/sdlop_web_host.h` | 26 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
-| video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, software-framebuffer presenter |
+| video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
 | JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL wiring and DOM input |
@@ -625,12 +625,27 @@ Notes:
   coarser than the nanoseconds SDL counts in: `SDL_AddTimerNS(1, ...)` used to
   slip through the guard twice per pump; timers created *during* a pass wait for
   the next one, so a callback that keeps adding timers cannot spin;
-* DOM input is in CSS pixels, SDL is in canvas backing-store pixels. Mouse
+* DOM input is in CSS pixels, SDL is in window (logical) units. Mouse
   coordinates *and* the pointer-lock delta (`movementX`/`movementY`) are scaled
-  by the ratio, so a canvas displayed at twice its backing size (responsive CSS,
-  a stretched fullscreen, a scaled layout) reports `(200,100)` as `(100,50)`
-  instead of putting the pointer outside the window, and a 10 px mouse movement
-  turns the app by 5 px rather than twice as far as the mouse moved;
+  by the logical size over the CSS box, so a canvas displayed at twice its
+  logical size (responsive CSS, a stretched fullscreen, a scaled layout) reports
+  `(200,100)` as `(100,50)` instead of putting the pointer outside the window,
+  and a 10 px mouse movement turns the app by 5 px rather than twice as far as
+  the mouse moved. Note it is the *logical* size, not the backing store: on a
+  high-density window those differ by the pixel ratio, and SDL3's emscripten
+  backend divides by the CSS size too;
+* pixel density follows the page, as in SDL3's emscripten backend. The display's
+  desktop mode reports the page's `devicePixelRatio` as its `pixel_density` and
+  `SDL_GetDisplayContentScale()` returns the same number, while the display's
+  bounds stay in CSS pixels. A window created with `SDL_WINDOW_HIGH_PIXEL_DENSITY`
+  gets a backing store of `w*ratio x h*ratio` with the CSS box left at `w x h`,
+  so the compositor maps one canvas pixel to one device pixel instead of
+  upscaling a soft buffer: `SDL_GetWindowSizeInPixels()` is the pixel size,
+  `SDL_GetWindowPixelDensity()` the ratio, and the window surface
+  (`SDL_GetWindowSurface()`) is sized in pixels. A window without the flag stays
+  1:1 and reports a density of 1, which is also how an app detects that it is on
+  a low-density canvas. Re-read on `SDL_SetWindowSize`, because a browser zoom or
+  a move to another display changes the ratio;
 * the page's `#canvas` is the screen. The web backend registers one root
   display, and its bounds, desktop mode, fullscreen list entry and usable bounds
   follow the window that owns that canvas - not the newest window, which is just
@@ -718,7 +733,9 @@ Notes:
 * `SDL_OpenURL()` only opens `http:` and `https:` URLs: a page that runs a
   module it does not fully trust must not be talked into `javascript:` or
   `data:` (they execute in the page's own origin). A refused URL makes
-  `SDL_OpenURL()` return `false` with an error;
+  `SDL_OpenURL()` return `false` with an error. A popup blocker cannot be
+  detected - with `noopener`, `window.open()` returns `null` by spec whether the
+  tab opened or not - so a blocked popup is silent, and the call reports success;
 * `sdlop_host_eval()` - the test hook that evaluates JavaScript in the page - is
   off unless the host opts in with `loadSDLop({ allowEval: true })`, which
   `tests/web/shell.html` and `run_node_test.mjs` do. A page that embeds somebody
@@ -735,7 +752,12 @@ Notes:
 through puppeteer-core). `test_host_policy.mjs` checks the runtime's own
 guard rails without a module or a browser: the `allowEval` gate, the
 `SDL_OpenURL()` scheme allowlist, and the iOS motion-permission state machine
-(a request refused for want of a gesture must not be cached). `test_web` covers both environments - node: dummy
+(a request refused for want of a gesture must not be cached).
+`test_canvas_size.mjs` does the same for pixel density against a stub DOM: the
+backing store, the CSS box, the unit SDL is told about and the unit mouse events
+arrive in. `test_web_hidpi` runs in Chromium twice, once at 1x and once with
+`--scale 2` (`--force-device-scale-factor=2`), so the high-density path is
+measured and not just compiled. `test_web` covers both environments - node: dummy
 driver + keymap table + sorting + timers; browser: window on `#canvas`, synthetic
 `KeyboardEvent`/`MouseEvent`/`WheelEvent` injected with `sdlop_host_eval()`
 flowing through the DOM listeners into the SDL queue (including a canvas shown at

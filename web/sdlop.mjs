@@ -674,6 +674,31 @@ export class SDLopHost {
         return entry ? entry.canvas : null;
     }
 
+    /* A canvas' size has two units: the backing store (canvas.width/height, in
+     * device pixels) and the CSS box it is displayed in. SDL measures a window
+     * and a display in logical units - the CSS box - and draws into the backing
+     * store, which is the same thing times the window's pixel ratio. A page that
+     * sizes its own canvas (the test shell has width="640" and no CSS at all) is
+     * its own ratio. */
+    canvasLogicalSize(canvas) {
+        if (!canvas) {
+            return [0, 0];
+        }
+        let ratio = 1;
+        for (const entry of this.canvases.values()) {
+            if (entry.canvas === canvas && entry.pixelRatio > 0) {
+                ratio = entry.pixelRatio;
+                break;
+            }
+        }
+        const cssW = canvas.clientWidth;
+        const cssH = canvas.clientHeight;
+        return [
+            (typeof cssW === "number" && cssW > 0) ? cssW : Math.round(canvas.width / ratio),
+            (typeof cssH === "number" && cssH > 0) ? cssH : Math.round(canvas.height / ratio),
+        ];
+    }
+
     /* Evaluating JavaScript in the page is a test hook, not something a game
      * needs, and it is unrestricted by nature: a module that the page does not
      * trust (a mod, a downloaded map, somebody else's wasm) would otherwise run
@@ -725,12 +750,21 @@ export class SDLopHost {
             sdlop_host_canvas_width() {
                 const doc = host.doc();
                 const canvas = doc ? doc.getElementById("canvas") : null;
-                return canvas ? canvas.width : 0;
+                /* see sdlop_host_canvas_height(): logical, not backing-store */
+                return canvas ? host.canvasLogicalSize(canvas)[0] : 0;
             },
             sdlop_host_canvas_height() {
                 const doc = host.doc();
                 const canvas = doc ? doc.getElementById("canvas") : null;
-                return canvas ? canvas.height : 0;
+                /* the canvas' *logical* size: what SDL measures a display and a
+                 * window in. The backing store may be larger (high-density
+                 * windows), but that is pixels, not CSS pixels. */
+                return canvas ? host.canvasLogicalSize(canvas)[1] : 0;
+            },
+            sdlop_host_device_pixel_ratio() {
+                const win = host.win();
+                const ratio = win && typeof win.devicePixelRatio === "number" ? win.devicePixelRatio : 1;
+                return ratio > 0 ? ratio : 1;
             },
             sdlop_host_win_create() {
                 const doc = host.doc();
@@ -758,10 +792,12 @@ export class SDLopHost {
                     listening: false,
                     locked: false,
                     id,
-                    /* the backing-store size SDL has been told about: anything
-                     * else that changes canvas.width/height is a resize the app
-                     * has to hear about */
+                    /* the *logical* size SDL has been told about, and the
+                     * pixel ratio the backing store was sized by: anything else
+                     * that changes canvas.width/height is a resize the app has
+                     * to hear about */
                     sdlSize: [canvas.width, canvas.height],
+                    pixelRatio: 1,
                 });
                 return handle;
             },
@@ -797,17 +833,31 @@ export class SDLopHost {
                 const canvas = host.canvasFor(handle);
                 return canvas ? canvas.height : 0;
             },
-            sdlop_host_win_set_size(handle, width, height) {
+            sdlop_host_win_set_size(handle, width, height, pixelRatio) {
                 const canvas = host.canvasFor(handle);
                 const entry = host.canvases.get(handle);
+                const ratio = (typeof pixelRatio === "number" && pixelRatio > 0) ? pixelRatio : 1;
                 if (canvas) {
-                    canvas.width = width;
-                    canvas.height = height;
+                    /* SDL3's emscripten backend: the backing store is the
+                     * logical size times the ratio, the CSS box the logical
+                     * size, so the compositor maps one canvas pixel to one
+                     * device pixel on a high-density display. */
+                    canvas.width = Math.round(width * ratio);
+                    canvas.height = Math.round(height * ratio);
+                    /* SDL3 only touches the CSS size when the ratio is not 1:
+                     * the compositor has to be told to show the big buffer at
+                     * the logical size, but a page that styles its own canvas
+                     * (width: 100%, a grid cell) keeps its layout at 1x. */
+                    if (canvas.style) {
+                        canvas.style.width = ratio !== 1 ? width + "px" : "";
+                        canvas.style.height = ratio !== 1 ? height + "px" : "";
+                    }
                 }
                 if (entry) {
                     /* SDL asked for this size: it is the baseline, not a
                      * resize it needs to be told about */
                     entry.sdlSize = [width, height];
+                    entry.pixelRatio = ratio;
                 }
             },
             sdlop_host_win_listen(handle) {
@@ -828,32 +878,37 @@ export class SDLopHost {
                     target.addEventListener(type, fn);
                     entry.handlers.push([target, type, fn]);
                 };
-                /* A DOM event is in CSS pixels relative to the canvas box, SDL
-                 * works in the canvas' backing-store pixels. The two differ
-                 * whenever the page displays the canvas at another size -
-                 * responsive CSS, a stretched fullscreen, a scaled layout - so
-                 * the position has to be multiplied by the ratio instead of
-                 * being used as it is (200,100 in a canvas shown at twice its
-                 * backing size is (100,50) to the app). */
-                const position = (event) => {
+                /* A DOM event is in CSS pixels relative to the canvas box and
+                 * SDL reports window coordinates in logical units, which is the
+                 * same thing whenever the page shows the canvas at the size SDL
+                 * asked for. It does not when the page displays the canvas at
+                 * another size (responsive CSS, a stretched fullscreen): 200,100
+                 * in a canvas shown at twice its logical size is (100,50) to the
+                 * app. Note this is the *logical* size over the CSS box, not the
+                 * backing store over the CSS box: on a high-density window the
+                 * backing store is twice the logical size, and SDL3's emscripten
+                 * backend divides by the CSS size too (SDL_emscriptenevents.c,
+                 * xscale = window->w / client_w). */
+                const scaleFor = () => {
                     const canvas = entry.canvas;
                     const rect = canvas.getBoundingClientRect
                         ? canvas.getBoundingClientRect()
-                        : { left: 0, top: 0, width: canvas.width, height: canvas.height };
-                    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-                    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+                        : { left: 0, top: 0, width: entry.sdlSize ? entry.sdlSize[0] : canvas.width,
+                            height: entry.sdlSize ? entry.sdlSize[1] : canvas.height };
+                    const logical = entry.sdlSize || [canvas.width, canvas.height];
+                    const scaleX = rect.width > 0 ? logical[0] / rect.width : 1;
+                    const scaleY = rect.height > 0 ? logical[1] / rect.height : 1;
+                    return [scaleX, scaleY, rect];
+                };
+                const position = (event) => {
+                    const [scaleX, scaleY, rect] = scaleFor();
                     return [(event.clientX - rect.left) * scaleX, (event.clientY - rect.top) * scaleY];
                 };
                 /* Pointer-lock motion is in the same CSS pixels as the
                  * position: without the ratio the app turns twice as far as the
-                 * mouse moved on a canvas displayed at twice its backing size. */
+                 * mouse moved on a canvas displayed at twice its logical size. */
                 const motion = (event) => {
-                    const canvas = entry.canvas;
-                    const rect = canvas.getBoundingClientRect
-                        ? canvas.getBoundingClientRect()
-                        : { left: 0, top: 0, width: canvas.width, height: canvas.height };
-                    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-                    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+                    const [scaleX, scaleY] = scaleFor();
                     return [(event.movementX || 0) * scaleX, (event.movementY || 0) * scaleY];
                 };
                 /* The canvas' backing store can change without SDL asking: this
@@ -868,11 +923,13 @@ export class SDLopHost {
                     if (!canvas || !entry.sdlSize) {
                         return;
                     }
-                    if (canvas.width === entry.sdlSize[0] && canvas.height === entry.sdlSize[1]) {
+                    const ratio = entry.pixelRatio > 0 ? entry.pixelRatio : 1;
+                    const logical = [Math.round(canvas.width / ratio), Math.round(canvas.height / ratio)];
+                    if (logical[0] === entry.sdlSize[0] && logical[1] === entry.sdlSize[1]) {
                         return;
                     }
-                    entry.sdlSize = [canvas.width, canvas.height];
-                    host.callHandler("sdlop_web_on_resize", handle, canvas.width, canvas.height);
+                    entry.sdlSize = logical;
+                    host.callHandler("sdlop_web_on_resize", handle, logical[0], logical[1]);
                 };
                 /* in fullscreen the browser owns the size: render at the
                  * display's real pixels instead of stretching the old backing
@@ -1916,7 +1973,6 @@ export class SDLopHost {
 
     onDeviceMotion(event) {
         const host = this;
-        const stamp = typeof event.timeStamp === "number" ? event.timeStamp : 0;
         const finite = (value) => (typeof value === "number" && Number.isFinite(value)) ? value : null;
         if (host.sensorWatches.has(1)) {
             /* SDL_SENSOR_ACCEL is m/s^2 with the gravity part at exactly
@@ -1947,7 +2003,7 @@ export class SDLopHost {
                     host.callHandler("sdlop_web_on_sensor", 1,
                         lx + (gx / total) * gravity,
                         ly + (gy / total) * gravity,
-                        lz + (gz / total) * gravity, stamp);
+                        lz + (gz / total) * gravity);
                 }
             }
         }
@@ -1963,7 +2019,7 @@ export class SDLopHost {
             const z = r ? finite(r.gamma) : null;
             if (x !== null || y !== null || z !== null) {
                 host.callHandler("sdlop_web_on_sensor", 2,
-                                 (x || 0) * degrees, (y || 0) * degrees, (z || 0) * degrees, stamp);
+                                 (x || 0) * degrees, (y || 0) * degrees, (z || 0) * degrees);
             }
         }
     }
