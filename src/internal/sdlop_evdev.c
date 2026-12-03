@@ -403,6 +403,24 @@ static int open_input_devices(bool sensors_on)
             atomic_store_explicit(&dev->is_sensor, true, memory_order_release);
         }
 
+#ifdef __ANDROID__
+        /* A sensors_on-triggered scan on Android (see raw_input_wanted())
+         * is only ever reached through SDLOP_EvdevSensorsInit() - never
+         * through the keyboard/mouse raw-input entry points console
+         * drivers use - so it must never surface as a second keyboard or
+         * mouse source. Android's own SurfaceView/JNI path already owns
+         * physical keyboard, mouse and touch (sdlop_android.c); letting a
+         * rooted device's USB/OTG keyboard or mouse through here as well
+         * would double-deliver (or conflict with) those events. Reject
+         * anything that is not a real sensor outright, before the general
+         * keyboard-or-pointer-or-sensor check below (which exists for the
+         * desktop console-driver raw-input path and must stay unchanged
+         * there). */
+        if (sensors_on && !is_sensor) {
+            close(fd);
+            continue;
+        }
+#endif
         if (!dev->is_keyboard && !dev->is_pointer && !is_sensor) {
             close(fd);
             continue; /* not interesting for windowing+input core */
@@ -628,6 +646,25 @@ int SDLOP_EvdevSensorDeviceIndex(int device_index)
     SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
     return dev ? (int)dev->index : -1;
 }
+
+#ifdef __ANDROID__
+/* Android-only: does the evdev worker currently have a real accelerometer
+ * (root-readable /dev/input, see raw_input_wanted()'s sensors_on carve-out)?
+ * Used by SDL_ANDROID_SensorDriver (SDL_sensor.c) to prefer this real data
+ * over the SensorManager JNI bridge, and to avoid reporting the same
+ * physical accelerometer twice. Re-evaluated on every call (not cached),
+ * so a rescan that finds a real accelerometer later (e.g. the app gains
+ * root mid-session) switches the preference live, not just at startup. */
+bool SDLOP_EvdevHasAccelerometer(void)
+{
+    for (int i = 0; i < raw.num_devices; ++i) {
+        if (sdlop_sensor_enumerable(&raw.devices[i]) && raw.devices[i].sensor_type == SDL_SENSOR_ACCEL) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 /* Ask the worker to re-scan while it is running. Handing the whole open
  * path to the worker keeps the device array single-threaded; the release /
@@ -1121,12 +1158,44 @@ static bool video_has_window_system_input(void)
      SDLOP_RAW_INPUT=1|0        force on / off
      unset                      console drivers: on; X11/Wayland: off
    Empty values count as unset: `VAR=` is how a caller forwards an unset knob
-   (the QEMU guest does exactly that). */
-static bool raw_input_wanted(bool winsys)
+   (the QEMU guest does exactly that).
+
+   sensors_on carves out one exception to the winsys-default-off rule: a
+   sensor (e.g. an accelerometer) never competes with window-system
+   keyboard/mouse input the way a full evdev takeover would, so gating it
+   behind the same "window system owns input, stay out unless asked" policy
+   as keyboard/mouse never made sense for sensors specifically. This matters
+   most on Android: SDLOP_Android_VideoDevice always sets
+   window_system_input (its own SurfaceView/JNI path owns the physical
+   keyboard, mouse and touch), so winsys is always true there, and without
+   this exception SDL_INIT_SENSOR would never even attempt evdev - leaving
+   the SensorManager JNI bridge (sdlop_android.c) as the only accelerometer
+   source even on a rooted device where real evdev data is available and
+   preferable (lower latency, no JNI hop). On a non-rooted device the
+   opendir("/dev/input") attempt this enables is a fast, harmless no-op:
+   SELinux denies app-UID processes directory access outright, so detection
+   collapses to zero sensors found, exactly like today. An explicit
+   SDLOP_RAW_INPUT=0 (or SDLOP_DISABLE_RAW_INPUT=1, checked above) still
+   opts out entirely. open_input_devices() keeps this sensors-only: see its
+   is_keyboard/is_pointer rejection under __ANDROID__ below, which stops a
+   rooted device's USB/OTG keyboard or mouse from also being classified and
+   leaking into event dispatch through this path - only real sensors come
+   out of an Android-triggered scan. */
+static bool raw_input_wanted(bool winsys, bool sensors_on)
 {
     if (SDLOP_HintFlag("SDLOP_DISABLE_RAW_INPUT", false)) {
         return SDL_SetError("disabled by SDLOP_DISABLE_RAW_INPUT");
     }
+#ifdef __ANDROID__
+    if (sensors_on) {
+        if (!SDLOP_HintFlag("SDLOP_RAW_INPUT", true)) {
+            return SDL_SetError("disabled by SDLOP_RAW_INPUT");
+        }
+        return true;
+    }
+#else
+    (void)sensors_on;
+#endif
     if (!SDLOP_HintFlag("SDLOP_RAW_INPUT", !winsys)) {
         return SDL_SetError(winsys ? "window-system input in use (set SDLOP_RAW_INPUT=1 for evdev)"
                                    : "disabled by SDLOP_RAW_INPUT");
@@ -1158,7 +1227,7 @@ static bool raw_input_init(bool sensors_on)
            system took over: re-decide under the window-system policy */
         SDLOP_RawInputQuit();
     }
-    if (!raw_input_wanted(winsys)) {
+    if (!raw_input_wanted(winsys, sensors_on)) {
         return false;
     }
     memset(&raw, 0, sizeof(raw));
@@ -1254,7 +1323,17 @@ static bool raw_input_init(bool sensors_on)
         return SDL_SetError("No readable /dev/input devices (need root or the 'input' group); falling back to window-system input");
     }
 
+#ifdef __ANDROID__
+    /* The sensors_on-on-Android path (see raw_input_wanted()) never takes
+       over keyboard/mouse - open_input_devices() already refuses to
+       classify/keep anything but sensor devices for it below - so
+       have_keyboard and have_pointer are always false here and the
+       "never mix" rule below would otherwise unconditionally (and
+       incorrectly) shut sensor-only discovery down. */
+    if (winsys && !sensors_on && !(raw.have_keyboard && raw.have_pointer)) {
+#else
     if (winsys && !(raw.have_keyboard && raw.have_pointer)) {
+#endif
         /* never mix: evdev replaces the window system's keyboard *and* mouse
            or neither of them */
         const bool kb = raw.have_keyboard;

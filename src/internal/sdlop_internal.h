@@ -811,6 +811,11 @@ int SDLOP_EvdevSensorDeviceIndex(int device_index);
 void SDLOP_EvdevSensorsInit(void);
 void SDLOP_EvdevSensorsQuit(void);
 void SDLOP_RawInputAddSensors(void);
+#ifdef __ANDROID__
+/* Used by SDL_ANDROID_SensorDriver (sensor/SDL_sensor.c) to prefer a real
+ * root-readable evdev accelerometer over the SensorManager JNI bridge. */
+bool SDLOP_EvdevHasAccelerometer(void);
+#endif
 #else
 static inline SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index) { (void)name; (void)type; (void)non_portable_type; (void)device_index; return 0; }
 static inline void SDLOP_RemoveSensor(SDL_SensorID instance_id) { (void)instance_id; }

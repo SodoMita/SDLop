@@ -148,13 +148,20 @@ static SDL_SensorDriver SDL_EVDEV_SensorDriver = {
 /* android_PumpEvents() keeps latched in sdlop_android.accel[] (that file  */
 /* owns receiving SensorEvent samples bridged over JNI from Java's        */
 /* SensorEventListener - see sdlop_android_jni.c:nativeAccel() and         */
-/* SDLOPActivity.java - because, unlike touchscreens/keyboards/gamepads,   */
-/* phone accelerometers are never exposed to apps as /dev/input (evdev)   */
-/* nodes, only through android.hardware.SensorManager). GetCount()/Open()  */
-/* only report real presence (SDLOP_AndroidState.has_accel, set once from  */
-/* Java before this subsystem can even be queried - see nativeInit()), so  */
-/* an Android device/emulator with no accelerometer still correctly        */
-/* reports zero sensors instead of a fake always-present one.              */
+/* SDLOPActivity.java). This JNI bridge is the only path on a stock,       */
+/* unrooted device: phone accelerometers normally aren't exposed to apps   */
+/* as /dev/input (evdev) nodes the way touchscreens/keyboards/gamepads     */
+/* are, only through android.hardware.SensorManager. On a rooted device    */
+/* where /dev/input is actually readable, though, the real evdev node       */
+/* (when present) IS preferred over this bridge - see                      */
+/* SDL_ANDROID_SensorGetCount()'s SDLOP_EvdevHasAccelerometer() check and   */
+/* raw_input_wanted()'s sensors_on carve-out in sdlop_evdev.c - since real  */
+/* evdev data skips the JNI hop and avoids reporting the same physical      */
+/* sensor twice. GetCount()/Open() otherwise only report real presence     */
+/* (SDLOP_AndroidState.has_accel, set once from Java before this subsystem */
+/* can even be queried - see nativeInit()), so an Android device/emulator  */
+/* with no accelerometer at all still correctly reports zero sensors       */
+/* instead of a fake always-present one.                                   */
 /* ------------------------------------------------------------------ */
 
 #ifdef __ANDROID__
@@ -164,7 +171,22 @@ static SDL_SensorDriver SDL_EVDEV_SensorDriver = {
 #define SDLOP_ANDROID_ACCEL_INSTANCE_ID 900001u
 
 static bool SDL_ANDROID_SensorInit(void) { return true; }
-static int SDL_ANDROID_SensorGetCount(void) { return sdlop_android.has_accel ? 1 : 0; }
+static int SDL_ANDROID_SensorGetCount(void)
+{
+    /* Prefer a real evdev accelerometer when the device is rooted enough to
+     * make /dev/input readable (SDLOP_EvdevSensorsInit always attempts this,
+     * including on Android - see raw_input_wanted()'s sensors_on carve-out
+     * in sdlop_evdev.c - and silently finds nothing without root, the same
+     * as every other Linux evdev consumer). Real evdev data skips the
+     * SensorManager JNI hop entirely, and suppressing this driver's count
+     * avoids reporting the same physical accelerometer twice when both
+     * paths can see it. Re-checked on every call, so this tracks evdev
+     * live, not just at startup. */
+    if (SDLOP_EvdevHasAccelerometer()) {
+        return 0;
+    }
+    return sdlop_android.has_accel ? 1 : 0;
+}
 static void SDL_ANDROID_SensorDetect(void) {}
 static const char *SDL_ANDROID_SensorGetDeviceName(int device_index) { (void)device_index; return "Android Accelerometer"; }
 static SDL_SensorType SDL_ANDROID_SensorGetDeviceType(int device_index) { (void)device_index; return SDL_SENSOR_ACCEL; }

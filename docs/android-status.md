@@ -111,6 +111,45 @@ evdev-backed implementation Linux gets, not a port or a reimplementation:
   implementation. Joysticks are unaffected by this correction: USB/BT
   gamepads genuinely do enumerate as evdev devices on Android, so that
   part of this section stands as originally written.
+- **Update, later session — root-preferred evdev accelerometer, implemented
+  with the above correction in mind:** `SDL_ANDROID_SensorGetCount()`
+  (`src/sensor/SDL_sensor.c`) now calls a new `SDLOP_EvdevHasAccelerometer()`
+  (`src/internal/sdlop_evdev.c`) and suppresses the JNI-bridge accelerometer
+  whenever evdev already reports one, so a real evdev accelerometer is
+  always preferred over the `SensorManager` bridge when both are visible.
+  Two supporting changes make evdev sensor discovery actually reachable on
+  Android at all (previously it was not: Android always sets
+  `window_system_input = true`, and the shared raw-input policy defaults
+  `SDLOP_RAW_INPUT` to off whenever a window system owns input, so
+  `SDLOP_EvdevSensorsInit()`'s `/dev/input` scan silently never ran): (1)
+  `raw_input_wanted()` carves out a sensors-only exception to that
+  winsys-default-off policy (sensors never compete with window-system
+  keyboard/mouse the way a full evdev takeover would, so the same gate never
+  made sense for them), and (2) `open_input_devices()` and the "never mix
+  keyboard+pointer" safety check are both taught to ignore non-sensor
+  devices during an Android-triggered scan, so a rooted device's USB/OTG
+  keyboard or mouse (if any) can never leak into event dispatch through this
+  path and double-deliver alongside Android's own native keyboard/mouse
+  input — only real sensor devices come out of it. **Given the correction
+  directly above, this does not and cannot make a phone's own built-in
+  accelerometer use evdev-via-root instead of the JNI bridge** — that
+  accelerometer is never an evdev node on any Android device, rooted or
+  not, so `SDLOP_EvdevHasAccelerometer()` stays false and the JNI bridge
+  keeps serving it exactly as before, unregressed. What this *does* cover:
+  a USB/Bluetooth IMU/accelerometer dongle that genuinely enumerates as an
+  evdev `/dev/input` node (the same case joysticks already handle) and
+  happens to be root-readable now gets picked up and preferred over the
+  phone's own built-in sensor for that SDL_Sensor slot, instead of being
+  invisible to SDLop entirely. Verified: a full from-scratch NDK rebuild
+  (`cmake --build`, x86_64/API 28) compiles clean with zero warnings, and
+  the full desktop Linux `ctest` suite (78 tests, including
+  `test_sensor_evdev`) stays green — the Android-specific branches are all
+  `#ifdef __ANDROID__`-gated and were separately checked by force-compiling
+  `sdlop_evdev.c` with `-D__ANDROID__` on top of the normal desktop build.
+  Not independently verified against a real rooted device or a real/virtual
+  USB IMU dongle (no such hardware is available in this sandbox); the logic
+  was validated by code review plus the two compiles above, not an
+  end-to-end hardware test.
 
 | Subsystem | Current Android behavior |
 | --- | --- |
