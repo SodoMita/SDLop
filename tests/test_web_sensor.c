@@ -12,15 +12,23 @@
   * in a browser the page can deliver an accelerometer and a gyroscope, so both
     are enumerated, with their names and types;
   * a synthetic DeviceMotionEvent (dispatched with the runtime's JS hook) must
-    arrive as SDL_EVENT_SENSOR_UPDATE with the same numbers in SDL units -
-    m/s^2 with gravity for the accelerometer, rad/s for the gyroscope - and the
-    same values must show up in SDL_GetSensorData();
-  * a sensor that is not open must not receive events: the runtime detaches its
-    listener when the last sensor of a kind is closed.
+    arrive as SDL_EVENT_SENSOR_UPDATE with SDL3's numbers - which are not the raw
+    DOM numbers - and the same values must show up in SDL_GetSensorData();
+  * a sensor that is not open must not receive events;
+  * the readings survive SDL_Quit()/SDL_Init().
 
-  The units are the part worth pinning down: rotationRate is degrees/second in
-  the DOM and rad/s in SDL, and the axes are (beta, gamma, alpha) in the DOM and
-  (x, y, z) in SDL.
+  The numbers are the part worth pinning down, because the browser and SDL
+  disagree on both unit and axis:
+
+  * SDL_SENSOR_ACCEL is m/s^2 with the gravity part at exactly
+    SDL_STANDARD_GRAVITY, while a browser reports whatever 1 g is on the device
+    (9.81 in the synthetic event below). SDL3's emscripten backend derives the
+    gravity vector as (accelerationIncludingGravity - acceleration) and rebuilds
+    the reading as acceleration + gravity-normal * SDL_STANDARD_GRAVITY; the
+    test uses values where that difference is visible.
+  * SDL_SENSOR_GYRO is rad/s while rotationRate is degrees/second, and SDL3 maps
+    rotationRateAlpha/Beta/Gamma onto x/y/z. Both halves are checked: 20/-30/10
+    deg/s must come out as 0.3491/-0.5236/0.1745 rad/s on x/y/z.
 
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
@@ -104,10 +112,21 @@ static bool close_to(float value, double want)
 
 /* One DeviceMotionEvent with values chosen so every axis is distinct and the
  * degrees->radians conversion is visible. */
+/* A tilted device that is also being pushed: the linear acceleration is
+ * (1, 2, 3) and the gravity vector is (6.6, 6.6, 0), which the page reports as
+ * acceleration (1, 2, 3) + accelerationIncludingGravity (7.6, 8.6, 3).
+ *
+ * SDL3's emscripten backend rebuilds the reading as
+ *   acceleration + (gravity / (|gx| + |gy| + |gz|)) * SDL_STANDARD_GRAVITY
+ * = (1, 2, 3) + (0.5, 0.5, 0) * 9.80665
+ * = (5.903325, 6.903325, 3)
+ * which is visibly different from the raw DOM vector - that is the point of
+ * using gravity that is neither axis-aligned nor a round 9.81. */
 #define SYNTHETIC_MOTION_JS                                                                        \
     "window.dispatchEvent(new DeviceMotionEvent('devicemotion', {"                                 \
-    "accelerationIncludingGravity: {x: 2.5, y: -0.5, z: 9.81},"                                    \
-    "rotationRate: {alpha: 10, beta: 20, gamma: -30},"                                             \
+    "acceleration: {x: 1, y: 2, z: 3},"                                                            \
+    "accelerationIncludingGravity: {x: 7.6, y: 8.6, z: 3},"                                        \
+    "rotationRate: {alpha: 20, beta: -30, gamma: 10},"                                             \
     "interval: 16}))"
 
 int main(void)
@@ -160,11 +179,14 @@ int main(void)
 
     CHECK(accel_id != 0, "an accelerometer is enumerated");
     CHECK(gyro_id != 0, "a gyroscope is enumerated");
-    CHECK(strcmp(SDL_GetSensorNameForID(accel_id), "Web accelerometer") == 0,
+    /* SDL3's emscripten backend names them plainly, and reports the sensor type
+     * as the platform ("non-portable") type */
+    CHECK(strcmp(SDL_GetSensorNameForID(accel_id), "Accelerometer") == 0,
           "accelerometer name is '%s'", SDL_GetSensorNameForID(accel_id));
-    CHECK(strcmp(SDL_GetSensorNameForID(gyro_id), "Web gyroscope") == 0,
+    CHECK(strcmp(SDL_GetSensorNameForID(gyro_id), "Gyroscope") == 0,
           "gyroscope name is '%s'", SDL_GetSensorNameForID(gyro_id));
-    CHECK(SDL_GetSensorNonPortableTypeForID(accel_id) == -1, "no non-portable type on the web");
+    CHECK(SDL_GetSensorNonPortableTypeForID(accel_id) == SDL_SENSOR_ACCEL,
+          "the non-portable type is the sensor type (%d)", SDL_GetSensorNonPortableTypeForID(accel_id));
 
     /* --- accelerometer ------------------------------------------------- */
     SDL_Sensor *accel = SDL_OpenSensor(accel_id);
@@ -183,10 +205,15 @@ int main(void)
         const SDL_Event *event = event_for(events, SDL_min(seen, (int)SDL_arraysize(events)), accel_id);
         CHECK(event != NULL, "the event is for the accelerometer");
         if (event) {
-            /* accelerationIncludingGravity is already m/s^2 including gravity */
-            CHECK(close_to(event->sensor.data[0], 2.5), "accel x = %f, want 2.5", event->sensor.data[0]);
-            CHECK(close_to(event->sensor.data[1], -0.5), "accel y = %f, want -0.5", event->sensor.data[1]);
-            CHECK(close_to(event->sensor.data[2], 9.81), "accel z = %f, want 9.81", event->sensor.data[2]);
+            /* SDL3's arithmetic: linear acceleration + the gravity direction
+             * scaled to SDL_STANDARD_GRAVITY (see SYNTHETIC_MOTION_JS) */
+            const double half_g = SDL_STANDARD_GRAVITY / 2.0;
+            CHECK(close_to(event->sensor.data[0], 1.0 + half_g),
+                  "accel x = %f, want %f", event->sensor.data[0], 1.0 + half_g);
+            CHECK(close_to(event->sensor.data[1], 2.0 + half_g),
+                  "accel y = %f, want %f", event->sensor.data[1], 2.0 + half_g);
+            CHECK(close_to(event->sensor.data[2], 3.0), "accel z = %f, want 3.0 (no gravity on z)",
+                  event->sensor.data[2]);
             CHECK(event->sensor.sensor_timestamp > 0, "the reading carries the page's timestamp");
             LOGF("test_web_sensor: accel reading %.2f %.2f %.2f m/s^2",
                  event->sensor.data[0], event->sensor.data[1], event->sensor.data[2]);
@@ -194,7 +221,7 @@ int main(void)
 
         float data[3] = { 0, 0, 0 };
         CHECK(SDL_GetSensorData(accel, data, 3), "SDL_GetSensorData: %s", SDL_GetError());
-        CHECK(close_to(data[0], 2.5) && close_to(data[2], 9.81),
+        CHECK(close_to(data[0], 1.0 + SDL_STANDARD_GRAVITY / 2.0) && close_to(data[2], 3.0),
               "SDL_GetSensorData returns the last reading (%.2f %.2f %.2f)", data[0], data[1], data[2]);
     }
 
@@ -213,15 +240,15 @@ int main(void)
         const SDL_Event *gyro_event = event_for(events, SDL_min(seen, (int)SDL_arraysize(events)), gyro_id);
         CHECK(gyro_event != NULL, "one of the two events is the gyroscope's");
         if (gyro_event) {
-            /* DOM rotationRate is degrees/second, and (beta, gamma, alpha) is
-             * SDL's (x, y, z): 20 / -30 / 10 deg/s in rad/s */
+            /* SDL3 maps rotationRateAlpha/Beta/Gamma onto x/y/z and converts
+             * degrees to radians: 20 / -30 / 10 deg/s */
             const double to_rad = SDL_PI_D / 180.0;
             CHECK(close_to(gyro_event->sensor.data[0], 20.0 * to_rad),
-                  "gyro x = %f, want %f (20 deg/s)", gyro_event->sensor.data[0], 20.0 * to_rad);
+                  "gyro x = %f, want %f (alpha = 20 deg/s)", gyro_event->sensor.data[0], 20.0 * to_rad);
             CHECK(close_to(gyro_event->sensor.data[1], -30.0 * to_rad),
-                  "gyro y = %f, want %f (-30 deg/s)", gyro_event->sensor.data[1], -30.0 * to_rad);
+                  "gyro y = %f, want %f (beta = -30 deg/s)", gyro_event->sensor.data[1], -30.0 * to_rad);
             CHECK(close_to(gyro_event->sensor.data[2], 10.0 * to_rad),
-                  "gyro z = %f, want %f (10 deg/s)", gyro_event->sensor.data[2], 10.0 * to_rad);
+                  "gyro z = %f, want %f (gamma = 10 deg/s)", gyro_event->sensor.data[2], 10.0 * to_rad);
             LOGF("test_web_sensor: gyro reading %.4f %.4f %.4f rad/s",
                  gyro_event->sensor.data[0], gyro_event->sensor.data[1], gyro_event->sensor.data[2]);
         }
@@ -262,7 +289,7 @@ int main(void)
         const int seen = pump_sensor_events(events, (int)SDL_arraysize(events));
         CHECK(seen == 1, "the re-opened sensor delivers %d events, want 1", seen);
         const SDL_Event *event = event_for(events, SDL_min(seen, (int)SDL_arraysize(events)), accel_id);
-        CHECK(event != NULL && close_to(event->sensor.data[2], 9.81),
+        CHECK(event != NULL && close_to(event->sensor.data[2], 3.0),
               "and the reading is the one the page sent");
         SDL_CloseSensor(reopened);
     }

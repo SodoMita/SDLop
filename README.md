@@ -322,7 +322,7 @@ with the same signature as SDL3, and checked by the `api_exports` test.
 | OpenGL / Vulkan | GLX (X11 desktop GL) and EGL contexts (`SDL_GL_*`, `SDL_GL_ExtensionSupported`), `SDL_EGL_*` (current display/config/surface, attribute callbacks; NULL for GLX contexts, as stock), Vulkan WSI (`SDL_Vulkan_*`) |
 | Filesystem | `SDL_GetBasePath`, `SDL_GetPrefPath`, `SDL_GetUserFolder` (XDG), `SDL_CreateDirectory`, `SDL_EnumerateDirectory`, `SDL_GetPathInfo`, `SDL_CopyFile`, `SDL_RenamePath`, `SDL_RemovePath`, `SDL_GetCurrentDirectory` (no `SDL_GlobDirectory`) |
 | Joystick / gamepad | Linux evdev backend (`SDL_joystick_evdev.c`): `/dev/input/event*` enumeration + hotplug (inotify with an mtime-gated fallback, like SDL3), axes/buttons/hats, device events and a generic gamepad mapping; no new dependencies. On Windows the dummy backend is used. With no controller attached the whole `SDL_joystick.h` / `SDL_gamepad.h` API behaves like stock SDL3: empty lists, failing opens, harmless NULL handles, working string/label helpers (`tests/test_evdev_joystick.c` uses uinput) |
-| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). On the web the same two kinds come from the page's `DeviceMotionEvent` (`src/sensor/SDL_sensor.c`, `web/sdlop.mjs`): m/s² with gravity for the accelerometer, rad/s for the gyroscope, delivered as `SDL_EVENT_SENSOR_UPDATE` while a sensor is open. No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput, `tests/test_web_sensor.c` a synthetic event |
+| Sensors | `SDL_INIT_SENSOR` on Linux: the evdev worker classifies accelerometers (`INPUT_PROP_ACCELEROMETER` / `ABS_X/Y/Z`) and gyroscopes (`ABS_RX/RY/RZ`) at device open, reports three values in `data[0..2]`, and delivers `SDL_EVENT_SENSOR_UPDATE` through the lock-free input ring or a low-latency worker callback (`SDLop_SetSensorCallback`). On the web the same two kinds come from the page's `DeviceMotionEvent` (`src/sensor/SDL_sensor.c`, `web/sdlop.mjs`), converted exactly as SDL3's emscripten backend converts them (gravity re-normalized to `SDL_STANDARD_GRAVITY`, `rotationRate` in rad/s as `alpha/beta/gamma` -> `x/y/z`) and published from `SDL_UpdateSensors()`. No sensors means the stock dummy behaviour; `tests/test_sensor_evdev.c` uses uinput, `tests/test_web_sensor.c` a synthetic event |
 | Misc | assertions (`SDL_assert` handler/report, `SDL_ASSERT` hint), message boxes (zenity, like SDL3 on Wayland), `SDL_OpenURL` (xdg-open), `SDL_GetPowerInfo` (sysfs), GUID strings, system theme (settings portal, `SDL_EVENT_SYSTEM_THEME_CHANGED`) and window progress (Unity launcher API) over a built-in D-Bus client (no libdbus; `SDLOP_NO_DBUS=1` turns it off), file dialogs (`SDL_Show*FileDialog`, `SDL_ShowOpenFolderDialog`: xdg-desktop-portal, else zenity; `SDL_HINT_FILE_DIALOG_DRIVER`; modal to the parent window on X11 and, through xdg-foreign, on Wayland). D-Bus, portals and the zenity dialogs are POSIX-only; Windows builds neither |
 
 Unsupported with an SDL error (like a stock SDL3 build without that feature):
@@ -520,18 +520,20 @@ Notes:
 * raw evdev input is unavailable by design: the `SDLop_*` raw APIs report
   unsupported and standard SDL events come from the DOM;
 * motion is `DeviceMotionEvent`, and the runtime back-fills the SDL sensor API
-  from it: with `SDL_INIT_SENSOR` a page exposes an accelerometer and a gyroscope
-  (`SDL_GetSensors()` reports two; under node, or in a browser without the API,
-  zero), `SDL_OpenSensor()` starts the DOM listener and closing it stops it, and
-  each reading arrives as `SDL_EVENT_SENSOR_UPDATE` plus in `SDL_GetSensorData()`.
-  Values are converted on the page side into SDL's units and axes: m/s²
-  *including* gravity for the accelerometer (DOM `accelerationIncludingGravity`)
-  and rad/s for the gyroscope (DOM `rotationRate` in °/s, `beta/gamma/alpha` to
-  `x/y/z`). The browser sets the rate - there is no `SDL_SetSensorUpdateRate` in
-  this SDL version - and a reading that the page reports as `null` is skipped
-  rather than reported as zero. iOS 13+ needs
-  `DeviceMotionEvent.requestPermission()` from a user gesture: the runtime asks
-  when a watch starts and, if that was too early, `await
+  from it the way SDL3's own emscripten backend does: with `SDL_INIT_SENSOR` a
+  page exposes two sensors named `Accelerometer` and `Gyroscope` (`SDL_GetSensors()`
+  reports both; under node, or in a browser without the API, none), the
+  non-portable type is the sensor type, `SDL_OpenSensor()` starts the DOM listener
+  and closing the last sensor of a kind stops it, and readings arrive as
+  `SDL_EVENT_SENSOR_UPDATE` plus in `SDL_GetSensorData()` - published from the
+  event pump (`SDL_UpdateSensors()`, which honours `SDL_HINT_AUTO_UPDATE_SENSORS`)
+  rather than straight from the DOM callback, again like SDL3. The numbers are
+  SDL's, not the DOM's: the accelerometer's gravity part is re-normalized to
+  `SDL_STANDARD_GRAVITY` (`accelerationIncludingGravity - acceleration`, scaled),
+  and `rotationRate` becomes rad/s with `alpha/beta/gamma` mapped to `x/y/z`. A
+  reading the page reports as `null` is skipped rather than reported as zero.
+  iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture: the
+  runtime asks when a watch starts and, if that was too early, `await
   host.requestMotionPermission()` from a click handler;
 * sensors keep working in a background tab only as well as `DeviceMotionEvent`
   does - the browser stops delivering while the page is hidden, so an app should

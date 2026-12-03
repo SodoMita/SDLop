@@ -854,6 +854,16 @@ void SDL_PumpEvents(void)
     SDLOP_WebPumpTimers();
 #endif
 
+    /* Sensors, at the end like SDL3 (SDL_PumpEventMaintenance runs after the
+     * video pump and calls SDL_UpdateSensors unless SDL_HINT_AUTO_UPDATE_SENSORS
+     * says otherwise). The web backend is the one that needs it: its driver
+     * publishes the reading the page handed over only when Update() is called,
+     * exactly like SDL3's emscripten backend. Checked cheaply first, so an app
+     * that never initializes sensors does not pay for a hint lookup. */
+    if (SDL_WasInit(SDL_INIT_SENSOR) && SDL_GetHintBoolean(SDL_HINT_AUTO_UPDATE_SENSORS, true)) {
+        SDL_UpdateSensors();
+    }
+
     /* 4. events pushed by other threads */
     merge_side_queue();
     pumping = false;

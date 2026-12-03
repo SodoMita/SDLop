@@ -30,6 +30,11 @@
 import { glEntryPoints } from "./webgl_glue.mjs";
 import { GLHandles, GLLifecycle } from "./gl_handles.mjs";
 
+/* SDL_SENSOR_ACCEL reports m/s^2 with the gravity part at exactly this
+ * magnitude (SDL3's SDL_STANDARD_GRAVITY), whatever the device's idea of 1 g is
+ * - SDL3's emscripten backend re-normalizes it the same way. */
+const SDL_STANDARD_GRAVITY = 9.80665;
+
 const WASI_ESUCCESS = 0;
 const WASI_EBADF = 8;
 const WASI_ENOSYS = 52;
@@ -1859,27 +1864,48 @@ export class SDLopHost {
         const stamp = typeof event.timeStamp === "number" ? event.timeStamp : 0;
         const finite = (value) => (typeof value === "number" && Number.isFinite(value)) ? value : null;
         if (host.sensorWatches.has(1)) {
-            /* SDL_SENSOR_ACCEL is m/s^2 *including* gravity - the same thing
-             * Android, iOS and the Windows backend report - so the page's
-             * accelerationIncludingGravity is already in the right unit and
-             * frame (x right, y up, z out of the screen). */
-            const a = event.accelerationIncludingGravity;
-            const x = a ? finite(a.x) : null;
-            const y = a ? finite(a.y) : null;
-            const z = a ? finite(a.z) : null;
-            if (x !== null || y !== null || z !== null) {
-                host.callHandler("sdlop_web_on_sensor", 1, x || 0, y || 0, z || 0, stamp);
+            /* SDL_SENSOR_ACCEL is m/s^2 with the gravity part at exactly
+             * SDL_STANDARD_GRAVITY, and SDL3's emscripten backend gets there
+             * from the two DOM fields: the gravity vector is
+             * accelerationIncludingGravity - acceleration, and the reading is
+             * that vector scaled to SDL's gravity plus the linear acceleration.
+             * Do the same conversion here so a browser reading and a desktop
+             * reading mean the same thing. */
+            const raw = event.accelerationIncludingGravity;
+            const linear = event.acceleration;
+            const gravity = SDL_STANDARD_GRAVITY;
+            if (raw) {
+                const x = finite(raw.x) || 0;
+                const y = finite(raw.y) || 0;
+                const z = finite(raw.z) || 0;
+                /* browsers without a linear-acceleration sensor report null for
+                 * acceleration; treating it as zero keeps the gravity part at
+                 * SDL_STANDARD_GRAVITY instead of dividing by zero */
+                const lx = (linear && finite(linear.x)) || 0;
+                const ly = (linear && finite(linear.y)) || 0;
+                const lz = (linear && finite(linear.z)) || 0;
+                const gx = x - lx;
+                const gy = y - ly;
+                const gz = z - lz;
+                const total = Math.abs(gx) + Math.abs(gy) + Math.abs(gz);
+                if (total > 0) {
+                    host.callHandler("sdlop_web_on_sensor", 1,
+                        lx + (gx / total) * gravity,
+                        ly + (gy / total) * gravity,
+                        lz + (gz / total) * gravity, stamp);
+                }
             }
         }
         if (host.sensorWatches.has(2)) {
-            /* SDL_SENSOR_GYRO is rad/s. DOM rotationRate is degrees/s around the
-             * alpha (z, out of the screen), beta (x, right) and gamma (y, up)
-             * axes, so SDL's x/y/z are beta/gamma/alpha. */
+            /* SDL_SENSOR_GYRO is rad/s. SDL3's emscripten backend maps the DOM's
+             * rotationRateAlpha/Beta/Gamma straight onto x/y/z and converts
+             * degrees to radians; follow it, so the same page reading means the
+             * same SDL values as in SDL3. */
             const r = event.rotationRate;
             const degrees = Math.PI / 180;
-            const x = r ? finite(r.beta) : null;
-            const y = r ? finite(r.gamma) : null;
-            const z = r ? finite(r.alpha) : null;
+            const x = r ? finite(r.alpha) : null;
+            const y = r ? finite(r.beta) : null;
+            const z = r ? finite(r.gamma) : null;
             if (x !== null || y !== null || z !== null) {
                 host.callHandler("sdlop_web_on_sensor", 2,
                                  (x || 0) * degrees, (y || 0) * degrees, (z || 0) * degrees, stamp);

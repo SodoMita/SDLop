@@ -675,18 +675,23 @@ static SDL_SensorDriver SDL_WINDOWS_SensorDriver = {
 #endif /* _WIN32 */
 
 /* ------------------------------------------------------------------ */
-/* The web backend: the page's DeviceMotionEvent.                      */
-/*                                                                     */
-/* A wasm module has no device access of its own, so the readings come  */
-/* from the runtime: web/sdlop.mjs listens for deviceMotion and calls   */
-/* SDLOP_WebOnSensor() below with values already in SDL units. The      */
-/* driver owns the bookkeeping - which kinds this page can deliver,     */
-/* and which of them a sensor is currently open for, so the page only   */
-/* runs its listener while somebody is listening.                      */
-/*                                                                     */
-/* The instance ids are tagged (0x5745 = "WE") so a sensor id from the  */
-/* page cannot be mistaken for an evdev slot index, which is what the   */
-/* Linux backend keys on.                                              */
+/* The web backend: the page's DeviceMotionEvent, shaped like SDL3's    */
+/* emscripten backend (src/sensor/emscripten/SDL_emscriptensensor.c):   */
+/* two devices always present, "Accelerometer" and "Gyroscope", the     */
+/* non-portable type is the sensor type, readings are collected in      */
+/* SDLOP_WebOnSensor() and delivered by Update() - which the event      */
+/* pump calls through SDL_UpdateSensors(), exactly as SDL3 does.        */
+/*                                                                      */
+/* A wasm module has no device access of its own, so the numbers come   */
+/* from the runtime (web/sdlop.mjs), already converted the way SDL3     */
+/* converts them: accelerationIncludingGravity re-normalized so its     */
+/* gravity part is SDL_STANDARD_GRAVITY, rotationRate in rad/s with the */
+/* DOM's (alpha, beta, gamma) mapped to SDL's (x, y, z).                */
+/*                                                                      */
+/* Instance ids are tagged (0x5745 = "WE") instead of being handed out  */
+/* by a global object-id counter (SDLop has none): the value is opaque, */
+/* and the tag keeps a page sensor from ever looking like an evdev slot */
+/* index, which is what the Linux backend keys on.                      */
 /* ------------------------------------------------------------------ */
 
 #ifdef SDLOP_WEB
@@ -694,27 +699,58 @@ static SDL_SensorDriver SDL_WINDOWS_SensorDriver = {
 #include "video/web/sdlop_web_host.h"
 
 #define SDLOP_WEB_SENSOR_ID(kind) (0x57450000u | (Uint32)(kind))
+#define SDLOP_WEB_SENSOR_COUNT 2
 
-/* One accelerometer and one gyroscope, both fed by the same event. */
-static int SDLOP_web_sensor_open_count[SDL_SENSOR_COUNT];
+typedef struct SDLOP_WebSensor
+{
+    SDL_SensorType type;
+    float data[3];
+    bool new_data;
+    int open_count; /* how many SDL_Sensor objects are open on this kind */
+} SDLOP_WebSensor;
+
+static SDLOP_WebSensor SDLOP_web_sensors[SDLOP_WEB_SENSOR_COUNT] = {
+    { SDL_SENSOR_ACCEL, { 0, 0, 0 }, false, 0 },
+    { SDL_SENSOR_GYRO, { 0, 0, 0 }, false, 0 },
+};
+
+static bool SDLOP_web_sensor_present(SDL_SensorType kind)
+{
+    return sdlop_host_sensor_available(kind) != 0;
+}
+
+static SDL_SensorType SDLOP_web_sensor_kind_at(int device_index)
+{
+    int index = 0;
+    for (int i = 0; i < SDLOP_WEB_SENSOR_COUNT; i++) {
+        if (!SDLOP_web_sensor_present(SDLOP_web_sensors[i].type)) {
+            continue;
+        }
+        if (index == device_index) {
+            return SDLOP_web_sensors[i].type;
+        }
+        index++;
+    }
+    return SDL_SENSOR_INVALID;
+}
 
 static bool SDL_WEB_SensorInit(void)
 {
     /* SDL_INIT_SENSOR succeeds even when the page has no motion API: that is a
      * session with no sensors, not an error (the dummy driver behaves the same
-     * way). A browser that needs a permission prompt still answers yes here;
-     * the prompt happens when a watch starts. */
+     * way), and GetCount() reports nothing then. A browser that needs a
+     * permission prompt still answers yes here; the prompt happens when a watch
+     * starts. */
     return true;
 }
 
 static int SDL_WEB_SensorGetCount(void)
 {
     int count = 0;
-    if (sdlop_host_sensor_available(SDL_SENSOR_ACCEL)) {
-        ++count;
-    }
-    if (sdlop_host_sensor_available(SDL_SENSOR_GYRO)) {
-        ++count;
+    for (int i = 0; i < SDLOP_WEB_SENSOR_COUNT; i++) {
+        if (SDLOP_web_sensor_present(SDLOP_web_sensors[i].type)) {
+            count++;
+        }
     }
     return count;
 }
@@ -724,33 +760,13 @@ static void SDL_WEB_SensorDetect(void)
     /* the set of kinds does not change while the page runs */
 }
 
-/* device_index <-> SDL_SensorType. The driver enumerates the kinds it can
- * deliver, in this order, so index 0 is the accelerometer when it exists. */
-static SDL_SensorType SDL_WEB_SensorKindAt(int device_index)
-{
-    int index = 0;
-    if (sdlop_host_sensor_available(SDL_SENSOR_ACCEL)) {
-        if (index == device_index) {
-            return SDL_SENSOR_ACCEL;
-        }
-        ++index;
-    }
-    if (sdlop_host_sensor_available(SDL_SENSOR_GYRO)) {
-        if (index == device_index) {
-            return SDL_SENSOR_GYRO;
-        }
-        ++index;
-    }
-    return SDL_SENSOR_INVALID;
-}
-
 static const char *SDL_WEB_SensorGetDeviceName(int device_index)
 {
-    switch (SDL_WEB_SensorKindAt(device_index)) {
+    switch (SDLOP_web_sensor_kind_at(device_index)) {
     case SDL_SENSOR_ACCEL:
-        return "Web accelerometer";
+        return "Accelerometer"; /* the names SDL3's emscripten backend uses */
     case SDL_SENSOR_GYRO:
-        return "Web gyroscope";
+        return "Gyroscope";
     default:
         return NULL;
     }
@@ -758,28 +774,30 @@ static const char *SDL_WEB_SensorGetDeviceName(int device_index)
 
 static SDL_SensorType SDL_WEB_SensorGetDeviceType(int device_index)
 {
-    return SDL_WEB_SensorKindAt(device_index);
+    return SDLOP_web_sensor_kind_at(device_index);
 }
 
 static int SDL_WEB_SensorGetDeviceNonPortableType(int device_index)
 {
-    (void)device_index;
-    return -1;
+    /* SDL3's emscripten backend reports the sensor type as the platform type */
+    const SDL_SensorType kind = SDLOP_web_sensor_kind_at(device_index);
+    return (kind == SDL_SENSOR_INVALID) ? -1 : (int)kind;
 }
 
 static SDL_SensorID SDL_WEB_SensorGetDeviceInstanceID(int device_index)
 {
-    const SDL_SensorType kind = SDL_WEB_SensorKindAt(device_index);
+    const SDL_SensorType kind = SDLOP_web_sensor_kind_at(device_index);
     return (kind == SDL_SENSOR_INVALID) ? 0 : SDLOP_WEB_SENSOR_ID(kind);
 }
 
 static bool SDL_WEB_SensorOpen(SDL_Sensor *sensor, int device_index)
 {
-    const SDL_SensorType kind = SDL_WEB_SensorKindAt(device_index);
+    const SDL_SensorType kind = SDLOP_web_sensor_kind_at(device_index);
     if (kind == SDL_SENSOR_INVALID) {
         return SDL_SetError("No such web sensor");
     }
-    if (SDLOP_web_sensor_open_count[kind]++ == 0) {
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    if (entry->open_count++ == 0) {
         /* A page may refuse the watch (a motion permission that was never
          * granted): opening still succeeds, the sensor just never delivers a
          * reading, and the next open asks again. */
@@ -791,25 +809,42 @@ static bool SDL_WEB_SensorOpen(SDL_Sensor *sensor, int device_index)
 
 static void SDL_WEB_SensorUpdate(SDL_Sensor *sensor)
 {
-    (void)sensor; /* readings arrive from the page, not from a poll */
+    /* SDL3's emscripten backend: the callback stores the reading, Update()
+     * publishes it once. This is what SDL_UpdateSensors() - and so the event
+     * pump - drives. */
+    const SDL_SensorType kind = (SDL_SensorType)sensor->type;
+    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
+        return;
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    if (!entry->new_data) {
+        return;
+    }
+    entry->new_data = false;
+    const Uint64 timestamp = SDL_GetTicksNS();
+    SDLOP_SendSensorUpdate(SDLOP_MonotonicNS(), sensor, timestamp, entry->data, SDL_arraysize(entry->data));
 }
 
 static void SDL_WEB_SensorClose(SDL_Sensor *sensor)
 {
     const SDL_SensorType kind = (SDL_SensorType)sensor->type;
-    if (kind > SDL_SENSOR_INVALID && kind < SDL_SENSOR_COUNT && SDLOP_web_sensor_open_count[kind] > 0) {
-        if (--SDLOP_web_sensor_open_count[kind] == 0) {
-            sdlop_host_sensor_watch(kind, 0);
-        }
+    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
+        return;
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    if (entry->open_count > 0 && --entry->open_count == 0) {
+        entry->new_data = false;
+        sdlop_host_sensor_watch(kind, 0);
     }
 }
 
 static void SDL_WEB_SensorQuit(void)
 {
-    for (int kind = 0; kind < SDL_SENSOR_COUNT; ++kind) {
-        if (SDLOP_web_sensor_open_count[kind] > 0) {
-            SDLOP_web_sensor_open_count[kind] = 0;
-            sdlop_host_sensor_watch(kind, 0);
+    for (int i = 0; i < SDLOP_WEB_SENSOR_COUNT; i++) {
+        if (SDLOP_web_sensors[i].open_count > 0) {
+            SDLOP_web_sensors[i].open_count = 0;
+            SDLOP_web_sensors[i].new_data = false;
+            sdlop_host_sensor_watch(SDLOP_web_sensors[i].type, 0);
         }
     }
 }
@@ -1355,25 +1390,22 @@ void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_
 #ifdef SDLOP_WEB
 /* One reading from the page (web/sdlop.mjs -> sdlop_web_on_sensor). It arrives
  * on the DOM path - a plain stack, since the runtime counts every handler that
- * way - so this only copies the values and queues the event; it never waits.
- * The values are already in SDL units (m/s^2 with gravity for the
- * accelerometer, rad/s for the gyroscope). */
+ * way - so it only stores the numbers: Update() publishes them from the event
+ * pump, which is where SDL3's emscripten backend hands them over too. The
+ * values are already in SDL units and axes (m/s^2 with the gravity part
+ * re-normalized to SDL_STANDARD_GRAVITY, rad/s for the gyroscope). */
 void SDLOP_WebOnSensor(int kind, double x, double y, double z, double sensor_ms)
 {
+    (void)sensor_ms; /* SDL3's emscripten backend stamps the reading when it is
+                      * published, not when the DOM event fired */
     if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
         return; /* not a kind this backend reports */
     }
-    float values[3] = { (float)x, (float)y, (float)z };
-    /* the DOM event's timeStamp is on the page's clock (milliseconds), which is
-     * the same clock as SDLOP_MonotonicNS(): report when the reading was taken,
-     * not when the callback ran */
-    const Uint64 sensor_timestamp = (sensor_ms > 0.0) ? (Uint64)(sensor_ms * (double)SDL_NS_PER_MS) : SDLOP_MonotonicNS();
-    const Uint64 now = SDLOP_MonotonicNS();
-    for (SDL_Sensor *sensor = SDL_sensors; sensor; sensor = sensor->next) {
-        if (sensor->driver == &SDL_WEB_SensorDriver && (int)sensor->type == kind) {
-            SDLOP_SendSensorUpdate(now, sensor, sensor_timestamp, values, 3);
-        }
-    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    entry->data[0] = (float)x;
+    entry->data[1] = (float)y;
+    entry->data[2] = (float)z;
+    entry->new_data = true;
 }
 #endif /* SDLOP_WEB */
 
