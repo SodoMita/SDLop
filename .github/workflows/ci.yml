@@ -244,7 +244,7 @@ jobs:
       - name: Build
         run: cmake --build build-web -j"$(nproc)"
 
-      - name: Test (node, no DOM: dummy driver)
+      - name: Test (node, no DOM - dummy driver)
         run: ctest --test-dir build-web --output-on-failure -E _browser --timeout 180
 
       - name: Install puppeteer-core and a browser
@@ -254,7 +254,7 @@ jobs:
           # Chrome for Testing: ubuntu-24.04 only ships chromium as a snap
           npx --yes @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
 
-      - name: Test (headless Chromium: canvas, DOM input, WebGL)
+      - name: Test (headless Chromium - canvas, DOM input, WebGL)
         env:
           PUPPETEER_CORE: ${{ github.workspace }}/tests/web/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js
         run: |
