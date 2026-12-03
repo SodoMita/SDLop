@@ -47,6 +47,13 @@ typedef struct SDLOP_EvdevJoystick
     int hat_raw[SDLOP_MAX_HATS][2];
     int hat_min[SDLOP_MAX_HATS][2];
     int hat_max[SDLOP_MAX_HATS][2];
+    /* One frame of sensor axes, accumulated between SYN_REPORTs. Index 0 is
+     * the accelerometer (ABS_X/Y/Z), 1 the gyroscope (ABS_RX/RY/RZ). */
+    float sensor_value[2][3];
+    bool sensor_pending[2];
+    /* absinfo.resolution per sensor axis: converts a raw code to m/s^2 or
+     * deg/s. Filled from the kernel at add time. */
+    float sensor_res[2][3];
     struct SDLOP_EvdevJoystick *next;
 } SDLOP_EvdevJoystick;
 
@@ -71,6 +78,16 @@ typedef struct SDLOP_RejectedDevice
 } SDLOP_RejectedDevice;
 
 static SDLOP_RejectedDevice *rejected;
+
+/* The kernel's own unit, as SDL3's evdev backend uses it
+ * (src/joystick/linux/SDL_sysjoystick.c: values are scaled by
+ * absinfo.resolution, gravity being 9.80665 m/s^2 and a degree pi/180 rad).
+ * Only the defaults are defined here; a device that reports its resolution
+ * gets that instead. */
+#define SDLOP_EVDEV_STANDARD_GRAVITY 9.80665f
+#define SDLOP_EVDEV_DEG2RAD          0.017453292519943295f
+#define SDLOP_EVDEV_ACCEL_RES_DEFAULT 1.0f   /* 1 LSB = 1 m/s^2 */
+#define SDLOP_EVDEV_GYRO_RES_DEFAULT  1.0f   /* 1 LSB = 1 deg/s */
 
 static bool bit_set(const Uint8 *bits, size_t bytes, unsigned int bit)
 {
@@ -181,6 +198,50 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
         return false;
     }
 
+    /* Motion sensors on a joystick node.
+     *
+     * worth knowing: on stock Linux, a DualShock/DualSense accelerometer and
+     * gyroscope are not on the evdev node at all -- hid-playstation keeps them
+     * behind hidraw, which is where SDL3's hidapi backends read them. So this
+     * only ever fires for a node that really does carry motion axes, and the
+     * rules must never eat an ordinary pad's sticks. Both are therefore
+     * conservative:
+     *
+     *   accelerometer: ABS_X/Y/Z *and* INPUT_PROP_ACCELEROMETER. Without the
+     *     kernel's own flag, ABS_X/Y/Z are simply the left stick.
+     *   gyroscope: ABS_RX/RY/RZ.
+     *
+     * The gyro rule does mean a genuine right stick on ABS_RX/RY/RZ shows up
+     * as a sensor instead of an axis -- that is the same reading SDL3's evdev
+     * backend takes, since it also treats AXIS_RX/RY/RZ as gyro. A node whose
+     * ABS_X/Y are tagged as an accelerometer is unambiguous either way.
+     *
+     * Getting this wrong is expensive: an axis dropped here stops working
+     * entirely, whereas a sensor left unrecognised only stays unsupported. */
+    bool sensor_axis[ABS_CNT];
+    SDL_zero(sensor_axis);
+    {
+        const bool has_xyz = bit_set(abs_bits, sizeof(abs_bits), ABS_X) &&
+                             bit_set(abs_bits, sizeof(abs_bits), ABS_Y) &&
+                             bit_set(abs_bits, sizeof(abs_bits), ABS_Z);
+        const bool has_rxyz = bit_set(abs_bits, sizeof(abs_bits), ABS_RX) &&
+                              bit_set(abs_bits, sizeof(abs_bits), ABS_RY) &&
+                              bit_set(abs_bits, sizeof(abs_bits), ABS_RZ);
+        Uint8 prop_bits[(INPUT_PROP_MAX + 8) / 8];
+        bool accel_prop = false;
+
+        SDL_zero(prop_bits);
+        if (ioctl(fd, EVIOCGPROP(sizeof(prop_bits)), prop_bits) >= 0) {
+            accel_prop = bit_set(prop_bits, sizeof(prop_bits), INPUT_PROP_ACCELEROMETER);
+        }
+        if (has_xyz && accel_prop) {
+            sensor_axis[ABS_X] = sensor_axis[ABS_Y] = sensor_axis[ABS_Z] = true;
+        }
+        if (has_rxyz) {
+            sensor_axis[ABS_RX] = sensor_axis[ABS_RY] = sensor_axis[ABS_RZ] = true;
+        }
+    }
+
     bool has_gamepad_button = bit_set(key_bits, sizeof(key_bits), BTN_GAMEPAD) ||
                               bit_set(key_bits, sizeof(key_bits), BTN_SOUTH) ||
                               bit_set(key_bits, sizeof(key_bits), BTN_A) ||
@@ -196,7 +257,8 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
     *num_axes = 0;
     for (size_t i = 0; i < SDL_arraysize(axis_codes); ++i) {
         Uint16 code = axis_codes[i];
-        if (*num_axes >= SDLOP_MAX_AXES || !bit_set(abs_bits, sizeof(abs_bits), code)) {
+        if (*num_axes >= SDLOP_MAX_AXES || !bit_set(abs_bits, sizeof(abs_bits), code) ||
+            sensor_axis[code]) {
             continue;
         }
         struct input_absinfo info;
@@ -250,14 +312,23 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
         ++*num_buttons;
     }
 
-    if (*num_axes < 2 && *num_hats == 0) {
+    /* A device whose only absolute axes are motion sensors still is a gamepad
+     * if it has gamepad buttons. Requiring two axes here unconditionally
+     * dropped exactly that device: a pad with ABS_X/Y/Z tagged as an
+     * accelerometer and ABS_RX/RY/RZ as a gyro has *no* axes left once the
+     * sensors are taken out, and it never reached SDL at all. */
+    const bool has_motion_sensor = sensor_axis[ABS_X] || sensor_axis[ABS_RX];
+    if (*num_axes < 2 && *num_hats == 0 && !(has_motion_sensor && *num_buttons > 0)) {
         return false; /* not a joystick-like absolute device */
     }
     if (*num_buttons == 0) {
         return false;
     }
 
-    bool is_gamepad = has_gamepad_button && (*num_axes >= 2 || *num_hats > 0);
+    /* Same exception as the gate above: gamepad buttons make it a gamepad even
+     * when the only axes it had turned out to be motion sensors. */
+    bool is_gamepad = has_gamepad_button &&
+                      (*num_axes >= 2 || *num_hats > 0 || has_motion_sensor);
     SDL_zero(*desc);
     /* desc is consumed after probe_device returns; copy the kernel name into
        caller-owned storage instead of leaving a dangling stack pointer. */
@@ -280,6 +351,29 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
     desc->hats = hats;
     desc->num_hats = *num_hats;
     desc->hats_initial = hats_initial;
+    desc->num_sensors = 0;
+    desc->sensor_rate = 0.0f;
+    if (sensor_axis[ABS_X]) {
+        desc->sensor_types[desc->num_sensors++] = SDL_SENSOR_ACCEL;
+        /* Remember which ABS code carries each sample value: the accelerometer
+         * is not always on ABS_X/Y/Z. Reading the codes back from the axis
+         * list would not work, because sensor axes are deliberately kept out
+         * of it -- that is exactly what made every gyro sample read as 0. */
+        desc->sensor_codes[desc->num_sensors - 1][0] = ABS_X;
+        desc->sensor_codes[desc->num_sensors - 1][1] = ABS_Y;
+        desc->sensor_codes[desc->num_sensors - 1][2] = ABS_Z;
+    }
+    if (sensor_axis[ABS_RX]) {
+        desc->sensor_types[desc->num_sensors++] = SDL_SENSOR_GYRO;
+        desc->sensor_codes[desc->num_sensors - 1][0] = ABS_RX;
+        desc->sensor_codes[desc->num_sensors - 1][1] = ABS_RY;
+        desc->sensor_codes[desc->num_sensors - 1][2] = ABS_RZ;
+    }
+    /* evdev does not report a sample rate. SDL3 passes 0.0f for its Linux
+     * sensors (SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, 0.0f),
+     * src/joystick/linux/SDL_sysjoystick.c:1628), so match that rather than
+     * inventing a number an application might scale its timings by. */
+    desc->sensor_rate = 0.0f;
     return true;
 }
 
@@ -459,6 +553,24 @@ static void add_device(const char *path)
     dev->fd = fd;
     dev->rdev = rdev;
     SDL_snprintf(dev->path, sizeof(dev->path), "%s", path);
+    for (int slot = 0; slot < 2; ++slot) {
+        for (int a = 0; a < 3; ++a) {
+            dev->sensor_res[slot][a] = slot == 0 ? SDLOP_EVDEV_ACCEL_RES_DEFAULT
+                                                 : SDLOP_EVDEV_GYRO_RES_DEFAULT;
+        }
+    }
+    for (int s2 = 0; s2 < desc.num_sensors; ++s2) {
+        const int slot = desc.sensor_types[s2] == SDL_SENSOR_ACCEL ? 0 : 1;
+        for (int a = 0; a < 3; ++a) {
+            struct input_absinfo info;
+            SDL_zero(info);
+            /* ABS_X is 0, so there is no "unset" value to test against: all
+             * three codes are always valid for a sensor we announced. */
+            if (ioctl(fd, EVIOCGABS(desc.sensor_codes[s2][a]), &info) >= 0 && info.resolution > 0) {
+                dev->sensor_res[slot][a] = (float)info.resolution;
+            }
+        }
+    }
     for (int i = 0; i < num_hats; ++i) {
         dev->hat_min[i][0] = hat_min[i][0];
         dev->hat_max[i][0] = hat_max[i][0];
@@ -607,6 +719,34 @@ static void drain_inotify(void)
     }
 }
 
+/* Map an evdev ABS code onto its index inside the 3-value sensor frame. The
+ * accelerometer lives on ABS_X/Y/Z and the gyroscope on ABS_RX/RY/RZ, in that
+ * order, so both start at data[0]. Returns NULL when the code is not one of
+ * this device's sensor axes. */
+static SDL_SensorType sensor_type_for_code(SDL_Joystick *joystick, Uint16 code,
+                                          int *index, int *slot)
+{
+    static const SDL_SensorType types[] = { SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO };
+
+    /* Ask each announced sensor which of its three input codes this is. The
+     * accelerometer is not always on ABS_X/Y/Z, so matching on code ranges
+     * would silently drop a sensor sitting anywhere else. */
+    for (size_t t = 0; t < SDL_arraysize(types); ++t) {
+        SDLop_JoystickSensorInfo *sensor = SDLOP_JoystickSensor(joystick, types[t]);
+        if (!sensor) {
+            continue;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (sensor->codes[i] == code) {
+                *index = i;
+                *slot = (int)t;
+                return types[t];
+            }
+        }
+    }
+    return SDL_SENSOR_UNKNOWN;
+}
+
 static bool read_events(SDLOP_EvdevJoystick *dev)
 {
     struct input_event events[64];
@@ -624,7 +764,37 @@ static bool read_events(SDLOP_EvdevJoystick *dev)
         const struct input_event *ev = &events[i];
         if (ev->type == EV_ABS) {
             bool is_x = false;
-            int hat = SDLOP_JoystickHatIndex(joystick, ev->code, &is_x);
+            int hat;
+            int sensor_index = 0;
+            int sensor_slot = 0;
+            SDL_SensorType sensor_type = sensor_type_for_code(joystick, ev->code, &sensor_index, &sensor_slot);
+            /* Sensor axes are consumed here and never reach the axis list: the
+             * kernel reports them already in SI-ish units (g scaled to
+             * -32768..32767 for an accelerometer is what hidapi receivers
+             * produce, but evdev gamepads report m/s^2 * 1000). Scale to the
+             * SDL_Sensor units of m/s^2 and rad/s, then hand the whole frame
+             * over once the EV_SYN arrives, so the three axes of one sample
+             * are never seen half-updated. */
+            if (sensor_type != SDL_SENSOR_UNKNOWN) {
+                {
+                    /* Scale to the units SDL_Sensor.h documents: m/s^2 for an
+                     * accelerometer, rad/s for a gyroscope. This is the same
+                     * conversion SDL3's own evdev joystick backend uses
+                     * (src/joystick/linux/SDL_sysjoystick.c, accel and gyro
+                     * branches: 2G / 1000 and 2000DPS / 1000 respectively). */
+                    if (sensor_type == SDL_SENSOR_ACCEL) {
+                        dev->sensor_value[sensor_slot][sensor_index] =
+                            (float)ev->value * SDLOP_EVDEV_STANDARD_GRAVITY / dev->sensor_res[sensor_slot][sensor_index];
+                    } else {
+                        dev->sensor_value[sensor_slot][sensor_index] =
+                            (float)ev->value * SDLOP_EVDEV_DEG2RAD / dev->sensor_res[sensor_slot][sensor_index];
+                    }
+                    dev->sensor_pending[sensor_slot] = true;
+                    changed = true;
+                }
+                continue;
+            }
+            hat = SDLOP_JoystickHatIndex(joystick, ev->code, &is_x);
             if (hat >= 0 && hat < SDLOP_MAX_HATS) {
                 dev->hat_raw[hat][is_x ? 0 : 1] = ev->value;
                 Uint8 value = hat_from_raw(dev->hat_raw[hat][0], dev->hat_raw[hat][1],
@@ -645,6 +815,16 @@ static bool read_events(SDLOP_EvdevJoystick *dev)
             if (button >= 0) {
                 SDLOP_JoystickSendButton(joystick, (Uint8)button, ev->value != 0);
                 changed = true;
+            }
+        } else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+            for (int s = 0; s < 2; ++s) {
+                if (dev->sensor_pending[s]) {
+                    SDLOP_JoystickSendSensor(joystick,
+                                             s == 0 ? SDL_SENSOR_ACCEL : SDL_SENSOR_GYRO,
+                                             SDL_GetTicksNS(),
+                                             dev->sensor_value[s], 3);
+                    dev->sensor_pending[s] = false;
+                }
             }
         }
     }

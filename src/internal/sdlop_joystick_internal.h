@@ -48,7 +48,31 @@ typedef struct SDLop_JoystickDeviceDesc
     const SDLop_JoystickHatInfo *hats;
     int num_hats;
     const Uint8 *hats_initial;
+    /* Sensors the device carries, announced once at add time. A gamepad's
+     * accelerometer/gyro are ABS_X/Y/Z and ABS_RX/RY/RZ inside the same evdev
+     * node as its sticks, not a separate device. */
+    SDL_SensorType sensor_types[4];
+    Uint16 sensor_codes[4][3];   /* evdev ABS code carrying each of the 3 values */
+    int num_sensors;
+    float sensor_rate;       /* Hz, or 0 if unknown */
 } SDLop_JoystickDeviceDesc;
+
+/* One sensor a joystick carries. SDL3 keeps three values per sensor
+ * (SDL_JoystickSensorInfo in src/joystick/SDL_joystick_c.h); accelerometers
+ * and gyroscopes both report x/y/z. */
+typedef struct SDLop_JoystickSensorInfo
+{
+    SDL_SensorType type;
+    bool enabled;
+    float rate;          /* Hz; 0 when the device did not say */
+    float data[3];
+    bool have_data;
+    Uint64 last_timestamp;
+    /* For a backend that reads samples off an evdev-style axis: the input code
+     * behind data[0..2], so the frame can be assembled without guessing which
+     * axis list index a sensor axis would have had. */
+    Uint16 codes[3];
+} SDLop_JoystickSensorInfo;
 
 /* The real SDL_Joystick object (opaque in the public headers). */
 struct SDL_Joystick
@@ -78,6 +102,12 @@ struct SDL_Joystick
     Uint16 *button_codes;
     Uint8 *hats;
     SDLop_JoystickHatInfo *hats_info;
+
+    /* Sensors this device carries (SDL3's SDL_PrivateJoystickAddSensor). The
+     * device announces them at open time; data only flows for a sensor while
+     * it is enabled, which is what SDL_SetGamepadSensorEnabled() toggles. */
+    int num_sensors;
+    SDLop_JoystickSensorInfo *sensors;
 
     /* Generic evdev -> gamepad mapping (0xff = unmapped). */
     Uint8 gpad_axis[SDL_GAMEPAD_AXIS_COUNT];
@@ -115,6 +145,14 @@ bool SDLOP_JoystickValid(SDL_Joystick *joystick);
 bool SDLOP_GamepadValid(SDL_Gamepad *gamepad);
 SDL_Joystick *SDLOP_JoystickFromInstanceID(SDL_JoystickID instance_id);
 void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value);
+
+/* Sensor support. A backend announces its sensors once, at add time, then
+ * feeds samples in. Frame values are in SDL_Sensor units: m/s^2 for an
+ * accelerometer, rad/s for a gyroscope -- see SDL_sensor.h. */
+void SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate);
+void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
+                              Uint64 sensor_timestamp, const float *data, int num_values);
+SDLop_JoystickSensorInfo *SDLOP_JoystickSensor(SDL_Joystick *joystick, SDL_SensorType type);
 void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down);
 void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value);
 void SDLOP_JoystickSendDeviceEvent(SDL_Joystick *joystick, SDL_EventType type);

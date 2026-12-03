@@ -1057,6 +1057,14 @@ if(SDLop_BUILD_TESTS)
     add_test(NAME test_gamepad_mapping COMMAND test_gamepad_mapping)
     set_tests_properties(test_gamepad_mapping PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
 
+    # Gamepad motion sensors end to end: a synthetic pad carrying ABS_RX/RY/RZ.
+    add_executable(test_gamepad_sensors tests/test_gamepad_sensors.c tests/uinput_synth.c)
+    target_link_libraries(test_gamepad_sensors PRIVATE sdlop)
+    target_include_directories(test_gamepad_sensors PRIVATE src tests)
+    target_compile_options(test_gamepad_sensors PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME test_gamepad_sensors COMMAND test_gamepad_sensors)
+    set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30)
+
     # End-to-end evdev joystick/gamepad backend through uinput.
     add_executable(test_evdev_joystick tests/test_evdev_joystick.c tests/uinput_synth.c)
     target_link_libraries(test_evdev_joystick PRIVATE sdlop)

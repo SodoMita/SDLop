@@ -20,6 +20,12 @@ UInputDevice *uinput_synth_create(const char *name);
 UInputDevice *uinput_synth_create_joystick(const char *name,
                                            const uint16_t *axes, int num_axes,
                                            const uint16_t *buttons, int num_buttons);
+/* Same, optionally tagged INPUT_PROP_ACCELEROMETER, which is what makes
+   ABS_X/Y/Z a motion sensor rather than the left stick. */
+UInputDevice *uinput_synth_create_joystick_props(const char *name,
+                                                 const uint16_t *axes, int num_axes,
+                                                 const uint16_t *buttons, int num_buttons,
+                                                 bool accelerometer);
 /* Accelerometer/gyroscope-style evdev sensor (INPUT_PROP_ACCELEROMETER +
    ABS_X/Y/Z, no keys/relative axes). NULL when /dev/uinput is unavailable. */
 UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro);

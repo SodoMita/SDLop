@@ -133,6 +133,7 @@ static void sdloP_destroy_joystick(SDL_Joystick *joystick)
     SDL_free(joystick->button_codes);
     SDL_free(joystick->hats);
     SDL_free(joystick->hats_info);
+    SDL_free(joystick->sensors);
     SDL_free(joystick);
 }
 
@@ -312,6 +313,12 @@ SDL_Joystick *SDLOP_JoystickAddDevice(const SDLop_JoystickDeviceDesc *desc, void
         SDL_memcpy(j->hats, desc->hats_initial, (size_t)j->num_hats * sizeof(Uint8));
     }
     sdloP_copy_arrays(j, desc);
+    /* Announce the device's sensors before the ADDED event goes out, so a
+     * handler that reacts to the add can already query and enable them. */
+    for (int i = 0; i < desc->num_sensors && i < (int)SDL_arraysize(desc->sensor_types); ++i) {
+        SDLOP_JoystickAddSensor(j, desc->sensor_types[i], desc->sensor_rate);
+        SDL_memcpy(j->sensors[i].codes, desc->sensor_codes[i], sizeof(j->sensors[i].codes));
+    }
     j->guid = SDLOP_CreateJoystickGUID(desc->bus, desc->vendor, desc->product, desc->version, desc->name);
     sdloP_setup_gamepad(j);
     j->driverdata = driverdata;
@@ -420,6 +427,82 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
                 sdloP_push_input(&ev);
             }
         }
+    }
+}
+
+SDLop_JoystickSensorInfo *SDLOP_JoystickSensor(SDL_Joystick *joystick, SDL_SensorType type)
+{
+    if (!SDLOP_JoystickValid(joystick)) {
+        return NULL;
+    }
+    for (int i = 0; i < joystick->num_sensors; ++i) {
+        if (joystick->sensors[i].type == type) {
+            return &joystick->sensors[i];
+        }
+    }
+    return NULL;
+}
+
+void SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate)
+{
+    SDLop_JoystickSensorInfo *sensors;
+
+    if (!SDLOP_JoystickValid(joystick) || type == SDL_SENSOR_UNKNOWN) {
+        return;
+    }
+    /* Announcing the same sensor twice would double every event, so the second
+     * announcement only updates the rate. */
+    if (SDLOP_JoystickSensor(joystick, type)) {
+        SDLOP_JoystickSensor(joystick, type)->rate = rate;
+        return;
+    }
+    sensors = (SDLop_JoystickSensorInfo *)SDL_realloc(
+        joystick->sensors, (size_t)(joystick->num_sensors + 1) * sizeof(*sensors));
+    if (!sensors) {
+        return; /* out of memory: the device simply has no sensors */
+    }
+    joystick->sensors = sensors;
+    SDL_zero(joystick->sensors[joystick->num_sensors]);
+    joystick->sensors[joystick->num_sensors].type = type;
+    joystick->sensors[joystick->num_sensors].rate = rate;
+    joystick->num_sensors++;
+}
+
+void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
+                              Uint64 sensor_timestamp, const float *data, int num_values)
+{
+    SDLop_JoystickSensorInfo *sensor;
+    int n;
+
+    if (!SDLOP_JoystickValid(joystick) || !joystick->connected || !data) {
+        return;
+    }
+    sensor = SDLOP_JoystickSensor(joystick, type);
+    if (!sensor) {
+        return; /* the device never announced this sensor */
+    }
+    /* SDL3 stores samples whether or not they are enabled, and only gates the
+     * event on the flag (SDL_joystick.c:3847-3884). Same here: a caller that
+     * enables a sensor later still sees the latest reading immediately. */
+    n = num_values < (int)SDL_arraysize(sensor->data) ? num_values : (int)SDL_arraysize(sensor->data);
+    if (n <= 0) {
+        return;
+    }
+    SDL_memcpy(sensor->data, data, (size_t)n * sizeof(*data));
+    sensor->have_data = true;
+    sensor->last_timestamp = sensor_timestamp;
+
+    if (sensor->enabled && gamepad_events_enabled) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.gsensor.type = SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+        ev.gsensor.which = joystick->instance_id;
+        ev.gsensor.sensor = type;
+        ev.gsensor.sensor_timestamp = sensor_timestamp;
+        for (int i = 0; i < n; ++i) {
+            ev.gsensor.data[i] = data[i];
+        }
+        sdloP_push_input(&ev);
     }
 }
 
@@ -1575,35 +1658,70 @@ bool SDL_GetGamepadTouchpadFinger(SDL_Gamepad *gamepad, int touchpad, int finger
 
 bool SDL_GamepadHasSensor(SDL_Gamepad *gamepad, SDL_SensorType type)
 {
-    (void)type;
-    return sdloP_bad_gamepad(gamepad) ? false : false;
+    if (sdloP_bad_gamepad(gamepad)) {
+        return false;
+    }
+    return SDLOP_JoystickSensor(gamepad->joystick, type) != NULL;
 }
 
 bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type, bool enabled)
 {
-    (void)type;
-    (void)enabled;
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("Gamepad has no sensors");
+    SDLop_JoystickSensorInfo *sensor;
+
+    if (sdloP_bad_gamepad(gamepad)) {
+        return false;
+    }
+    sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
+    if (!sensor) {
+        /* SDL3 returns SDL_Unsupported() for a sensor the device does not
+         * have, rather than a parameter error (SDL_gamepad.c:3867). */
+        return SDL_Unsupported();
+    }
+    sensor->enabled = enabled;
+    return true;
 }
 
 bool SDL_GamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type)
 {
-    (void)type;
-    return sdloP_bad_gamepad(gamepad) ? false : false;
+    SDLop_JoystickSensorInfo *sensor;
+
+    if (sdloP_bad_gamepad(gamepad)) {
+        return false;
+    }
+    sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
+    return sensor ? sensor->enabled : false;
 }
 
 float SDL_GetGamepadSensorDataRate(SDL_Gamepad *gamepad, SDL_SensorType type)
 {
-    (void)gamepad;
-    (void)type;
-    return 0.0f;
+    SDLop_JoystickSensorInfo *sensor;
+
+    if (sdloP_bad_gamepad(gamepad)) {
+        return 0.0f;
+    }
+    sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
+    return sensor ? sensor->rate : 0.0f;
 }
 
 bool SDL_GetGamepadSensorData(SDL_Gamepad *gamepad, SDL_SensorType type, float *data, int num_values)
 {
-    (void)type;
-    if (data && num_values > 0) SDL_memset(data, 0, sizeof(float) * (size_t)num_values);
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("Gamepad has no sensors");
+    SDLop_JoystickSensorInfo *sensor;
+
+    if (sdloP_bad_gamepad(gamepad) || !data) {
+        return false;
+    }
+    sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
+    if (!sensor) {
+        return SDL_Unsupported();
+    }
+    /* Before the first sample the values are zero, which is what SDL3's
+     * calloc'd per-sensor storage gives as well; it does not fail. */
+    num_values = num_values < (int)SDL_arraysize(sensor->data) ? num_values : (int)SDL_arraysize(sensor->data);
+    if (num_values <= 0) {
+        return true;
+    }
+    SDL_memcpy(data, sensor->data, (size_t)num_values * sizeof(*data));
+    return true;
 }
 
 bool SDL_RumbleGamepad(SDL_Gamepad *gamepad, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble, Uint32 duration_ms)
