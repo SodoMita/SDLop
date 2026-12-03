@@ -940,8 +940,7 @@ run_thread(void *arg)
 
 #ifndef _WIN32
     set_current_thread_name(thread->name);
-#if !defined(SDLOP_WEB)
-    /* SDL3: SDL threads don't receive asynchronous signals (wasm has none) */
+    /* SDL3: SDL threads don't receive asynchronous signals */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGHUP);
@@ -1252,13 +1251,6 @@ bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
         return true;
     }
     return SDL_SetError("SetThreadPriority() failed: %lu", (unsigned long)GetLastError());
-#elif defined(SDLOP_WEB)
-    /* a single-threaded wasm module has nothing to prioritise */
-    if (priority != SDL_THREAD_PRIORITY_LOW && priority != SDL_THREAD_PRIORITY_NORMAL &&
-        priority != SDL_THREAD_PRIORITY_HIGH && priority != SDL_THREAD_PRIORITY_TIME_CRITICAL) {
-        return SDL_InvalidParamError("priority");
-    }
-    return true;
 #elif defined(__linux__)
     const bool realtime = SDL_GetHintBoolean(SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL, false);
     if (realtime && priority == SDL_THREAD_PRIORITY_TIME_CRITICAL) {
