@@ -38,6 +38,9 @@
  * it is a safety net for missed notifications. */
 #define SDLOP_RESCAN_NS (3000ull * 1000000ull)
 
+extern bool (*sdlop_joystick_rumble_impl)(SDL_Joystick *, Uint16, Uint16, Uint32);
+extern bool (*sdlop_joystick_rumble_triggers_impl)(SDL_Joystick *, Uint16, Uint16, Uint32);
+
 typedef struct SDLOP_EvdevJoystick
 {
     int fd;
@@ -54,6 +57,11 @@ typedef struct SDLOP_EvdevJoystick
     /* absinfo.resolution per sensor axis: converts a raw code to m/s^2 or
      * deg/s. Filled from the kernel at add time. */
     float sensor_res[2][3];
+    /* Force feedback: kernel effect id (-1 until one is uploaded), plus the
+     * last values so a "stop" can be recognised without an upload. */
+    int ff_effect_id;
+    Uint16 ff_low;
+    Uint16 ff_high;
     struct SDLOP_EvdevJoystick *next;
 } SDLOP_EvdevJoystick;
 
@@ -151,7 +159,7 @@ static bool duplicate_button(Uint16 *buttons, int count, Uint16 code)
 /* Open one event node and describe it. Returns true only for devices that
    look like joysticks or gamepads; keyboards, mice and touch devices are
    deliberately left to SDLop's keyboard/mouse backends. */
-static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char *name_out,
+static bool probe_device(const char *path, bool fd_writable, SDLop_JoystickDeviceDesc *desc, char *name_out,
                          SDLop_JoystickAxisInfo *axes, Sint16 *axes_initial, int *num_axes,
                          Uint16 *buttons, bool *buttons_initial, int *num_buttons,
                          SDLop_JoystickHatInfo *hats, Uint8 *hats_initial,
@@ -239,6 +247,24 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
         }
         if (has_rxyz) {
             sensor_axis[ABS_RX] = sensor_axis[ABS_RY] = sensor_axis[ABS_RZ] = true;
+        }
+    }
+
+    /* Does the kernel expose a rumble effect on this device? FF_RUMBLE is the
+     * standard one for gamepads with two motors (strong/weak); FF_SINE is the
+     * fallback SDL3 also accepts (linux/SDL_sysjoystick.c:1466-1471). */
+    bool has_rumble = false;
+    {
+        Uint8 ff_bits[(FF_MAX + 8) / 8];
+        SDL_zero(ff_bits);
+        if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
+            has_rumble = bit_set(ff_bits, sizeof(ff_bits), FF_RUMBLE) ||
+                         bit_set(ff_bits, sizeof(ff_bits), FF_SINE);
+        }
+        /* Claiming rumble on a descriptor that cannot be written would turn a
+         * working API into a guaranteed EBADF. */
+        if (!fd_writable) {
+            has_rumble = false;
         }
     }
 
@@ -351,6 +377,12 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
     desc->hats = hats;
     desc->num_hats = *num_hats;
     desc->hats_initial = hats_initial;
+    desc->has_rumble = has_rumble;
+    /* Triggers rumble only where the kernel gives them their own motors, which
+     * this backend has no way to tell apart from the main ones, so it does not
+     * claim it. SDL3's evdev backend answers SDL_Unsupported() here too
+     * (LINUX_JoystickRumbleTriggers). */
+    desc->has_trigger_rumble = false;
     desc->num_sensors = 0;
     desc->sensor_rate = 0.0f;
     if (sensor_axis[ABS_X]) {
@@ -520,7 +552,20 @@ static void add_device(const char *path)
         return;
     }
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    /* Read *and* write. Force feedback needs both: EVIOCSFF uploads an effect
+     * and the EV_FF write starts or stops it, and the kernel rejects both on a
+     * read-only descriptor with EBADF. Opening read-only was invisible until
+     * rumble was implemented -- every rumble call failed at the write with
+     * "Bad file descriptor", which reads like a device problem rather than a
+     * descriptor one. Falls back to read-only for a node that cannot be
+     * written (a device whose permissions are stricter than its parent), and
+     * then reports no rumble instead of claiming it. */
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    bool fd_writable = true;
+    if (fd < 0) {
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        fd_writable = false;
+    }
     if (fd < 0) {
         return;
     }
@@ -535,9 +580,10 @@ static void add_device(const char *path)
     Uint8 hats_initial[SDLOP_MAX_HATS];
     int hat_min[SDLOP_MAX_HATS][2], hat_max[SDLOP_MAX_HATS][2];
     int num_axes = 0, num_buttons = 0, num_hats = 0;
-    if (!probe_device(path, &desc, name, axes, axes_initial, &num_axes,
-                      buttons, buttons_initial, &num_buttons,
-                      hats, hats_initial, hat_min, hat_max, &num_hats, fd)) {
+    bool probed = probe_device(path, fd_writable, &desc, name, axes, axes_initial, &num_axes,
+                               buttons, buttons_initial, &num_buttons,
+                               hats, hats_initial, hat_min, hat_max, &num_hats, fd);
+    if (!probed) {
         if (have_stat) {
             reject_device(path, &st);
         }
@@ -552,6 +598,7 @@ static void add_device(const char *path)
     }
     dev->fd = fd;
     dev->rdev = rdev;
+    dev->ff_effect_id = -1;
     SDL_snprintf(dev->path, sizeof(dev->path), "%s", path);
     for (int slot = 0; slot < 2; ++slot) {
         for (int a = 0; a < 3; ++a) {
@@ -831,12 +878,76 @@ static bool read_events(SDLOP_EvdevJoystick *dev)
     return changed;
 }
 
+/* Upload (or update) the rumble effect and start or stop it. This is SDL3's
+ * LINUX_JoystickRumble (src/joystick/linux/SDL_sysjoystick.c:1642-1687) with
+ * the duration the caller asked for instead of SDL's maximum:
+ *
+ *   - the effect is a single FF_RUMBLE holding strong/weak magnitudes
+ *   - EVIOCSFF uploads it; a failure means the kernel dropped the handle
+ *     (device reset, effect stolen), so it is uploaded again from scratch
+ *   - the effect is started by writing EV_FF with value 1
+ *   - a duration of 0 means "until stopped", which for evdev is an effect
+ *     with no replay length; otherwise the length is the duration and the
+ *     kernel stops it by itself, so no timer is needed here
+ *   - zero magnitudes with a zero duration is the documented stop
+ */
+static bool evdev_rumble(SDL_Joystick *joystick, Uint16 low_frequency,
+                         Uint16 high_frequency, Uint32 duration_ms)
+{
+    SDLOP_EvdevJoystick *dev = (SDLOP_EvdevJoystick *)joystick->driverdata;
+    struct ff_effect effect;
+    struct input_event event;
+
+    if (!dev || dev->fd < 0) {
+        return SDL_Unsupported();
+    }
+
+    SDL_zero(effect);
+    effect.type = FF_RUMBLE;
+    effect.id = dev->ff_effect_id;
+    effect.replay.length = (Uint16)(duration_ms > 0xFFFF ? 0xFFFF : duration_ms);
+    effect.u.rumble.strong_magnitude = low_frequency;
+    effect.u.rumble.weak_magnitude = high_frequency;
+
+    if (ioctl(dev->fd, EVIOCSFF, &effect) < 0) {
+        /* The kernel may have lost the effect; allocate a fresh one. */
+        effect.id = -1;
+        if (ioctl(dev->fd, EVIOCSFF, &effect) < 0) {
+            return SDL_SetError("Couldn't update rumble effect: %s", strerror(errno));
+        }
+    }
+    dev->ff_effect_id = effect.id;
+    dev->ff_low = low_frequency;
+    dev->ff_high = high_frequency;
+
+    SDL_zero(event);
+    event.type = EV_FF;
+    event.code = (Uint16)effect.id;
+    event.value = (low_frequency == 0 && high_frequency == 0) ? 0 : 1;
+    if (write(dev->fd, &event, sizeof(event)) < 0) {
+        return SDL_SetError("Couldn't start rumble effect: %s", strerror(errno));
+    }
+    return true;
+}
+
+static bool evdev_rumble_triggers(SDL_Joystick *joystick, Uint16 left, Uint16 right,
+                                  Uint32 duration_ms)
+{
+    (void)joystick;
+    (void)left;
+    (void)right;
+    (void)duration_ms;
+    return SDL_Unsupported();
+}
+
 bool SDLOP_InitJoysticks(void)
 {
     if (initialized) {
         return true;
     }
     initialized = true;
+    sdlop_joystick_rumble_impl = evdev_rumble;
+    sdlop_joystick_rumble_triggers_impl = evdev_rumble_triggers;
     last_scan_ns = 0;
     init_inotify();
     scan_devices();

@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <pthread.h>
+#include <poll.h>
 #include <limits.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -29,7 +31,67 @@
 struct UInputDevice
 {
     int fd;
+    /* An FF device has to answer the kernel's upload/erase callbacks or every
+     * EVIOCSFF blocks until it times out. `ff_thread` is the thread that reads
+     * those requests off the uinput fd and replies; it is joined by
+     * uinput_synth_destroy. */
+    pthread_t ff_thread;
+    bool ff_thread_running;
+    volatile bool ff_thread_stop;
 };
+
+/* Service the kernel's force-feedback callbacks.
+ *
+ * With ff_effects_max set, uinput does not emulate FF: it forwards every
+ * upload through an EV_UINPUT event and *blocks* the caller's ioctl until
+ * userspace answers with UI_BEGIN_FF_UPLOAD/UI_END_FF_UPLOAD. Without this
+ * loop a perfectly correct EVIOCSFF in the code under test sits there until
+ * the kernel times it out with ETIMEDOUT, which looks exactly like a bug in
+ * the caller. That is the trap this thread exists to avoid.
+ *
+ * See linux/uinput.h "To write a force-feedback-capable driver". */
+static void *ff_callback_thread(void *arg)
+{
+    UInputDevice *dev = (UInputDevice *)arg;
+    struct pollfd pfd;
+
+    pfd.fd = dev->fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    while (!dev->ff_thread_stop) {
+        struct input_event ev;
+        int ready = poll(&pfd, 1, 50);
+
+        if (ready <= 0) {
+            continue;
+        }
+        if (read(dev->fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
+            continue;
+        }
+        if (ev.type != EV_UINPUT) {
+            continue;
+        }
+        if (ev.code == UI_FF_UPLOAD) {
+            struct uinput_ff_upload upload;
+            memset(&upload, 0, sizeof(upload));
+            upload.request_id = (uint32_t)ev.value;
+            /* Reading it back is enough: the effect came from the caller and
+             * the return code 0 tells the kernel it was applied. */
+            (void)ioctl(dev->fd, UI_BEGIN_FF_UPLOAD, &upload);
+            upload.retval = 0;
+            (void)ioctl(dev->fd, UI_END_FF_UPLOAD, &upload);
+        } else if (ev.code == UI_FF_ERASE) {
+            struct uinput_ff_erase erase;
+            memset(&erase, 0, sizeof(erase));
+            erase.request_id = (uint32_t)ev.value;
+            (void)ioctl(dev->fd, UI_BEGIN_FF_ERASE, &erase);
+            erase.retval = 0;
+            (void)ioctl(dev->fd, UI_END_FF_ERASE, &erase);
+        }
+    }
+    return NULL;
+}
 
 /* Without udev, the kernel creates /dev/input/eventN as root-only, so a test
  * that is not running as root cannot open it. When this process *is* root
@@ -166,9 +228,23 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
                                                  const uint16_t *buttons, int num_buttons,
                                                  bool accelerometer)
 {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    return uinput_synth_create_joystick_full(name, axes, num_axes, buttons, num_buttons,
+                                             accelerometer, false, false);
+}
+
+UInputDevice *uinput_synth_create_joystick_full(const char *name,
+                                                const uint16_t *axes, int num_axes,
+                                                const uint16_t *buttons, int num_buttons,
+                                                bool accelerometer, bool ff_rumble,
+                                                bool ff_sine)
+{
+    /* O_RDWR, not O_WRONLY: an FF device receives the kernel's upload/erase
+     * requests as EV_UINPUT events *on this descriptor*. With write-only the
+     * read() fails with EBADF, the request is never answered, and the caller's
+     * EVIOCSFF blocks until the kernel times it out. */
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK);
     if (fd < 0) {
-        fd = open("/dev/input/uinput", O_WRONLY | O_NONBLOCK);
+        fd = open("/dev/input/uinput", O_RDWR | O_NONBLOCK);
     }
     if (fd < 0) {
         return NULL;
@@ -199,6 +275,50 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
         }
     }
 
+    if (ff_rumble || ff_sine) {
+        /* The kernel refuses UI_DEV_CREATE with "ff_effects_max should be
+         * non-zero when FF_BIT is set" (uinput_create_device), and
+         * ff_effects_max only exists in the legacy struct uinput_user_dev
+         * write path, not in struct uinput_setup. FF_GAIN and one waveform are
+         * also required for the device to be accepted at all. So an FF device
+         * announces itself the old way. */
+        if (ioctl(fd, UI_SET_EVBIT, EV_FF) < 0 ||
+            ioctl(fd, UI_SET_FFBIT, FF_GAIN) < 0 ||
+            ioctl(fd, UI_SET_FFBIT, FF_PERIODIC) < 0 ||
+            ioctl(fd, UI_SET_FFBIT, FF_SINE) < 0) {
+            close(fd);
+            return NULL;
+        }
+        if (ff_rumble && ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) < 0) {
+            close(fd);
+            return NULL;
+        }
+        {
+            struct uinput_user_dev legacy;
+
+            memset(&legacy, 0, sizeof(legacy));
+            snprintf(legacy.name, sizeof(legacy.name), "%s", name ? name : "sdlop-ff");
+            legacy.id.bustype = BUS_USB;
+            legacy.id.vendor = 0x1234;
+            legacy.id.product = 0x5678;
+            legacy.id.version = 0x0100;
+            legacy.ff_effects_max = 16;
+            /* UI_ABS_SETUP only takes effect through the modern
+             * UI_DEV_SETUP announcement, and an FF device cannot use that
+             * (ff_effects_max has no field there). Without this the axes come
+             * back from EVIOCGABS with min == max == 0 and every caller
+             * correctly rejects the device as unusable. */
+            for (int i = 0; i < num_axes; ++i) {
+                legacy.absmin[axes[i]] = -32768;
+                legacy.absmax[axes[i]] = 32767;
+            }
+            if (write(fd, &legacy, sizeof(legacy)) != (ssize_t)sizeof(legacy)) {
+                close(fd);
+                return NULL;
+            }
+        }
+    }
+
     if (accelerometer) {
         /* UI_SET_PROPBIT is a no-op on some kernels, so this is best-effort;
          * a call that fails here simply means the device is not tagged. */
@@ -212,8 +332,12 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
     setup.id.vendor = 0x1234;
     setup.id.product = 0x5678;
     setup.id.version = 0x0100;
+    /* An FF device was already announced through the legacy write and must not
+     * go through UI_DEV_SETUP as well. */
+    const bool announced_legacy = (ff_rumble || ff_sine);
     const int nodes_before = count_event_nodes();
-    if (ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+    if ((!announced_legacy && ioctl(fd, UI_DEV_SETUP, &setup) < 0) ||
+        ioctl(fd, UI_DEV_CREATE) < 0) {
         close(fd);
         return NULL;
     }
@@ -225,6 +349,14 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
         return NULL;
     }
     dev->fd = fd;
+    if (announced_legacy) {
+        /* Answer the kernel's FF callbacks; without this any EVIOCSFF from the
+         * code under test blocks until the kernel gives up. */
+        dev->ff_thread_stop = false;
+        if (pthread_create(&dev->ff_thread, NULL, ff_callback_thread, dev) == 0) {
+            dev->ff_thread_running = true;
+        }
+    }
     usleep(200 * 1000);
     open_up_new_event_nodes(nodes_before);
     return dev;
@@ -293,10 +425,60 @@ UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro)
     return dev;
 }
 
+/* Can this kernel actually emulate force feedback through uinput?
+ *
+ * Not every one can. This sandbox's input stack answers UI_GET_VERSION with 0
+ * and rejects EVIOCSFF/EVIOCGEFFECTS even for a minimal, hand-built FF device,
+ * so an effect can never be uploaded there no matter what the code under test
+ * does. A test that reported "rumble failed" in that situation would be
+ * blaming the library for the environment. */
+bool uinput_synth_ff_supported(void)
+{
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK);
+    unsigned int version = 0;
+    int effects = 0;
+    bool ok;
+
+    if (fd < 0) {
+        fd = open("/dev/input/uinput", O_RDWR | O_NONBLOCK);
+    }
+    if (fd < 0) {
+        return false;
+    }
+    ok = (ioctl(fd, UI_GET_VERSION, &version) == 0) && version > 0;
+    if (ok) {
+        /* A device that announces FF has to exist before the ioctl answers. */
+        ok = (ioctl(fd, UI_SET_EVBIT, EV_FF) == 0) &&
+             (ioctl(fd, UI_SET_FFBIT, FF_GAIN) == 0) &&
+             (ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) == 0);
+    }
+    if (ok) {
+        struct uinput_user_dev legacy;
+
+        memset(&legacy, 0, sizeof(legacy));
+        snprintf(legacy.name, sizeof(legacy.name), "sdlop-ff-probe");
+        legacy.id.bustype = BUS_USB;
+        legacy.ff_effects_max = 4;
+        ok = write(fd, &legacy, sizeof(legacy)) == (ssize_t)sizeof(legacy) &&
+             ioctl(fd, UI_DEV_CREATE) == 0;
+    }
+    if (ok) {
+        ok = ioctl(fd, EVIOCGEFFECTS, &effects) == 0 && effects > 0;
+        ioctl(fd, UI_DEV_DESTROY);
+    }
+    close(fd);
+    return ok;
+}
+
 void uinput_synth_destroy(UInputDevice *dev)
 {
     if (!dev) {
         return;
+    }
+    if (dev->ff_thread_running) {
+        dev->ff_thread_stop = true;
+        pthread_join(dev->ff_thread, NULL);
+        dev->ff_thread_running = false;
     }
     ioctl(dev->fd, UI_DEV_DESTROY);
     close(dev->fd);

@@ -272,6 +272,14 @@ static void sdloP_setup_gamepad(SDL_Joystick *j)
 #endif
 }
 
+/* Installed by the evdev backend (src/SDL_joystick_evdev.c). Kept as hooks
+ * rather than a direct call so the joystick core still builds and links when
+ * there is no evdev backend at all (the dummy build, Windows, the web build). */
+bool (*sdlop_joystick_rumble_impl)(SDL_Joystick *joystick, Uint16 low_frequency,
+                                   Uint16 high_frequency, Uint32 duration_ms);
+bool (*sdlop_joystick_rumble_triggers_impl)(SDL_Joystick *joystick, Uint16 left,
+                                            Uint16 right, Uint32 duration_ms);
+
 SDL_Joystick *SDLOP_JoystickAddDevice(const SDLop_JoystickDeviceDesc *desc, void *driverdata)
 {
     if (!desc || !desc->name) {
@@ -319,6 +327,7 @@ SDL_Joystick *SDLOP_JoystickAddDevice(const SDLop_JoystickDeviceDesc *desc, void
         SDLOP_JoystickAddSensor(j, desc->sensor_types[i], desc->sensor_rate);
         SDL_memcpy(j->sensors[i].codes, desc->sensor_codes[i], sizeof(j->sensors[i].codes));
     }
+    SDLOP_JoystickSetRumbleSupport(j, desc->has_rumble, desc->has_trigger_rumble);
     j->guid = SDLOP_CreateJoystickGUID(desc->bus, desc->vendor, desc->product, desc->version, desc->name);
     sdloP_setup_gamepad(j);
     j->driverdata = driverdata;
@@ -504,6 +513,39 @@ void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
         }
         sdloP_push_input(&ev);
     }
+}
+
+void SDLOP_JoystickSetRumbleSupport(SDL_Joystick *joystick, bool has_rumble, bool has_trigger_rumble)
+{
+    if (!SDLOP_JoystickValid(joystick)) {
+        return;
+    }
+    joystick->has_rumble = has_rumble;
+    joystick->has_trigger_rumble = has_trigger_rumble;
+}
+
+/* Force feedback is driven by the driver: it owns the effect handle and the
+ * device fd. Without one there is nothing to talk to. */
+bool SDLOP_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency, Uint16 high_frequency, Uint32 duration_ms)
+{
+    if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
+        return false;
+    }
+    if (!joystick->has_rumble || !sdlop_joystick_rumble_impl) {
+        return SDL_Unsupported();
+    }
+    return sdlop_joystick_rumble_impl(joystick, low_frequency, high_frequency, duration_ms);
+}
+
+bool SDLOP_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left, Uint16 right, Uint32 duration_ms)
+{
+    if (!SDLOP_JoystickValid(joystick) || !joystick->connected) {
+        return false;
+    }
+    if (!joystick->has_trigger_rumble || !sdlop_joystick_rumble_triggers_impl) {
+        return SDL_Unsupported();
+    }
+    return sdlop_joystick_rumble_triggers_impl(joystick, left, right, duration_ms);
 }
 
 void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
@@ -1097,20 +1139,18 @@ bool SDL_GetJoystickButton(SDL_Joystick *joystick, int button)
 
 bool SDL_RumbleJoystick(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble, Uint32 duration_ms)
 {
-    (void)low_frequency_rumble;
-    (void)high_frequency_rumble;
-    (void)duration_ms;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Rumble is not supported");
+    if (sdloP_bad_joystick(joystick)) {
+        return false;
+    }
+    return SDLOP_JoystickRumble(joystick, low_frequency_rumble, high_frequency_rumble, duration_ms);
 }
 
 bool SDL_RumbleJoystickTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble, Uint32 duration_ms)
 {
-    (void)left_rumble;
-    (void)right_rumble;
-    (void)duration_ms;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Rumble is not supported");
+    if (sdloP_bad_joystick(joystick)) {
+        return false;
+    }
+    return SDLOP_JoystickRumbleTriggers(joystick, left_rumble, right_rumble, duration_ms);
 }
 
 bool SDL_SetJoystickLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
@@ -1726,18 +1766,16 @@ bool SDL_GetGamepadSensorData(SDL_Gamepad *gamepad, SDL_SensorType type, float *
 
 bool SDL_RumbleGamepad(SDL_Gamepad *gamepad, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble, Uint32 duration_ms)
 {
-    (void)low_frequency_rumble;
-    (void)high_frequency_rumble;
-    (void)duration_ms;
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("Rumble is not supported");
+    /* SDL3 delegates to the joystick (SDL_gamepad.c:4263), so triggers on a
+     * gamepad handle and on the underlying joystick behave identically. */
+    return SDL_RumbleJoystick(SDL_GetGamepadJoystick(gamepad),
+                              low_frequency_rumble, high_frequency_rumble, duration_ms);
 }
 
 bool SDL_RumbleGamepadTriggers(SDL_Gamepad *gamepad, Uint16 left_rumble, Uint16 right_rumble, Uint32 duration_ms)
 {
-    (void)left_rumble;
-    (void)right_rumble;
-    (void)duration_ms;
-    return sdloP_bad_gamepad(gamepad) ? false : SDL_SetError("Rumble is not supported");
+    return SDL_RumbleJoystickTriggers(SDL_GetGamepadJoystick(gamepad),
+                                      left_rumble, right_rumble, duration_ms);
 }
 
 bool SDL_SetGamepadLED(SDL_Gamepad *gamepad, Uint8 red, Uint8 green, Uint8 blue)

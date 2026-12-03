@@ -26,9 +26,21 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
                                                  const uint16_t *axes, int num_axes,
                                                  const uint16_t *buttons, int num_buttons,
                                                  bool accelerometer);
+/* Same, with force-feedback effects advertised. `ff_rumble` gives FF_RUMBLE
+   (two motors), `ff_sine` also FF_SINE (the fallback SDL accepts). */
+UInputDevice *uinput_synth_create_joystick_full(const char *name,
+                                                const uint16_t *axes, int num_axes,
+                                                const uint16_t *buttons, int num_buttons,
+                                                bool accelerometer, bool ff_rumble,
+                                                bool ff_sine);
 /* Accelerometer/gyroscope-style evdev sensor (INPUT_PROP_ACCELEROMETER +
    ABS_X/Y/Z, no keys/relative axes). NULL when /dev/uinput is unavailable. */
 UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro);
+/* True when this kernel can emulate FF through uinput (UI_GET_VERSION > 0 and
+   EVIOCGEFFECTS > 0 on a probe device). When false, no FF effect can be
+   uploaded by anyone, so an FF test must skip rather than report a failure. */
+bool uinput_synth_ff_supported(void);
+
 void uinput_synth_destroy(UInputDevice *dev);
 
 /* True only when the complete native record was written. EINTR retries;

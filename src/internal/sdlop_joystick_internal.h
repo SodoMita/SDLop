@@ -51,6 +51,8 @@ typedef struct SDLop_JoystickDeviceDesc
     /* Sensors the device carries, announced once at add time. A gamepad's
      * accelerometer/gyro are ABS_X/Y/Z and ABS_RX/RY/RZ inside the same evdev
      * node as its sticks, not a separate device. */
+    bool has_rumble;             /* device advertises FF_RUMBLE */
+    bool has_trigger_rumble;     /* device can rumble its triggers separately */
     SDL_SensorType sensor_types[4];
     Uint16 sensor_codes[4][3];   /* evdev ABS code carrying each of the 3 values */
     int num_sensors;
@@ -114,6 +116,12 @@ struct SDL_Joystick
     Uint8 gpad_button[SDL_GAMEPAD_BUTTON_COUNT];
     int gpad_hat;
 
+    /* Force feedback, advertised by the backend at add time. Until a rumble is
+     * actually requested nothing is allocated, so a pad with FF support costs
+     * only these two flags. */
+    bool has_rumble;
+    bool has_trigger_rumble;
+
     void *driverdata;                 /* evdev device (SDLOP_EvdevJoystick *) */
     struct SDL_Joystick *next;
 };
@@ -145,6 +153,12 @@ bool SDLOP_JoystickValid(SDL_Joystick *joystick);
 bool SDLOP_GamepadValid(SDL_Gamepad *gamepad);
 SDL_Joystick *SDLOP_JoystickFromInstanceID(SDL_JoystickID instance_id);
 void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value);
+
+/* Force feedback. A backend advertises it at add time and then plays a rumble
+ * on request. `duration_ms` of 0 means "until stopped", per SDL3. */
+void SDLOP_JoystickSetRumbleSupport(SDL_Joystick *joystick, bool has_rumble, bool has_trigger_rumble);
+bool SDLOP_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency, Uint16 high_frequency, Uint32 duration_ms);
+bool SDLOP_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left, Uint16 right, Uint32 duration_ms);
 
 /* Sensor support. A backend announces its sensors once, at add time, then
  * feeds samples in. Frame values are in SDL_Sensor units: m/s^2 for an
