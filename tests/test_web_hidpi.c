@@ -16,7 +16,7 @@
   module is meaningful at 1x and at 2x:
 
     python3 tests/web/run_browser_test.mjs build-web --module test_web_hidpi.wasm
-    ... --scale 2                     # Chromium's --force-device-scale-factor=2
+    ... --scale 2                     # devicePixelRatio 2 via a puppeteer viewport
 
   Under node there is no DOM (the dummy driver), and the test says so and
   succeeds: there is no device pixel ratio to be right about.

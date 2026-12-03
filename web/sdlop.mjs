@@ -699,6 +699,39 @@ export class SDLopHost {
         ];
     }
 
+    /* SDL3's emscripten backend asks one question at window creation: does the
+     * page lay the canvas out itself? It gives the element a 1x1 backing store
+     * and reads the CSS size back - a page that styles the canvas (`width: 100%`,
+     * a grid cell) still reports its own box, a canvas nobody styles collapses to
+     * 1x1. `wdata->external_size` is that answer, and SDL3 writes the CSS size
+     * (to show a high-density buffer at the logical size) only when it is false;
+     * otherwise it would override the page and jump a full-width canvas to a
+     * fixed box. Probing through getBoundingClientRect() matches SDL3's
+     * emscripten_get_element_css_size(): border and padding are part of the box a
+     * page asks for. */
+    probeExternalSize(canvas) {
+        if (!canvas) {
+            return false;
+        }
+        const width = canvas.width;
+        const height = canvas.height;
+        canvas.width = 1;
+        canvas.height = 1;
+        let cssW = canvas.clientWidth;
+        let cssH = canvas.clientHeight;
+        if (typeof canvas.getBoundingClientRect === "function") {
+            const rect = canvas.getBoundingClientRect();
+            if (rect) {
+                cssW = rect.width;
+                cssH = rect.height;
+            }
+        }
+        canvas.width = width;
+        canvas.height = height;
+        return (typeof cssW === "number" && Math.floor(cssW) !== 1) ||
+               (typeof cssH === "number" && Math.floor(cssH) !== 1);
+    }
+
     /* Evaluating JavaScript in the page is a test hook, not something a game
      * needs, and it is unrestricted by nature: a module that the page does not
      * trust (a mod, a downloaded map, somebody else's wasm) would otherwise run
@@ -786,9 +819,13 @@ export class SDLopHost {
                     canvas.addEventListener("contextmenu", (event) => event.preventDefault());
                     (doc.body || doc.documentElement).appendChild(canvas);
                 }
+                /* probed before anything sizes this canvas, and only once:
+                 * SDL3 asks the same question in CreateWindow */
+                const externalSize = host.probeExternalSize(canvas);
                 const handle = host.nextCanvas++;
                 host.canvases.set(handle, {
                     canvas,
+                    externalSize,
                     listening: false,
                     locked: false,
                     id,
@@ -844,11 +881,14 @@ export class SDLopHost {
                      * device pixel on a high-density display. */
                     canvas.width = Math.round(width * ratio);
                     canvas.height = Math.round(height * ratio);
-                    /* SDL3 only touches the CSS size when the ratio is not 1:
-                     * the compositor has to be told to show the big buffer at
-                     * the logical size, but a page that styles its own canvas
-                     * (width: 100%, a grid cell) keeps its layout at 1x. */
-                    if (canvas.style) {
+                    /* SDL3 only touches the CSS size when the ratio is not 1
+                     * *and* the page has not laid the canvas out itself
+                     * (wdata->external_size): the compositor has to be told to
+                     * show the big buffer at the logical size, but a page that
+                     * styles its own canvas (width: 100%, a grid cell) keeps its
+                     * layout, and input still maps back through the CSS box
+                     * because position()/motion() divide by it. */
+                    if (canvas.style && !(entry && entry.externalSize)) {
                         canvas.style.width = ratio !== 1 ? width + "px" : "";
                         canvas.style.height = ratio !== 1 ? height + "px" : "";
                     }

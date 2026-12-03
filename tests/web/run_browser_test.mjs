@@ -10,9 +10,10 @@
   --jspi 0 runs with the spin path even in a browser that has JSPI (and
   --jspi 1 asks for it); the default is to use it when available.
 
-  --scale 2 asks Chromium for devicePixelRatio 2 (--force-device-scale-factor),
-  which is how the HiDPI test sees the high-density path on a machine whose own
-  screen is 1x.
+  --scale 2 runs the page with devicePixelRatio 2 (a puppeteer viewport
+  override), which is how the HiDPI test sees the high-density path on a machine
+  whose own screen is 1x. It is not --force-device-scale-factor: headless
+  Chromium ignores that flag, which used to make --scale 2 a second 1x run.
 
   With --alive the module is not expected to exit: after that many seconds the
   runner asks the page to evaluate an expression. A blocking while() loop in a
@@ -209,11 +210,6 @@ async function main() {
         "--no-first-run",
         "--disable-extensions",
     ];
-    if (options.scale > 0) {
-        /* a device pixel ratio the test can count on: the C side reads the same
-         * number back through sdlop_host_device_pixel_ratio() */
-        browserArgs.push(`--force-device-scale-factor=${options.scale}`);
-    }
     const browser = await puppeteer.launch({
         executablePath: chrome,
         headless: true,
@@ -228,6 +224,14 @@ async function main() {
     const pageErrors = [];
     try {
         const page = await browser.newPage();
+        if (options.scale > 0) {
+            /* a device pixel ratio the test can count on: the C side reads the
+             * same number back through sdlop_host_device_pixel_ratio(). This is
+             * the only thing that moves window.devicePixelRatio in headless
+             * Chromium - --force-device-scale-factor is ignored there, so the 2x
+             * run used to be a copy of the 1x one. */
+            await page.setViewport({ width: 800, height: 600, deviceScaleFactor: options.scale });
+        }
         page.on("console", (message) => {
             buffered.push(message.text());
             if (options.verbose) {
@@ -239,6 +243,19 @@ async function main() {
             console.error(`[browser error] ${error.message}`);
         });
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
+        if (options.scale > 0) {
+            /* --scale is only worth anything if the page really runs at that
+             * ratio. Say the number out loud - it is the only line in the log
+             * that proves the high-density test saw a high-density page - and
+             * fail when the override did not take, rather than running the 1x
+             * checks twice. */
+            const ratio = Number(await page.evaluate(() => window.devicePixelRatio));
+            console.log(`devicePixelRatio = ${ratio.toFixed(3)} (asked for ${options.scale})`);
+            if (!(Math.abs(ratio - options.scale) < 0.001)) {
+                throw new Error(`--scale ${options.scale} did not take effect: ` +
+                                `the page reports devicePixelRatio ${ratio}`);
+            }
+        }
         let alive = null;
         if (options.alive) {
             /* an app that keeps running (an example): give it that long, then
