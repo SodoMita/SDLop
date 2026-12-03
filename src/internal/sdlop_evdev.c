@@ -248,14 +248,20 @@ static int open_input_devices(bool sensors_on)
         }
 
         /* Re-scan (late SDL_INIT_SENSOR while the worker already runs):
-         * skip devices the worker already owns, by device number. */
+         * skip devices the worker already owns, by device number. Only a
+         * kernel character-device node carries a meaningful rdev; anything
+         * else (a FIFO handed in by a test harness, a non-evdev source)
+         * reports 0 for every node, and matching on that would let the
+         * first device hide all the later ones. */
         struct stat st;
         dev_t devnum = 0;
-        if (fstat(fd, &st) == 0) {
+        bool have_devnum = false;
+        if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev != 0) {
             devnum = st.st_rdev;
+            have_devnum = true;
         }
         bool already_open = false;
-        for (int i = 0; i < raw.num_devices; ++i) {
+        for (int i = 0; have_devnum && i < raw.num_devices; ++i) {
             if (raw.devices[i].devnum == devnum && !raw.devices[i].dead_fd) {
                 already_open = true;
                 break;

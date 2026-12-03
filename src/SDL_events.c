@@ -484,31 +484,31 @@ void SDL_SetEventEnabled(Uint32 type, bool enabled)
 {
     Uint8 hi = (Uint8)((type >> 8) & 0xff);
     Uint8 lo = (Uint8)(type & 0xff);
-    /* internal toggles must fire even when the public disabled mask is
-     * already in the requested state (SDL_EVENT_SENSOR_UPDATE is enabled
-     * by default, so the first call would otherwise early-return) */
-    if (type == SDL_EVENT_TEXT_INPUT || type == SDL_EVENT_TEXT_EDITING) {
-        /* nothing else to toggle: SDLop has no IME to switch off */
-    }
-    if (type == SDL_EVENT_DROP_FILE || type == SDL_EVENT_DROP_TEXT) {
-        SDLOP_ToggleDragAndDropSupport();
-    }
+    /* SDL_EVENT_SENSOR_UPDATE is enabled by default, so this internal toggle
+     * must fire even when the public disabled mask already holds the
+     * requested state; the backend keeps its own view of it. */
     if (type == SDL_EVENT_SENSOR_UPDATE) {
         SDLOP_SetSensorEventsEnabled(enabled);
     }
-    bool current = SDL_EventEnabled(type);
-    if (enabled == current) {
-        return;
-    }
-    if (enabled) {
-        disabled_events[hi]->bits[lo / 32] &= ~(1u << (lo & 31));
-    } else {
-        if (!disabled_events[hi]) {
-            disabled_events[hi] = (DisabledBlock *)calloc(1, sizeof(DisabledBlock));
+    if (enabled != SDL_EventEnabled(type)) {
+        if (enabled) {
+            if (disabled_events[hi]) {
+                disabled_events[hi]->bits[lo / 32] &= ~(1u << (lo & 31));
+            }
+        } else {
+            if (!disabled_events[hi]) {
+                disabled_events[hi] = (DisabledBlock *)calloc(1, sizeof(DisabledBlock));
+            }
+            if (disabled_events[hi]) {
+                disabled_events[hi]->bits[lo / 32] |= (1u << (lo & 31));
+                SDL_FlushEvent(type);
+            }
         }
-        if (disabled_events[hi]) {
-            disabled_events[hi]->bits[lo / 32] |= (1u << (lo & 31));
-            SDL_FlushEvent(type);
+        /* The backend mirrors the mask ("accept a drag while either drop
+         * event is enabled"), so it has to be told *after* the mask moved:
+         * toggling first re-applies the state the call is about to leave. */
+        if (type == SDL_EVENT_DROP_FILE || type == SDL_EVENT_DROP_TEXT) {
+            SDLOP_ToggleDragAndDropSupport();
         }
     }
 }
