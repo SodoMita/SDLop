@@ -288,6 +288,9 @@ export class SDLopHost {
         this.motionPermissionState = null;
         this.motionPermissionError = null;
         this.motionPermissionPromise = null;
+        /* one-shot gesture listeners armed while the permission is still
+         * undecided: see armMotionPermissionRetry() */
+        this.motionRetryListeners = null;
 
         this.canvases = new Map(); /* handle -> { canvas, listening, locked } */
         this.nextCanvas = 0;
@@ -1969,9 +1972,12 @@ export class SDLopHost {
 
     /* iOS 13+ gates motion behind a permission that only a user gesture can
      * grant, so the request made when a watch starts usually fails. Ask again on
-     * the next call instead of caching that failure: the app is expected to call
-     * host.requestMotionPermission() from a click/keydown handler after the
-     * first "prompt" answer.
+     * the next call instead of caching that failure, and - because an app opens
+     * its sensors in SDL_AppInit, long before any gesture exists - arm a one-shot
+     * retry on the next pointer/key event so the request is finally made from
+     * inside a gesture handler, which is what WebKit requires. An app can still
+     * call host.requestMotionPermission() itself to put the prompt on a specific
+     * "enable tilt" button; the automatic retry just means it does not have to.
      *
      * Resolves to a permission state, never to an error message:
      *   "granted" - readings will arrive
@@ -2000,15 +2006,77 @@ export class SDLopHost {
                 .then((state) => {
                     this.motionPermissionState = state;
                     this.motionPermissionPromise = null;
+                    if (state === "prompt") {
+                        /* no verdict yet (no gesture): try again on the next
+                         * one instead of leaving the app to notice */
+                        this.armMotionPermissionRetry();
+                    } else {
+                        this.disarmMotionPermissionRetry();
+                    }
                     if (state !== "granted") {
                         this.emit("sdlop: motion permission is '" + state + "'" +
                             (this.motionPermissionError ? " (" + this.motionPermissionError + ")" : "") +
-                            "; sensors stay silent until requestMotionPermission() is called from a user gesture\n");
+                            (state === "prompt" ? "; retrying on the next user gesture\n"
+                                                : "; sensor readings stay silent\n"));
                     }
                     return state;
                 });
         }
         return this.motionPermissionPromise;
+    }
+
+    /* Ask again on the next user gesture. iOS rejects
+     * DeviceMotionEvent.requestPermission() unless it is called with transient
+     * user activation, which an app that opened its sensors during startup does
+     * not have - and there is no SDL call an app could make to get one. So the
+     * runtime waits for a gesture itself: the first pointerdown, mousedown,
+     * touchend or keydown re-asks from inside the handler, and if the user says
+     * yes the devicemotion listener that is already attached starts delivering.
+     * Capture phase and passive, so the page's own handlers cannot swallow or
+     * be slowed by them; removed once the permission is decided or the last
+     * watch closes. */
+    armMotionPermissionRetry() {
+        const win = this.sensorPage();
+        if (!win || this.motionRetryListeners || typeof win.addEventListener !== "function") {
+            return;
+        }
+        if (this.motionPermissionState === "granted" || this.motionPermissionState === "denied") {
+            return;
+        }
+        if (this.sensorWatches.size === 0) {
+            return; /* nobody is listening: do not leave listeners behind */
+        }
+        const listeners = [];
+        const fire = () => {
+            this.disarmMotionPermissionRetry();
+            /* inside the gesture handler, which is the whole point; the promise
+             * never rejects, and a still-undecided answer re-arms below */
+            Promise.resolve(this.requestMotionPermission()).then((state) => {
+                if (state === "prompt") {
+                    this.armMotionPermissionRetry();
+                }
+            });
+        };
+        for (const type of ["pointerdown", "mousedown", "touchend", "keydown"]) {
+            const handler = () => fire();
+            win.addEventListener(type, handler, true);
+            listeners.push([type, handler]);
+        }
+        this.motionRetryListeners = listeners;
+    }
+
+    disarmMotionPermissionRetry() {
+        const listeners = this.motionRetryListeners;
+        if (!listeners) {
+            return;
+        }
+        this.motionRetryListeners = null;
+        const win = this.sensorPage();
+        for (const [type, handler] of listeners) {
+            if (win && typeof win.removeEventListener === "function") {
+                win.removeEventListener(type, handler, true);
+            }
+        }
     }
 
     onDeviceMotion(event) {
@@ -2050,8 +2118,12 @@ export class SDLopHost {
         if (host.sensorWatches.has(2)) {
             /* SDL_SENSOR_GYRO is rad/s. SDL3's emscripten backend maps the DOM's
              * rotationRateAlpha/Beta/Gamma straight onto x/y/z and converts
-             * degrees to radians; follow it, so the same page reading means the
-             * same SDL values as in SDL3. */
+             * degrees to radians - SDL_emscriptensensor.c, the gyroscope
+             * callback: data[0] = rotationRateAlpha * PI / 180, data[1] = beta,
+             * data[2] = gamma, no axis swap, even though the DOM defines the
+             * DeviceMotion axes in a different frame from the accelerometer
+             * (README records the caveat). Follow it, so the same page reading
+             * means the same SDL values as in SDL3. */
             const r = event.rotationRate;
             const degrees = Math.PI / 180;
             const x = r ? finite(r.alpha) : null;
@@ -2080,9 +2152,12 @@ export class SDLopHost {
             this.requestMotionPermission();
         } else {
             this.sensorWatches.delete(kind);
-            if (this.sensorWatches.size === 0 && this.sensorListener) {
-                win.removeEventListener("devicemotion", this.sensorListener);
-                this.sensorListener = null;
+            if (this.sensorWatches.size === 0) {
+                if (this.sensorListener) {
+                    win.removeEventListener("devicemotion", this.sensorListener);
+                    this.sensorListener = null;
+                }
+                this.disarmMotionPermissionRetry();
             }
         }
         return 1;

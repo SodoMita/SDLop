@@ -99,11 +99,15 @@ extern void sdlop_host_eval(const char *js) SDLOP_WEB_IMPORT(sdlop_host_eval);
 /* Sensors. The page's DeviceMotionEvent is the only source: `kind` is an
  * SDL_SensorType (SDL_SENSOR_ACCEL or SDL_SENSOR_GYRO).
  *   available()  - 1 if this page can deliver that kind at all (the browser has
- *                  DeviceMotionEvent; it says nothing about permission, which
- *                  the runtime asks for when a watch starts and only a user
- *                  gesture can grant on iOS)
+ *                  DeviceMotionEvent; it says nothing about hardware, and
+ *                  nothing about permission, which the runtime asks for when a
+ *                  watch starts)
  *   watch()      - attach or detach the deviceMotion listener for one kind, so
- *                  the page only runs it while a sensor is open */
+ *                  the page only runs it while a sensor is open. On iOS 13+ the
+ *                  permission request that goes with it cannot be granted
+ *                  outside a user gesture, so the runtime re-asks from the
+ *                  first pointer/key gesture by itself; the C side needs no
+ *                  hook for that, the readings simply start then */
 extern int sdlop_host_sensor_available(int kind) SDLOP_WEB_IMPORT(sdlop_host_sensor_available);
 extern int sdlop_host_sensor_watch(int kind, int on) SDLOP_WEB_IMPORT(sdlop_host_sensor_watch);
 

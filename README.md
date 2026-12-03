@@ -532,11 +532,18 @@ Notes:
   `SDL_STANDARD_GRAVITY` (`accelerationIncludingGravity - acceleration`, scaled),
   and `rotationRate` becomes rad/s with `alpha/beta/gamma` mapped to `x/y/z`. A
   reading the page reports as `null` is skipped rather than reported as zero.
-  iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture, so
-  the request made when a watch starts usually fails; `await
-  host.requestMotionPermission()` from a click handler then asks again and
-  resolves to `"granted"`, `"denied"` or `"prompt"` (a refusal for want of a
-  gesture is not cached as a verdict, and `"denied"` is final);
+  a browser with `DeviceMotionEvent` reports both sensors whether or not the
+  machine has the hardware - desktop Chrome does, and then no reading ever
+  arrives (SDL3's emscripten backend is the same: its sensor count is a constant
+  2). iOS 13+ needs `DeviceMotionEvent.requestPermission()` from a user gesture,
+  so the request made when a watch starts - in `SDL_AppInit`, where there is
+  never a gesture - cannot be granted; the runtime therefore retries on the next
+  `pointerdown`/`mousedown`/`touchend`/`keydown` by itself, and the readings
+  start when the user accepts the prompt, with no app-side hook. `await
+  host.requestMotionPermission()` is still there for an app that wants the prompt
+  on a specific "enable tilt" button; it resolves to `"granted"`, `"denied"` or
+  `"prompt"` (a refusal for want of a gesture is not cached as a verdict, and
+  `"denied"` is final);
 
   Two consequences of copying SDL3 exactly, worth knowing before reading the
   numbers as an inertial measurement:
@@ -759,7 +766,8 @@ Notes:
 through puppeteer-core). `test_host_policy.mjs` checks the runtime's own
 guard rails without a module or a browser: the `allowEval` gate, the
 `SDL_OpenURL()` scheme allowlist, and the iOS motion-permission state machine
-(a request refused for want of a gesture must not be cached).
+(a request refused for want of a gesture must not be cached, and the retry it
+arms on the next gesture has to reach the platform and be removed afterwards).
 `test_canvas_size.mjs` does the same for pixel density against a stub DOM: the
 backing store, the CSS box (including a canvas the page lays out itself, which SDL
 must not resize), the unit SDL is told about and the unit mouse events arrive

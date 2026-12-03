@@ -15,7 +15,9 @@
     3. the motion-permission state machine (iOS 13+) must not cache a request
        that was made outside a user gesture: the first answer is "prompt", and
        a later call from a gesture has to reach the platform again and succeed.
-       "denied" is final and is not asked twice.
+       "denied" is final and is not asked twice. The retry is automatic: an app
+       that opened its sensors in SDL_AppInit gets one on the first gesture
+       without doing anything.
 
   The runtime is loaded from the build directory, where webgl_glue.mjs has been
   generated (the source tree has no copy).
@@ -197,6 +199,63 @@ async function main() {
         const plainHost = new runtime.SDLopHost({});
         check((await plainHost.requestMotionPermission()) === "granted",
               "a browser without requestPermission() needs no permission");
+
+        /* ---------- 3b. the retry is automatic: the app does not have to know ---------- */
+        /* An app opens its sensors in SDL_AppInit, where there is never a
+         * gesture, and iOS then refuses for good unless somebody asks again from
+         * inside a handler. The runtime arms that second ask itself. */
+        const autoPage = { gesture: false, asks: 0 };
+        const autoWin = makeWindow({
+            motion: () => {
+                autoPage.asks++;
+                return autoPage.gesture
+                    ? Promise.resolve("granted")
+                    : Promise.reject(new Error("requires a user gesture"));
+            },
+        });
+        globalThis.window = autoWin;
+        const autoHost = new runtime.SDLopHost({});
+        autoHost.sensorWatch(1, true);
+        await new Promise((r) => setTimeout(r, 0));
+        check(autoHost.motionPermissionState === "prompt",
+              "a startup request lands outside a gesture and stays undecided",
+              String(autoHost.motionPermissionState));
+        check(typeof autoWin.listeners.get("pointerdown") === "function",
+              "the runtime arms a retry on the next gesture by itself");
+        const asksBeforeGesture = autoPage.asks;
+        autoPage.gesture = true;
+        const tap = autoWin.listeners.get("pointerdown");
+        if (typeof tap === "function") {
+            tap(); /* the user taps the page */
+        }
+        await new Promise((r) => setTimeout(r, 0));
+        check(autoHost.motionPermissionState === "granted",
+              "the first gesture asks from inside the handler and is granted",
+              String(autoHost.motionPermissionState));
+        check(autoPage.asks > asksBeforeGesture,
+              "which means the platform was really asked again", String(autoPage.asks));
+        check(!autoWin.listeners.has("pointerdown") && !autoWin.listeners.has("keydown"),
+              "and the retry listeners are gone once the answer is in");
+        check(typeof autoWin.listeners.get("devicemotion") === "function",
+              "the devicemotion listener that was opened at startup is still there");
+
+        /* nothing is left armed when the last watch closes */
+        const idlePage = { gesture: false, asks: 0 };
+        const idleWin = makeWindow({
+            motion: () => {
+                idlePage.asks++;
+                return Promise.reject(new Error("requires a user gesture"));
+            },
+        });
+        globalThis.window = idleWin;
+        const idleHost = new runtime.SDLopHost({});
+        idleHost.sensorWatch(1, true);
+        await new Promise((r) => setTimeout(r, 0));
+        check(typeof idleWin.listeners.get("pointerdown") === "function",
+              "an undecided permission is armed while a sensor is open");
+        idleHost.sensorWatch(1, false);
+        check(!idleWin.listeners.has("pointerdown") && !idleWin.listeners.has("devicemotion"),
+              "closing the last sensor leaves no gesture or devicemotion listener behind");
     }
 
     console.log(failures === 0 ? "test_host_policy: PASS" : `test_host_policy: FAIL (${failures} checks)`);
