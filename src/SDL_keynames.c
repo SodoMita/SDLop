@@ -160,13 +160,16 @@ bool SDL_ClearComposition(SDL_Window *window)
 
 bool SDL_HasScreenKeyboardSupport(void)
 {
-    return false; /* desktop/web backends: no on-screen keyboard */
+    /* desktop/web backends: no on-screen keyboard; Android reports true. */
+    return sdlop.video && sdlop.video->HasScreenKeyboardSupport &&
+           sdlop.video->HasScreenKeyboardSupport(sdlop.video);
 }
 
 bool SDL_ScreenKeyboardShown(SDL_Window *window)
 {
     CHECK_WINDOW(window, false);
-    return false;
+    return sdlop.video && sdlop.video->ScreenKeyboardShown &&
+           sdlop.video->ScreenKeyboardShown(sdlop.video, window);
 }
 
 void SDLOP_SendKeyboardText(const char *utf8, Uint64 timestamp_ns)

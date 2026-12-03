@@ -13,6 +13,9 @@ static SDLop_Display *display_by_id(SDL_DisplayID displayID);
 static void finalize_display_mode(SDL_DisplayMode *mode);
 
 static SDLop_VideoDevice *const video_drivers[] = {
+#if SDLop_VIDEO_ANDROID
+    &SDLop_android_device,
+#endif
 #if SDLop_VIDEO_WINDOWS
     &SDLop_windows_device,
 #endif
@@ -384,6 +387,78 @@ void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density)
     d->desktop_mode.pixel_density = pixel_density;
     for (int m = 0; m < d->num_fullscreen_modes; m++) {
         d->fullscreen_modes[m].pixel_density = pixel_density;
+    }
+}
+
+/* Update a display's natural/current orientation after AddDisplay. Backends
+ * whose orientation is dynamic (Android: the Activity reports the display
+ * rotation) call this; a current-orientation change fires
+ * SDL_EVENT_DISPLAY_ORIENTATION with the new value in data1, like SDL3. */
+void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
+                                 SDL_DisplayOrientation current)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    d->natural_orientation = natural;
+    if (d->current_orientation != current) {
+        d->current_orientation = current;
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_ORIENTATION, current, 0);
+    }
+}
+
+/* Update a display's desktop mode (size/refresh) and content scale after
+ * AddDisplay. Dynamic-display backends (Android: the Activity reports the
+ * surface size, panel refresh rate and densityDpi/160 on every surfaceChanged)
+ * call this so SDL_GetDisplayBounds / SDL_GetCurrentDisplayMode /
+ * SDL_GetDisplayContentScale stay truthful across rotation and density changes.
+ * Like SDL3, size/refresh changes are signalled via DESKTOP_MODE_CHANGED +
+ * CURRENT_MODE_CHANGED (there is no DISPLAY_RESIZED event); a content-scale
+ * change fires CONTENT_SCALE_CHANGED. Only the main thread calls this. */
+void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refresh_mhz,
+                                 float content_scale)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0 || w <= 0 || h <= 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+
+    SDL_DisplayMode next = d->desktop_mode;
+    next.w = w;
+    next.h = h;
+    if (refresh_mhz > 0) {
+        next.refresh_rate = refresh_mhz / 1000.0f;
+        next.refresh_rate_numerator = refresh_mhz;
+        next.refresh_rate_denominator = 1000;
+    }
+    const bool mode_changed =
+        d->desktop_mode.w != w || d->desktop_mode.h != h ||
+        fabsf(d->desktop_mode.refresh_rate - next.refresh_rate) >= 0.01f;
+    const bool scale_changed = content_scale > 0.0f && d->content_scale != content_scale;
+
+    d->desktop_mode = next;
+    d->bounds.w = w;
+    d->bounds.h = h;
+    /* Android exposes a single mode; keep the lone fullscreen entry in sync. */
+    if (d->num_fullscreen_modes == 1) {
+        d->fullscreen_modes[0] = next;
+    }
+    SDLOP_ReflowDisplayBounds();
+    if (scale_changed) {
+        d->content_scale = content_scale;
+    }
+
+    if (mode_changed) {
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED, 0, 0);
+        if (d->current_mode.w == 0) {
+            SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED, 0, 0);
+        }
+    }
+    if (scale_changed) {
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED, 0, 0);
     }
 }
 
@@ -2150,3 +2225,13 @@ SDL_SystemTheme SDL_GetSystemTheme(void)
     }
     return SDL_SYSTEM_THEME_UNKNOWN;
 }
+
+#ifndef SDLop_VIDEO_ANDROID
+/* Public SDLop extension (SDL3/SDLop.h). The Android surface-destruction
+ * handshake is meaningless off Android (no Java SurfaceHolder), so this is a
+ * no-op. The real implementation lives in src/video/android/sdlop_android.c. */
+void SDLop_AndroidSetRenderingActive(bool active)
+{
+    (void)active;
+}
+#endif
