@@ -22,6 +22,17 @@
 /* mutex / rwlock / condition / semaphore / clock primitives */
 #include "sdlop_platform.h"
 
+#ifdef __ANDROID__
+/* Bionic exposes no qsort_r() prototype at the API levels this port targets.
+ * sdlop_android_compat.c supplies a GNU-signature implementation (void return,
+ * comparator takes userdata last); declare it here so SDL_stdlib.c's call is
+ * properly prototyped and the Android build does not need to suppress
+ * -Wimplicit-function-declaration library-wide. The signature matches glibc's
+ * exactly, so this also stays compatible where glibc declares it. */
+void qsort_r(void *base, size_t nmemb, size_t size,
+             int (*compare)(const void *, const void *, void *), void *userdata);
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Window internal                                                     */
 /* ------------------------------------------------------------------ */
@@ -224,6 +235,9 @@ struct SDLop_VideoDevice
     bool (*StartTextInput)(SDLop_VideoDevice *device, SDL_Window *window, SDL_PropertiesID props);
     bool (*StopTextInput)(SDLop_VideoDevice *device, SDL_Window *window);
     bool (*ClearComposition)(SDLop_VideoDevice *device, SDL_Window *window);
+    /* On-screen keyboard queries (NULL = no screen keyboard, e.g. desktop). */
+    bool (*HasScreenKeyboardSupport)(SDLop_VideoDevice *device);
+    bool (*ScreenKeyboardShown)(SDLop_VideoDevice *device, SDL_Window *window);
 
     /* software rendering: bring an existing window surface to the window's
      * current size, in place (SDLop keeps the SDL_Surface pointer valid
@@ -536,6 +550,16 @@ void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event);
  * from the logical size, so a backend on a scaled desktop reports density
  * here rather than growing AddDisplay's signature for every backend). */
 void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
+/* Update natural/current orientation after AddDisplay (dynamic-orientation
+ * backends, e.g. Android). A current-orientation change sends
+ * SDL_EVENT_DISPLAY_ORIENTATION. */
+void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
+                                 SDL_DisplayOrientation current);
+/* Update desktop-mode size/refresh (mHz) and content scale after AddDisplay
+ * (dynamic-display backends, e.g. Android on rotation/density change). Fires
+ * DESKTOP/CURRENT_MODE_CHANGED and CONTENT_SCALE_CHANGED as appropriate. */
+void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refresh_mhz,
+                                 float content_scale);
 void SDLOP_SendDisplayEvent(SDL_DisplayID displayID, SDL_EventType type, Sint32 data1, Sint32 data2);
 bool SDLOP_GetDisplayBoundsById(SDL_DisplayID displayID, SDL_Rect *rect);
 int SDLOP_GetDisplayIndexById(SDL_DisplayID displayID); /* -1 when absent */

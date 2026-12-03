@@ -15,20 +15,22 @@
 
 #include <stddef.h>
 #include <stdlib.h>
-#include <threads.h>
 
+/* _Thread_local is the C11 keyword itself; using it directly avoids depending
+ * on <threads.h> (whose availability varies across NDK versions). */
 typedef int (*SDLOP_QsortRCompare)(const void *, const void *, void *);
 
-static thread_local SDLOP_QsortRCompare tls_compare;
-static thread_local void *tls_userdata;
+static _Thread_local SDLOP_QsortRCompare tls_compare;
+static _Thread_local void *tls_userdata;
 
 static int qsort_r_trampoline(const void *a, const void *b)
 {
     return tls_compare(a, b, tls_userdata);
 }
 
-/* GNU-style signature, matching what SDL_stdlib.c's SDL_qsort_r() expects. */
-int qsort_r(void *base, size_t nmemb, size_t size, SDLOP_QsortRCompare compare, void *userdata)
+/* GNU-style signature (void return), matching what SDL_stdlib.c's SDL_qsort_r()
+ * expects and glibc's own qsort_r declaration. */
+void qsort_r(void *base, size_t nmemb, size_t size, SDLOP_QsortRCompare compare, void *userdata)
 {
     SDLOP_QsortRCompare saved_compare = tls_compare;
     void *saved_userdata = tls_userdata;
@@ -37,7 +39,6 @@ int qsort_r(void *base, size_t nmemb, size_t size, SDLOP_QsortRCompare compare, 
     qsort(base, nmemb, size, qsort_r_trampoline);
     tls_compare = saved_compare;
     tls_userdata = saved_userdata;
-    return 0;
 }
 
 #endif /* __ANDROID__ */

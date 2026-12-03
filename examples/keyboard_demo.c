@@ -216,6 +216,26 @@ static VkSurfaceKHR g_surface;
 static VkRenderPass g_render_pass;
 static uint32_t g_qf;
 static Swapchain g_swap;
+/* Chosen once before the render pass is built, so the render pass and the
+ * swapchain always use the same format (a hardcoded render-pass format can
+ * mismatch a swapchain that picked a different one). */
+static VkFormat g_surface_format;
+
+static VkFormat pick_surface_format(void)
+{
+    uint32_t count = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(g_gpu, g_surface, &count, NULL);
+    VkSurfaceFormatKHR fmts[32];
+    if (count > 32) count = 32;
+    if (count == 0) return VK_FORMAT_B8G8R8A8_UNORM;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(g_gpu, g_surface, &count, fmts);
+    for (uint32_t i = 0; i < count; i++) {
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM || fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
+            return fmts[i].format;
+        }
+    }
+    return fmts[0].format;
+}
 
 static bool create_swapchain(SDL_Window *window)
 {
@@ -232,7 +252,7 @@ static bool create_swapchain(SDL_Window *window)
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_gpu, g_surface, &fmt_count, fmts);
     VkSurfaceFormatKHR fmt = fmts[0];
     for (uint32_t i = 0; i < fmt_count; i++) {
-        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) { fmt = fmts[i]; break; }
+        if (fmts[i].format == g_surface_format) { fmt = fmts[i]; break; }
     }
 
     VkExtent2D extent = caps.currentExtent;
@@ -545,8 +565,11 @@ int main(int argc, char *argv[])
     VkQueue queue;
     vkGetDeviceQueue(g_device, g_qf, 0, &queue);
 
+    /* Query the real surface format first; the render pass and every later
+     * swapchain (re)creation use it, so they can never disagree. */
+    g_surface_format = pick_surface_format();
     VkAttachmentDescription att = {
-        .format = VK_FORMAT_B8G8R8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .format = g_surface_format, .samples = VK_SAMPLE_COUNT_1_BIT,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
     };

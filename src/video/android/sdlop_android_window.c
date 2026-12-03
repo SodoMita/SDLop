@@ -6,6 +6,7 @@
   backed by whichever ANativeWindow the hosting Java Surface currently
   provides.
 
+  Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
 */

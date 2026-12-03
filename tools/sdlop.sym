@@ -23,6 +23,7 @@ SDL3_0.0.0 {
     SDLop_SetWindowClearColor;
     SDLop_SetSensorCallback;
     SDLop_UnsetSensorCallback;
+    SDLop_AndroidSetRenderingActive;
   local:
     *;
 };
