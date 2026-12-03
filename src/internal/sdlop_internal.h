@@ -235,6 +235,9 @@ struct SDLop_VideoDevice
     bool (*StartTextInput)(SDLop_VideoDevice *device, SDL_Window *window, SDL_PropertiesID props);
     bool (*StopTextInput)(SDLop_VideoDevice *device, SDL_Window *window);
     bool (*ClearComposition)(SDLop_VideoDevice *device, SDL_Window *window);
+    /* On-screen keyboard queries (NULL = no screen keyboard, e.g. desktop). */
+    bool (*HasScreenKeyboardSupport)(SDLop_VideoDevice *device);
+    bool (*ScreenKeyboardShown)(SDLop_VideoDevice *device, SDL_Window *window);
 
     /* software rendering: bring an existing window surface to the window's
      * current size, in place (SDLop keeps the SDL_Surface pointer valid

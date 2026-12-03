@@ -154,10 +154,15 @@ static void android_HandleMouse(const SDLOP_AndroidEvent *ev)
     SDLOP_AddMouse(0, "Android mouse");
     const Uint64 now = SDLOP_MonotonicNS();
     const int state = ev->data1;
+    /* In relative mode, motion arrives via MOUSE_RELATIVE (captured pointer);
+     * absolute motion here would jump the cursor, so only buttons are handled. */
+    const bool rel = atomic_load_explicit(&sdlop_android.relative_mouse, memory_order_acquire);
     switch (ev->action) {
     case ACTION_MOVE:
     case ACTION_HOVER_MOVE:
-        SDLOP_SendMouseMotion(ev->x, ev->y, 0.0f, 0.0f, now);
+        if (!rel) {
+            SDLOP_SendMouseMotion(ev->x, ev->y, 0.0f, 0.0f, now);
+        }
         break;
     case ACTION_SCROLL:
         SDLOP_SendMouseWheel(ev->x, ev->y, now);
@@ -174,7 +179,9 @@ static void android_HandleMouse(const SDLOP_AndroidEvent *ev)
             MOUSE_BUTTON_PRIMARY, MOUSE_BUTTON_SECONDARY, MOUSE_BUTTON_TERTIARY,
             MOUSE_BUTTON_BACK, MOUSE_BUTTON_FORWARD
         };
-        SDLOP_SendMouseMotion(ev->x, ev->y, 0.0f, 0.0f, now);
+        if (!rel) {
+            SDLOP_SendMouseMotion(ev->x, ev->y, 0.0f, 0.0f, now);
+        }
         for (int i = 0; i < (int)(sizeof(buttons) / sizeof(buttons[0])); i++) {
             if (press & buttons[i]) {
                 SDLOP_SendMouseButton(true, android_TranslateMouseButton(buttons[i]), ev->x, ev->y, now);
@@ -439,6 +446,12 @@ static void android_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
             case SDLOP_ANDROID_EVENT_MOUSE:
                 android_HandleMouse(ev);
                 break;
+            case SDLOP_ANDROID_EVENT_MOUSE_RELATIVE:
+                if (sdlop_android.window) {
+                    SDLOP_AddMouse(0, "Android mouse");
+                    SDLOP_SendMouseMotion(SDLOP_NO_POS, SDLOP_NO_POS, ev->x, ev->y, SDLOP_MonotonicNS());
+                }
+                break;
             case SDLOP_ANDROID_EVENT_MOUSE_WHEEL:
                 if (sdlop_android.window) {
                     SDLOP_AddMouse(0, "Android mouse");
@@ -605,6 +618,141 @@ static void android_GetWindowSizeInPixels(SDLop_VideoDevice *device, SDL_Window 
     *h = window->h;
 }
 
+/* ---- Text input / on-screen keyboard (SDL3 Android IME, adapted to SDLop's
+ * StartTextInput/StopTextInput hooks). The Activity hosts the InputConnection on
+ * the SurfaceView and shows/hides the soft keyboard via InputMethodManager. ---- */
+static bool android_StartTextInput(SDLop_VideoDevice *device, SDL_Window *window, SDL_PropertiesID props)
+{
+    (void)device;
+    /* Android InputType flags (android.text.InputType). SDL3's
+     * Android_ShowScreenKeyboard builds these from the text-input properties;
+     * the explicit SDL_PROP_TEXTINPUT_ANDROID_INPUTTYPE_NUMBER overrides all. */
+    const int TYPE_CLASS_TEXT = 0x00000001;
+    const int TYPE_CLASS_NUMBER = 0x00000002;
+    const int TYPE_TEXT_FLAG_CAP_CHARACTERS = 0x00001000;
+    const int TYPE_TEXT_FLAG_CAP_WORDS = 0x00002000;
+    const int TYPE_TEXT_FLAG_CAP_SENTENCES = 0x00004000;
+    const int TYPE_TEXT_FLAG_AUTO_COMPLETE = 0x00010000;
+    const int TYPE_TEXT_FLAG_AUTO_CORRECT = 0x00008000;
+    const int TYPE_TEXT_FLAG_MULTI_LINE = 0x00020000;
+    const int TYPE_TEXT_FLAG_NO_SUGGESTIONS = 0x00080000;
+    const int TYPE_TEXT_VARIATION_EMAIL_ADDRESS = 0x00000020;
+    const int TYPE_TEXT_VARIATION_PERSON_NAME = 0x00000060;
+    const int TYPE_TEXT_VARIATION_PASSWORD = 0x00000080;
+    const int TYPE_TEXT_VARIATION_VISIBLE_PASSWORD = 0x00000090;
+    const int TYPE_NUMBER_VARIATION_PASSWORD = 0x00000010;
+    const int TYPE_NUMBER_FLAG_DECIMAL = 0x00002000;
+    const int TYPE_NUMBER_FLAG_SIGNED = 0x00001000;
+
+    int input_type = (int)SDL_GetNumberProperty(props, SDL_PROP_TEXTINPUT_ANDROID_INPUTTYPE_NUMBER, -1);
+    if (input_type < 0) {
+        const int type = (int)SDL_GetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT);
+        const int capitalization = (int)SDL_GetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+        const bool autocorrect = SDL_GetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+        const bool multiline = SDL_GetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
+        switch (type) {
+        case SDL_TEXTINPUT_TYPE_TEXT:
+            input_type = TYPE_CLASS_TEXT;
+            if (autocorrect) {
+                input_type |= TYPE_TEXT_FLAG_AUTO_CORRECT | TYPE_TEXT_FLAG_AUTO_COMPLETE;
+            }
+            break;
+        case SDL_TEXTINPUT_TYPE_TEXT_NAME:
+            input_type = TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PERSON_NAME;
+            break;
+        case SDL_TEXTINPUT_TYPE_TEXT_EMAIL:
+            input_type = TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+            break;
+        case SDL_TEXTINPUT_TYPE_TEXT_USERNAME:
+            input_type = TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            break;
+        case SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN:
+            input_type = TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD;
+            break;
+        case SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE:
+            input_type = TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            break;
+        case SDL_TEXTINPUT_TYPE_NUMBER:
+            input_type = TYPE_CLASS_NUMBER | TYPE_NUMBER_FLAG_DECIMAL | TYPE_NUMBER_FLAG_SIGNED;
+            break;
+        case SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_HIDDEN:
+            input_type = TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD;
+            break;
+        case SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_VISIBLE:
+            input_type = TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD | TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            break;
+        default:
+            input_type = TYPE_CLASS_TEXT;
+            break;
+        }
+        switch (capitalization) {
+        case SDL_CAPITALIZE_SENTENCES:
+            input_type |= TYPE_TEXT_FLAG_CAP_SENTENCES;
+            break;
+        case SDL_CAPITALIZE_WORDS:
+            input_type |= TYPE_TEXT_FLAG_CAP_WORDS;
+            break;
+        case SDL_CAPITALIZE_LETTERS:
+            input_type |= TYPE_TEXT_FLAG_CAP_CHARACTERS;
+            break;
+        default:
+            break;
+        }
+        if (multiline) {
+            input_type |= TYPE_TEXT_FLAG_MULTI_LINE;
+        }
+    }
+    const SDL_Rect *r = &window->text_input_rect;
+    return SDLOP_Android_ShowTextInput(input_type, r->x, r->y, r->w, r->h);
+}
+
+static bool android_StopTextInput(SDLop_VideoDevice *device, SDL_Window *window)
+{
+    (void)device; (void)window;
+    atomic_store_explicit(&sdlop_android.screen_keyboard_shown, false, memory_order_release);
+    SDLOP_Android_HideTextInput();
+    return true;
+}
+
+static bool android_ClearComposition(SDLop_VideoDevice *device, SDL_Window *window)
+{
+    (void)device; (void)window;
+    /* SDL3's Android InputConnection commits composing text directly (no
+     * separate composition buffer), so there is nothing to clear here. */
+    return true;
+}
+
+static bool android_UpdateTextInputArea(SDLop_VideoDevice *device, SDL_Window *window)
+{
+    (void)device; (void)window;
+    /* The rect is stored in window->text_input_rect and passed at StartTextInput.
+     * The SurfaceView-hosted InputConnection does not use a separate pan&scan
+     * editor view, so live repositioning is a no-op (SDL3 moves its DummyEdit). */
+    return true;
+}
+
+static bool android_HasScreenKeyboardSupport(SDLop_VideoDevice *device)
+{
+    (void)device;
+    return true;
+}
+
+static bool android_ScreenKeyboardShown(SDLop_VideoDevice *device, SDL_Window *window)
+{
+    (void)device; (void)window;
+    return atomic_load_explicit(&sdlop_android.screen_keyboard_shown, memory_order_acquire);
+}
+
+/* Relative mouse mode: request pointer capture on the SurfaceView (API 26+).
+ * Captured/relative axes then arrive via nativeMouseRelative. */
+static bool android_SetWindowRelativeMouseMode(SDLop_VideoDevice *device, SDL_Window *window, bool enabled)
+{
+    (void)device; (void)window;
+    const bool ok = SDLOP_Android_SetRelativeMouseEnabled(enabled);
+    atomic_store_explicit(&sdlop_android.relative_mouse, enabled && ok, memory_order_release);
+    return ok;
+}
+
 SDLop_VideoDevice SDLop_android_device = {
     "android",
     android_Init,
@@ -622,7 +770,7 @@ SDLop_VideoDevice SDLop_android_device = {
     android_SetWindowFullscreen,
     android_WindowNoop, /* RaiseWindow */
     NULL,               /* SetWindowClearColor (software path unused) */
-    NULL,               /* SetWindowRelativeMouseMode */
+    android_SetWindowRelativeMouseMode,
     android_PumpEvents,
     android_GetEventFD,
     NULL, /* CreateWindowFramebuffer: Vulkan-only surface for now */
@@ -635,4 +783,10 @@ SDLop_VideoDevice SDLop_android_device = {
     .supports_popups = false,
     .window_system_input = true,
     .GetWindowSizeInPixels = android_GetWindowSizeInPixels,
+    .StartTextInput = android_StartTextInput,
+    .StopTextInput = android_StopTextInput,
+    .ClearComposition = android_ClearComposition,
+    .UpdateTextInputArea = android_UpdateTextInputArea,
+    .HasScreenKeyboardSupport = android_HasScreenKeyboardSupport,
+    .ScreenKeyboardShown = android_ScreenKeyboardShown,
 };

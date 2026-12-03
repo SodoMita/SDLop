@@ -575,3 +575,87 @@ declarations match the **compiled** JNI symbols exactly (18, `nm` cross-check);
 the pump references every expected `SDLOP_Send*`/`SDLOP_Add*`/pen helper, and
 `SDLOP_SetDisplayDesktopMode` is exported. **No JDK/NDK/emulator: Java verified by
 full-file review + symbol cross-check only.**
+
+## Seventh pass (2026-12-01) — copy the remaining parts (IME, relative mouse, HDR)
+
+The three subsystems the sixth pass deferred are now ported from SDL3's Android
+Java + native, adapted to SDLop's existing device-hook model. New JNI natives:
+`nativeMouseRelative`, `nativeSetHDRHeadroom`, `onNativeScreenKeyboardShown`,
+`onNativeSoftReturnKey`, `onNativeKeyboardFocusLost` (Activity, 23 total) and
+`nativeCommitText`, `nativeGenerateScancodeForUnichar` (`SDLOPInputConnection`,
+2). New native→Java upcalls: `showTextInput(IIIII)Z`, `hideTextInput()V`,
+`setRelativeMouseEnabled(Z)Z`. New ring event: `MOUSE_RELATIVE`. Two new device
+hooks added to the core: `HasScreenKeyboardSupport` / `ScreenKeyboardShown`
+(`SDL_HasScreenKeyboardSupport` / `SDL_ScreenKeyboardShown` now dispatch to them
+instead of returning a hardcoded `false`).
+
+**1. IME / on-screen keyboard / text composition (`SDLInputConnection` +
+`SDLActivity.showTextInput` + `SDL_androidkeyboard.c`).** New
+`SDLOPInputConnection.java` is a faithful port of SDL3's `SDLInputConnection`
+(`BaseInputConnection` + `EditText` editable): `commitText`/`setComposingText`
+diff the editable against the last committed string and forward the change via
+`nativeCommitText` (→ `SDL_SendKeyboardText` → `SDL_EVENT_TEXT_INPUT`) plus
+simulated scancodes via `nativeGenerateScancodeForUnichar` so key-listening apps
+also see input; `deleteSurroundingText` synthesizes backspaces (the libsdl
+bug-2265 workaround); Return optionally hides the IME
+(`SDL_HINT_RETURN_KEY_HIDES_IME`). Like SDL3's current implementation, composing
+text is committed directly (no separate composition buffer), so
+`ClearComposition` is a no-op. **Design difference from SDL3:** the
+InputConnection is hosted **directly on the SurfaceView**
+(`onCreateInputConnection` + `onCheckIsTextEditor`) rather than a separate
+`SDLDummyEdit` view — no view-hierarchy restructuring, lower risk. The device
+hooks `StartTextInput`/`StopTextInput` (which SDLop already had, previously
+unwired) call the Activity via JNI upcalls; the Activity posts
+`InputMethodManager.showSoftInput`/`hideSoftInputFromWindow` to a main-looper
+`Handler` (the upcalls run on the JVM-attached native main thread).
+`StartTextInput` builds the Android `InputType` from the text-input properties
+exactly as SDL3's `Android_ShowScreenKeyboard` does (text/name/email/username/
+password/number variants, capitalization, autocorrect, multiline), honoring the
+explicit `SDL_PROP_TEXTINPUT_ANDROID_INPUTTYPE_NUMBER` override.
+`onNativeScreenKeyboardShown` flips an atomic read by `ScreenKeyboardShown`.
+`onKeyPreIme` BACK → `onNativeKeyboardFocusLost` → `SDL_StopTextInput`. The
+x/y/w/h pan&scan region is passed but unused (no separate editor view to move);
+`UpdateTextInputArea` is a documented no-op.
+
+**2. Relative mouse mode (`SDLActivity.setRelativeMouseEnabled` +
+`SDLSurface.onCapturedPointerEvent`).** The `SetWindowRelativeMouseMode` device
+hook (previously a `NULL` slot) calls `setRelativeMouseEnabled`, which
+requests/releases pointer capture on the SurfaceView (API 26+) on the UI thread
+and returns `false` below API 26 (so `SDL_SetWindowRelativeMouseMode` reports
+unsupported and rolls back). Captured events arrive in `onCapturedPointerEvent`
+with relative deltas on `AXIS_RELATIVE_X/Y` → `nativeMouseRelative` →
+`MOUSE_RELATIVE` → `SDLOP_SendMouseMotion(SDLOP_NO_POS, SDLOP_NO_POS, x, y)`.
+While relative mode is on, the absolute mouse handler skips motion (buttons
+still flow) so the cursor isn't jumped by absolute coordinates. (SDL3's
+`SDLGenericMotionListener_API26/29` Java files 404 upstream; this is written from
+the Android API with SDL3's architecture.)
+
+**3. HDR headroom (`SDLSurface.getEstimatedHDRHeadroom` /
+`updateHDRHeadroom`).** `surfaceChanged` reports an estimated headroom via
+`nativeSetHDRHeadroom`: API 35+ queries `Display.isHdrSdrRatioAvailable()` /
+`getHdrSdrRatio()` (via reflection, since the project's compile SDK may predate
+API 34); below that, 1.0 (HDR disabled). The native side sets the stock
+`SDL_PROP_WINDOW_HDR_ENABLED/SDR_WHITE_LEVEL/HDR_HEADROOM` window properties and
+fires `SDL_EVENT_WINDOW_HDR_STATE_CHANGED` only when the enabled flag or headroom
+actually changes.
+
+**Still deferred (documented, not guessed):**
+- **Pen tilt/rotation/distance axes** — SDL3's Android port only sends pressure
+  (parity, not a gap).
+- **Multi-display / hotplug / full mode list** — SDL3's Android Java presents a
+  single display too; needs `DisplayManager` plumbing beyond SDL3 parity.
+- **IME pan&scan region** — the SurfaceView-hosted InputConnection does not move
+  a separate editor view; `UpdateTextInputArea` is a no-op (the rect is still
+  passed at `StartTextInput`).
+- Long-standing out-of-scope gaps unchanged: GL/EGL, clipboard, filesystem
+  paths, `SDL_OpenURL`, dialogs, power, haptics, insets producer.
+
+**Verification:** all 50 Android TUs compile clean (0 errors / 0 warnings, same
+flags); desktop `src/SDL_keynames.c` (the new hook dispatch) and both demos
+compile clean. Java `native` declarations match the **compiled** JNI symbols
+exactly for both classes (`nm` cross-check: 23 Activity + 2 InputConnection);
+the three upcalls are exported and referenced by the pump/device hooks, and
+`SDL_GetNumberProperty`/`SDL_GetBooleanProperty` resolve. **No JDK/NDK/emulator:
+Java verified by full-file review + symbol cross-check only** — the IME
+show/hide timing, pointer-capture delivery and HDR reflection need an on-device
+smoke test before merge.

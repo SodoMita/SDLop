@@ -28,6 +28,8 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 #define JNI_FN(name) Java_io_driftkeys_sdlop_SDLOPActivity_##name
+/* InputConnection natives live on the SDLOPInputConnection class (static). */
+#define JNI_IC_FN(name) Java_io_driftkeys_sdlop_SDLOPInputConnection_##name
 
 /* The actual application entry point (e.g. examples/android_vulkan_window
  * or, later, the DriftKeys-SDLop keyboard app). Linked into the same .so. */
@@ -65,6 +67,79 @@ ANativeWindow *SDLOP_Android_AcquireNativeWindow(void)
     }
     pthread_mutex_unlock(&sdlop_android.window_mutex);
     return result;
+}
+
+/* ---- native->Java upcalls (video device hooks run on the native main thread,
+ * which Java created via NativeMainRunner, so it is already JVM-attached and
+ * GetEnv succeeds; AttachCurrentThread is a fallback for any other caller).
+ * Method IDs are looked up per call - these are infrequent (keyboard show/hide,
+ * relative-mode toggle) and the Activity class is stable across recreation.
+ * The Java methods post the actual UI work to the main-looper Handler. ---- */
+static JNIEnv *android_GetEnv(void)
+{
+    JavaVM *jvm = sdlop_android.jvm;
+    JNIEnv *env = NULL;
+    if (!jvm) {
+        return NULL;
+    }
+    jint rc = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+    if (rc == JNI_EDETACHED) {
+        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) {
+            return NULL;
+        }
+    } else if (rc != JNI_OK) {
+        return NULL;
+    }
+    return env;
+}
+
+bool SDLOP_Android_ShowTextInput(int input_type, int x, int y, int w, int h)
+{
+    JNIEnv *env = android_GetEnv();
+    jobject act = sdlop_android.activity;
+    if (!env || !act) {
+        return false;
+    }
+    jclass cls = (*env)->GetObjectClass(env, act);
+    jmethodID mid = (*env)->GetMethodID(env, cls, "showTextInput", "(IIIII)Z");
+    jboolean ok = JNI_FALSE;
+    if (mid) {
+        ok = (*env)->CallBooleanMethod(env, act, mid, input_type, x, y, w, h);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    return ok == JNI_TRUE;
+}
+
+void SDLOP_Android_HideTextInput(void)
+{
+    JNIEnv *env = android_GetEnv();
+    jobject act = sdlop_android.activity;
+    if (!env || !act) {
+        return;
+    }
+    jclass cls = (*env)->GetObjectClass(env, act);
+    jmethodID mid = (*env)->GetMethodID(env, cls, "hideTextInput", "()V");
+    if (mid) {
+        (*env)->CallVoidMethod(env, act, mid);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+}
+
+bool SDLOP_Android_SetRelativeMouseEnabled(bool enabled)
+{
+    JNIEnv *env = android_GetEnv();
+    jobject act = sdlop_android.activity;
+    if (!env || !act) {
+        return false;
+    }
+    jclass cls = (*env)->GetObjectClass(env, act);
+    jmethodID mid = (*env)->GetMethodID(env, cls, "setRelativeMouseEnabled", "(Z)Z");
+    jboolean ok = JNI_FALSE;
+    if (mid) {
+        ok = (*env)->CallBooleanMethod(env, act, mid, (jboolean)enabled);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    return ok == JNI_TRUE;
 }
 
 static void *main_thread_entry(void *arg)
@@ -352,6 +427,123 @@ JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayMetrics)(JNIEnv *env, jobject thiz
     ev.x = density;
     ev.y = refreshRate;
     SDLOP_Android_PushEvent(&ev);
+}
+
+/* Relative mouse motion (captured pointer / AXIS_RELATIVE_X/Y). The pump feeds
+ * it to SDLOP_SendMouseMotion as relative-only deltas (SDLOP_NO_POS). */
+JNIEXPORT void JNICALL JNI_FN(nativeMouseRelative)(JNIEnv *env, jobject thiz, jfloat xrel, jfloat yrel)
+{
+    (void)env; (void)thiz;
+    SDLOP_AndroidEvent ev = { 0 };
+    ev.type = SDLOP_ANDROID_EVENT_MOUSE_RELATIVE;
+    ev.x = xrel;
+    ev.y = yrel;
+    SDLOP_Android_PushEvent(&ev);
+}
+
+/* SDL3's SDLSurface.updateHDRHeadroom -> window HDR properties (Android 15+).
+ * Sets the stock SDL_PROP_WINDOW_HDR_* properties and fires the state-changed
+ * event only when the enabled flag or headroom actually changes. */
+JNIEXPORT void JNICALL JNI_FN(nativeSetHDRHeadroom)(JNIEnv *env, jobject thiz, jfloat headroom)
+{
+    (void)env; (void)thiz;
+    SDL_Window *window = sdlop_android.window;
+    if (!window) {
+        return;
+    }
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    if (!props) {
+        return;
+    }
+    const bool enabled = headroom > 1.0f;
+    const float prev_headroom = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
+    const bool prev_enabled = SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, enabled);
+    SDL_SetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f);
+    SDL_SetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, enabled ? headroom : 1.0f);
+    if (enabled != prev_enabled || headroom != prev_headroom) {
+        SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_HDR_STATE_CHANGED, 0, 0);
+    }
+}
+
+/* Soft keyboard actually became visible (Java calls this after showSoftInput). */
+JNIEXPORT void JNICALL JNI_FN(onNativeScreenKeyboardShown)(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    atomic_store_explicit(&sdlop_android.screen_keyboard_shown, true, memory_order_release);
+}
+
+/* SDL3's onNativeSoftReturnKey: optionally let the soft Return key hide the IME
+ * (SDL_HINT_RETURN_KEY_HIDES_IME) instead of inserting a newline. */
+JNIEXPORT jboolean JNICALL JNI_FN(onNativeSoftReturnKey)(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    if (SDL_GetHintBoolean(SDL_HINT_RETURN_KEY_HIDES_IME, false)) {
+        SDL_StopTextInput(sdlop_android.window);
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
+}
+
+/* SDL3's onNativeKeyboardFocusLost: the DummyEdit/SurfaceView lost IME focus
+ * (e.g. Back hid the keyboard) -> stop text input, which also hides it. */
+JNIEXPORT void JNICALL JNI_FN(onNativeKeyboardFocusLost)(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    SDL_StopTextInput(sdlop_android.window);
+}
+
+/* SDL3's SDLInputConnection.nativeGenerateScancodeForUnichar: synthesize a key
+ * press/release for a soft-keyboard character so apps that listen for key events
+ * (not just text) still see input. Backspace is the critical case (the
+ * deleteSurroundingText workaround); letters/digits/space/common keys covered.
+ * The actual character case/punctuation is delivered via nativeCommitText. */
+static void android_SendUnicodeKey(jchar c)
+{
+    SDL_Scancode sc = SDL_SCANCODE_UNKNOWN;
+    if (c == '\b') {
+        sc = SDL_SCANCODE_BACKSPACE;
+    } else if (c == '\n' || c == '\r') {
+        sc = SDL_SCANCODE_RETURN;
+    } else if (c == '\t') {
+        sc = SDL_SCANCODE_TAB;
+    } else if (c == ' ') {
+        sc = SDL_SCANCODE_SPACE;
+    } else if (c >= 'a' && c <= 'z') {
+        sc = (SDL_Scancode)(SDL_SCANCODE_A + (c - 'a'));
+    } else if (c >= 'A' && c <= 'Z') {
+        sc = (SDL_Scancode)(SDL_SCANCODE_A + (c - 'A'));
+    } else if (c >= '1' && c <= '9') {
+        sc = (SDL_Scancode)(SDL_SCANCODE_1 + (c - '1'));
+    } else if (c == '0') {
+        sc = SDL_SCANCODE_0;
+    }
+    if (sc == SDL_SCANCODE_UNKNOWN) {
+        return;
+    }
+    SDLOP_SendKeyboardKey(true, false, sc, 0, 0);
+    SDLOP_SendKeyboardKey(false, false, sc, 0, 0);
+}
+
+JNIEXPORT void JNICALL JNI_IC_FN(nativeGenerateScancodeForUnichar)(JNIEnv *env, jclass cls, jchar c)
+{
+    (void)env; (void)cls;
+    android_SendUnicodeKey(c);
+}
+
+/* SDL3's SDLInputConnection.nativeCommitText: committed IME text -> SDL text
+ * input (gated by SDL_StartTextInput in the shared layer). */
+JNIEXPORT void JNICALL JNI_IC_FN(nativeCommitText)(JNIEnv *env, jclass cls, jstring text, jint newCursorPosition)
+{
+    (void)cls; (void)newCursorPosition;
+    if (!text) {
+        return;
+    }
+    const char *utf = (*env)->GetStringUTFChars(env, text, NULL);
+    if (utf) {
+        SDLOP_SendKeyboardText(utf, 0);
+        (*env)->ReleaseStringUTFChars(env, text, utf);
+    }
 }
 
 JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)

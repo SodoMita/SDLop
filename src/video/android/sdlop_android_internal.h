@@ -50,6 +50,7 @@ typedef enum SDLOP_AndroidEventType
     SDLOP_ANDROID_EVENT_ORIENTATION,     /* data1=natural SDL_ORIENTATION_*, data2=rotation deg (0/90/180/270) */
     SDLOP_ANDROID_EVENT_LOWMEMORY,       /* no payload; Activity.onTrimMemory -> SDL_EVENT_LOW_MEMORY */
     SDLOP_ANDROID_EVENT_MOUSE,           /* action, data1=button state, x,y (pixels); TOOL_TYPE_MOUSE */
+    SDLOP_ANDROID_EVENT_MOUSE_RELATIVE,  /* x=xrel, y=yrel (captured pointer / relative axes) */
     SDLOP_ANDROID_EVENT_MOUSE_WHEEL,     /* x=AXIS_VSCROLL, y=AXIS_HSCROLL */
     SDLOP_ANDROID_EVENT_PEN,             /* action, pointer_id, data1=pen button state, data2=device type, x,y,pressure */
     SDLOP_ANDROID_EVENT_DISPLAY_METRICS  /* data1=w data2=h, x=density(dpi/160), y=refresh rate (Hz) */
@@ -106,6 +107,14 @@ typedef struct SDLOP_AndroidState
     SDL_Window *window; /* the single SDL_Window, once created */
     SDL_DisplayID display_id;
 
+    /* On-screen keyboard visibility, set from the UI thread via
+     * onNativeScreenKeyboardShown / hideTextInput and read by the
+     * ScreenKeyboardShown device hook (main thread). Best-effort query. */
+    _Atomic bool screen_keyboard_shown;
+    /* Relative mouse mode requested by SDL_SetWindowRelativeMouseMode; the
+     * Activity uses it to decide whether to report captured/relative axes. */
+    _Atomic bool relative_mouse;
+
     /* Display orientation, reported by the Activity (SDL3-style). Written on
      * the UI thread in nativeSetDisplayOrientation, read on the main thread in
      * android_Init (initial) and the pump (runtime, via the ORIENTATION event).
@@ -145,6 +154,14 @@ void SDLOP_Android_InitRuntime(void); /* idempotent; called from nativeInit + an
 /* sdlop_android_jni.c */
 void SDLOP_Android_PushEvent(const SDLOP_AndroidEvent *ev);
 ANativeWindow *SDLOP_Android_AcquireNativeWindow(void); /* caller must ANativeWindow_release() */
+
+/* native->Java upcalls (implemented in sdlop_android_jni.c). The native main
+ * thread is a Java-created thread, so it is already JVM-attached; these run on
+ * it (video device hooks) and post UI work to the Activity's main-looper Handler.
+ * Return false / no-op when the JVM or Activity ref is unavailable. */
+bool SDLOP_Android_ShowTextInput(int input_type, int x, int y, int w, int h);
+void SDLOP_Android_HideTextInput(void);
+bool SDLOP_Android_SetRelativeMouseEnabled(bool enabled);
 
 /* sdlop_android_window.c / sdlop_android.c */
 bool SDLOP_Android_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);

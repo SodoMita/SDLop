@@ -2,13 +2,17 @@ package io.driftkeys.sdlop;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.res.Configuration;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
 import android.view.Display;
@@ -17,7 +21,11 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 
 /**
  * Minimal Activity shell hosting the SDLop-rendered native view, modeled on
@@ -46,6 +54,11 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private Thread nativeThread;
     private SensorManager sensorManager;
     private Sensor accelerometer;
+    /* UI-thread handler for posting IME / pointer-capture work from the native
+     * main thread (InputMethodManager and requestPointerCapture need the UI thread). */
+    private Handler uiHandler;
+    private int textInputType = EditorInfo.TYPE_CLASS_TEXT;
+    private boolean relativeMouse;
 
     /* SDL3-style load guard (SDLActivity.mBrokenLibraries): a missing or
      * ABI-mismatched .so must not turn every later native call into an
@@ -101,6 +114,36 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         @Override
         public boolean onGenericMotionEvent(MotionEvent event) {
             return owner.handleGenericMotion(event);
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            // Required so onCreateInputConnection is consulted for the soft keyboard.
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            outAttrs.inputType = owner.textInputType;
+            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            return new SDLOPInputConnection(this, true);
+        }
+
+        @Override
+        public boolean onCapturedPointerEvent(MotionEvent event) {
+            // API 26+ relative mouse mode (pointer capture).
+            return owner.handleCapturedPointer(event);
+        }
+
+        @Override
+        public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+            // Back hides the soft keyboard before reaching onKeyDown; tell native
+            // to stop text input (SDL3's SDLDummyEdit.onKeyPreIme). SDL_StopTextInput
+            // is a no-op when text input isn't active, so this is safe regardless.
+            if (event.getAction() == KeyEvent.ACTION_UP && keyCode == KeyEvent.KEYCODE_BACK) {
+                onNativeKeyboardFocusLost();
+            }
+            return super.onKeyPreIme(keyCode, event);
         }
     }
 
@@ -159,6 +202,7 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
             return;
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        uiHandler = new Handler(Looper.getMainLooper());
 
         surfaceView = new TouchSurfaceView(this);
         surfaceView.getHolder().addCallback(this);
@@ -286,6 +330,124 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         return true;
     }
 
+    /* Relative mouse mode (API 26 pointer capture): captured events carry relative
+     * deltas on AXIS_RELATIVE_X/Y. Motion -> nativeMouseRelative; buttons -> the
+     * normal mouse path (the pump skips absolute motion while relative). */
+    private boolean handleCapturedPointer(MotionEvent event) {
+        if (!relativeMouse) {
+            return false;
+        }
+        final int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE) {
+            nativeMouseRelative(event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),
+                    event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y));
+        } else {
+            nativeMouse(event.getButtonState(), action, 0.0f, 0.0f);
+        }
+        return true;
+    }
+
+    /* ---- IME / on-screen keyboard. Called from native (StartTextInput /
+     * StopTextInput hooks) on the native main thread; post UI work to the main
+     * looper (InputMethodManager requires the UI thread). SDL3 uses a
+     * commandHandler + ShowTextInputTask; the x/y/w/h pan&scan region is not used
+     * here because the InputConnection is hosted on the SurfaceView directly. ---- */
+    boolean showTextInput(int inputType, int x, int y, int w, int h) {
+        if (uiHandler == null || surfaceView == null) {
+            return false;
+        }
+        textInputType = inputType;
+        uiHandler.post(new ShowTextInputTask(this));
+        return true;
+    }
+
+    void hideTextInput() {
+        if (uiHandler == null || surfaceView == null) {
+            return;
+        }
+        uiHandler.post(new HideTextInputTask(this));
+    }
+
+    /* Relative mouse mode toggle (native SetWindowRelativeMouseMode hook). Pointer
+     * capture is API 26+; request/release it on the UI thread. */
+    boolean setRelativeMouseEnabled(boolean enabled) {
+        if (Build.VERSION.SDK_INT < 26) {
+            return false;
+        }
+        relativeMouse = enabled;
+        if (uiHandler == null || surfaceView == null) {
+            return false;
+        }
+        uiHandler.post(new PointerCaptureTask(this, enabled));
+        return true;
+    }
+
+    /* Static nested Runnables (explicit Activity field) - same d8 MethodParameters
+     * workaround as the other nested classes; no synthetic outer-instance param. */
+    private static class ShowTextInputTask implements Runnable {
+        private final SDLOPActivity activity;
+        ShowTextInputTask(SDLOPActivity activity) { this.activity = activity; }
+        @Override
+        public void run() {
+            View v = activity.surfaceView;
+            if (v == null) {
+                return;
+            }
+            v.requestFocus();
+            InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(v, 0);
+                if (imm.isAcceptingText()) {
+                    onNativeScreenKeyboardShown();
+                }
+            }
+        }
+    }
+
+    private static class HideTextInputTask implements Runnable {
+        private final SDLOPActivity activity;
+        HideTextInputTask(SDLOPActivity activity) { this.activity = activity; }
+        @Override
+        public void run() {
+            View v = activity.surfaceView;
+            if (v == null) {
+                return;
+            }
+            InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+            }
+        }
+    }
+
+    private static class PointerCaptureTask implements Runnable {
+        private final SDLOPActivity activity;
+        private final boolean enable;
+        PointerCaptureTask(SDLOPActivity activity, boolean enable) {
+            this.activity = activity;
+            this.enable = enable;
+        }
+        @Override
+        public void run() {
+            View v = activity.surfaceView;
+            if (v == null) {
+                return;
+            }
+            if (enable) {
+                v.requestPointerCapture();
+            } else {
+                v.releasePointerCapture();
+            }
+        }
+    }
+
+    /* SDL3's SDLActivity.dispatchingKeyEvent: SDLop routes physical keys through
+     * onKeyDown (not the InputConnection), so during IME text updates we are never
+     * mid key-dispatch; scancodes for committed text are always generated. */
+    static boolean dispatchingKeyEvent() {
+        return false;
+    }
+
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         Log.i(TAG, "surfaceCreated");
@@ -304,6 +466,28 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         Display display = getWindowManager().getDefaultDisplay();
         float density = getResources().getDisplayMetrics().densityDpi / 160.0f;
         nativeSetDisplayMetrics(width, height, density, display.getRefreshRate());
+        nativeSetHDRHeadroom(getEstimatedHDRHeadroom(display));
+    }
+
+    /* SDL3's SDLSurface.getEstimatedHDRHeadroom: Android 15+ (API 35) can report
+     * the display HDR/SDR ratio; below that HDR rendering isn't meaningful, so
+     * report 1.0 (disabled). The Display HDR methods are API 34+, queried via
+     * reflection so this compiles regardless of the project's compile SDK. */
+    private float getEstimatedHDRHeadroom(Display display) {
+        if (Build.VERSION.SDK_INT < 35) {
+            return 1.0f;
+        }
+        try {
+            java.lang.reflect.Method avail = Display.class.getMethod("isHdrSdrRatioAvailable");
+            if ((Boolean) avail.invoke(display)) {
+                java.lang.reflect.Method ratio = Display.class.getMethod("getHdrSdrRatio");
+                float r = (Float) ratio.invoke(display);
+                return r > 1.0f ? r : 1.0f;
+            }
+        } catch (Throwable ignored) {
+            // Method absent or display doesn't support it: HDR disabled.
+        }
+        return 1.0f;
     }
 
     @Override
@@ -457,6 +641,11 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private native void nativePen(int penId, int deviceType, int buttons, int action, float x, float y, float pressure);
     private native void nativeKey(boolean down, int keyCode, int repeat);
     private native void nativeSetDisplayMetrics(int width, int height, float density, float refreshRate);
+    private native void nativeSetHDRHeadroom(float headroom);
+    private native void nativeMouseRelative(float xrel, float yrel);
+    private static native boolean onNativeSoftReturnKey();
+    private static native void onNativeKeyboardFocusLost();
+    private static native void onNativeScreenKeyboardShown();
     private native void nativeAccel(float x, float y, float z);
     private native void nativeWindowFocusChanged(boolean hasFocus);
     private native void nativePause();
