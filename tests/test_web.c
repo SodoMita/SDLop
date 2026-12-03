@@ -293,12 +293,19 @@ static void test_sub_millisecond_timer(void)
 #else
     /* Native builds have a timer thread: it fires the 1ns timer whenever it
      * feels like it, so the number of fires around a pump is not the number
-     * that happened inside it. Only the outcome is checked here. */
+     * that happened inside it. Only the outcome is checked here - and with a
+     * deadline, because "scheduled within two milliseconds" is not something a
+     * loaded CI box promises (this was the only flaky check in the suite). */
     for (int pump = 0; pump < 3; pump++) {
         SDL_PumpEvents();
     }
+    const Uint64 deadline = SDL_GetTicks() + 2000;
+    while (fires == 0 && SDL_GetTicks() < deadline) {
+        SDL_PumpEvents();
+        SDL_Delay(1);
+    }
 #endif
-    CHECK(fires > 0, "the 1ns timer did fire");
+    CHECK(fires > 0, "the 1ns timer did fire (%d times)", fires);
     CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer(ns)");
     LOGF("test_web: a 1ns repeating timer fired %d times over 3 pumps", fires);
     SDL_Quit();
