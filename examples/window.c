@@ -104,8 +104,15 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
 
 #else
 
-int main(void)
+/* SDL_main.h (included above for the callback entry point) renames main(),
+ * and on Windows the prototype it declares takes argc/argv - a bare
+ * `int main(void)` then conflicts, so keep the standard signature everywhere
+ * and ignore the arguments. */
+int main(int argc, char *argv[])
 {
+    (void)argc;
+    (void)argv;
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
