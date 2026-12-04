@@ -250,6 +250,7 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
      * identity codes so everything downstream can index its arrays normally;
      * the gamepad mapping is set from button_mask/axis_mask afterwards. */
     if (desc->identity_codes) {
+        j->identity_codes = true;
         if (desc->num_axes > 0 && !j->axis_codes) {
             j->axis_codes = (Uint16 *)SDL_malloc((size_t)desc->num_axes * sizeof(Uint16));
             j->axis_min = (int *)SDL_malloc((size_t)desc->num_axes * sizeof(int));
@@ -271,6 +272,20 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
             }
         }
     }
+}
+
+/* Invert an axis value for a control whose output range is 0..32767 (a
+ * trigger). Arithmetic negation is the right inverse for an axis that spans
+ * -32768..32767, but a trigger has no negative side, so "~" on a trigger must
+ * complement the range instead: released (0) reads fully pressed and pressed
+ * (32767) reads 0. Negating there produced -32767, a trigger value outside the
+ * range a trigger can ever report. */
+static Sint16 sdloP_invert_axis_value(int gpad_axis, Sint16 out)
+{
+    if (gpad_axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || gpad_axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
+        return (Sint16)(SDL_MAX_SINT16 - out);
+    }
+    return (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
 }
 
 /* Put a stored mapping onto a device's control tables. Controls the mapping
@@ -366,6 +381,41 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
             j->gpad_button_src[b].from = (Uint8)index;
             j->gpad_button_src[b].mask = (Uint8)(hat_mask & 0x0f);
         }
+    }
+
+    /* Prime the edge caches with what each transformed control reports *now*.
+     * Both emitters are edge-triggered and only run when some input changes, so
+     * a cache left at 0 says "nothing has been delivered", not "what the
+     * control currently reads". Two ways that went wrong:
+     *
+     *   - a control whose idle value is not 0 -- an inverted trigger
+     *     ("lefttrigger:b2~" rests at 32767) -- was never announced, because
+     *     the first real press moved it to 0 and the edge check could not tell
+     *     that from the 0 it started with;
+     *   - re-applying a mapping (the only writer besides the emitters) reset
+     *     the caches to a value the hardware did not necessarily have, which is
+     *     the "cache with two writers" problem: whoever edits the tables has to
+     *     keep them true.
+     *
+     * Priming from the live state makes both fall out: the cache describes the
+     * device, not the mapping's history.
+     *
+     * Only the button-driven axes need this. gpad_button_edge[] starts false
+     * and an axis-driven button is recomputed from the axis on the first
+     * emitter run, so an unprimed entry there cannot invent a press -- priming
+     * it too was removed as unobservable dead weight. */
+    for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
+        int button = j->gpad_axis_src[a].from;
+        Sint16 idle;
+        if (j->gpad_axis_src[a].source != (Uint8)SDLOP_GP_SOURCE_BUTTON ||
+            button < 0 || button >= j->num_buttons) {
+            continue;
+        }
+        idle = j->buttons && j->buttons[button] ? SDL_MAX_SINT16 : 0;
+        if (j->gpad_axis_src[a].invert) {
+            idle = sdloP_invert_axis_value(a, idle);
+        }
+        j->gpad_axis_src[a].last_from_button = idle;
     }
 }
 
@@ -541,17 +591,45 @@ static void sdloP_push_input(SDL_Event *event)
     SDLOP_PushInputEvent(event);
 }
 
-static Sint16 sdloP_gamepad_axis_value(SDL_Joystick *joystick, int axis, Sint16 value)
+/* evdev reports a trigger as an unsigned control: the value arrives centred on
+ * 0 where SDL's gamepad API wants 0..32767. Whether that is the right reading
+ * depends on the *gamepad control* being driven, not on the source axis's code,
+ * and the difference is not academic:
+ *
+ *   - Two transports (virtual and hidraw) set desc.identity_codes, where "axis
+ *     N" is given code N. ABS_Z is 2 and ABS_RZ is 5, and on a six-axis pad
+ *     those are the right stick's indices. Keying on the code squashed the
+ *     right stick to 0..32767 -- it could not report negative at all -- and
+ *     made the triggers disagree, because only index 5 happened to be ABS_RZ.
+ *     A virtual pad's right trigger rested at half-pressed while the left sat
+ *     at 0, which a game reads as "the user is holding it".
+ *
+ *   - On a real evdev device the code is genuine, and gamecontrollerdb does
+ *     bind a trigger to a non-trigger code and the reverse, so it is still the
+ *     fallback there -- but only when the code really came from a kernel
+ *     device.
+ *
+ * Returns `value` unchanged when the transform does not apply. The half-axis
+ * case is deliberately excluded: a half already expresses "which side of
+ * centre", and squashing the range on top of it makes a negative half
+ * unrepresentable. */
+static Sint16 sdloP_trigger_range_value(SDL_Joystick *joystick, int gpad_axis, int axis, Sint16 value)
 {
-    /* evdev triggers are unsigned; map their centred -32768..32767 value
-       onto SDL's 0..32767 gamepad trigger range. */
-    Uint16 code = axis >= 0 && axis < joystick->num_axes ? joystick->axis_codes[axis] : 0;
 #ifdef __linux__
-    if (code == ABS_Z || code == ABS_RZ) {
+    if (gpad_axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || gpad_axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
         return (Sint16)((value + 32768) / 2);
     }
+    if (joystick->axis_codes && !joystick->identity_codes &&
+        axis >= 0 && axis < joystick->num_axes) {
+        const Uint16 code = joystick->axis_codes[axis];
+        if (code == ABS_Z || code == ABS_RZ) {
+            return (Sint16)((value + 32768) / 2);
+        }
+    }
 #else
-    (void)code;
+    (void)joystick;
+    (void)gpad_axis;
+    (void)axis;
 #endif
     return value;
 }
@@ -582,12 +660,22 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
             if (index == 0xff || index >= j->num_axes) {
                 return false;
             }
-            *out = sdloP_gamepad_axis_value(j, index, j->axes[index]);
+            /* Source space, not gamepad space: the range transform depends on
+             * whether a half is in play, so it runs after the clamp below. */
+            *out = j->axes[index];
         }
         break;
     }
     if (j->gpad_axis_src[g].invert) {
-        *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-*out;
+        if (j->gpad_axis_src[g].source == (Uint8)SDLOP_GP_SOURCE_BUTTON) {
+            /* Already in output space, so a trigger has to complement rather
+             * than negate -- same rule as the event path. */
+            *out = sdloP_invert_axis_value(g, *out);
+        } else {
+            /* Source space: negation is applied before the range transform
+             * below, which turns it back into the trigger's own range. */
+            *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-*out;
+        }
     }
     /* A half-axis control only sees one side of centre and sits at 0 on the
      * other, which is how a physical trigger reports. The event path has the
@@ -605,6 +693,15 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
              * getter stopped one step short of doing the same and returned the
              * raw -20000. Both must agree about the same instant. */
             *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)((*out < 0) ? -*out : *out);
+        }
+    }
+    /* Last, and only when no half claimed the axis: a half already says which
+     * side of centre the control sees, and squashing the range afterwards would
+     * put a clamped 0 back into the middle of it. */
+    if (j->gpad_axis_src[g].half == (Uint8)SDLOP_GP_HALF_NONE) {
+        const int index = j->gpad_axis[g];
+        if (j->gpad_axis_src[g].source == (Uint8)SDLOP_GP_SOURCE_AXIS && index != 0xff) {
+            *out = sdloP_trigger_range_value(j, g, index, *out);
         }
     }
     return true;
@@ -661,7 +758,7 @@ static void sdloP_update_axis_from_buttons(SDL_Joystick *joystick)
         }
         out = joystick->buttons[button] ? SDL_MAX_SINT16 : 0;
         if (joystick->gpad_axis_src[g].invert) {
-            out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
+            out = sdloP_invert_axis_value(g, out);
         }
         /* Edge-triggered. The comment here used to claim the queue drops an
          * unchanged push -- it does not, so a call from every button press and
@@ -711,7 +808,7 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
             if (joystick->gpad_axis[g] != axis) {
                 continue;
             }
-            out = sdloP_gamepad_axis_value(joystick, axis, value);
+            out = value; /* source space; the range transform runs last */
             /* A mapping can add two things a 1:1 table cannot express: ~ for an
              * inverted axis, and a half-axis ("+leftx" on one control, "-leftx"
              * on another) so one physical axis drives two gamepad controls. */
@@ -724,6 +821,11 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
                 out = 0;
             } else if (joystick->gpad_axis_src[g].half) {
                 out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)(out < 0 ? -out : out);
+            }
+            /* Same rule and same order as the getter: a half owns the axis, so
+             * the evdev range transform only applies when no half is set. */
+            if (joystick->gpad_axis_src[g].half == (Uint8)SDLOP_GP_HALF_NONE) {
+                out = sdloP_trigger_range_value(joystick, g, axis, out);
             }
             /* `out` above is the newest reading; the getter recomputes from the
              * stored axes[] entry, which SendAxis has already updated, so the

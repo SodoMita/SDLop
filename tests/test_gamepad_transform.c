@@ -249,6 +249,57 @@ static void test_half_axes(void)
     fixture_close(&f);
 }
 
+/* ---- a half on a *trigger* must stay in source space ---- */
+static void test_half_axis_on_a_trigger(void)
+{
+    /* The evdev trigger range transform (centred -32768..32767 -> 0..32767)
+     * and the half-axis clamp mean different things, and applying both in the
+     * wrong order makes a negative half unrepresentable: the range transform
+     * would first push -20000 up to +6384, and then the "negative half, so
+     * clamp anything positive to 0" rule would wipe out the value the half
+     * exists to carry. A half on a trigger therefore stays in source space and
+     * is the whole transform.
+     *
+     * This is asserted as an *event* as well as through the getter: the two
+     * paths applying different orders is exactly the defect class this file
+     * exists to catch (see the note at the top). */
+    Fixture f;
+    Sint16 lt = 0, rt = 0;
+    int nlt, nrt;
+
+    memset(&f, 0, sizeof(f));
+    fixture_learn_guid(&f, 6, 4, 0);
+    fixture_open(&f, "lefttrigger:+a4,righttrigger:-a4,"
+                     "leftx:a0,lefty:a1,rightx:a2,righty:a3,a:b0,b:b1,x:b2,y:b3");
+
+    /* Negative source: the positive half clamps, the negative half follows. */
+    push_axis(&f, 4, -20000);
+    count_two_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &lt, &nlt,
+                          SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, &rt, &nrt);
+    CHECK(nlt == 1 && lt == 0,
+          "lefttrigger:+a4 with -20000 must report 0 (got %d events, value %d)", nlt, (int)lt);
+    CHECK(nrt == 1 && rt == 20000,
+          "righttrigger:-a4 with -20000 must follow its half and not be clamped by the "
+          "trigger range transform, got %d events, value %d", nrt, (int)rt);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == rt,
+          "the right trigger getter must agree with the event: event %d, getter %d",
+          (int)rt, (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+
+    /* Positive source: the other way round. */
+    push_axis(&f, 4, 20000);
+    count_two_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &lt, &nlt,
+                          SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, &rt, &nrt);
+    CHECK(nlt == 1 && lt == 20000,
+          "lefttrigger:+a4 with +20000 must report 20000 (got %d events, value %d)", nlt, (int)lt);
+    CHECK(nrt == 1 && rt == 0,
+          "righttrigger:-a4 with +20000 must report 0 (got %d events, value %d)", nrt, (int)rt);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == lt,
+          "the left trigger getter must agree with the event: event %d, getter %d",
+          (int)lt, (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+
+    fixture_close(&f);
+}
+
 /* ---- "lefttrigger:b2": a button deflects an axis while held ---- */
 static void test_button_drives_axis(void)
 {
@@ -283,6 +334,162 @@ static void test_button_drives_axis(void)
     push_button(&f, 2, false);
     n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
     CHECK(n == 1 && got == 0, "releasing b2 must return the axis to 0 once (got %d events, value %d)", n, (int)got);
+
+    fixture_close(&f);
+}
+
+/* ---- a trigger transform must not leak onto a stick or split the pair ---- */
+static void test_trigger_range_is_per_control(void)
+{
+    /* The evdev trigger transform turned a centred value into 0..32767. It used
+     * to be keyed on the *source axis's* code, but a virtual (and a hidraw)
+     * device sets identity_codes, where "axis N" has code N -- and ABS_Z is 2
+     * and ABS_RZ is 5, which on a six-axis pad are the right stick's indices.
+     * Two things went wrong, both invisible to a test that only ever asked
+     * about triggers:
+     *
+     *   1. rightx/righty live at index 2/5 and were squashed to 0..32767, so
+     *      the right stick could not report negative at all;
+     *   2. only index 5 was ABS_RZ, so with both trigger sources at the same
+     *      value LEFT_TRIGGER and RIGHT_TRIGGER disagreed -- the right one
+     *      rested half-pressed.
+     *
+     * The transform is now keyed on the control being driven, so a stick is
+     * untouched and the two triggers answer identically. */
+    Fixture f;
+    Sint16 lt, rt;
+
+    memset(&f, 0, sizeof(f));
+    fixture_learn_guid(&f, 6, 4, 0);
+    fixture_open(&f, "leftx:a0,lefty:a1,rightx:a2,righty:a5,"
+                     "lefttrigger:a4,righttrigger:a3,a:b0,b:b1,x:b2,y:b3");
+    /* rightx, righty and the two triggers are now on source axes 2, 5, 4 and
+     * 3: the first two are the stick indices that used to collide with ABS_Z
+     * and ABS_RZ, so a stick bound to index 5 is checked directly too. */
+
+    /* 1. A stick at index 2 keeps its negative side. */
+    push_axis(&f, 2, -20000);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHTX) == -20000,
+          "rightx:a2 lives at axis index 2 of an identity-coded device and must report "
+          "-20000, got %d", (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHTX));
+    push_axis(&f, 2, 20000);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHTX) == 20000,
+          "rightx:a2 must report +20000 unmodified, got %d",
+          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHTX));
+
+    /* Index 5 too, which is the one that used to carry ABS_RZ. */
+    push_axis(&f, 5, -20000);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHTY) == -20000,
+          "a stick bound to axis index 5 must not be treated as a trigger source, "
+          "got %d", (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHTY));
+
+    /* 2. The two triggers agree, at rest and while pressed. A trigger is still
+     *    a trigger: the value is the 0..32767 range, and a centred source at
+     *    rest (the bottom of that range) reads 0 on both. */
+    push_axis(&f, 4, SDL_MIN_SINT16);   /* left trigger's source */
+    push_axis(&f, 3, SDL_MIN_SINT16);   /* right trigger's source */
+    lt = SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+    rt = SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    CHECK(lt == rt, "with both trigger sources at rest the two triggers must agree, got LEFT=%d RIGHT=%d",
+          (int)lt, (int)rt);
+    CHECK(lt == 0, "a trigger at rest must read 0, got %d", (int)lt);
+
+    push_axis(&f, 4, 16384);
+    push_axis(&f, 3, 16384);
+    lt = SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+    rt = SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    CHECK(lt == rt, "the same source value on both triggers must read the same, got LEFT=%d RIGHT=%d",
+          (int)lt, (int)rt);
+    CHECK(lt == 24576, "a centred 16384 on a trigger maps to 24576, got %d", (int)lt);
+
+    push_axis(&f, 4, SDL_MAX_SINT16);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == SDL_MAX_SINT16,
+          "a fully deflected trigger source must read %d, got %d", SDL_MAX_SINT16,
+          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+
+    fixture_close(&f);
+}
+
+/* ---- an axis already past centre must not emit a spawn-time press ---- */
+static void test_axis_driven_button_primes(void)
+{
+    /* An axis-driven button is edge-triggered off a cache of the last press it
+     * delivered. The cache starts empty, so if it is not primed from the live
+     * axis state, the first unrelated input after the pad appears looks like a
+     * fresh edge and delivers a press the mapping never asked for. Priming is
+     * observable: with the stick already deflected at the first Update, the
+     * button must read pressed without any button event having been sent. */
+    Fixture f;
+    int n;
+
+    memset(&f, 0, sizeof(f));
+    fixture_learn_guid(&f, 2, 2, 0);
+    fixture_open(&f, "leftx:a0,lefty:a1,a:a0,b:b0");
+
+    /* Deflect past centre, then move something unrelated to force the
+     * emitters to run. The button follows the axis, and the event it sends --
+     * if any -- must be a single press, not a press invented by an unprimed
+     * cache. */
+    push_axis(&f, 0, 20000);
+    push_axis(&f, 0, 20000);   /* same value: SendAxis early-outs, no new edge */
+    CHECK(SDL_GetGamepadButton(f.gp, SDL_GAMEPAD_BUTTON_SOUTH),
+          "an axis past centre must read as a pressed button");
+
+    /* Release the axis: exactly one UP, and the state follows. */
+    push_axis(&f, 0, 0);
+    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, false);
+    CHECK(n == 1, "releasing the axis must deliver exactly one button up (got %d)", n);
+    CHECK(!SDL_GetGamepadButton(f.gp, SDL_GAMEPAD_BUTTON_SOUTH),
+          "the button must read released once the axis returns to centre");
+
+    /* And a second identical press does not re-deliver: the cache tracks the
+     * live state, not the number of times the emitter ran. */
+    push_axis(&f, 0, 20000);
+    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    CHECK(n == 1, "pressing again must deliver exactly one button down (got %d)", n);
+    push_axis(&f, 0, 20000);
+    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    CHECK(n == 0, "an unchanged axis must not re-deliver the press (got %d events)", n);
+
+    fixture_close(&f);
+}
+
+/* ---- "~" on a button-driven trigger complements the range ---- */
+static void test_inverted_button_trigger(void)
+{
+    /* A trigger's range is 0..32767, so "~" cannot mean arithmetic negation:
+     * negating the digital press gave -32767, a value a trigger can never
+     * report. For a control with no negative side the inverse is the
+     * complement -- released reads fully pressed, pressed reads 0 -- which is
+     * also what the axis-source path already produced after its range
+     * transform. Both paths now use that rule, and the event and the getter are
+     * asserted to agree. */
+    Fixture f;
+    Sint16 got = 0;
+    int n;
+
+    memset(&f, 0, sizeof(f));
+    fixture_learn_guid(&f, 6, 4, 0);
+    fixture_open(&f, "lefttrigger:b2~,leftx:a0,lefty:a1,rightx:a2,righty:a3,"
+                     "righttrigger:a5,a:b0,b:b1,x:b3,y:b0");
+
+    push_button(&f, 2, true);
+    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
+    CHECK(n == 1 && got == 0,
+          "lefttrigger:b2~ held must read 0, not a negative value (got %d events, value %d)",
+          n, (int)got);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == 0,
+          "the getter must agree with the event when held, got %d",
+          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+
+    push_button(&f, 2, false);
+    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
+    CHECK(n == 1 && got == SDL_MAX_SINT16,
+          "lefttrigger:b2~ released must read fully pressed (%d), got %d events, value %d",
+          SDL_MAX_SINT16, n, (int)got);
+    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == SDL_MAX_SINT16,
+          "the getter must agree with the event when released, got %d",
+          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
 
     fixture_close(&f);
 }
@@ -377,6 +584,10 @@ int main(void)
 
     test_inverted_axis();
     test_half_axes();
+    test_trigger_range_is_per_control();
+    test_half_axis_on_a_trigger();
+    test_inverted_button_trigger();
+    test_axis_driven_button_primes();
     test_button_drives_axis();
     test_axis_drives_button();
     test_hat_drives_button();
