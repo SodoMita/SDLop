@@ -73,6 +73,18 @@
 #define SDLOP_HIDRAW_SYSFS "/sys/class/hidraw"
 #define SDLOP_HIDRAW_RESCAN_NS (3000ull * 1000000ull)
 #define SDLOP_HIDRAW_READS_PER_PUMP 8
+/* The largest report this backend writes is the 78-byte Bluetooth effect
+ * report (DS4 0x11 / DS5 0x31, which end in a CRC). A 64-byte buffer here
+ * silently refused every Bluetooth rumble and LED: the builders return 0 when
+ * the buffer cannot hold the report, and the caller treated that as
+ * "unsupported". */
+#define SDLOP_HIDRAW_OUTPUT_MAX 78
+
+/* If a builder ever grows past this buffer, every write of that report would
+ * silently fail (the builders return 0 when it does not fit) and the pad would
+ * look like it had no rumble at all. Fail the build instead of the pad. */
+typedef char sdlop_hidraw_output_buffer_is_large_enough
+    [(SDLOP_HIDRAW_OUTPUT_MAX >= 78) ? 1 : -1];
 
 typedef struct SDLOP_HidrawDevice
 {
@@ -109,9 +121,7 @@ extern void SDLOP_EvdevReleaseSuppressed(const char *path);
 
 static bool hidraw_write_init(int fd, int model, Uint16 bus)
 {
-    /* 80 bytes covers the largest report this backend writes (the DS5 effect
-     * report, 48) with room to spare. */
-    Uint8 buffer[80];
+    Uint8 buffer[SDLOP_HIDRAW_OUTPUT_MAX];
     int len = SDLOP_PS_OutputInitForBus(model, bus, buffer, (int)sizeof(buffer));
     ssize_t written;
 
@@ -428,7 +438,7 @@ int SDLOP_HidrawGetEventFDs(int *fds, int max_fds)
 static bool hidraw_rumble(SDL_Joystick *joystick, Uint16 low, Uint16 high, Uint32 duration_ms)
 {
     SDLOP_HidrawDevice *dev = (SDLOP_HidrawDevice *)joystick->driverdata;
-    Uint8 buffer[64];
+    Uint8 buffer[SDLOP_HIDRAW_OUTPUT_MAX];
     int len;
 
     (void)duration_ms; /* the pad rumbles until told to stop, as over evdev */
@@ -445,7 +455,7 @@ static bool hidraw_rumble(SDL_Joystick *joystick, Uint16 low, Uint16 high, Uint3
 static bool hidraw_effect(SDL_Joystick *joystick, const void *data, int size)
 {
     SDLOP_HidrawDevice *dev = (SDLOP_HidrawDevice *)joystick->driverdata;
-    Uint8 buffer[64];
+    Uint8 buffer[SDLOP_HIDRAW_OUTPUT_MAX];
     int len;
 
     if (!dev || dev->fd < 0 || !data) {

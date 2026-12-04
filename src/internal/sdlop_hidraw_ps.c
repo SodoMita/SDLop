@@ -496,15 +496,163 @@ static Uint8 u16_to_u8(Uint16 v)
     return (Uint8)(v >> 8);
 }
 
+/* CRC-32 as hidp/Bluetooth expects it: the HIDP header byte 0xA2 is part of
+ * the computation (SDL_hidapi_ps4.c does exactly this). */
+static Uint32 hidp_crc32(Uint32 crc, const Uint8 *data, size_t len)
+{
+    static Uint32 table[256];
+    static bool table_ready;
+
+    if (!table_ready) {
+        for (Uint32 i = 0; i < 256; ++i) {
+            Uint32 c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        table_ready = true;
+    }
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+int SDLOP_PS_AppendBluetoothCRC(int model, Uint8 *buffer, int size, int buflen)
+{
+    Uint8 header = 0xA2;
+    Uint32 crc;
+
+    (void)model;
+    if (!buffer || size <= 0 || size + 4 > buflen) {
+        return 0;
+    }
+    crc = hidp_crc32(0, &header, 1);
+    crc = hidp_crc32(crc, buffer, (size_t)size);
+    memcpy(buffer + size, &crc, sizeof(crc));
+    return size + (int)sizeof(crc);
+}
+
+/*
+  Bluetooth effect reports, both 78 bytes with a CRC-32 at [74].
+
+  DS4 (SDL_hidapi_ps4.c, HIDAPI_DriverPS4_InternalSendJoystickEffect):
+      0      report id 0x11 (k_EPS4ReportIdBluetoothEffects)
+      1      0xC0 | report interval -- "magic value HID + CRC". Without the
+             0x80 bit the pad ignores the CRC and drops the packet; without
+             0x40 it ignores the report body entirely.
+      2      zero
+      3      effect mask: 0x01 rumble, 0x02 LED
+      4,5    zero
+      6      DS4EffectsState_t starts here (rumble right, left, LED r, g, b)
+     74      CRC-32 over 0xA2 + bytes 0..73
+
+  DS5 (SDL_hidapi_ps5.c):
+      0      report id 0x31 (k_EPS5ReportIdBluetoothEffects)
+      1      0x00 tag/sequence
+      2      0x10 magic value
+      3      DS5EffectsState_t starts here
+     74      CRC-32 over 0xA2 + bytes 0..73
+
+  The DS4's Bluetooth effects struct sits at 6 while its USB one sits at 4,
+  and the DS5's sits at 3 against USB's 1. Those shifts are the whole reason
+  these are separate builders.
+*/
+#define BT_EFFECT_REPORT_SIZE 78
+#define BT_EFFECT_CRC_OFFSET  74
+#define BT_EFFECT_BODY_SIZE   BT_EFFECT_CRC_OFFSET /* bytes covered by the CRC */
+
+/* Put a report id and header on a 78-byte buffer and zero it, returning the
+ * offset the effects struct goes at. */
+static int bt_effect_begin(int model, Uint8 *buffer, int buflen)
+{
+    if (!buffer || buflen < BT_EFFECT_REPORT_SIZE) {
+        return -1;
+    }
+    memset(buffer, 0, BT_EFFECT_REPORT_SIZE);
+
+    switch (model) {
+    case SDLOP_PS_DS4:
+        buffer[0] = 0x11;                 /* k_EPS4ReportIdBluetoothEffects */
+        buffer[1] = (Uint8)(0xC0 | 0x04); /* HID + CRC | report interval 4 ms */
+        return 6;
+    case SDLOP_PS_DS5:
+        buffer[0] = 0x31;                 /* k_EPS5ReportIdBluetoothEffects */
+        buffer[1] = 0x00;                 /* tag and sequence */
+        buffer[2] = 0x10;                 /* magic value */
+        return 3;
+    default:
+        return -1;
+    }
+}
+
+static int bt_effect_finish(int model, Uint8 *buffer)
+{
+    /* The CRC covers the first 74 bytes; the last 4 hold it. */
+    return SDLOP_PS_AppendBluetoothCRC(model, buffer, BT_EFFECT_BODY_SIZE,
+                                       BT_EFFECT_REPORT_SIZE);
+}
+
+static int build_bt_rumble(int model, Uint16 low, Uint16 high, Uint8 *buffer, int buflen)
+{
+    int base = bt_effect_begin(model, buffer, buflen);
+
+    if (base < 0) {
+        return 0;
+    }
+    if (model == SDLOP_PS_DS4) {
+        /* The mask at [3] is what makes the pad look at the rumble bytes at
+         * all; without it the values are silently ignored. DS4EffectsState_t
+         * also starts with the two motor bytes. */
+        buffer[3] = 0x01; /* k_EPS4EffectRumble */
+        buffer[base + 0] = u16_to_u8(high); /* ucRumbleRight */
+        buffer[base + 1] = u16_to_u8(low);  /* ucRumbleLeft */
+    } else {
+        /* DS5EffectsState_t starts with two enable bytes, so its motors are at
+         * struct offsets 2 and 3 -- not 0 and 1 as on the DS4. Using the DS4
+         * offsets here wrote rumble into the enable bits, which set the
+         * lightbar flag and left the motors at zero. */
+        buffer[base + 2] = u16_to_u8(high); /* ucRumbleRight */
+        buffer[base + 3] = u16_to_u8(low);  /* ucRumbleLeft */
+    }
+    return bt_effect_finish(model, buffer);
+}
+
+static int build_bt_led(int model, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int buflen)
+{
+    int base = bt_effect_begin(model, buffer, buflen);
+
+    if (base < 0) {
+        return 0;
+    }
+    if (model == SDLOP_PS_DS4) {
+        buffer[3] = 0x02; /* k_EPS4EffectLED */
+        buffer[base + 2] = r;
+        buffer[base + 3] = g;
+        buffer[base + 4] = b;
+    } else {
+        /* DS5: lightbar is enable bit 0x10 of the second enable byte, and the
+         * colour is at struct offsets 44..46. */
+        buffer[base + 1] = 0x10; /* ucEnableBits2 */
+        buffer[base + 44] = r;
+        buffer[base + 45] = g;
+        buffer[base + 46] = b;
+    }
+    return bt_effect_finish(model, buffer);
+}
+
 int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *buffer, int buflen)
 {
     if (!buffer) {
         return 0;
     }
+    if (bus == SDLOP_PS_BUS_BLUETOOTH) {
+        return build_bt_rumble(model, low, high, buffer, buflen);
+    }
     if (bus != SDL_BUS_USB) {
-        /* Bluetooth needs its own header and a CRC; refusing is better than
-         * sending a report the pad will drop on the floor. */
-        return 0;
+        return 0; /* not a transport this backend knows */
     }
 
     switch (model) {
@@ -538,7 +686,13 @@ int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *
 
 int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int buflen)
 {
-    if (!buffer || bus != SDL_BUS_USB) {
+    if (!buffer) {
+        return 0;
+    }
+    if (bus == SDLOP_PS_BUS_BLUETOOTH) {
+        return build_bt_led(model, r, g, b, buffer, buflen);
+    }
+    if (bus != SDL_BUS_USB) {
         return 0;
     }
 
@@ -579,41 +733,3 @@ int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *b
     }
 }
 
-/* CRC-32 as hidp/Bluetooth expects it: the HIDP header byte 0xA2 is part of
- * the computation (SDL_hidapi_ps4.c does exactly this). */
-static Uint32 hidp_crc32(Uint32 crc, const Uint8 *data, size_t len)
-{
-    static Uint32 table[256];
-    static bool table_ready;
-
-    if (!table_ready) {
-        for (Uint32 i = 0; i < 256; ++i) {
-            Uint32 c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            }
-            table[i] = c;
-        }
-        table_ready = true;
-    }
-    crc = ~crc;
-    for (size_t i = 0; i < len; ++i) {
-        crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
-    }
-    return ~crc;
-}
-
-int SDLOP_PS_AppendBluetoothCRC(int model, Uint8 *buffer, int size, int buflen)
-{
-    Uint8 header = 0xA2;
-    Uint32 crc;
-
-    (void)model;
-    if (!buffer || size <= 0 || size + 4 > buflen) {
-        return 0;
-    }
-    crc = hidp_crc32(0, &header, 1);
-    crc = hidp_crc32(crc, buffer, (size_t)size);
-    memcpy(buffer + size, &crc, sizeof(crc));
-    return size + (int)sizeof(crc);
-}

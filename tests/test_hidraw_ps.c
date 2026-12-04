@@ -543,11 +543,17 @@ int main(int argc, char **argv)
         CHECK(out[44] == 0 && out[45] == 0 && out[46] == 0,
               "rumble must not touch the DS5 lightbar");
 
-        /* Bluetooth is refused outright rather than sent a USB report. */
-        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, 0xFFFF, 0xFFFF, out, sizeof(out)) == 0,
-              "Bluetooth DS4 rumble must be refused, not sent a USB report");
-        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH, 0xFFFF, 0xFFFF, out, sizeof(out)) == 0,
-              "Bluetooth DS5 rumble must be refused, not sent a USB report");
+        /* Bluetooth no longer refuses: it produces its own 78-byte packet
+         * (checked in section 13). What it must never do is emit the USB
+         * layout, so assert the shape rather than a zero return. */
+        {
+            int bt = SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, 0xFFFF, 0xFFFF, out, sizeof(out));
+            CHECK(bt == 78 && out[0] == 0x11,
+                  "Bluetooth DS4 rumble must be a 78-byte report 0x11, got %d bytes / id %02x", bt, out[0]);
+        }
+        /* A bus that is neither USB nor Bluetooth is still refused. */
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, 0x0001, 0xFFFF, 0xFFFF, out, sizeof(out)) == 0,
+              "an unknown bus must still be refused");
 
         /* Buffers too small, unknown model, null buffer. */
         CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 1, 1, out, 31) == 0,
@@ -595,14 +601,81 @@ int main(int argc, char **argv)
          * enable bit, so a nonzero brightness would be the surprising case). */
         CHECK(out[43] == 0, "the DS5 LED brightness byte must be left at 0, got %u", out[43]);
 
-        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, 1, 2, 3, out, sizeof(out)) == 0,
-              "Bluetooth DS4 LED must be refused, not sent a USB report");
-        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH, 1, 2, 3, out, sizeof(out)) == 0,
-              "Bluetooth DS5 LED must be refused, not sent a USB report");
+        /* Bluetooth LEDs are supported now (section 13); the USB layout must
+         * still never appear on a Bluetooth bus. */
+        {
+            int bt = SDLOP_PS_BuildLED(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, 1, 2, 3, out, sizeof(out));
+            CHECK(bt == 78 && out[0] == 0x11,
+                  "Bluetooth DS4 LED must be a 78-byte report 0x11, got %d bytes / id %02x", bt, out[0]);
+        }
+        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS4, 0x0001, 1, 2, 3, out, sizeof(out)) == 0,
+              "an unknown bus must still be refused");
         CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 1, 2, 3, out, 31) == 0,
               "a buffer too small for the DS4 LED report must be refused");
         CHECK(SDLOP_PS_BuildLED(SDLOP_PS_NONE, SDLOP_PS_BUS_USB, 1, 2, 3, out, sizeof(out)) == 0,
               "an unknown model must produce no LED report");
+    }
+
+    /* ---- 13. Bluetooth effect reports --------------------------------- *
+     *
+     * Until now Bluetooth rumble and LED were refused outright, which meant a
+     * BT pad got no feedback at all. The layouts differ from USB in two ways
+     * that are easy to get wrong: a 78-byte packet with a CRC-32 at [74], and
+     * the effects struct moved to 6 (DS4) or 3 (DS5) from 4 and 1.
+     *
+     * The CRC is checked against an independently computed value rather than
+     * against the implementation: crc32(0xA2 + first 74 bytes), little-endian.
+     * Checking a CRC with the same code that produced it proves nothing.
+     */
+    {
+        Uint8 out[128];
+        int n;
+
+        /* --- DS4 --- */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH,
+                                 0xFFFF, 0xFFFF, out, sizeof(out));
+        CHECK(n == 78, "the Bluetooth DS4 rumble report is 78 bytes, got %d", n);
+        CHECK(out[0] == 0x11, "the Bluetooth DS4 report id must be 0x11, got %02x", out[0]);
+        CHECK((out[1] & 0xC0) == 0xC0,
+              "the Bluetooth DS4 header must carry the HID+CRC magic 0xC0, got %02x", out[1]);
+        CHECK((out[1] & 0x3F) == 4,
+              "the Bluetooth DS4 header must carry the 4 ms report interval, got %02x", out[1]);
+        CHECK(out[3] == 0x01,
+              "the Bluetooth DS4 rumble mask must be 0x01, got %02x -- without it the pad ignores the motors", out[3]);
+        CHECK(out[6] == 255 && out[7] == 255,
+              "the Bluetooth DS4 rumble must land at [6] and [7], got %u %u", out[6], out[7]);
+        CHECK(out[8] == 0 && out[9] == 0 && out[10] == 0,
+              "rumble must not touch the Bluetooth DS4 LED bytes");
+        CHECK(out[78] == 0xAA, "the report must not run past 78 bytes");
+
+        /* --- DS5 --- */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildRumble(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH,
+                                 0x8000, 0x0000, out, sizeof(out));
+        CHECK(n == 78, "the Bluetooth DS5 rumble report is 78 bytes, got %d", n);
+        CHECK(out[0] == 0x31, "the Bluetooth DS5 report id must be 0x31, got %02x", out[0]);
+        CHECK(out[1] == 0x00 && out[2] == 0x10,
+              "the Bluetooth DS5 header must be 00 10, got %02x %02x", out[1], out[2]);
+        /* The struct starts at 3, and inside it enable bits 1 is offset 0,
+         * bits 2 offset 1, rumble right offset 2 and left offset 3 -- so the
+         * absolute bytes are [3], [4], [5], [6]. */
+        CHECK(out[3] == 0, "DS5 rumble alone must not set enable bits 1, got %02x", out[3]);
+        CHECK(out[4] == 0, "DS5 rumble alone must not set enable bits 2, got %02x", out[4]);
+        /* SDL maps low_frequency -> rumble_left and high_frequency ->
+         * rumble_right (SDL_hidapi_ps4.c:896). This call passed low=0x8000,
+         * high=0, so the LEFT motor must move and the right must not. */
+        CHECK(out[5] == 0 && out[6] == 128,
+              "low_frequency must drive the left motor at [6], got right=[5]=%u left=[6]=%u",
+              out[5], out[6]);
+
+        /* --- custom ctrl value baked in --- */
+        SDL_memset(out, 0, sizeof(out));
+        SDLOP_PS_AppendBluetoothCRC(SDLOP_PS_DS4, out, 74, sizeof(out));
+        CHECK(out[74] == 0xa9 && out[75] == 0x90 && out[76] == 0xaa && out[77] == 0x0e,
+              "crc32 over 0xA2 + 74 zero bytes must be 0eaa90a9 little-endian, got %02x%02x%02x%02x",
+              out[77], out[76], out[75], out[74]);
+
     }
 
     if (failures == 0) {

@@ -70,14 +70,20 @@ int SDLOP_PS_OutputInit(int model, Uint8 *buffer, int buflen);
  * for Bluetooth rather than writing a USB report into a BT node. */
 int SDLOP_PS_OutputInitForBus(int model, Uint16 bus, Uint8 *buffer, int buflen);
 
-/* Build a USB rumble output report. `low`/`high` are the 16-bit SDL rumble
- * values (SDL scales them to the pad's 8 bits). Returns bytes written, or 0.
- * Both are the USB layout; Bluetooth needs a CRC appended (see
- * SDLOP_PS_AppendBluetoothCRC) and a different report header, so these return
- * 0 for a Bluetooth bus rather than sending something the pad will reject. */
+/* Build a rumble output report for `bus`. `low`/`high` are the 16-bit SDL
+ * rumble values (SDL scales them to the pad's 8 bits). Returns bytes written,
+ * or 0 for a model or bus this does not handle.
+ *
+ * USB: DS4 report 0x05 / 32 bytes with the effects struct at 4; DS5 report
+ * 0x02 / 48 bytes with it at 1.
+ * Bluetooth: both are 78 bytes with a CRC-32 at [74], but the struct sits at 6
+ * on the DS4 and 3 on the DS5, and the DS4 needs its effect mask at [3] or it
+ * ignores the rumble bytes entirely. Returns 0 if `buflen` cannot hold the
+ * report. */
 int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *buffer, int buflen);
 
-/* LED (lightbar) output report, same rules. */
+/* LED (lightbar) output report, same rules as the rumble builder: 32/48 bytes
+ * over USB, 78 with a CRC over Bluetooth. */
 int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int buflen);
 
 /* hid-playstation accepts Bluetooth output reports only with a CRC32 appended,
