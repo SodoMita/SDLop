@@ -1234,7 +1234,11 @@ if(SDLop_BUILD_TESTS)
       target_compile_options(test_hidraw_conn PRIVATE -Wall -Wextra -UNDEBUG)
       add_test(NAME test_hidraw_conn COMMAND test_hidraw_conn)
     endif()
-    set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30)
+    # These two skip when /dev/uinput or /dev/input/event* is not accessible, which
+    # is the normal case for an unprivileged CI container. Exit 77 lets ctest print
+    # "Skipped" instead of a green tick for a run that asserted nothing -- the
+    # distinction the round-6 review called out.
+    set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
 
     # End-to-end evdev joystick/gamepad backend through uinput.
     add_executable(test_evdev_joystick tests/test_evdev_joystick.c tests/uinput_synth.c)
@@ -1242,7 +1246,7 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_evdev_joystick PRIVATE src tests)
     target_compile_options(test_evdev_joystick PRIVATE -UNDEBUG)
     add_test(NAME test_evdev_joystick COMMAND test_evdev_joystick)
-    set_tests_properties(test_evdev_joystick PROPERTIES TIMEOUT 20)
+    set_tests_properties(test_evdev_joystick PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
 
     add_executable(test_wayland tests/test_wayland.c)
     target_link_libraries(test_wayland PRIVATE sdlop)

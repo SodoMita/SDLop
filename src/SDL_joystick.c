@@ -250,7 +250,6 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
      * identity codes so everything downstream can index its arrays normally;
      * the gamepad mapping is set from button_mask/axis_mask afterwards. */
     if (desc->identity_codes) {
-        j->identity_codes = true;
         if (desc->num_axes > 0 && !j->axis_codes) {
             j->axis_codes = (Uint16 *)SDL_malloc((size_t)desc->num_axes * sizeof(Uint16));
             j->axis_min = (int *)SDL_malloc((size_t)desc->num_axes * sizeof(int));
@@ -604,32 +603,28 @@ static void sdloP_push_input(SDL_Event *event)
  *     A virtual pad's right trigger rested at half-pressed while the left sat
  *     at 0, which a game reads as "the user is holding it".
  *
- *   - On a real evdev device the code is genuine, and gamecontrollerdb does
- *     bind a trigger to a non-trigger code and the reverse, so it is still the
- *     fallback there -- but only when the code really came from a kernel
- *     device.
+ * The check is on the control and nothing else. There used to be a fallback
+ * that also transformed when the *source axis* carried a genuine ABS_Z/ABS_RZ
+ * code, on the theory that real evdev needs it. It cannot help and can only
+ * hurt: a control that is a trigger is already caught by the check above
+ * whatever its source code is, so the fallback was reachable only for a
+ * NON-trigger control fed from a trigger axis -- precisely the case that must
+ * not be transformed. Mapping a stick onto a trigger's axis
+ * ("leftx:a<ABS_Z index>") squashed that stick into 0..32767, the same defect
+ * as the fabricated-code case, just on a device where the codes are genuine.
  *
  * Returns `value` unchanged when the transform does not apply. The half-axis
  * case is deliberately excluded: a half already expresses "which side of
  * centre", and squashing the range on top of it makes a negative half
  * unrepresentable. */
-static Sint16 sdloP_trigger_range_value(SDL_Joystick *joystick, int gpad_axis, int axis, Sint16 value)
+static Sint16 sdloP_trigger_range_value(int gpad_axis, Sint16 value)
 {
 #ifdef __linux__
     if (gpad_axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || gpad_axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
         return (Sint16)((value + 32768) / 2);
     }
-    if (joystick->axis_codes && !joystick->identity_codes &&
-        axis >= 0 && axis < joystick->num_axes) {
-        const Uint16 code = joystick->axis_codes[axis];
-        if (code == ABS_Z || code == ABS_RZ) {
-            return (Sint16)((value + 32768) / 2);
-        }
-    }
 #else
-    (void)joystick;
     (void)gpad_axis;
-    (void)axis;
 #endif
     return value;
 }
@@ -698,11 +693,9 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
     /* Last, and only when no half claimed the axis: a half already says which
      * side of centre the control sees, and squashing the range afterwards would
      * put a clamped 0 back into the middle of it. */
-    if (j->gpad_axis_src[g].half == (Uint8)SDLOP_GP_HALF_NONE) {
-        const int index = j->gpad_axis[g];
-        if (j->gpad_axis_src[g].source == (Uint8)SDLOP_GP_SOURCE_AXIS && index != 0xff) {
-            *out = sdloP_trigger_range_value(j, g, index, *out);
-        }
+    if (j->gpad_axis_src[g].half == (Uint8)SDLOP_GP_HALF_NONE &&
+        j->gpad_axis_src[g].source == (Uint8)SDLOP_GP_SOURCE_AXIS) {
+        *out = sdloP_trigger_range_value(g, *out);
     }
     return true;
 }
@@ -825,7 +818,7 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
             /* Same rule and same order as the getter: a half owns the axis, so
              * the evdev range transform only applies when no half is set. */
             if (joystick->gpad_axis_src[g].half == (Uint8)SDLOP_GP_HALF_NONE) {
-                out = sdloP_trigger_range_value(joystick, g, axis, out);
+                out = sdloP_trigger_range_value(g, out);
             }
             /* `out` above is the newest reading; the getter recomputes from the
              * stored axes[] entry, which SendAxis has already updated, so the

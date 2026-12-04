@@ -43,9 +43,12 @@
 #define PLAIN_PAD  "SDLop Test Plain Gamepad"
 /* Shaped like what xpad advertises for a wired Xbox 360 pad. */
 #define RES_PAD "SDLop Test Sensor Pad (explicit resolution)"
+#define SDLOP_TEST_SKIP 77
+
 #define XPAD_PAD   "SDLop Test xpad-shaped Gamepad"
 
 static int failures;
+static bool skipped;
 
 #define CHECK(cond, ...)                                         \
     do {                                                         \
@@ -197,7 +200,7 @@ int main(int argc, char **argv)
                                                            true);
     if (!pad) {
         printf("SKIP: /dev/uinput unavailable\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     UInputDevice *plain = uinput_synth_create_joystick(PLAIN_PAD, plain_axes,
                                                        (int)SDL_arraysize(plain_axes),
@@ -205,7 +208,7 @@ int main(int argc, char **argv)
     if (!plain) {
         uinput_synth_destroy(pad);
         printf("SKIP: /dev/uinput gamepad creation failed\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
@@ -257,6 +260,11 @@ int main(int argc, char **argv)
         SDL_CloseGamepad(gp);
         SDL_CloseGamepad(plain_gp);
         SDL_CloseGamepad(xpad_gp);
+        /* A skip has to be visible as a skip. Returning 0 here made ctest print
+         * a green tick for a run that asserted nothing -- the evdev path this
+         * fixture exists to cover was reported as passing on machines that
+         * never executed it. */
+        skipped = true;
         goto cleanup;
     }
 
@@ -581,6 +589,61 @@ int main(int argc, char **argv)
                       (int)rightx);
             }
 
+            /* ---- a stick on a *trigger axis* must stay a stick ---------
+             *
+             * The trigger range transform used to fall back to "the source
+             * axis carries a genuine ABS_Z/ABS_RZ code", which is reachable
+             * only for a control that is NOT a trigger -- a stick bound onto a
+             * trigger's axis. That squashed the stick into 0..32767, the same
+             * defect as the fabricated-code case, on a device where the codes
+             * are real.
+             *
+             * This fixture is the only one whose codes are genuine. Measured
+             * by injecting each code in turn and watching which raw axis
+             * moves: ABS_X->0, ABS_Y->1, ABS_Z->2, ABS_RX->3, ABS_RY->4,
+             * ABS_RZ->5. Index 2 is ABS_Z and index 5 is ABS_RZ; index 2 is
+             * what this case binds a stick onto. */
+            {
+                char mtr[512];
+                SDL_snprintf(mtr, sizeof(mtr),
+                             "%s,StickOnTriggerAxis,leftx:a2,lefty:a1,rightx:a0,righty:a3,"
+                             "lefttrigger:a2,righttrigger:a5,"
+                             "a:b0,b:b1,x:b2,y:b3,back:b7,start:b6,guide:b8,"
+                             "leftshoulder:b4,rightshoulder:b5,leftstick:b9,rightstick:b10",
+                             guid);
+                /* 0 = updated an existing mapping for this GUID, 1 = added;
+                 * -1 is the failure. This GUID already has one. */
+                CHECK(SDL_AddGamepadMapping(mtr) >= 0, "the stick-on-trigger-axis mapping must be accepted");
+                SDL_JoystickID inst = SDL_GetGamepadID(xpad_gp);
+                SDL_CloseGamepad(xpad_gp);
+                xpad_gp = SDL_OpenGamepad(inst);
+                CHECK(xpad_gp != NULL, "the pad must reopen for the stick-on-trigger-axis case");
+                if (xpad_gp) {
+                    CHECK(uinput_synth_abs(xpad, ABS_Z, -20000), "inject ABS_Z");
+                    CHECK(uinput_synth_syn(xpad), "inject SYN_REPORT");
+                    /* SDL_PumpEvents() does not poll evdev; SDL_UpdateJoysticks()
+                     * is what reads the fd. Give the report a few passes to
+                     * land rather than assuming it is there on the first one. */
+                    for (int spin = 0; spin < 20; ++spin) {
+                        SDL_UpdateJoysticks();
+                        SDL_PumpEvents();
+                        SDL_Delay(10);
+                        if (SDL_GetJoystickAxis(SDL_GetGamepadJoystick(xpad_gp), 2) == -20000) {
+                            break;
+                        }
+                    }
+                    {
+                        SDL_Event ev;
+                        while (SDL_PollEvent(&ev)) {
+                        }
+                    }
+                    CHECK(SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_LEFTX) == -20000,
+                          "leftx:a2 with ABS_Z at -20000 must report -20000 -- a stick bound to a "
+                          "trigger's axis is still a stick, got %d",
+                          (int)SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_LEFTX));
+                }
+            }
+
             /* ---- and the binding kinds that used to be inert ----
              *
              * The review's second point: only axis->axis and button->button
@@ -678,6 +741,10 @@ cleanup:
     }
     SDL_Quit();
 
+    if (skipped) {
+        printf("test_gamepad_sensors: SKIPPED (no /dev/uinput or no permission to open it)\n");
+        return SDLOP_TEST_SKIP;
+    }
     if (failures == 0) {
         printf("test_gamepad_sensors: all checks passed\n");
         return 0;

@@ -136,11 +136,6 @@ struct SDL_Joystick
     Sint16 *axes_initial;
     Uint16 *axis_codes;
     int *axis_min, *axis_max;
-    /* True when axis_codes was filled with 0,1,2,... rather than read from a
-     * kernel device (the virtual and hidraw transports). Those codes are array
-     * indices, not ABS_* codes, so nothing may interpret them as one -- see
-     * sdloP_gamepad_axis_value(). */
-    bool identity_codes;
     bool *buttons;
     Uint16 *button_codes;
     Uint8 *hats;
