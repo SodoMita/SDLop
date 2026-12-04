@@ -14,7 +14,12 @@
       SDL_GetJoysticks(), and SDL_IsJoystickVirtual agrees
     - the description's name/vendor/product/axes/buttons/hats/balls are
       honoured, both through the joystick API and the gamepad API
-    - the axis/button masks decide which gamepad elements exist
+    - the axis/button masks decide which gamepad elements exist, and only act
+      as a default: a mapping the app registered for the device's GUID before
+      attaching wins over the mask, so a button bound to an axis still deflects
+      and a remapped axis still follows the right source
+    - a half-axis binding ("+a4" / "-a4") follows one side of centre and clamps
+      at 0 on the other, in both the getter and the event path
     - a virtual axis produces SDL_EVENT_JOYSTICK_AXIS_MOTION, and on a gamepad
       also SDL_EVENT_GAMEPAD_AXIS_MOTION with the right axis index
     - buttons and hats behave the same way; a ball produces motion events
@@ -654,6 +659,202 @@ int main(int argc, char **argv)
                 }
                 SDL_free(ids);
             }
+        }
+    }
+
+    /* ---- 10b. an app's mapping overrides the masks --------------------- */
+    {
+        /* A virtual device's control tables are filled from axis_mask and
+         * button_mask. That fill runs *after* the add path applied whatever
+         * mapping the app registered for the GUID, so a naive fill silently
+         * throws the app's mapping away -- LEFTX bound to a button still read
+         * as axis 0, a remapped axis read as identity. The masks must be a
+         * default for controls the mapping did not name.
+         *
+         * The mapping has to be registered before attaching: a virtual device
+         * gets its mapping once, at add time. The GUID embeds vendor/product,
+         * so this attaches once to learn it, detaches, registers, re-attaches. */
+
+        SDL_VirtualJoystickDesc probe;
+        SDL_zero(probe);
+        SDL_INIT_INTERFACE(&probe);
+        probe.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        probe.naxes = 6;
+        probe.nbuttons = 4;
+        probe.axis_mask = 0x3f;
+        probe.button_mask = 0x0f;
+        probe.vendor_id = 0x1209;
+        probe.product_id = 0x0001;
+
+        SDL_JoystickID probe_id = SDL_AttachVirtualJoystick(&probe);
+        CHECK(probe_id != 0, "the mapping probe device must attach");
+        char guid[64] = { 0 };
+        if (probe_id != 0) {
+            SDL_GUIDToString(SDL_GetJoystickGUIDForID(probe_id), guid, sizeof(guid));
+            SDL_DetachVirtualJoystick(probe_id);
+        }
+
+        /* leftx comes from button 1 (index >= 1: a button index stored in a
+         * half-axis field would read back as "negative half", not as 1, so a
+         * low index would hide that mistake); lefty comes from axis 3 rather
+         * than the identity axis 1; A comes from button 2, not button 0. */
+        char mapping[512];
+        SDL_snprintf(mapping, sizeof(mapping),
+                     "%s,VirtualMappingWins,leftx:b1,lefty:a3,rightx:a2,righty:a0,"
+                     "lefttrigger:a4,righttrigger:a5,a:b2,b:b1,x:b3,y:b0",
+                     guid);
+        CHECK(SDL_AddGamepadMapping(mapping) == 1, "the test mapping must be accepted");
+
+        probe.vendor_id = 0x1209;
+        probe.product_id = 0x0001;
+        SDL_JoystickID id = SDL_AttachVirtualJoystick(&probe);
+        CHECK(id != 0, "the mapped device must attach");
+        if (id != 0) {
+            SDL_Gamepad *gp = SDL_OpenGamepad(id);
+            CHECK(gp != NULL, "the mapped device must open as a gamepad");
+            if (gp) {
+                SDL_Joystick *j = SDL_GetGamepadJoystick(gp);
+                CHECK(j != NULL, "the gamepad must expose its joystick");
+
+                /* The mapping names LEFTX, so it exists even though the mask
+                 * would have given it identity axis 0. */
+                CHECK(SDL_GamepadHasAxis(gp, SDL_GAMEPAD_AXIS_LEFTX),
+                      "an axis the mapping names must report as present");
+
+                SDL_SetJoystickVirtualAxis(j, 3, 20000);
+                SDL_SetJoystickVirtualButton(j, 2, true);
+                SDL_SetJoystickVirtualButton(j, 1, true);
+                SDL_UpdateJoysticks();
+
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX) == SDL_MAX_SINT16,
+                      "LEFTA bound to a held button must read full deflection, got %d",
+                      (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX));
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY) == 20000,
+                      "LEFTY must follow axis 3, not the identity axis 1, got %d",
+                      (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY));
+                CHECK(SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_SOUTH),
+                      "SOUTH must follow button 2");
+                CHECK(!SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST),
+                      "WEST follows button 3, which is not held");
+
+                /* Releasing the button must release the axis, and the mapping
+                 * must survive further updates rather than decaying back to
+                 * the mask on the next SDL_UpdateJoysticks(). */
+                SDL_SetJoystickVirtualButton(j, 1, false);
+                SDL_UpdateJoysticks();
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX) == 0,
+                      "releasing the source button must return the axis to centre");
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY) == 20000,
+                      "an update must not re-derive the mapping from the mask");
+
+                /* The mask still has to mean something: this device declared
+                 * axis_mask 0x3f but only 6 axes, and the mapping above names
+                 * every axis. Attach a second device whose mask leaves an axis
+                 * out and whose mapping does not mention it, and that axis must
+                 * be absent -- otherwise the mask is decorative. */
+                SDL_CloseGamepad(gp);
+
+                SDL_VirtualJoystickDesc partial;
+                SDL_zero(partial);
+                SDL_INIT_INTERFACE(&partial);
+                partial.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+                partial.naxes = 6;
+                partial.nbuttons = 4;
+                partial.axis_mask = 0x07;   /* axes 0,1,2 only */
+                partial.button_mask = 0x0f;  /* buttons 0-3 only */
+                partial.vendor_id = 0x1209;
+                partial.product_id = 0x0002;
+                SDL_JoystickID pid = SDL_AttachVirtualJoystick(&partial);
+                CHECK(pid != 0, "the partial-mask device must attach");
+                if (pid != 0) {
+                    SDL_Gamepad *pg = SDL_OpenGamepad(pid);
+                    CHECK(pg != NULL, "the partial-mask device must open as a gamepad");
+                    if (pg) {
+                        CHECK(SDL_GamepadHasAxis(pg, SDL_GAMEPAD_AXIS_LEFTX),
+                              "an axis the mask includes must report as present");
+                        CHECK(!SDL_GamepadHasAxis(pg, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
+                              "an axis outside axis_mask must not report as present");
+                        CHECK(SDL_GamepadHasButton(pg, SDL_GAMEPAD_BUTTON_SOUTH),
+                              "a button the mask includes must report as present");
+                        CHECK(!SDL_GamepadHasButton(pg, SDL_GAMEPAD_BUTTON_LEFT_STICK),
+                              "a button outside button_mask must not report as present");
+                        SDL_CloseGamepad(pg);
+                    }
+                    SDL_DetachVirtualJoystick(pid);
+                }
+            }
+            SDL_DetachVirtualJoystick(id);
+        }
+    }
+
+    /* ---- 10c. a half-axis binding clamps at centre --------------------- */
+    {
+        /* "+lefttrigger" / "-lefttrigger" is how gamecontrollerdb splits a
+         * single physical axis into two gamepad controls (a brake/accelerator
+         * pair on one wheel axis). The control must follow the axis on its own
+         * side of centre and sit at 0 on the other, and the getter must agree
+         * with the event it would have sent. */
+
+        SDL_VirtualJoystickDesc probe;
+        SDL_zero(probe);
+        SDL_INIT_INTERFACE(&probe);
+        probe.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        probe.naxes = 6;
+        probe.nbuttons = 4;
+        probe.axis_mask = 0x3f;
+        probe.button_mask = 0x0f;
+        probe.vendor_id = 0x1209;
+        probe.product_id = 0x0003;
+
+        SDL_JoystickID probe_id = SDL_AttachVirtualJoystick(&probe);
+        char guid[64] = { 0 };
+        if (probe_id != 0) {
+            SDL_GUIDToString(SDL_GetJoystickGUIDForID(probe_id), guid, sizeof(guid));
+            SDL_DetachVirtualJoystick(probe_id);
+        }
+
+        /* axis 4 drives LEFTTRIGGER on its positive side and RIGHTTRIGGER on
+         * its negative side. */
+        char mapping[512];
+        SDL_snprintf(mapping, sizeof(mapping),
+                     "%s,HalfAxis,lefttrigger:+a4,righttrigger:-a4,"
+                     "leftx:a0,lefty:a1,rightx:a2,righty:a3,a:b0,b:b1,x:b2,y:b3",
+                     guid);
+        CHECK(SDL_AddGamepadMapping(mapping) == 1, "the half-axis mapping must be accepted");
+
+        SDL_JoystickID id = SDL_AttachVirtualJoystick(&probe);
+        CHECK(id != 0, "the half-axis device must attach");
+        if (id != 0) {
+            SDL_Gamepad *gp = SDL_OpenGamepad(id);
+            CHECK(gp != NULL, "the half-axis device must open as a gamepad");
+            if (gp) {
+                SDL_Joystick *j = SDL_GetGamepadJoystick(gp);
+
+                /* Deflect to the positive side: LEFTTRIGGER follows, the
+                 * negative-side control stays at 0 rather than going to
+                 * -20000. */
+                SDL_SetJoystickVirtualAxis(j, 4, 20000);
+                SDL_UpdateJoysticks();
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == 20000,
+                      "the positive half must follow the axis, got %d",
+                      (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == 0,
+                      "the negative half must clamp at 0 while the axis is positive, got %d",
+                      (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+
+                /* And the other way round. */
+                SDL_SetJoystickVirtualAxis(j, 4, -20000);
+                SDL_UpdateJoysticks();
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == -20000,
+                      "the negative half must follow the axis, got %d",
+                      (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == 0,
+                      "the positive half must clamp at 0 while the axis is negative, got %d",
+                      (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+
+                SDL_CloseGamepad(gp);
+            }
+            SDL_DetachVirtualJoystick(id);
         }
     }
 

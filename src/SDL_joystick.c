@@ -287,24 +287,27 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
 static void sdloP_apply_stored_mapping(SDL_Joystick *j)
 {
     SDLop_GamepadMapping *m = SDLOP_GamepadMappingForGUID(j->guid);
-    int kind, index, hat_mask;
+    int kind, index, hat_mask, half;
     bool inverted;
 
     for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
         j->gpad_axis_src[a].source = (Uint8)SDLOP_GP_SOURCE_AXIS;
         j->gpad_axis_src[a].invert = 0;
-        j->gpad_axis_src[a].half = 0;
+        j->gpad_axis_src[a].from = 0;
+        j->gpad_axis_src[a].half = (Uint8)SDLOP_GP_HALF_NONE;
+        half = (int)SDLOP_GP_HALF_NONE;
     }
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
         j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
-        j->gpad_button_src[b].invert = 0;
+        j->gpad_button_src[b].from = 0;
+        j->gpad_button_src[b].mask = 0;
     }
     if (!m) {
         return;
     }
 
     for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
-        if (!SDLOP_GamepadMappingLookup(m, true, a, &kind, &index, NULL, &inverted)) {
+        if (!SDLOP_GamepadMappingLookup(m, true, a, &kind, &index, NULL, &inverted, &half)) {
             continue;
         }
         if (kind == SDLOP_GP_SOURCE_AXIS) {
@@ -314,6 +317,7 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
             j->gpad_axis[a] = (Uint8)index;
             j->gpad_axis_src[a].source = (Uint8)SDLOP_GP_SOURCE_AXIS;
             j->gpad_axis_src[a].invert = inverted ? 1 : 0;
+            j->gpad_axis_src[a].half = (Uint8)half;
         } else if (kind == SDLOP_GP_SOURCE_BUTTON) {
             if (index < 0 || index >= j->num_buttons) {
                 continue;
@@ -324,11 +328,12 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
             j->gpad_axis[a] = 0xff;
             j->gpad_axis_src[a].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
             j->gpad_axis_src[a].invert = inverted ? 1 : 0;
-            j->gpad_axis_src[a].half = (Uint8)index;
+            j->gpad_axis_src[a].half = (Uint8)half;
+            j->gpad_axis_src[a].from = (Uint8)index;
         }
     }
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
-        if (!SDLOP_GamepadMappingLookup(m, false, b, &kind, &index, &hat_mask, &inverted)) {
+        if (!SDLOP_GamepadMappingLookup(m, false, b, &kind, &index, &hat_mask, &inverted, NULL)) {
             continue;
         }
         if (kind == SDLOP_GP_SOURCE_BUTTON) {
@@ -346,7 +351,7 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
             }
             j->gpad_button[b] = 0xff;
             j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_AXIS;
-            j->gpad_button_src[b].invert = (Uint8)index;
+            j->gpad_button_src[b].from = (Uint8)index;
         } else if (kind == SDLOP_GP_SOURCE_HAT) {
             if (index < 0 || index >= j->num_hats) {
                 continue;
@@ -356,7 +361,8 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
              * recording which direction of which hat feeds this button. */
             j->gpad_button[b] = 0xff;
             j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_HAT;
-            j->gpad_button_src[b].invert = (Uint8)((index << 4) | (hat_mask & 0x0f));
+            j->gpad_button_src[b].from = (Uint8)index;
+            j->gpad_button_src[b].mask = (Uint8)(hat_mask & 0x0f);
         }
     }
 }
@@ -560,7 +566,7 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
     switch (j->gpad_axis_src[g].source) {
     case SDLOP_GP_SOURCE_BUTTON:
         {
-            const int button = j->gpad_axis_src[g].half;
+            const int button = j->gpad_axis_src[g].from;
             if (button < 0 || button >= j->num_buttons) {
                 return false;
             }
@@ -581,7 +587,18 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
     if (j->gpad_axis_src[g].invert) {
         *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-*out;
     }
-    (void)clamp_half;
+    /* A half-axis control only sees one side of centre and sits at 0 on the
+     * other, which is how a physical trigger reports. The event path has the
+     * newest reading in hand and clamps there; this path recomputes from the
+     * stored axes[] entry and must apply the same rule, or the getter and the
+     * event would disagree about the same instant. */
+    if (clamp_half) {
+        const Uint8 half = j->gpad_axis_src[g].half;
+        if ((half == SDLOP_GP_HALF_POSITIVE && *out < 0) ||
+            (half == SDLOP_GP_HALF_NEGATIVE && *out > 0)) {
+            *out = 0;
+        }
+    }
     return true;
 }
 
@@ -597,7 +614,7 @@ static void sdloP_update_axis_from_buttons(SDL_Joystick *joystick)
         if (joystick->gpad_axis_src[g].source != (Uint8)SDLOP_GP_SOURCE_BUTTON) {
             continue;
         }
-        button = joystick->gpad_axis_src[g].half;
+        button = joystick->gpad_axis_src[g].from;
         if (button < 0 || button >= joystick->num_buttons) {
             continue;
         }
@@ -654,9 +671,9 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
             if (joystick->gpad_axis_src[g].invert) {
                 out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
             }
-            if (joystick->gpad_axis_src[g].half == 1 && out < 0) {
+            if (joystick->gpad_axis_src[g].half == SDLOP_GP_HALF_POSITIVE && out < 0) {
                 out = 0;
-            } else if (joystick->gpad_axis_src[g].half == 2 && out > 0) {
+            } else if (joystick->gpad_axis_src[g].half == SDLOP_GP_HALF_NEGATIVE && out > 0) {
                 out = 0;
             } else if (joystick->gpad_axis_src[g].half) {
                 out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)(out < 0 ? -out : out);
@@ -1010,7 +1027,7 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
             if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_AXIS) {
                 continue;
             }
-            axis = joystick->gpad_button_src[b].invert;
+            axis = joystick->gpad_button_src[b].from;
             if (axis < 0 || axis >= joystick->num_axes) {
                 continue;
             }
@@ -1461,20 +1478,34 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
     joystick->virtual_state = vs;
     joystick->virtual_device = true;
 
-    /* The masks are authoritative. A virtual device's axes and buttons are
-     * numbered by the caller -- axis n is SDL_GAMEPAD_AXIS n -- so the gamepad
-     * mapping comes straight from the mask rather than from evdev codes, which
-     * a device with no device node does not have. */
+    /* The masks are defaults, not the last word. A virtual device's axes and
+     * buttons are numbered by the caller -- axis n is SDL_GAMEPAD_AXIS n -- so
+     * the mask says which of them are real, which is the answer for a device
+     * with no device node and therefore no evdev codes to map from.
+     *
+     * The add above already ran sdloP_apply_stored_mapping(), because an app is
+     * allowed to register a mapping for the GUID before attaching. That mapping
+     * is the more specific statement of intent, so the mask only fills the
+     * controls the mapping left alone; writing the mask over the whole table
+     * would make SDL_AddGamepadMapping a no-op for every virtual device, which
+     * is the opposite of what the stored mapping is for. */
     if (d.is_gamepad) {
+        SDLop_GamepadMapping *m = SDLOP_GamepadMappingForGUID(joystick->guid);
         for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
             /* Bit 31 of a Uint32 mask would shift into undefined territory for
              * a >= 32, but SDL_GAMEPAD_AXIS_COUNT is 6, so this stays in range;
              * the cast is guarded anyway so the invariant is explicit. */
             bool present = a < 32 && a < joystick->num_axes && (desc->axis_mask & (1u << a)) != 0;
+            if (m && SDLOP_GamepadMappingLookup(m, true, a, NULL, NULL, NULL, NULL, NULL)) {
+                continue;
+            }
             joystick->gpad_axis[a] = present ? (Uint8)a : 0xff;
         }
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
             bool present = b < 32 && b < joystick->num_buttons && (desc->button_mask & (1u << b)) != 0;
+            if (m && SDLOP_GamepadMappingLookup(m, false, b, NULL, NULL, NULL, NULL, NULL)) {
+                continue;
+            }
             joystick->gpad_button[b] = present ? (Uint8)b : 0xff;
         }
     }
@@ -2470,7 +2501,7 @@ bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
     switch (j->gpad_button_src[button].source) {
     case SDLOP_GP_SOURCE_AXIS:
         {
-            const int axis = j->gpad_button_src[button].invert;
+            const int axis = j->gpad_button_src[button].from;
             if (axis >= 0 && axis < j->num_axes) {
                 return j->axes[axis] > 0;
             }
@@ -2478,8 +2509,8 @@ bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
         }
     case SDLOP_GP_SOURCE_HAT:
         {
-            const int hat = j->gpad_button_src[button].invert >> 4;
-            const int mask = j->gpad_button_src[button].invert & 0x0f;
+            const int hat = j->gpad_button_src[button].from;
+            const int mask = j->gpad_button_src[button].mask;
             if (hat >= 0 && hat < j->num_hats) {
                 return (j->hats[hat] & mask) != 0;
             }

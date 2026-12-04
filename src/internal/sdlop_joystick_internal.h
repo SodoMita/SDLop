@@ -167,11 +167,18 @@ struct SDL_Joystick
     struct {
         Uint8 source;   /* SDLOP_GP_SOURCE_* */
         Uint8 invert;
-        Uint8 half;     /* 1 = positive half, 2 = negative half, 0 = full */
+        /* Where the value comes from when source is not an axis index in
+         * gpad_axis[]: the button number for a button-driven axis, or the axis
+         * index for an axis->button binding. These were one field until a
+         * button index of 1 or 2 was then read back as "positive/negative
+         * half", which clamped a digital source instead of deflecting it. */
+        Uint8 from;
+        Uint8 half;     /* SDLOP_GP_HALF_*: which side of a centred axis */
     } gpad_axis_src[SDL_GAMEPAD_AXIS_COUNT];
     struct {
         Uint8 source;
-        Uint8 invert;
+        Uint8 from;     /* hat number, or axis index for an axis->button */
+        Uint8 mask;     /* hat bit, for a hat-driven button */
     } gpad_button_src[SDL_GAMEPAD_BUTTON_COUNT];
 
     /* Force feedback, advertised by the backend at add time. Until a rumble is
@@ -312,6 +319,13 @@ char *SDLOP_GamepadMappingString(SDL_Joystick *joystick);
 SDL_Joystick *SDLOP_JoystickForGUID(SDL_GUID guid);
 
 SDLop_GamepadMapping *SDLOP_GamepadMappingForGUID(SDL_GUID guid);
+/* Which side of centre a half-axis binding ("+a4" / "-a4") follows. A control
+ * bound to one side sits at 0 while the axis is on the other, the way a
+ * physical trigger does. */
+#define SDLOP_GP_HALF_NONE     0
+#define SDLOP_GP_HALF_POSITIVE 1
+#define SDLOP_GP_HALF_NEGATIVE 2
+
 /* What a mapping binding points at (SDL3's a<N> / b<N> / h<N>.<M>). */
 #define SDLOP_GP_SOURCE_NONE   0xff
 #define SDLOP_GP_SOURCE_AXIS   0
@@ -324,7 +338,7 @@ const char *SDLOP_GamepadMappingText(SDLop_GamepadMapping *mapping);
  * mapping does not name it. kind is one of SDLOP_GP_SOURCE_*. */
 bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
                                 int control, int *kind, int *index,
-                                int *hat_mask, bool *inverted);
+                                int *hat_mask, bool *inverted, int *half);
 
 /* Re-run mapping setup on every connected gamepad, after the table changes.
  * Skips virtual devices: their control tables come from the description's

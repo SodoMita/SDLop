@@ -57,6 +57,7 @@ typedef struct SDLop_MappingBinding
     Uint8 kind;       /* SDLOP_GP_SOURCE_* */
     Uint8 index;      /* axis or button index, or the hat number */
     Uint8 hat_mask;   /* SDL_HAT_UP/DOWN/LEFT/RIGHT for a hat */
+    Uint8 half;       /* SDLOP_GP_HALF_*: a '+leftx' / '-leftx' sign */
     bool inverted;    /* the trailing '~' */
 } SDLop_MappingBinding;
 
@@ -365,7 +366,7 @@ static void sdlop_gp_parse_bindings(const char *bindings, SDLop_GamepadMapping *
         const char *colon;
         size_t name_len, value_len;
         const char *v;
-        bool inverted = false, negated = false;
+        bool inverted = false, negated = false, started_with_sign = false;
         int control;
 
         if (!field_end) {
@@ -395,6 +396,7 @@ static void sdlop_gp_parse_bindings(const char *bindings, SDLop_GamepadMapping *
         /* strip the modifiers off the value */
         if (value_len > 0 && (v[0] == '+' || v[0] == '-')) {
             negated = (v[0] == '-');
+            started_with_sign = true;
             ++v;
             --value_len;
         }
@@ -425,10 +427,19 @@ static void sdlop_gp_parse_bindings(const char *bindings, SDLop_GamepadMapping *
                  * not drive that axis") instead of inventing a value. */
                 b->kind = (Uint8)SDLOP_GP_SOURCE_NONE;
             }
-            /* A half-axis ("+leftx" on one control, "-leftx" on another) needs
-             * a value transform this tree does not have; it is recorded and
-             * ignored rather than misread as the full axis. */
-            b->inverted = inverted || negated;
+            /* A half-axis ("+leftx" on one control, "-leftx" on another) is
+             * a real binding: the control follows the axis but only sees one
+             * side of centre, so the pointer clamps at 0 the way a physical
+             * trigger does. Recording the sign here is what makes the clamp
+             * possible later; folding it into `inverted` would turn a
+             * half-axis into a mirrored full axis, which is a different (and
+             * wrong) control. */
+            if (negated) {
+                b->half = (Uint8)SDLOP_GP_HALF_NEGATIVE;
+            } else if (started_with_sign) {
+                b->half = (Uint8)SDLOP_GP_HALF_POSITIVE;
+            }
+            b->inverted = inverted;
             p = (*field_end) ? field_end + 1 : field_end;
             continue;
         }
@@ -556,7 +567,7 @@ const char *SDLOP_GamepadMappingText(SDLop_GamepadMapping *mapping)
  * ever text. */
 bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
                                 int control, int *kind, int *index,
-                                int *hat_mask, bool *inverted)
+                                int *hat_mask, bool *inverted, int *half)
 {
     const SDLop_MappingBinding *b;
 
@@ -588,6 +599,9 @@ bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
     }
     if (inverted) {
         *inverted = b->inverted;
+    }
+    if (half) {
+        *half = (int)b->half;
     }
     return true;
 }
