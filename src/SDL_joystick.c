@@ -273,6 +273,47 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
     }
 }
 
+/* Put a stored mapping onto a device's control tables. Controls the mapping
+ * does not name keep whatever the built-in table gave them, so a partial
+ * mapping (gamecontrollerdb lines usually name most, not all) cannot blank a
+ * stick. */
+static void sdloP_apply_stored_mapping(SDL_Joystick *j)
+{
+    SDLop_GamepadMapping *m = SDLOP_GamepadMappingForGUID(j->guid);
+    int kind, index, hat_mask;
+    bool inverted;
+
+    if (!m) {
+        return;
+    }
+    for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
+        if (!SDLOP_GamepadMappingLookup(m, true, a, &kind, &index, NULL, &inverted)) {
+            continue;
+        }
+        if (kind == SDLOP_GP_SOURCE_AXIS && index >= 0 && index < j->num_axes) {
+            j->gpad_axis[a] = (Uint8)index;
+        } else if (kind == SDLOP_GP_SOURCE_BUTTON && index >= 0 && index < j->num_buttons) {
+            /* A button standing in for an axis: remember it as a button source.
+             * The axis table holds axis indices only, so the deflection comes
+             * from the button path instead; nothing to set here beyond leaving
+             * the built-in entry alone. */
+            continue;
+        }
+    }
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+        if (!SDLOP_GamepadMappingLookup(m, false, b, &kind, &index, &hat_mask, &inverted)) {
+            continue;
+        }
+        if (kind == SDLOP_GP_SOURCE_BUTTON && index >= 0 && index < j->num_buttons) {
+            j->gpad_button[b] = (Uint8)index;
+        } else if (kind == SDLOP_GP_SOURCE_HAT && index >= 0 && index < j->num_hats) {
+            /* dpad directions come from a hat; the mapping path for those is
+             * the hat table, which is already the default. Keep it. */
+            continue;
+        }
+    }
+}
+
 static void sdloP_setup_gamepad(SDL_Joystick *j)
 {
     memset(j->gpad_axis, 0xff, sizeof(j->gpad_axis));
@@ -313,6 +354,12 @@ static void sdloP_setup_gamepad(SDL_Joystick *j)
         j->gpad_hat = 0;
     }
 #endif
+    /* A mapping the app stored for this GUID wins over the built-in table
+     * above; that table is only the fallback for pads nothing describes. This
+     * is the step that makes SDL_AddGamepadMappingsFromFile and
+     * SDL_SetGamepadMapping affect what a device reports, not just what
+     * SDL_GetGamepadMappings answers. */
+    sdloP_apply_stored_mapping(j);
 }
 
 /* Installed by the evdev backend (src/SDL_joystick_evdev.c). Kept as hooks
@@ -367,8 +414,13 @@ SDL_Joystick *SDLOP_JoystickAddDevice(const SDLop_JoystickDeviceDesc *desc, void
     /* Announce the device's sensors before the ADDED event goes out, so a
      * handler that reacts to the add can already query and enable them. */
     for (int i = 0; i < desc->num_sensors && i < (int)SDL_arraysize(desc->sensor_types); ++i) {
-        SDLOP_JoystickAddSensor(j, desc->sensor_types[i], desc->sensor_rate);
-        SDL_memcpy(j->sensors[i].codes, desc->sensor_codes[i], sizeof(j->sensors[i].codes));
+        SDLop_JoystickSensorInfo *announced =
+            SDLOP_JoystickAddSensor(j, desc->sensor_types[i], desc->sensor_rate);
+        /* Copy through the pointer that was returned, not through index i: the
+         * sensor that ends up holding this type need not be the i-th one. */
+        if (announced) {
+            SDL_memcpy(announced->codes, desc->sensor_codes[i], sizeof(announced->codes));
+        }
     }
     SDLOP_JoystickSetRumbleSupport(j, desc->has_rumble, desc->has_trigger_rumble);
     j->guid = SDLOP_CreateJoystickGUID(desc->bus, desc->vendor, desc->product, desc->version, desc->name);
@@ -604,29 +656,36 @@ bool SDLOP_JoystickTouchpadFinger(SDL_Joystick *joystick, int touchpad, int fing
     return true;
 }
 
-void SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate)
+SDLop_JoystickSensorInfo *SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate)
 {
     SDLop_JoystickSensorInfo *sensors;
+    SDLop_JoystickSensorInfo *existing;
 
     if (!SDLOP_JoystickValid(joystick) || type == SDL_SENSOR_UNKNOWN) {
-        return;
+        return NULL;
     }
     /* Announcing the same sensor twice would double every event, so the second
      * announcement only updates the rate. */
-    if (SDLOP_JoystickSensor(joystick, type)) {
-        SDLOP_JoystickSensor(joystick, type)->rate = rate;
-        return;
+    existing = SDLOP_JoystickSensor(joystick, type);
+    if (existing) {
+        existing->rate = rate;
+        return existing;
     }
     sensors = (SDLop_JoystickSensorInfo *)SDL_realloc(
         joystick->sensors, (size_t)(joystick->num_sensors + 1) * sizeof(*sensors));
     if (!sensors) {
-        return; /* out of memory: the device simply has no sensors */
+        return NULL; /* out of memory: the device simply has no sensors */
     }
     joystick->sensors = sensors;
     SDL_zero(joystick->sensors[joystick->num_sensors]);
     joystick->sensors[joystick->num_sensors].type = type;
     joystick->sensors[joystick->num_sensors].rate = rate;
     joystick->num_sensors++;
+    /* Returned so a caller that wants to fill in the axis codes does not have
+     * to index the array itself: one that reallocates (or refuses) leaves the
+     * caller's index pointing past the end, and one that matches an existing
+     * sensor leaves it pointing at a different type. */
+    return &joystick->sensors[joystick->num_sensors - 1];
 }
 
 void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
@@ -1830,14 +1889,39 @@ SDL_GamepadButtonLabel SDL_GetGamepadButtonLabelForType(SDL_GamepadType type, SD
 /* Gamepad: mappings                                                   */
 /* ------------------------------------------------------------------ */
 
-/* SDL_GetGamepadMapping() is a per-device accessor built from the live
- * joystick, not a lookup in the stored table, so it stays here. */
+/* SDL_GetGamepadMapping() answers with the mapping actually in force: the
+ * stored one when the app (or a loaded file) supplied one for this GUID, and
+ * the synthesised one otherwise. */
 char *SDL_GetGamepadMapping(SDL_Gamepad *gamepad)
 {
+    SDLop_GamepadMapping *stored;
+
     if (!SDLOP_GamepadValid(gamepad)) {
         return (sdloP_bad_gamepad(gamepad), NULL);
     }
+    stored = SDLOP_GamepadMappingForGUID(gamepad->joystick->guid);
+    if (stored) {
+        const char *text = SDLOP_GamepadMappingText(stored);
+        if (text) {
+            return SDL_strdup(text);
+        }
+    }
     return SDLOP_GamepadMappingString(gamepad->joystick);
+}
+
+/* Re-apply the stored mappings to every connected gamepad. Called when the
+ * table changes: without it a mapping added after the device was discovered
+ * would sit in the table until the device was unplugged, which is the
+ * "stored but never consulted" complaint in the review. */
+void SDLOP_RefreshGamepadMappings(void)
+{
+    SDL_LockJoysticks();
+    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+        if (j->is_gamepad) {
+            sdloP_setup_gamepad(j);
+        }
+    }
+    SDL_UnlockJoysticks();
 }
 
 /* The stored mapping table lives in src/SDL_gamepad_mapping.c and asks for a

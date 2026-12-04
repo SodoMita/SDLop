@@ -1059,8 +1059,14 @@ if(SDLop_BUILD_TESTS)
   else()
     set(SDLOP_PORTABLE_TESTS test_ring test_scancode test_events test_surface
         test_web test_keycodes test_layouts test_core test_main_callbacks
-        test_misc test_threads test_vt_mask test_fbdev_device test_options
+        test_misc test_threads test_vt_mask test_options
         test_dropin_compat test_iconv test_raw_translate test_dbus test_ime_dbus test_ime_txn)
+    # Both of these name a driver in SDL_VIDEODRIVER (or SDLOP_FBDEV_PATH) and
+    # fail on SDL_Init when that driver is not built, so they follow the
+    # switch the way test_gl follows GLESV2_FOUND.
+    if(SDL_FBDEV)
+      list(APPEND SDLOP_PORTABLE_TESTS test_fbdev_device)
+    endif()
   endif()
   foreach(t ${SDLOP_PORTABLE_TESTS})
     add_executable(${t} tests/${t}.c)
@@ -1070,7 +1076,7 @@ if(SDLop_BUILD_TESTS)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   set_tests_properties(test_core PROPERTIES RUN_SERIAL TRUE)
-  if(NOT WIN32)
+  if(NOT WIN32 AND TARGET test_fbdev_device)
     target_link_options(test_fbdev_device PRIVATE -Wl,--wrap=ioctl)
   endif()
 
@@ -1420,7 +1426,10 @@ if(SDLop_BUILD_TESTS)
     endif()
 
     # framebuffer (fbdev) driver: needs no device - SDLOP_FBDEV_DUMP makes the
-    # driver render into RAM and dump each presented frame as a PPM we check
+    # driver render into RAM and dump each presented frame as a PPM we check.
+    # Without SDL_FBDEV there is no driver to name, and the test fails on
+    # SDL_Init rather than skipping, so it is only registered when built.
+    if(SDL_FBDEV)
     add_executable(test_fbdev tests/test_fbdev.c)
     target_link_libraries(test_fbdev PRIVATE sdlop)
     target_include_directories(test_fbdev PRIVATE src)
@@ -1429,6 +1438,9 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_fbdev PROPERTIES
       ENVIRONMENT "SDLOP_DISABLE_RAW_INPUT=1;SDLOP_TEST_STRICT=1;SDLOP_FBDEV_SIZE=320x240;SDLOP_FBDEV_DUMP=${CMAKE_CURRENT_BINARY_DIR}/test_fbdev_frame.ppm"
       TIMEOUT 60)
+    else()
+      message(STATUS "SDL_FBDEV=OFF - skipping test_fbdev")
+    endif()
 
     add_executable(test_kmsdrm tests/test_kmsdrm.c)
     target_link_libraries(test_kmsdrm PRIVATE sdlop)
@@ -1464,8 +1476,12 @@ if(SDLop_BUILD_TESTS)
       message(STATUS "GLESv2 not found - skipping test_gl")
     endif()
 
-    # pointer lock integration test (runs against tests/mini_compositor.c)
-    if(WAYLAND_SERVER_FOUND)
+    # pointer lock integration test (runs against tests/mini_compositor.c).
+    # Needs both the server protocol library *and* the generated protocol
+    # sources, and those only exist when the driver is built: with
+    # -DSDL_WAYLAND=OFF WL_GEN_DIR is unset, so without this the all-off
+    # configure died in add_executable on a source called "//xdg-shell-...".
+    if(SDL_WAYLAND AND WAYLAND_SERVER_FOUND)
       add_executable(mini_compositor tests/mini_compositor.c
         ${WL_GEN_DIR}/xdg-shell-server-protocol.c
         ${WL_GEN_DIR}/pointer-constraints-server-protocol.c

@@ -239,7 +239,10 @@ SDL_Joystick *SDLOP_HidrawCreateJoystick(void *driverdata, const char *name,
 /* Sensor support. A backend announces its sensors once, at add time, then
  * feeds samples in. Frame values are in SDL_Sensor units: m/s^2 for an
  * accelerometer, rad/s for a gyroscope -- see SDL_sensor.h. */
-void SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate);
+/* Returns the sensor that now holds `type`, or NULL if it could not be added.
+ * Callers that fill in axis codes must use the returned pointer rather than an
+ * index into joystick->sensors. */
+SDLop_JoystickSensorInfo *SDLOP_JoystickAddSensor(SDL_Joystick *joystick, SDL_SensorType type, float rate);
 void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
                               Uint64 sensor_timestamp, const float *data, int num_values);
 SDLop_JoystickSensorInfo *SDLOP_JoystickSensor(SDL_Joystick *joystick, SDL_SensorType type);
@@ -293,7 +296,21 @@ char *SDLOP_GamepadMappingString(SDL_Joystick *joystick);
 SDL_Joystick *SDLOP_JoystickForGUID(SDL_GUID guid);
 
 SDLop_GamepadMapping *SDLOP_GamepadMappingForGUID(SDL_GUID guid);
+/* What a mapping binding points at (SDL3's a<N> / b<N> / h<N>.<M>). */
+#define SDLOP_GP_SOURCE_NONE   0xff
+#define SDLOP_GP_SOURCE_AXIS   0
+#define SDLOP_GP_SOURCE_BUTTON 1
+#define SDLOP_GP_SOURCE_HAT    2
+
 const char *SDLOP_GamepadMappingText(SDLop_GamepadMapping *mapping);
+/* Ask what a stored mapping binds one axis or button to. Returns false when the
+ * mapping does not name it. kind is SDLOP_GP_SOURCE_{AXIS,BUTTON,HAT}. */
+/* Re-run mapping setup on every connected gamepad, after the table changes. */
+void SDLOP_RefreshGamepadMappings(void);
+
+bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
+                                int control, int *kind, int *index,
+                                int *hat_mask, bool *inverted);
 void SDLOP_GamepadMappingsQuit(void);
 
 #endif /* sdloP_joystick_internal_h_ */

@@ -49,11 +49,26 @@ static const char *const sdlop_gp_button_names[] = {
 #define SDLOP_GP_AXIS_COUNT  ((int)SDL_arraysize(sdlop_gp_axis_names))
 #define SDLOP_GP_BUTTON_COUNT ((int)SDL_arraysize(sdlop_gp_button_names))
 
+/* One control's source, resolved from a binding like "a2" or "h0.1".
+ * Keeping this next to the text is what lets the mapping reach a device:
+ * the text alone is only good for answering SDL_GetGamepadMappings(). */
+typedef struct SDLop_MappingBinding
+{
+    Uint8 kind;       /* SDLOP_GP_SOURCE_* */
+    Uint8 index;      /* axis or button index, or the hat number */
+    Uint8 hat_mask;   /* SDL_HAT_UP/DOWN/LEFT/RIGHT for a hat */
+    bool inverted;    /* the trailing '~' */
+} SDLop_MappingBinding;
+
 typedef struct SDLop_GamepadMapping
 {
     SDL_GUID guid;
     char *text;          /* the whole mapping string, including the GUID */
     int priority;
+    /* Indexed by SDL_GamepadAxis / SDL_GamepadButton; 0xff in `kind` means
+     * the mapping does not name that control. */
+    SDLop_MappingBinding axis[SDL_GAMEPAD_AXIS_COUNT];
+    SDLop_MappingBinding button[SDL_GAMEPAD_BUTTON_COUNT];
     struct SDLop_GamepadMapping *next;
 } SDLop_GamepadMapping;
 
@@ -268,6 +283,127 @@ static bool sdlop_gp_parse(const char *mapping, SDL_GUID *guid)
 
 /* --- storage ---------------------------------------------------------- */
 
+/* Turn the validated binding list into per-control sources. Called only after
+ * sdlop_gp_validate_bindings() has accepted the string, so the shapes handled
+ * here are the ones that function allowed: [+-]a<N>[~], [+-]b<N>[~], h<N>.<M>[~]. */
+static void sdlop_gp_parse_bindings(const char *bindings, SDLop_GamepadMapping *m)
+{
+    const char *p = bindings;
+
+    while (p && *p) {
+        const char *field_end = SDL_strchr(p, ',');
+        const char *colon;
+        size_t name_len, value_len;
+        const char *v;
+        bool inverted = false, negated = false;
+        int control;
+
+        if (!field_end) {
+            field_end = p + SDL_strlen(p);
+        }
+        if (field_end == p) {
+            p = (*field_end) ? field_end + 1 : field_end;
+            continue;
+        }
+        colon = SDL_strchr(p, ':');
+        if (!colon || colon >= field_end) {
+            p = (*field_end) ? field_end + 1 : field_end;
+            continue;
+        }
+        name_len = (size_t)(colon - p);
+        v = colon + 1;
+        value_len = (size_t)(field_end - v);
+
+        /* skip the fields that are not bindings */
+        if ((name_len == 8 && SDL_strncasecmp(p, "platform", 8) == 0) ||
+            (name_len == 4 && SDL_strncasecmp(p, "hint", 4) == 0) ||
+            (name_len == 3 && SDL_strncasecmp(p, "crc", 3) == 0)) {
+            p = (*field_end) ? field_end + 1 : field_end;
+            continue;
+        }
+
+        /* strip the modifiers off the value */
+        if (value_len > 0 && (v[0] == '+' || v[0] == '-')) {
+            negated = (v[0] == '-');
+            ++v;
+            --value_len;
+        }
+        if (value_len > 0 && v[value_len - 1] == '~') {
+            inverted = true;
+            --value_len;
+        }
+        if (value_len == 0) {
+            p = (*field_end) ? field_end + 1 : field_end;
+            continue;
+        }
+
+        control = sdlop_gp_find_axis(p, name_len);
+        if (control >= 0) {
+            SDLop_MappingBinding *b = &m->axis[control];
+            if (v[0] == 'a') {
+                b->kind = (Uint8)SDLOP_GP_SOURCE_AXIS;
+                b->index = (Uint8)SDL_atoi(v + 1);
+            } else if (v[0] == 'b') {
+                /* A button bound to an axis is a digital source; the value
+                 * path turns it into full deflection. */
+                b->kind = (Uint8)SDLOP_GP_SOURCE_BUTTON;
+                b->index = (Uint8)SDL_atoi(v + 1);
+            } else {
+                /* An axis bound to a hat is accepted by the grammar but not
+                 * applied: a hat has no magnitude to give a stick or trigger.
+                 * Leaving it NONE keeps the honest answer ("this mapping does
+                 * not drive that axis") instead of inventing a value. */
+                b->kind = (Uint8)SDLOP_GP_SOURCE_NONE;
+            }
+            /* A half-axis ("+leftx" on one control, "-leftx" on another) needs
+             * a value transform this tree does not have; it is recorded and
+             * ignored rather than misread as the full axis. */
+            b->inverted = inverted || negated;
+            p = (*field_end) ? field_end + 1 : field_end;
+            continue;
+        }
+
+        control = sdlop_gp_find_button(p, name_len);
+        if (control >= 0) {
+            SDLop_MappingBinding *b = &m->button[control];
+            if (v[0] == 'b') {
+                b->kind = (Uint8)SDLOP_GP_SOURCE_BUTTON;
+                b->index = (Uint8)SDL_atoi(v + 1);
+            } else if (v[0] == 'a') {
+                /* An axis driving a button: press on the half past centre.
+                 * Recorded; the button path treats a mapped axis as digital. */
+                b->kind = (Uint8)SDLOP_GP_SOURCE_AXIS;
+                b->index = (Uint8)SDL_atoi(v + 1);
+            } else {
+                /* h<N>.<M>: dpad directions */
+                const char *dot = SDL_strchr(v, '.');
+                b->kind = (Uint8)SDLOP_GP_SOURCE_HAT;
+                b->index = (Uint8)SDL_atoi(v + 1);
+                b->hat_mask = dot ? (Uint8)SDL_atoi(dot + 1) : 0;
+            }
+            b->inverted = inverted;
+        }
+        p = (*field_end) ? field_end + 1 : field_end;
+    }
+}
+
+/* Reset every binding to "not named by this mapping". */
+static void sdlop_gp_clear_bindings(SDLop_GamepadMapping *m)
+{
+    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
+        m->axis[i].kind = (Uint8)SDLOP_GP_SOURCE_NONE;
+        m->axis[i].index = 0;
+        m->axis[i].hat_mask = 0;
+        m->axis[i].inverted = false;
+    }
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
+        m->button[i].kind = (Uint8)SDLOP_GP_SOURCE_NONE;
+        m->button[i].index = 0;
+        m->button[i].hat_mask = 0;
+        m->button[i].inverted = false;
+    }
+}
+
 static int sdlop_gp_add(const char *mapping, int priority)
 {
     SDL_GUID guid;
@@ -294,6 +430,14 @@ static int sdlop_gp_add(const char *mapping, int priority)
                 SDL_free(entry->text);
                 entry->text = copy;
                 entry->priority = priority;
+                /* The new text may drive different controls than the old one,
+                 * so the resolved bindings are rebuilt rather than merged. */
+                sdlop_gp_clear_bindings(entry);
+                {
+                    const char *bindings = SDL_strchr(mapping, ',');
+                    bindings = bindings ? SDL_strchr(bindings + 1, ',') : NULL;
+                    sdlop_gp_parse_bindings(bindings ? bindings + 1 : NULL, entry);
+                }
             }
             return 0;
         }
@@ -309,6 +453,12 @@ static int sdlop_gp_add(const char *mapping, int priority)
         return -1;
     }
     entry->guid = guid;
+    sdlop_gp_clear_bindings(entry);
+    {
+        const char *bindings = SDL_strchr(mapping, ',');
+        bindings = bindings ? SDL_strchr(bindings + 1, ',') : NULL;
+        sdlop_gp_parse_bindings(bindings ? bindings + 1 : NULL, entry);
+    }
     entry->priority = priority;
     entry->next = sdlop_gp_mappings;
     sdlop_gp_mappings = entry;
@@ -330,6 +480,48 @@ const char *SDLOP_GamepadMappingText(SDLop_GamepadMapping *mapping)
     return mapping ? mapping->text : NULL;
 }
 
+/* What `mapping` says about one control, or false when it does not name it.
+ * `kind` is one of the SDLOP_GP_SOURCE_* values. This is the query that lets
+ * device setup put a stored mapping to work; without it the table was only
+ * ever text. */
+bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
+                                int control, int *kind, int *index,
+                                int *hat_mask, bool *inverted)
+{
+    const SDLop_MappingBinding *b;
+
+    if (!mapping || control < 0) {
+        return false;
+    }
+    if (is_axis) {
+        if (control >= SDL_GAMEPAD_AXIS_COUNT) {
+            return false;
+        }
+        b = &mapping->axis[control];
+    } else {
+        if (control >= SDL_GAMEPAD_BUTTON_COUNT) {
+            return false;
+        }
+        b = &mapping->button[control];
+    }
+    if (b->kind == SDLOP_GP_SOURCE_NONE) {
+        return false;
+    }
+    if (kind) {
+        *kind = (int)b->kind;
+    }
+    if (index) {
+        *index = (int)b->index;
+    }
+    if (hat_mask) {
+        *hat_mask = (int)b->hat_mask;
+    }
+    if (inverted) {
+        *inverted = b->inverted;
+    }
+    return true;
+}
+
 void SDLOP_GamepadMappingsQuit(void)
 {
     while (sdlop_gp_mappings) {
@@ -344,7 +536,13 @@ void SDLOP_GamepadMappingsQuit(void)
 
 int SDL_AddGamepadMapping(const char *mapping)
 {
-    return sdlop_gp_add(mapping, SDLOP_GAMEPAD_MAPPING_PRIORITY_API);
+    {
+        const int rc = sdlop_gp_add(mapping, SDLOP_GAMEPAD_MAPPING_PRIORITY_API);
+        if (rc >= 0) {
+            SDLOP_RefreshGamepadMappings();
+        }
+        return rc;
+    }
 }
 
 int SDL_AddGamepadMappingsFromFile(const char *file)
@@ -377,6 +575,10 @@ int SDL_AddGamepadMappingsFromFile(const char *file)
         }
     }
     fclose(f);
+    if (added > 0) {
+        /* One refresh for the whole file rather than one per line. */
+        SDLOP_RefreshGamepadMappings();
+    }
     return added;
 }
 
@@ -485,5 +687,11 @@ bool SDL_SetGamepadMapping(SDL_JoystickID instance_id, const char *mapping)
     if (SDL_memcmp(&guid, &j->guid, sizeof(guid)) != 0) {
         return SDL_SetError("Mapping GUID does not match the joystick");
     }
-    return sdlop_gp_add(mapping, SDLOP_GAMEPAD_MAPPING_PRIORITY_API) >= 0;
+    {
+        const bool ok = sdlop_gp_add(mapping, SDLOP_GAMEPAD_MAPPING_PRIORITY_API) >= 0;
+        if (ok) {
+            SDLOP_RefreshGamepadMappings();
+        }
+        return ok;
+    }
 }

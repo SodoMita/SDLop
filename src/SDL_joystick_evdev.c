@@ -247,12 +247,25 @@ static SDLOP_RejectedDevice *rejected;
 /* The kernel's own unit, as SDL3's evdev backend uses it
  * (src/joystick/linux/SDL_sysjoystick.c: values are scaled by
  * absinfo.resolution, gravity being 9.80665 m/s^2 and a degree pi/180 rad).
- * Only the defaults are defined here; a device that reports its resolution
- * gets that instead. */
+ *
+ * absinfo.resolution is in the *kernel's* units per count, i.e. m/s^2 per
+ * count for an accelerometer, and the kernel drivers for the pads we care
+ * about never fill it in: hid-playstation creates the sensor node with
+ * input_set_abs_params(sensors, ABS_X, -DS_ACC_RANGE, DS_ACC_RANGE, 16, 0),
+ * and the 5th and 6th arguments are fuzz and flat, not resolution -- the
+ * absinfo.resolution that EVIOCGABS returns is left at 0. So the default
+ * matters for every real DualShock/DualSense pad, not just for odd ones.
+ *
+ * Both are 8192 counts per g and 1024 counts per deg/s on the DS4 and the
+ * DS5 (DS_ACC_RES_PER_G / DS4_ACC_RES_PER_G), and the nodes are declared
+ * +-32768 counts, so full scale is 4g and 2048 deg/s. Dividing by the
+ * counts-per-unit above therefore needs 8192 and 1024. */
 #define SDLOP_EVDEV_STANDARD_GRAVITY 9.80665f
 #define SDLOP_EVDEV_DEG2RAD          0.017453292519943295f
-#define SDLOP_EVDEV_ACCEL_RES_DEFAULT 1.0f   /* 1 LSB = 1 m/s^2 */
-#define SDLOP_EVDEV_GYRO_RES_DEFAULT  1.0f   /* 1 LSB = 1 deg/s */
+/* The divisor below is counts per unit, matching the units absinfo carries
+ * (which the drivers above leave at 0, hence these). */
+#define SDLOP_EVDEV_ACCEL_RES_DEFAULT 8192.0f  /* counts per g */
+#define SDLOP_EVDEV_GYRO_RES_DEFAULT  1024.0f  /* counts per deg/s */
 
 static bool bit_set(const Uint8 *bits, size_t bytes, unsigned int bit)
 {
@@ -374,15 +387,27 @@ static bool probe_device(const char *path, bool fd_writable, SDLop_JoystickDevic
      *
      *   accelerometer: ABS_X/Y/Z *and* INPUT_PROP_ACCELEROMETER. Without the
      *     kernel's own flag, ABS_X/Y/Z are simply the left stick.
-     *   gyroscope: ABS_RX/RY/RZ.
+     *   gyroscope: ABS_RX/RY/RZ *and* the same INPUT_PROP_ACCELEROMETER tag.
      *
-     * The gyro rule does mean a genuine right stick on ABS_RX/RY/RZ shows up
-     * as a sensor instead of an axis -- that is the same reading SDL3's evdev
-     * backend takes, since it also treats AXIS_RX/RY/RZ as gyro. A node whose
-     * ABS_X/Y are tagged as an accelerometer is unambiguous either way.
+     * The gyro needs the property tag for the same reason the accelerometer
+     * does, and an earlier version of this rule did not require it. "The node
+     * has ABS_RX/RY/RZ" means nothing on its own: xpad (drivers/input/
+     * joystick/xpad.c, xpad_abs + xpad_abs_triggers) exports exactly
+     * ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ for a wired Xbox 360 pad,
+     * where RX/RY are the right stick and RZ is the right trigger. Treating
+     * those as a gyro deleted the right stick of the single most common pad on
+     * Linux -- the camera axis in most games -- and additionally made
+     * SDL_GamepadHasSensor(GYRO) report true on a pad with no gyro at all.
      *
-     * Getting this wrong is expensive: an axis dropped here stops working
-     * entirely, whereas a sensor left unrecognised only stays unsupported. */
+     * SDL3 uses ABS_RX/RY/RZ for the gyro too, but it reads the *paired sensor
+     * node* (linux/SDL_sysjoystick.c:1417-1446), never the pad's own node,
+     * which is why the same rule is safe there and was not safe here. On stock
+     * Linux a DualShock's IMU is behind hidraw anyway, not on an evdev node.
+     *
+     * Getting this wrong is expensive in both directions, and not equally: an
+     * axis dropped here stops working entirely, whereas a sensor left
+     * unrecognised only stays unsupported. So when a node is ambiguous, keep
+     * the axis. */
     bool sensor_axis[ABS_CNT];
     SDL_zero(sensor_axis);
     {
@@ -402,7 +427,9 @@ static bool probe_device(const char *path, bool fd_writable, SDLop_JoystickDevic
         if (has_xyz && accel_prop) {
             sensor_axis[ABS_X] = sensor_axis[ABS_Y] = sensor_axis[ABS_Z] = true;
         }
-        if (has_rxyz) {
+        /* Same tag required. Without it these three codes are a right stick and
+         * a trigger far more often than they are a gyroscope. */
+        if (has_rxyz && accel_prop) {
             sensor_axis[ABS_RX] = sensor_axis[ABS_RY] = sensor_axis[ABS_RZ] = true;
         }
     }

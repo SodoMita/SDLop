@@ -65,12 +65,15 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 #define SDLOP_HIDRAW_MAX_DEVICES 16
 #define SDLOP_HIDRAW_DIR "/dev"
 #define SDLOP_HIDRAW_SYSFS "/sys/class/hidraw"
+/* How often the class directory is re-read when there is no inotify watch to
+ * tell us it changed. With a watch this is never hit in the normal case. */
 #define SDLOP_HIDRAW_RESCAN_NS (3000ull * 1000000ull)
 #define SDLOP_HIDRAW_READS_PER_PUMP 8
 /* The largest report this backend writes is the 78-byte Bluetooth effect
@@ -107,6 +110,10 @@ typedef struct SDLOP_HidrawDevice
 static SDLOP_HidrawDevice *hidraw_devices;
 static bool hidraw_initialized;
 static Uint64 hidraw_last_scan_ns;
+/* Watches the class directory so a pad plugged in is seen at the next pump
+ * rather than up to RESCAN_NS later, and so an idle pump costs no syscalls.
+ * Falls back to the timed rescan when inotify is unavailable. */
+static int hidraw_inotify_fd = -1;
 static Uint8 hidraw_inbuf[512];
 
 /* Provided by SDL_joystick_evdev.c. */
@@ -347,6 +354,53 @@ static void hidraw_close_and_remove(SDLOP_HidrawDevice *dev)
 /* Backend entry points, called from SDLop_core.c                             */
 /* ------------------------------------------------------------------------- */
 
+/* Watch /sys/class/hidraw so device arrival is noticed immediately instead of
+ * on the next timed rescan. A miss here is not fatal: the timed rescan in
+ * SDLOP_HidrawPump still runs. */
+static void hidraw_init_watch(void)
+{
+    if (hidraw_inotify_fd >= 0) {
+        return;
+    }
+    hidraw_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (hidraw_inotify_fd < 0) {
+        return;
+    }
+    if (inotify_add_watch(hidraw_inotify_fd, SDLOP_HIDRAW_SYSFS,
+                          IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB) < 0) {
+        close(hidraw_inotify_fd);
+        hidraw_inotify_fd = -1;
+    }
+}
+
+static void hidraw_quit_watch(void)
+{
+    if (hidraw_inotify_fd >= 0) {
+        close(hidraw_inotify_fd);
+        hidraw_inotify_fd = -1;
+    }
+}
+
+/* True when the class directory changed since the last call. Drains the watch
+ * so one lost event does not cause a rescan on every pump. */
+static bool hidraw_watch_fired(void)
+{
+    bool fired = false;
+    char buf[4096];
+
+    if (hidraw_inotify_fd < 0) {
+        return false;
+    }
+    for (;;) {
+        ssize_t got = read(hidraw_inotify_fd, buf, sizeof(buf));
+        if (got <= 0) {
+            break;
+        }
+        fired = true;
+    }
+    return fired;
+}
+
 bool SDLOP_HidrawInit(void)
 {
     if (hidraw_initialized) {
@@ -354,6 +408,7 @@ bool SDLOP_HidrawInit(void)
     }
     hidraw_initialized = true;
     hidraw_last_scan_ns = 0;
+    hidraw_init_watch();
     hidraw_open_all();
     return true;
 }
@@ -363,6 +418,7 @@ void SDLOP_HidrawQuit(void)
     while (hidraw_devices) {
         hidraw_close_and_remove(hidraw_devices);
     }
+    hidraw_quit_watch();
     hidraw_initialized = false;
 }
 
@@ -380,8 +436,12 @@ void SDLOP_HidrawPump(void)
     if (!hidraw_initialized) {
         return;
     }
-    if (hidraw_last_scan_ns == 0 ||
-        SDL_GetTicksNS() - hidraw_last_scan_ns > SDLOP_HIDRAW_RESCAN_NS) {
+    /* With a watch, a rescan happens when the directory changes (and, rarely,
+     * when events were dropped). Without one, fall back to the timed rescan
+     * that costs an opendir() and a uevent read per node every few seconds. */
+    if (hidraw_last_scan_ns == 0 || hidraw_watch_fired() ||
+        (hidraw_inotify_fd < 0 &&
+         SDL_GetTicksNS() - hidraw_last_scan_ns > SDLOP_HIDRAW_RESCAN_NS)) {
         hidraw_open_all();
     }
 
@@ -506,20 +566,32 @@ SDL_Joystick *SDLOP_HidrawCreateJoystick(void *driverdata, const char *name,
     desc.is_gamepad = true;
     desc.gamepad_type = SDL_GAMEPAD_TYPE_STANDARD;
     desc.num_axes = SDL_GAMEPAD_AXIS_COUNT;
-    /* A DualSense Edge has two paddles in addition to the standard set; the
-     * enum is the same width either way, so this only decides how many of
-     * those slots are reported as present. */
+    /* Every slot of the enum is declared present, for every model. That is
+     * slightly generous: a DS4 has no microphones, paddles or mute button, and
+     * a standard DualSense has no paddles, so SDL_GamepadHasButton() answers
+     * true for a few controls the pad cannot send. It is not a source of
+     * phantom presses -- the parser leaves a button the model lacks at false,
+     * and SDLOP_JoystickSendButton() drops an unchanged value -- but it is a
+     * known looseness rather than a decision, and narrowing it needs a
+     * per-model present-mask that only real hardware can confirm. Recorded
+     * here so the next reader does not mistake it for a guarantee. */
     desc.num_buttons = SDL_GAMEPAD_BUTTON_COUNT;
     desc.num_hats = 1;
     desc.has_rumble = true;
-    /* The pads have one touchpad and both a gyro and an accelerometer; announce
-     * them up front so an application can query them before the first report
-     * arrives. */
+    /* Both pads carry a gyro and an accelerometer, so both are announced up
+     * front and a query works before the first report arrives. The rate is the
+     * DS4's USB report interval; a DualSense reports faster and this is a
+     * nominal figure, not a measurement -- SDL3 reports 0 for a rate the
+     * transport cannot state, and this could follow it once someone has
+     * measured a real pad. */
     desc.num_sensors = 2;
     desc.sensor_types[0] = SDL_SENSOR_ACCEL;
     desc.sensor_types[1] = SDL_SENSOR_GYRO;
-    desc.sensor_rate = 250.0f; /* DS4 USB report rate; DS5 is faster */
-    /* No evdev codes on this transport. */
+    desc.sensor_rate = 250.0f;
+    /* This transport has no evdev codes: the reports are already decoded into
+     * gamepad controls, so identity mapping is what both tables below mean.
+     * sensor_codes[] is left zeroed and unused on purpose -- there is no ABS_*
+     * code behind a HID report, so filling it in would be an invention. */
     desc.identity_codes = true;
 
     joystick = SDLOP_JoystickAddDevice(&desc, driverdata);
@@ -527,14 +599,24 @@ SDL_Joystick *SDLOP_HidrawCreateJoystick(void *driverdata, const char *name,
         return NULL;
     }
 
-    /* Everything is present and mapped: this device is a standard gamepad. */
+    /* Everything is present and mapped: this device is a standard gamepad.
+     * Only fill in slots the setup above left unbound, so a mapping the app
+     * stored for this GUID survives -- writing the identity table over it
+     * unconditionally is what would make SDL_AddGamepadMapping a no-op on a
+     * hidraw pad. */
     for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
-        joystick->gpad_axis[a] = (Uint8)a;
+        if (joystick->gpad_axis[a] == 0xff) {
+            joystick->gpad_axis[a] = (Uint8)a;
+        }
     }
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
-        joystick->gpad_button[b] = (Uint8)b;
+        if (joystick->gpad_button[b] == 0xff) {
+            joystick->gpad_button[b] = (Uint8)b;
+        }
     }
-    joystick->gpad_hat = 0;
+    if (joystick->gpad_hat < 0) {
+        joystick->gpad_hat = 0;
+    }
 
     SDLOP_JoystickAddTouchpad(joystick, 2);
     SDLOP_JoystickSetRumbleDevice(joystick, hidraw_rumble, hidraw_led, hidraw_effect);

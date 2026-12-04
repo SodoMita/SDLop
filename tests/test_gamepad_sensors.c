@@ -41,6 +41,8 @@
 
 #define SENSOR_PAD "SDLop Test Motion Gamepad"
 #define PLAIN_PAD  "SDLop Test Plain Gamepad"
+/* Shaped like what xpad advertises for a wired Xbox 360 pad. */
+#define XPAD_PAD   "SDLop Test xpad-shaped Gamepad"
 
 static int failures;
 
@@ -172,6 +174,21 @@ int main(int argc, char **argv)
     static const uint16_t pad_buttons[] = { BTN_GAMEPAD, BTN_SOUTH, BTN_EAST, BTN_TL, BTN_START };
     /* An ordinary pad: ABS_X/Y are the left stick, nothing is tagged. */
     static const uint16_t plain_axes[] = { ABS_X, ABS_Y };
+    /* xpad's exact axis set for a wired Xbox 360 pad (drivers/input/joystick/
+     * xpad.c, xpad_abs + xpad_abs_triggers): the right stick is ABS_RX/RY and
+     * the right trigger is ABS_RZ, with no INPUT_PROP_ACCELEROMETER anywhere.
+     * This is the fixture that was missing -- the "plain" pad above declares
+     * only ABS_X/Y, so the case that matters, a pad whose right stick lives on
+     * the gyro codes, was never exercised, and a rule that ate that right
+     * stick passed the suite. */
+    static const uint16_t xpad_axes[] = { ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ };
+    static const uint16_t xpad_buttons[] = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR,
+                                             BTN_START, BTN_SELECT, BTN_MODE,
+                                             BTN_THUMBL, BTN_THUMBR };
+    UInputDevice *xpad = uinput_synth_create_joystick_props(XPAD_PAD, xpad_axes,
+                                                           (int)SDL_arraysize(xpad_axes),
+                                                           xpad_buttons, (int)SDL_arraysize(xpad_buttons),
+                                                           false);
 
     UInputDevice *pad = uinput_synth_create_joystick_props(SENSOR_PAD, motion_axes,
                                                            (int)SDL_arraysize(motion_axes),
@@ -197,9 +214,10 @@ int main(int argc, char **argv)
     }
     drain_events();
 
-    SDL_JoystickID pad_id = 0, plain_id = 0;
+    SDL_JoystickID pad_id = 0, plain_id = 0, xpad_id = 0;
     if (!wait_for_gamepad(SENSOR_PAD, &pad_id, 3000) ||
-        !wait_for_gamepad(PLAIN_PAD, &plain_id, 3000)) {
+        !wait_for_gamepad(PLAIN_PAD, &plain_id, 3000) ||
+        !wait_for_gamepad(XPAD_PAD, &xpad_id, 3000)) {
         printf("NOTE: device not enumerated; udev is not running here, so the "
                "/dev/input/eventN node is only reachable from a root process "
                "(pass the test through sudo to exercise this path)\n");
@@ -210,14 +228,18 @@ int main(int argc, char **argv)
      * briefly. */
     SDL_Gamepad *gp = NULL;
     SDL_Gamepad *plain_gp = NULL;
-    for (int attempt = 0; attempt < 100 && (!gp || !plain_gp); ++attempt) {
+    SDL_Gamepad *xpad_gp = NULL;
+    for (int attempt = 0; attempt < 100 && (!gp || !plain_gp || !xpad_gp); ++attempt) {
         if (!gp && find_id_by_name(SENSOR_PAD)) {
             gp = SDL_OpenGamepad(find_id_by_name(SENSOR_PAD));
         }
         if (!plain_gp && find_id_by_name(PLAIN_PAD)) {
             plain_gp = SDL_OpenGamepad(find_id_by_name(PLAIN_PAD));
         }
-        if (gp && plain_gp) {
+        if (!xpad_gp && find_id_by_name(XPAD_PAD)) {
+            xpad_gp = SDL_OpenGamepad(find_id_by_name(XPAD_PAD));
+        }
+        if (gp && plain_gp && xpad_gp) {
             break;
         }
         SDL_PumpEvents();
@@ -225,7 +247,7 @@ int main(int argc, char **argv)
     }
     pad_id = gp ? SDL_GetGamepadID(gp) : 0;
     plain_id = plain_gp ? SDL_GetGamepadID(plain_gp) : 0;
-    if (!gp || !plain_gp) {
+    if (!gp || !plain_gp || !xpad_gp) {
         /* Not a failure of the code under test: without udev the kernel leaves
          * /dev/input/eventN root-only, so an unprivileged run cannot open it.
          * Say so and skip, the same way the other evdev tests do. */
@@ -233,6 +255,7 @@ int main(int argc, char **argv)
                "to exercise this path without udev\n", SDL_GetError());
         SDL_CloseGamepad(gp);
         SDL_CloseGamepad(plain_gp);
+        SDL_CloseGamepad(xpad_gp);
         goto cleanup;
     }
 
@@ -250,6 +273,26 @@ int main(int argc, char **argv)
           "an untagged ABS_X/Y/Z pair is the left stick, not an accelerometer");
     CHECK(SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(plain_gp)) == 2,
           "an ordinary pad must keep both of its axes");
+
+    /* ---- the xpad-shaped pad: a right stick that must not become a gyro ----
+     *
+     * This is the regression the "plain" pad above cannot see. ABS_RX/RY/RZ
+     * appear on the most common pad on the platform and mean right stick X,
+     * right stick Y and right trigger. If they are read as a gyroscope, the
+     * camera axis disappears and the pad reports a sensor it does not have. */
+    CHECK(SDL_GamepadHasSensor(xpad_gp, SDL_SENSOR_GYRO) == false,
+          "ABS_RX/RY/RZ with no accelerometer property is a right stick, not a gyro");
+    CHECK(SDL_GamepadHasSensor(xpad_gp, SDL_SENSOR_ACCEL) == false,
+          "an untagged pad must not report an accelerometer either");
+    CHECK(SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(xpad_gp)) == 6,
+          "an xpad-shaped pad must keep all six of its axes, got %d",
+          SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(xpad_gp)));
+    CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTX) == true,
+          "the right stick X must survive -- without it the camera is unplayable");
+    CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTY) == true,
+          "the right stick Y must survive");
+    CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == true,
+          "ABS_RZ must stay the right trigger on an xpad-shaped pad");
 
     CHECK(SDL_GamepadSensorEnabled(gp, SDL_SENSOR_GYRO) == false,
           "sensors must start disabled");
@@ -272,11 +315,11 @@ int main(int argc, char **argv)
     CHECK(SDL_GamepadSensorEnabled(gp, SDL_SENSOR_GYRO) == true,
           "the enabled flag must stick");
 
-    /* A quarter turn: 16384 of 32767 is half of full scale, so 1.0 rad/s; a
-     * third of that on Y, and -1.0 on Z. */
-    CHECK(uinput_synth_abs(pad, ABS_RX, 8192), "could not inject ABS_RX");
-    CHECK(uinput_synth_abs(pad, ABS_RY, 4096), "could not inject ABS_RY");
-    CHECK(uinput_synth_abs(pad, ABS_RZ, -16384), "could not inject ABS_RZ");
+    /* 1024 counts is one degree per second on a PS sensor node, so 1024 on
+     * X is 1 deg/s, half that on Y, and -2 deg/s on Z. */
+    CHECK(uinput_synth_abs(pad, ABS_RX, 1024), "could not inject ABS_RX");
+    CHECK(uinput_synth_abs(pad, ABS_RY, 512), "could not inject ABS_RY");
+    CHECK(uinput_synth_abs(pad, ABS_RZ, -2048), "could not inject ABS_RZ");
     CHECK(uinput_synth_syn(pad), "could not inject SYN_REPORT");
 
     float data[3] = { 0.0f, 0.0f, 0.0f };
@@ -285,17 +328,16 @@ int main(int argc, char **argv)
     CHECK(got, "no SDL_EVENT_GAMEPAD_SENSOR_UPDATE for the gyroscope");
     if (got) {
         CHECK(num_values == 3, "a gyro sample carries three values, got %d", num_values);
-        /* The synth leaves absinfo.resolution at 0, so the backend's 1 deg/s
-         * default applies and the value is raw*pi/180: 8192 counts is about
-         * 143 rad/s, 4096 about 71, -16384 about -286. Checking the ratio is
-         * what matters: it proves the sample is the code's value, not a
-         * constant or another axis. */
-        CHECK(data[0] > 0.0f, "ABS_RX must give a positive rate, got %f", data[0]);
-        CHECK(data[1] > 0.0f && data[1] < data[0], "ABS_RY must be positive and smaller: %f vs %f",
-              data[1], data[0]);
-        CHECK(data[2] < 0.0f, "ABS_RZ must be negative, got %f", data[2]);
-        CHECK(approx(data[0] * 0.5f, data[1]), "ABS_RY is half of ABS_RX: %f vs %f", data[1], data[0]);
-        CHECK(approx(data[2], data[0] * -2.0f), "ABS_RZ is -2x ABS_RX: %f vs %f", data[2], data[0]);
+        /* A rate in rad/s, scaled from the kernel's counts: 1024 counts is
+         * 1 deg/s is pi/180 rad/s. Checking the ratio proves the sample is
+         * the code's value and not a constant or another axis. */
+        const float deg2rad = 0.017453292519943295f;
+        CHECK(approx(data[0], deg2rad),
+              "1024 counts must be 1 deg/s in rad/s, got %f", data[0]);
+        CHECK(approx(data[1], deg2rad * 0.5f),
+              "512 counts must be half a degree per second, got %f", data[1]);
+        CHECK(approx(data[2], deg2rad * -2.0f),
+              "2048 counts must be -2 deg/s, got %f", data[2]);
     }
 
     /* ---- the same sample is readable without an event ---- */
@@ -315,8 +357,11 @@ int main(int argc, char **argv)
     /* ---- the accelerometer reports m/s^2, not the raw axis number ---- */
     CHECK(SDL_SetGamepadSensorEnabled(gp, SDL_SENSOR_ACCEL, true) == true,
           "enabling the accelerometer must succeed");
-    /* Gravity, full scale on X: half of 32767 is half of the 2g range. */
-    CHECK(uinput_synth_abs(pad, ABS_X, 16383), "could not inject ABS_X");
+    /* A pad lying still on a table: gravity is the only acceleration, so
+     * the up axis must read 1 g. 8192 counts is one g because that is what
+     * the kernel driver puts there (DS_ACC_RES_PER_G in hid-playstation.c);
+     * this number comes from the device, not from our conversion. */
+    CHECK(uinput_synth_abs(pad, ABS_X, 8192), "could not inject ABS_X");
     CHECK(uinput_synth_abs(pad, ABS_Y, 0), "could not inject ABS_Y");
     CHECK(uinput_synth_abs(pad, ABS_Z, 0), "could not inject ABS_Z");
     CHECK(uinput_synth_syn(pad), "could not inject SYN_REPORT for the accel");
@@ -325,13 +370,30 @@ int main(int argc, char **argv)
         bool acc_got = wait_for_sensor_event(pad_id, SDL_SENSOR_ACCEL, acc, NULL, 2000);
         CHECK(acc_got, "no SDL_EVENT_GAMEPAD_SENSOR_UPDATE for the accelerometer");
         if (acc_got) {
-            /* The synth leaves absinfo.resolution at 0, so the backend's 1 m/s^2
-         * default applies and 16383 counts is 16383 m/s^2. What matters is
-         * that the accelerometer path produces the *code's* value (and not
-         * the gyro's), so compare against the expected magnitude. */
-            CHECK(approx(acc[0], 16383.0f * 9.80665f),
-                  "ABS_X 16383 should be ~16383 g at 1 m/s^2/LSB, got %f", acc[0]);
+            /* The assertion a human can check without reading the code:
+             * a pad at rest reads 1 g, 9.8 m/s^2. The old expectation here
+             * was 16383 * 9.80665 = 160476 m/s^2, which was that many g. */
+            CHECK(approx(acc[0], SDL_STANDARD_GRAVITY),
+                  "a pad lying still must read one g (%.2f m/s^2) on its "
+                  "up axis, got %f -- that is %.0f g",
+                  SDL_STANDARD_GRAVITY, acc[0], acc[0] / SDL_STANDARD_GRAVITY);
             CHECK(acc[1] == 0.0f, "ABS_Y 0 should be 0, got %f", acc[1]);
+            CHECK(acc[2] == 0.0f, "ABS_Z 0 should be 0, got %f", acc[2]);
+        }
+    }
+
+    /* And full scale is 4g, the range the PS drivers declare. */
+    CHECK(uinput_synth_abs(pad, ABS_X, 32767), "could not inject ABS_X max");
+    CHECK(uinput_synth_syn(pad), "could not inject SYN_REPORT for the accel max");
+    {
+        float acc[3] = { 0.0f, 0.0f, 0.0f };
+        bool acc_got = wait_for_sensor_event(pad_id, SDL_SENSOR_ACCEL, acc, NULL, 2000);
+        CHECK(acc_got, "no sample for the accelerometer at full scale");
+        if (acc_got) {
+            CHECK(acc[0] > 3.9f * SDL_STANDARD_GRAVITY &&
+                  acc[0] < 4.1f * SDL_STANDARD_GRAVITY,
+                  "full scale must be 4g (%.1f m/s^2), got %f",
+                  4.0f * SDL_STANDARD_GRAVITY, acc[0]);
         }
     }
 
@@ -355,7 +417,16 @@ int main(int argc, char **argv)
         CHECK(axis_event, "an ordinary pad's ABS_X must still produce a leftx motion");
     }
 
-    /* ---- disabling stops events; the last sample stays readable ---- */
+    /* ---- disabling stops *events*; the sample stream itself keeps running ----
+     *
+     * This is deliberate and is not the same as SDL3's Linux backend, where
+     * enabling a sensor is what opens the node (LINUX_JoystickSetSensorsEnabled,
+     * SDL_sysjoystick.c:1700-1725). Here the evdev fd is already open for the
+     * pad's sticks, a sensor node costs no extra fd, and there is nothing to
+     * power down, so only the event is gated. What that means in practice: a
+     * disabled sensor still records, and reading it after enabling returns the
+     * newest reading rather than a stale one. The checks below assert exactly
+     * that -- no event while disabled, current data still readable. */
     drain_events();
     CHECK(SDL_SetGamepadSensorEnabled(gp, SDL_SENSOR_GYRO, false) == true,
           "disabling a present sensor must succeed");
@@ -367,7 +438,13 @@ int main(int argc, char **argv)
     {
         float last[3] = { 0.0f, 0.0f, 0.0f };
         CHECK(SDL_GetGamepadSensorData(gp, SDL_SENSOR_GYRO, last, 3) == true,
-              "SDL3 stores samples even while disabled; reading must still work");
+              "samples keep being stored while disabled, so a later read works");
+        /* The strongest form of "the stream was not gated": the value read
+         * while disabled is the one just injected (0 deg/s on ABS_RX), not the
+         * last value from before the disable. */
+        CHECK(last[0] > -0.001f && last[0] < 0.001f,
+              "the reading must be the new sample (0 deg/s), not the "
+              "pre-disable one: %f", last[0]);
     }
 
     /* ---- a pad with no sensors refuses properly ---- */
@@ -379,10 +456,83 @@ int main(int argc, char **argv)
     CHECK(SDL_GetGamepadSensorDataRate(plain_gp, SDL_SENSOR_GYRO) == 0.0f,
           "a pad with no sensors reports a rate of 0");
 
-    /* ---- nothing above leaks into a closed handle's behaviour ---- */
+    /* ---- a stored mapping reaches the device, not just the table ----
+     *
+     * The review's point 2: before this, SDL_AddGamepadMapping() was accepted,
+     * stored, listed by SDL_GetGamepadMappings() and then ignored -- live
+     * devices kept the built-in ABS_* table. These checks fail if the mapping
+     * is stored but never applied, which is the state the review found. */
+    {
+        char guid[64];
+        char mapping[256];
+        SDL_GUID xpad_guid = SDL_GetJoystickGUIDForID(SDL_GetGamepadID(xpad_gp));
+        SDL_GUIDToString(xpad_guid, guid, sizeof(guid));
+        /* The backend lists axes in code order (ABS_X, ABS_Y, ABS_Z, ABS_RX,
+         * ABS_RY, ABS_RZ), so on this fixture LEFTX is index 0, ABS_Z is 2 and
+         * ABS_RX is 3. Swap the two sticks: leftx now comes from ABS_RX. */
+        SDL_snprintf(mapping, sizeof(mapping),
+                     "%s,Swapped Pad,leftx:a3,lefty:a4,rightx:a0,righty:a1,"
+                     "lefttrigger:a2,righttrigger:a5,"
+                     "a:b0,b:b1,x:b2,y:b3,back:b7,start:b6,guide:b8,"
+                     "leftshoulder:b4,rightshoulder:b5,leftstick:b9,rightstick:b10",
+                     guid);
+        CHECK(SDL_AddGamepadMapping(mapping) == 1,
+              "a mapping for the device's own GUID must be accepted");
+
+        /* The stored text is what SDL_GetGamepadMapping now reports. */
+        char *in_force = SDL_GetGamepadMapping(xpad_gp);
+        CHECK(in_force != NULL && SDL_strstr(in_force, "Swapped Pad") != NULL,
+              "SDL_GetGamepadMapping must report the mapping in force, got %s",
+              in_force ? in_force : "(null)");
+        SDL_free(in_force);
+
+        /* Close and reopen so setup runs again with the mapping in place. */
+        SDL_JoystickID xpad_instance = SDL_GetGamepadID(xpad_gp);
+        SDL_CloseGamepad(xpad_gp);
+        xpad_gp = SDL_OpenGamepad(xpad_instance);
+        CHECK(xpad_gp != NULL, "the pad must reopen");
+
+        if (xpad_gp) {
+            CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_LEFTX),
+                  "the mapping must still bind leftx");
+            /* Axis values: raw ABS_X drives AXIS_LEFTX only if the hardware
+             * table were still in charge. With the swap, ABS_RX (axis 2)
+             * drives LEFTX and ABS_X (axis 0) drives RIGHTX. */
+            CHECK(uinput_synth_abs(xpad, ABS_X, 20000), "inject ABS_X");
+            CHECK(uinput_synth_abs(xpad, ABS_RX, -20000), "inject ABS_RX");
+            CHECK(uinput_synth_syn(xpad), "inject SYN_REPORT");
+            SDL_PumpEvents();
+            {
+                /* Drain to the newest state. */
+                SDL_Event ev;
+                while (SDL_PollEvent(&ev)) {
+                }
+            }
+            SDL_PumpEvents();
+            {
+                const Sint16 leftx = SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_LEFTX);
+                const Sint16 rightx = SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTX);
+                /* ABS_X was injected +20000 and ABS_RX -20000. With the swap,
+                 * LEFTX must carry ABS_RX (-20000) and RIGHTX ABS_X (+20000);
+                 * under the built-in table it would be the other way round. */
+                CHECK(leftx < 0,
+                      "with leftx:a3, LEFTX must carry ABS_RX (-20000), got %d",
+                      (int)leftx);
+                CHECK(rightx > 0,
+                      "with rightx:a0, RIGHTX must carry ABS_X (+20000), got %d",
+                      (int)rightx);
+            }
+        }
+    }
+
+    /* Closing used to be followed here by a "a closed gamepad must not report
+     * sensors" check on the same pointer. That check is itself undefined
+     * behaviour -- SDL's handle validation reads a magic field, so after
+     * SDL_CloseGamepad() it reads freed memory -- and ASan says so: a
+     * heap-use-after-free in SDLOP_GamepadValid. No caller may use a closed
+     * handle, so there is nothing to assert; the handle is simply dropped. */
     SDL_CloseGamepad(plain_gp);
-    CHECK(SDL_GamepadHasSensor(plain_gp, SDL_SENSOR_GYRO) == false,
-          "a closed gamepad must not report sensors");
+    SDL_CloseGamepad(xpad_gp);
     SDL_CloseGamepad(gp);
 
 cleanup:
@@ -391,6 +541,9 @@ cleanup:
     }
     if (plain) {
         uinput_synth_destroy(plain);
+    }
+    if (xpad) {
+        uinput_synth_destroy(xpad);
     }
     SDL_Quit();
 
