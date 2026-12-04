@@ -13,6 +13,11 @@
 #include <SDL3/SDL_gamepad.h>
 
 /* Models SDLOP_PS_Identify() can return. */
+/* The HID_ID bus values (linux/input.h BUS_USB / BUS_BLUETOOTH). */
+#define SDLOP_PS_BUS_USB 0x03
+#define SDLOP_PS_BUS_BLUETOOTH 0x05
+
+/* Models SDLOP_PS_Identify() can return. */
 #define SDLOP_PS_NONE 0
 #define SDLOP_PS_DS4  1
 #define SDLOP_PS_DS5  2
@@ -55,5 +60,57 @@ bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_Sta
 /* Build the output report that switches the pad into enhanced mode. Returns
  * the number of bytes written, or 0 if the model has no such report. */
 int SDLOP_PS_OutputInit(int model, Uint8 *buffer, int buflen);
+
+/* The same, for a pad reached over `bus`.
+ *
+ * On USB a DS4 needs report 0x05 to be told to send enhanced reports. On
+ * Bluetooth it does not: SDL's PS4 driver reads the first report and only asks
+ * for enhanced mode when the pad is still sending simple reports, and the USB
+ * effect report is not a valid Bluetooth packet in any case. So this returns 0
+ * for Bluetooth rather than writing a USB report into a BT node. */
+int SDLOP_PS_OutputInitForBus(int model, Uint16 bus, Uint8 *buffer, int buflen);
+
+/* Build a USB rumble output report. `low`/`high` are the 16-bit SDL rumble
+ * values (SDL scales them to the pad's 8 bits). Returns bytes written, or 0.
+ * Both are the USB layout; Bluetooth needs a CRC appended (see
+ * SDLOP_PS_AppendBluetoothCRC) and a different report header, so these return
+ * 0 for a Bluetooth bus rather than sending something the pad will reject. */
+int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *buffer, int buflen);
+
+/* LED (lightbar) output report, same rules. */
+int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int buflen);
+
+/* hid-playstation accepts Bluetooth output reports only with a CRC32 appended,
+ * computed over the 0xA2 HIDP header followed by the report. Returns the new
+ * size, or 0 if it does not fit. */
+int SDLOP_PS_AppendBluetoothCRC(int model, Uint8 *buffer, int size, int buflen);
+
+/* ---- Connection layer: discovery ---------------------------------------- */
+
+/* One hidraw node that belongs to a pad this backend can parse. */
+typedef struct SDLop_HID_Device
+{
+    char node[32];       /* "hidraw0" -- sysfs name, no /dev prefix */
+    char name[128];      /* HID_NAME */
+    char phys[128];      /* HID_PHYS: identifies the physical pad */
+    char uniq[64];       /* HID_UNIQ: MAC address on Bluetooth, empty on USB */
+    Uint16 bus;          /* 0x03 USB, 0x05 Bluetooth */
+    Uint16 vendor;
+    Uint16 product;
+    int model;           /* SDLOP_PS_DS4 / SDLOP_PS_DS5 */
+} SDLop_HID_Device;
+
+/* Parse one /sys/class/hidraw/hidrawN/device/uevent file. Returns false when
+ * the text does not describe a Sony pad this backend handles. */
+bool SDLOP_HID_ParseUevent(const char *text, SDLop_HID_Device *out);
+
+/* Scan `sysfs_root` (normally "/sys/class/hidraw") for such nodes. `sysfs_root`
+ * is a parameter rather than a constant so the scan can be tested against a
+ * fake tree. A missing directory is not an error. */
+bool SDLOP_HID_Enumerate(const char *sysfs_root, SDLop_HID_Device *out, int max_out, int *count);
+
+/* How many distinct physical pads those nodes represent. A DS4 exposes several
+ * hidraw nodes that share one HID_PHYS. */
+int SDLOP_HID_CountDistinctPads(const SDLop_HID_Device *devs, int count);
 
 #endif /* SDLOP_HIDRAW_PS_H */

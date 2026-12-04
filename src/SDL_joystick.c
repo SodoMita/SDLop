@@ -687,6 +687,12 @@ bool SDLOP_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency, Uint16 h
         return joystick->virtual_state->desc.Rumble(joystick->virtual_state->desc.userdata,
                                                     low_frequency, high_frequency);
     }
+    /* A backend that supplied its own transport wins over the global evdev one,
+     * because for its devices the evdev one would write to a node this backend
+     * has already closed. */
+    if (joystick->device_rumble) {
+        return joystick->device_rumble(joystick, low_frequency, high_frequency, duration_ms);
+    }
     if (!joystick->has_rumble || !sdlop_joystick_rumble_impl) {
         return SDL_Unsupported();
     }
@@ -717,6 +723,15 @@ bool SDLOP_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 
         return joystick->virtual_state->desc.SetLED(joystick->virtual_state->desc.userdata,
                                                     red, green, blue);
     }
+    if (joystick->device_effect) {
+        /* A packed r,g,b triple; that is what the hidraw backend's writer
+         * expects for a lightbar. */
+        Uint8 rgb[3];
+        rgb[0] = red;
+        rgb[1] = green;
+        rgb[2] = blue;
+        return joystick->device_effect(joystick, rgb, (int)sizeof(rgb));
+    }
     /* No evdev path reaches a lightbar: the kernel exposes it only through the
      * raw HID stream (see issue #22). */
     return SDL_Unsupported();
@@ -732,6 +747,21 @@ bool SDLOP_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size
                                                         data, size);
     }
     return SDL_Unsupported();
+}
+
+void SDLOP_JoystickSetRumbleDevice(SDL_Joystick *joystick, SDLop_JoystickRumbleFn rumble,
+                                   SDLop_JoystickEffectFn effect)
+{
+    if (!SDLOP_JoystickValid(joystick)) {
+        return;
+    }
+    joystick->device_rumble = rumble;
+    joystick->device_effect = effect;
+}
+
+bool SDLOP_JoystickHasDeviceRumble(SDL_Joystick *joystick)
+{
+    return SDLOP_JoystickValid(joystick) && joystick->device_rumble != NULL;
 }
 
 void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)

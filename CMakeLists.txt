@@ -716,6 +716,8 @@ set(SDLop_SOURCES
   src/SDL_joystick.c
   src/SDL_gamepad_mapping.c
   src/internal/sdlop_hidraw_ps.c
+  src/internal/sdlop_hidraw_conn.c
+  src/SDL_joystick_hidraw.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
@@ -1190,6 +1192,15 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_hidraw_ps PRIVATE src tests include)
     target_compile_options(test_hidraw_ps PRIVATE -Wall -Wextra -UNDEBUG)
     add_test(NAME test_hidraw_ps COMMAND test_hidraw_ps)
+
+    # hidraw discovery: uevent parsing and sysfs enumeration, driven against a
+    # fake /sys/class/hidraw tree the test builds itself.
+    add_executable(test_hidraw_conn tests/test_hidraw_conn.c
+                   src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_conn.c)
+    target_link_libraries(test_hidraw_conn PRIVATE sdlop m)
+    target_include_directories(test_hidraw_conn PRIVATE src tests include)
+    target_compile_options(test_hidraw_conn PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME test_hidraw_conn COMMAND test_hidraw_conn)
     set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30)
 
     # End-to-end evdev joystick/gamepad backend through uinput.

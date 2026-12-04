@@ -31,6 +31,8 @@
 #define PS4_REPORT_ID_BT  0x11
 
 /* DS5: 0x31 is the enhanced report, the only one with IMU and touchpad. */
+/* 0x01 is the USB state report; 0x31 is the Bluetooth one. */
+#define PS5_REPORT_ID_USB_STATE 0x01
 #define PS5_REPORT_ID_ENHANCED 0x31
 
 int SDLOP_PS_Identify(Uint16 vendor, Uint16 product)
@@ -226,8 +228,11 @@ static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out, int st
 /* ------------------------------------------------------------------------- */
 
 /*
-  DS5 report 0x31, offsets into the payload after the report id
-  (SDL_hidapi_ps5.c, PS5StatePacket_t):
+  DS5, offsets into the payload after the report id (SDL_hidapi_ps5.c,
+  PS5StatePacket_t). The two transports differ by one byte: 0x01 is the USB
+  state report with the payload at data[1], 0x31 is the Bluetooth one with an
+  extra leading byte so the payload is at data[2]. parse_ds5() takes the start
+  as a parameter for that reason, the same way parse_ds4() does.
 
     0..3    left X, left Y, right X, right Y
     4,5     left trigger, right trigger
@@ -257,10 +262,10 @@ static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out, int st
 #define PS5_GYRO_UNITS_PER_DEG (1024.0f)
 #define PS5_ACCEL_UNITS_PER_G  (8192.0f)
 
-static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out)
+static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out, int start)
 {
     const Uint8 *p = report;
-    int payload = size - 1;
+    int payload = size - start;
 
     /* Same rule as the DS4: a report that cannot carry the axes is refused
      * rather than decoded into plausible-looking zeros. */
@@ -270,17 +275,17 @@ static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out)
     }
 
     out->num_axes = 6;
-    out->axes[0] = u8_to_axis(p[1 + PS5_OFF_AXES + 0]);
-    out->axes[1] = u8_to_axis(p[1 + PS5_OFF_AXES + 1]);
-    out->axes[2] = u8_to_axis(p[1 + PS5_OFF_AXES + 2]);
-    out->axes[3] = u8_to_axis(p[1 + PS5_OFF_AXES + 3]);
-    out->axes[4] = u8_to_axis(p[1 + PS5_OFF_TRIGGERS + 0]);
-    out->axes[5] = u8_to_axis(p[1 + PS5_OFF_TRIGGERS + 1]);
+    out->axes[0] = u8_to_axis(p[start + PS5_OFF_AXES + 0]);
+    out->axes[1] = u8_to_axis(p[start + PS5_OFF_AXES + 1]);
+    out->axes[2] = u8_to_axis(p[start + PS5_OFF_AXES + 2]);
+    out->axes[3] = u8_to_axis(p[start + PS5_OFF_AXES + 3]);
+    out->axes[4] = u8_to_axis(p[start + PS5_OFF_TRIGGERS + 0]);
+    out->axes[5] = u8_to_axis(p[start + PS5_OFF_TRIGGERS + 1]);
 
     {
-        Uint8 b0 = p[1 + PS5_OFF_BUTTONS + 0];
-        Uint8 b1 = p[1 + PS5_OFF_BUTTONS + 1];
-        Uint8 b2 = p[1 + PS5_OFF_BUTTONS + 2];
+        Uint8 b0 = p[start + PS5_OFF_BUTTONS + 0];
+        Uint8 b1 = p[start + PS5_OFF_BUTTONS + 1];
+        Uint8 b2 = p[start + PS5_OFF_BUTTONS + 2];
         Uint8 face = (Uint8)(b0 >> 4);
 
         out->buttons[SDL_GAMEPAD_BUTTON_WEST] = (face & 0x01) != 0;
@@ -319,10 +324,10 @@ static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out)
         out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1] = (b2 & 0x80) != 0;
 
         /* Digital trigger fallback, as on the DS4. */
-        if ((b1 & 0x04) && p[1 + PS5_OFF_TRIGGERS + 0] == 0) {
+        if ((b1 & 0x04) && p[start + PS5_OFF_TRIGGERS + 0] == 0) {
             out->axes[4] = 32767;
         }
-        if ((b1 & 0x08) && p[1 + PS5_OFF_TRIGGERS + 1] == 0) {
+        if ((b1 & 0x08) && p[start + PS5_OFF_TRIGGERS + 1] == 0) {
             out->axes[5] = 32767;
         }
 
@@ -331,20 +336,20 @@ static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out)
 
     if (payload >= PS5_OFF_ACCEL + 6) {
         out->has_gyro = true;
-        out->gyro[0] = ((float)load16(p + 1 + PS5_OFF_GYRO + 0) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
-        out->gyro[1] = ((float)load16(p + 1 + PS5_OFF_GYRO + 2) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
-        out->gyro[2] = ((float)load16(p + 1 + PS5_OFF_GYRO + 4) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[0] = ((float)load16(p + start + PS5_OFF_GYRO + 0) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[1] = ((float)load16(p + start + PS5_OFF_GYRO + 2) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[2] = ((float)load16(p + start + PS5_OFF_GYRO + 4) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
         out->has_accel = true;
-        out->accel[0] = ((float)load16(p + 1 + PS5_OFF_ACCEL + 0) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
-        out->accel[1] = ((float)load16(p + 1 + PS5_OFF_ACCEL + 2) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
-        out->accel[2] = ((float)load16(p + 1 + PS5_OFF_ACCEL + 4) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[0] = ((float)load16(p + start + PS5_OFF_ACCEL + 0) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[1] = ((float)load16(p + start + PS5_OFF_ACCEL + 2) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[2] = ((float)load16(p + start + PS5_OFF_ACCEL + 4) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
     }
 
     if (payload >= PS5_OFF_TOUCH2 + 4) {
         out->has_touchpad = true;
         out->num_touch_fingers = 2;
-        parse_touch(p + 1 + PS5_OFF_TOUCH1, PS5_TOUCHPAD_SCALE_X, PS5_TOUCHPAD_SCALE_Y, &out->touch[0]);
-        parse_touch(p + 1 + PS5_OFF_TOUCH2, PS5_TOUCHPAD_SCALE_X, PS5_TOUCHPAD_SCALE_Y, &out->touch[1]);
+        parse_touch(p + start + PS5_OFF_TOUCH1, PS5_TOUCHPAD_SCALE_X, PS5_TOUCHPAD_SCALE_Y, &out->touch[0]);
+        parse_touch(p + start + PS5_OFF_TOUCH2, PS5_TOUCHPAD_SCALE_X, PS5_TOUCHPAD_SCALE_Y, &out->touch[1]);
     }
     return true;
 }
@@ -360,21 +365,57 @@ bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_Sta
     switch (model) {
     case SDLOP_PS_DS4:
         /* 0x01 over USB, 0x11 over Bluetooth. Anything else is not a state
-         * report -- 0x05 is the calibration feature report, for instance. */
-        if (report[0] != PS4_REPORT_ID_USB && report[0] != PS4_REPORT_ID_BT) {
-            return false;
+         * report -- 0x05 is the calibration feature report, for instance.
+         *
+         * The sizes are SDL's (HIDAPI_DriverPS4_IsPacketValid), and they are
+         * not decoration: a DS4 sends a 10-byte report 0x01 when it is in
+         * simple mode, and a USB-dongle report 0x01 is only a live state
+         * packet when byte 31 says a pad is connected. Accepting any length
+         * would let a short or simple packet through and read its invented
+         * tail as gyro, accelerometer and touchpad values. */
+        if (report[0] == PS4_REPORT_ID_BT) {
+            /* Bluetooth state packets are 78 bytes with two additional leading
+             * bytes, the first of which (bit 0x80) notes that HID data is
+             * present. */
+            if (size < 78 || !(report[1] & 0x80)) {
+                return false;
+            }
+            return parse_ds4(report, size, out, 3);
         }
-        /* 0x11 is the Bluetooth report and carries two extra leading bytes. */
-        return parse_ds4(report, size, out, report[0] == PS4_REPORT_ID_BT ? 3 : 1);
+        if (report[0] == PS4_REPORT_ID_USB) {
+            /* 64 bytes is the enhanced report; 10 is the simple one, which
+             * carries sticks and buttons but no IMU or touchpad, and is refused
+             * here rather than reported as a full packet. */
+            if (size < 64) {
+                return false;
+            }
+            if (report[31] & 0x04) {
+                /* The dongle sets this bit when no pad is behind it. */
+                return false;
+            }
+            return parse_ds4(report, size, out, 1);
+        }
+        return false;
 
     case SDLOP_PS_DS5:
-        /* Only 0x31 carries the IMU and touchpad. The 0x01 report does not,
-         * and reporting its bytes as those fields would be worse than saying
-         * nothing. */
-        if (report[0] != PS5_REPORT_ID_ENHANCED) {
-            return false;
+        /* In SDL (HIDAPI_DriverPS5_UpdateDevice), 0x01 is the USB state
+         * report, whose payload starts right after the id, and 0x31 is the
+         * *Bluetooth* report, which carries one extra leading byte so its
+         * payload starts at offset 2. Reading 0x31 as if the payload started at
+         * 1 would shift every axis, button and IMU sample by one byte -- the
+         * same failure the DS4 had, and just as convincing to look at. */
+        if (report[0] == PS5_REPORT_ID_USB_STATE) {
+            return parse_ds5(report, size, out, 1);
         }
-        return parse_ds5(report, size, out);
+        if (report[0] == PS5_REPORT_ID_ENHANCED) {
+            if (size < 78) {
+                /* Bluetooth packets are 78 bytes and CRC-checked by SDL; a
+                 * short one is not a state packet. */
+                return false;
+            }
+            return parse_ds5(report, size, out, 2);
+        }
+        return false;
 
     default:
         return false;
@@ -416,4 +457,163 @@ int SDLOP_PS_OutputInit(int model, Uint8 *buffer, int buflen)
     default:
         return 0;
     }
+}
+
+int SDLOP_PS_OutputInitForBus(int model, Uint16 bus, Uint8 *buffer, int buflen)
+{
+    /* See the header: a Bluetooth pad is never sent the USB init report. */
+    if (bus != SDLOP_PS_BUS_USB) {
+        return 0;
+    }
+    return SDLOP_PS_OutputInit(model, buffer, buflen);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Output reports: rumble and lightbar                                        */
+/* ------------------------------------------------------------------------- */
+
+/*
+  Layouts are SDL's (SDL_hidapi_ps4.c / SDL_hidapi_ps5.c). The masks matter: a
+  pad ignores a field whose effect bit is not set, so sending rumble without
+  the mask changes nothing at all -- a failure that looks like a dead motor.
+
+  DS4 USB, report 0x05, 32 bytes:
+      0      report id 0x05
+      1      effect mask: 0x01 rumble, 0x02 LED
+      4      DS4EffectsState_t: rumble right, rumble left, LED r, g, b, ...
+
+  DS5 USB, report 0x02, 48 bytes:
+      0      report id 0x02
+      1      DS5EffectsState_t: enable bits 1, enable bits 2, rumble right,
+             rumble left, ... enable bits 2 bit 0x01 = right trigger effect,
+             0x02 = left trigger effect, 0x04 = both, 0x10 = lightbar
+*/
+#define SDL_BUS_USB SDLOP_PS_BUS_USB
+
+static Uint8 u16_to_u8(Uint16 v)
+{
+    /* SDL stores rumble as 16 bits and the pad takes 8. */
+    return (Uint8)(v >> 8);
+}
+
+int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *buffer, int buflen)
+{
+    if (!buffer) {
+        return 0;
+    }
+    if (bus != SDL_BUS_USB) {
+        /* Bluetooth needs its own header and a CRC; refusing is better than
+         * sending a report the pad will drop on the floor. */
+        return 0;
+    }
+
+    switch (model) {
+    case SDLOP_PS_DS4: {
+        if (buflen < 32) {
+            return 0;
+        }
+        memset(buffer, 0, 32);
+        buffer[0] = 0x05;               /* k_EPS4ReportIdUsbEffects */
+        buffer[1] = 0x01;               /* k_EPS4EffectRumble */
+        buffer[4] = u16_to_u8(high);    /* ucRumbleRight */
+        buffer[5] = u16_to_u8(low);     /* ucRumbleLeft */
+        return 32;
+    }
+    case SDLOP_PS_DS5: {
+        if (buflen < 48) {
+            return 0;
+        }
+        memset(buffer, 0, 48);
+        buffer[0] = 0x02;               /* k_EPS5ReportIdUsbEffects */
+        buffer[1] = 0x00;               /* ucEnableBits1: no special effects */
+        buffer[2] = 0x00;               /* ucEnableBits2: no lightbar change */
+        buffer[3] = u16_to_u8(high);    /* ucRumbleRight */
+        buffer[4] = u16_to_u8(low);     /* ucRumbleLeft */
+        return 48;
+    }
+    default:
+        return 0;
+    }
+}
+
+int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int buflen)
+{
+    if (!buffer || bus != SDL_BUS_USB) {
+        return 0;
+    }
+
+    switch (model) {
+    case SDLOP_PS_DS4: {
+        if (buflen < 32) {
+            return 0;
+        }
+        memset(buffer, 0, 32);
+        buffer[0] = 0x05;
+        buffer[1] = 0x02;               /* k_EPS4EffectLED */
+        buffer[6] = r;                  /* ucLedRed */
+        buffer[7] = g;                  /* ucLedGreen */
+        buffer[8] = b;                  /* ucLedBlue */
+        return 32;
+    }
+    case SDLOP_PS_DS5: {
+        /* The DS5 effects struct starts at offset 1, so DS5EffectsState_t
+         * offset N lives at buffer[1 + N]. The colour is at 44..46 and the
+         * lightbar is enabled by bit 0x10 of enable bits 2. */
+        const int base = 1;
+        if (buflen < 48) {
+            return 0;
+        }
+        memset(buffer, 0, 48);
+        buffer[0] = 0x02;                       /* k_EPS5ReportIdUsbEffects */
+        buffer[base + 0] = 0x00;                /* ucEnableBits1 */
+        buffer[base + 1] = 0x10;                /* ucEnableBits2: lightbar */
+        buffer[base + 41] = 0x00;               /* ucLedAnim */
+        buffer[base + 42] = 0x00;               /* ucLedBrightness */
+        buffer[base + 44] = r;                  /* ucLedRed */
+        buffer[base + 45] = g;                  /* ucLedGreen */
+        buffer[base + 46] = b;                  /* ucLedBlue */
+        return 48;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* CRC-32 as hidp/Bluetooth expects it: the HIDP header byte 0xA2 is part of
+ * the computation (SDL_hidapi_ps4.c does exactly this). */
+static Uint32 hidp_crc32(Uint32 crc, const Uint8 *data, size_t len)
+{
+    static Uint32 table[256];
+    static bool table_ready;
+
+    if (!table_ready) {
+        for (Uint32 i = 0; i < 256; ++i) {
+            Uint32 c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        table_ready = true;
+    }
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+int SDLOP_PS_AppendBluetoothCRC(int model, Uint8 *buffer, int size, int buflen)
+{
+    Uint8 header = 0xA2;
+    Uint32 crc;
+
+    (void)model;
+    if (!buffer || size <= 0 || size + 4 > buflen) {
+        return 0;
+    }
+    crc = hidp_crc32(0, &header, 1);
+    crc = hidp_crc32(crc, buffer, (size_t)size);
+    memcpy(buffer + size, &crc, sizeof(crc));
+    return size + (int)sizeof(crc);
 }

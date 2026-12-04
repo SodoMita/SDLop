@@ -46,6 +46,12 @@ typedef struct SDLOP_EvdevJoystick
     int fd;
     char path[PATH_MAX];
     dev_t rdev;
+    /* EVIOCGUNIQ (the pad's MAC on Bluetooth, empty on USB) and EVIOCGPHYS.
+     * Two controllers of the same model share vendor, product and bus, so
+     * those three alone cannot say which evdev node belongs to which physical
+     * pad. These can. Empty when the kernel does not provide them. */
+    char uniq[64];
+    char phys[96];
     SDL_Joystick *joystick;
     int hat_raw[SDLOP_MAX_HATS][2];
     int hat_min[SDLOP_MAX_HATS][2];
@@ -70,6 +76,157 @@ static bool initialized;
 static Uint64 last_scan_ns;
 static time_t last_input_dir_mtime;
 static int inotify_fd = -1;
+
+/* Pads the hidraw backend has taken over. A DS4/DualSense appears on both
+ * transports, and reporting both would give the application two controllers
+ * and doubled input, so the evdev node for a pad that hidraw accepted is
+ * closed here and skipped by the scanner. Keyed by the node path, which is
+ * what the hidraw backend gets back and what it hands to us again if it has
+ * to give the pad up. */
+/* Defined further down; the suppression helper calls it. */
+static void remove_device(SDLOP_EvdevJoystick *dev);
+
+typedef struct SDLOP_SuppressedDevice
+{
+    char path[PATH_MAX];
+    Uint16 vendor;
+    Uint16 product;
+    Uint16 bus;
+    char uniq[64];   /* for a diagnostic: which pad this node belonged to */
+    struct SDLOP_SuppressedDevice *next;
+} SDLOP_SuppressedDevice;
+
+static SDLOP_SuppressedDevice *suppressed_devices;
+
+static bool suppressed_known(const char *path)
+{
+    for (SDLOP_SuppressedDevice *s = suppressed_devices; s; s = s->next) {
+        if (SDL_strcmp(s->path, path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Called by the hidraw backend once it owns a pad. Finds the evdev node for the
+ * same physical device (same vendor, product and bus), closes it, and returns
+ * its path so the caller can hand it back later. Returns false when no such
+ * node was found, which is not an error: a pad with no evdev node at all is
+ * exactly what a hidraw-only device looks like. */
+bool SDLOP_EvdevSuppressDevice(Uint16 vendor, Uint16 product, Uint16 bus,
+                               const char *uniq, const char *phys,
+                               char *path_out, size_t path_len)
+{
+    SDLOP_EvdevJoystick *match = NULL;
+    SDLOP_EvdevJoystick *fallback = NULL;
+
+    if (path_out && path_len) {
+        path_out[0] = '\0';
+    }
+
+    SDL_LockJoysticks();
+    for (SDLOP_EvdevJoystick *d = devices; d; d = d->next) {
+        bool same_model;
+
+        if (!d->joystick) {
+            continue;
+        }
+        same_model = (d->joystick->vendor == vendor &&
+                      d->joystick->product == product &&
+                      (bus == 0 || d->joystick->bus == bus));
+        if (!same_model) {
+            continue;
+        }
+
+        /* Two pads of the same model must not take each other's node, so when
+         * both sides carry an identity, it has to agree. HID_UNIQ is the MAC
+         * address on Bluetooth; on USB it is usually empty, and HID_PHYS is
+         * then the only thing that tells two identical wired pads apart. */
+        if (uniq && uniq[0] && d->uniq[0]) {
+            if (SDL_strcmp(uniq, d->uniq) == 0) {
+                match = d;
+                break;
+            }
+            continue; /* same model, demonstrably a different pad */
+        }
+        if (phys && phys[0] && d->phys[0]) {
+            if (SDL_strcmp(phys, d->phys) == 0) {
+                match = d;
+                break;
+            }
+            continue;
+        }
+
+        /* No identity to compare: remember the first candidate, but only use
+         * it if no pad matched by identity. */
+        if (!fallback) {
+            fallback = d;
+        }
+    }
+    if (!match) {
+        match = fallback;
+    }
+    if (match && suppressed_known(match->path)) {
+        /* Already taken by an earlier node of the same pad. Suppressing it
+         * twice would leave two entries, and the first release would hand the
+         * node back while the pad is still owned by hidraw. */
+        match = NULL;
+    }
+    if (match) {
+        SDLOP_SuppressedDevice *s = (SDLOP_SuppressedDevice *)SDL_calloc(1, sizeof(*s));
+        if (!s) {
+            /* No room to remember the node. Do not close it: an evdev node
+             * that was closed with no record of it is a pad the user cannot
+             * get back, and a duplicate controller is the lesser fault. */
+            match = NULL;
+        } else {
+            SDL_strlcpy(s->path, match->path, sizeof(s->path));
+            s->vendor = vendor;
+            s->product = product;
+            s->bus = bus;
+            SDL_strlcpy(s->uniq, uniq ? uniq : "", sizeof(s->uniq));
+            s->next = suppressed_devices;
+            suppressed_devices = s;
+            if (path_out && path_len) {
+                SDL_strlcpy(path_out, match->path, path_len);
+            }
+        }
+    }
+    SDL_UnlockJoysticks();
+
+    if (match) {
+        /* remove_device() announces a removal to the application and frees the
+         * node; the joystick object survives while a handle to it is open,
+         * which SDL allows. */
+        remove_device(match);
+        return true;
+    }
+    return false;
+}
+
+/* The hidraw backend gave up on a pad: let evdev claim it again. */
+void SDLOP_EvdevReleaseSuppressed(const char *path)
+{
+    SDLOP_SuppressedDevice **link;
+
+    if (!path) {
+        return;
+    }
+    SDL_LockJoysticks();
+    link = &suppressed_devices;
+    while (*link && SDL_strcmp((*link)->path, path) != 0) {
+        link = &(*link)->next;
+    }
+    if (*link) {
+        SDLOP_SuppressedDevice *gone = *link;
+        *link = gone->next;
+        SDL_free(gone);
+    }
+    SDL_UnlockJoysticks();
+
+    /* Force a rescan so the node is picked up again on the next pump. */
+    last_scan_ns = 0;
+}
 
 /* Non-joystick event nodes are expensive to probe: on this system opening and
  * closing all of the keyboard/mouse nodes takes ~140 ms. Remember devices that
@@ -545,6 +702,9 @@ static void add_device(const char *path)
     if (have_stat) {
         rdev = st.st_rdev;
     }
+    if (suppressed_known(path)) {
+        return; /* the hidraw backend owns this pad */
+    }
     if (device_known(path, rdev)) {
         return;
     }
@@ -600,6 +760,14 @@ static void add_device(const char *path)
     dev->rdev = rdev;
     dev->ff_effect_id = -1;
     SDL_snprintf(dev->path, sizeof(dev->path), "%s", path);
+    /* Per-pad identity, best effort: not every driver provides uniq or phys,
+     * and an empty string is not an error. */
+    if (ioctl(fd, EVIOCGUNIQ(sizeof(dev->uniq) - 1), dev->uniq) < 0) {
+        dev->uniq[0] = '\0';
+    }
+    if (ioctl(fd, EVIOCGPHYS(sizeof(dev->phys) - 1), dev->phys) < 0) {
+        dev->phys[0] = '\0';
+    }
     for (int slot = 0; slot < 2; ++slot) {
         for (int a = 0; a < 3; ++a) {
             dev->sensor_res[slot][a] = slot == 0 ? SDLOP_EVDEV_ACCEL_RES_DEFAULT
@@ -950,6 +1118,10 @@ bool SDLOP_InitJoysticks(void)
     sdlop_joystick_rumble_triggers_impl = evdev_rumble_triggers;
     last_scan_ns = 0;
     init_inotify();
+    /* Start the hidraw backend first: it takes pads away from evdev as it
+     * claims them, so scanning evdev first would briefly announce every Sony
+     * pad twice -- an ADDED the application can see and act on. */
+    SDLOP_HidrawInit();
     scan_devices();
     return true;
 }
@@ -962,6 +1134,7 @@ void SDLOP_QuitJoysticks(void)
     while (devices) {
         remove_device(devices);
     }
+    SDLOP_HidrawQuit();
     clear_rejected_devices();
     quit_inotify();
     SDLOP_JoystickQuitAllDevices();
@@ -982,6 +1155,11 @@ int SDLOP_JoystickGetEventFDs(int *fds, int max_fds)
     for (SDLOP_EvdevJoystick *d = devices; d && count < max_fds; d = d->next) {
         fds[count++] = d->fd;
     }
+    /* hidraw nodes too, so SDL_WaitEventTimeout() wakes on a HID report as
+     * well as on an evdev packet. */
+    if (count < max_fds) {
+        count += SDLOP_HidrawGetEventFDs(fds + count, max_fds - count);
+    }
     return count;
 }
 
@@ -990,6 +1168,7 @@ void SDLOP_JoystickPump(void)
     if (!initialized) {
         return;
     }
+    SDLOP_HidrawPump();
     drain_inotify();
     maybe_scan_devices();
 

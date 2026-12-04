@@ -102,6 +102,11 @@ typedef struct SDLop_VirtualJoystickState
     int num_touchpads;
 } SDLop_VirtualJoystickState;
 
+/* A backend's own rumble transport for one device. Declared here because
+ * struct SDL_Joystick stores them. */
+typedef bool (*SDLop_JoystickRumbleFn)(SDL_Joystick *, Uint16, Uint16, Uint32);
+typedef bool (*SDLop_JoystickEffectFn)(SDL_Joystick *, const void *, int);
+
 /* The real SDL_Joystick object (opaque in the public headers). */
 struct SDL_Joystick
 {
@@ -161,6 +166,12 @@ struct SDL_Joystick
      * physical joystick pays nothing. */
     struct SDLop_VirtualJoystickState *virtual_state;
 
+    /* Optional per-device rumble/effect transport, installed by a backend that
+     * cannot use the global evdev one (the hidraw backend, whose pads have had
+     * their evdev node taken away). NULL for every other device. */
+    SDLop_JoystickRumbleFn device_rumble;
+    SDLop_JoystickEffectFn device_effect;
+
     void *driverdata;                 /* evdev device (SDLOP_EvdevJoystick *) */
     struct SDL_Joystick *next;
 };
@@ -199,6 +210,25 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value);
 void SDLOP_JoystickSetRumbleSupport(SDL_Joystick *joystick, bool has_rumble, bool has_trigger_rumble);
 bool SDLOP_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency, Uint16 high_frequency, Uint32 duration_ms);
 bool SDLOP_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left, Uint16 right, Uint32 duration_ms);
+
+/* A function a backend can install on one device, so two backends can drive
+ * two kinds of device at once. The evdev one is still reached through
+ * sdlop_joystick_rumble_impl; this is for a device whose transport can be
+ * neither evdev nor that global -- the hidraw backend, whose pads have already
+ * had their evdev node taken away and so must rumble over HID. */
+void SDLOP_JoystickSetRumbleDevice(SDL_Joystick *joystick, SDLop_JoystickRumbleFn rumble,
+                                   SDLop_JoystickEffectFn effect);
+bool SDLOP_JoystickHasDeviceRumble(SDL_Joystick *joystick);
+
+/* Backend registration used by SDLop_core.c. A backend that returns false from
+ * Init leaves the subsystem to the others. */
+bool SDLOP_HidrawInit(void);
+void SDLOP_HidrawQuit(void);
+bool SDLOP_HidrawInitialized(void);
+void SDLOP_HidrawPump(void);
+int SDLOP_HidrawGetEventFDs(int *fds, int max_fds);
+SDL_Joystick *SDLOP_HidrawCreateJoystick(void *driverdata, const char *name,
+                                         Uint16 vendor, Uint16 product, Uint16 bus);
 
 /* Sensor support. A backend announces its sensors once, at add time, then
  * feeds samples in. Frame values are in SDL_Sensor units: m/s^2 for an

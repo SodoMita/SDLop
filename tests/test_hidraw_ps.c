@@ -99,47 +99,60 @@ static void build_ds4(Uint8 *report, int *size, Uint8 id, Uint8 lx, Uint8 ly, Ui
     /* Both fingers released. */
     report[1 + T_DS4_TOUCH1] = 0x80;
     report[1 + T_DS4_TOUCH2] = 0x80;
-    *size = 1 + 43; /* payload is 43 bytes in the enhanced report */
+    *size = 64; /* a real enhanced USB state packet is 64 bytes */
 }
 
-static void build_ds5(Uint8 *report, int *size, Uint8 lx, Uint8 ly, Uint8 rx, Uint8 ry,
+/* Build a DualSense state report.
+ *
+ * `bt` picks the transport, and the two are NOT interchangeable: 0x31 is the
+ * Bluetooth report and carries one extra leading byte, so its payload starts
+ * at 2, while the USB report is 0x01 with its payload at 1. The first version
+ * of this fixture wrote a USB layout behind a 0x31 id -- the same mistake the
+ * DS4 parser and its test both made -- so both transports are built and
+ * checked separately now. */
+static void build_ds5(Uint8 *report, int *size, bool bt,
+                      Uint8 lx, Uint8 ly, Uint8 rx, Uint8 ry,
                       Uint8 lt, Uint8 rt, Uint8 buttons0, Uint8 buttons1, Uint8 buttons2,
                       Sint16 gx, Sint16 gy, Sint16 gz, Sint16 ax, Sint16 ay, Sint16 az)
 {
-    memset(report, 0, 64);
-    report[0] = 0x31;
-    report[1 + T_DS5_AXES + 0] = lx;
-    report[1 + T_DS5_AXES + 1] = ly;
-    report[1 + T_DS5_AXES + 2] = rx;
-    report[1 + T_DS5_AXES + 3] = ry;
-    report[1 + T_DS5_TRIGGERS + 0] = lt;
-    report[1 + T_DS5_TRIGGERS + 1] = rt;
-    report[1 + T_DS5_BUTTONS + 0] = buttons0;
-    report[1 + T_DS5_BUTTONS + 1] = buttons1;
-    report[1 + T_DS5_BUTTONS + 2] = buttons2;
-    store16(report + 1 + T_DS5_GYRO + 0, gx);
-    store16(report + 1 + T_DS5_GYRO + 2, gy);
-    store16(report + 1 + T_DS5_GYRO + 4, gz);
-    store16(report + 1 + T_DS5_ACCEL + 0, ax);
-    store16(report + 1 + T_DS5_ACCEL + 2, ay);
-    store16(report + 1 + T_DS5_ACCEL + 4, az);
-    report[1 + T_DS5_TOUCH1] = 0x80;
-    report[1 + T_DS5_TOUCH2] = 0x80;
-    *size = 1 + 63;
+    const int o = bt ? 2 : 1;
+
+    memset(report, 0, 128);
+    report[0] = bt ? 0x31 : 0x01;
+    report[o + T_DS5_AXES + 0] = lx;
+    report[o + T_DS5_AXES + 1] = ly;
+    report[o + T_DS5_AXES + 2] = rx;
+    report[o + T_DS5_AXES + 3] = ry;
+    report[o + T_DS5_TRIGGERS + 0] = lt;
+    report[o + T_DS5_TRIGGERS + 1] = rt;
+    report[o + T_DS5_BUTTONS + 0] = buttons0;
+    report[o + T_DS5_BUTTONS + 1] = buttons1;
+    report[o + T_DS5_BUTTONS + 2] = buttons2;
+    store16(report + o + T_DS5_GYRO + 0, gx);
+    store16(report + o + T_DS5_GYRO + 2, gy);
+    store16(report + o + T_DS5_GYRO + 4, gz);
+    store16(report + o + T_DS5_ACCEL + 0, ax);
+    store16(report + o + T_DS5_ACCEL + 2, ay);
+    store16(report + o + T_DS5_ACCEL + 4, az);
+    report[o + T_DS5_TOUCH1] = 0x80;
+    report[o + T_DS5_TOUCH2] = 0x80;
+    *size = bt ? 78 : 64;
 }
 
-static void set_touch(Uint8 *report, int counter_off, int x, int y, bool down)
+static void set_touch(Uint8 *report, int payload_start, int counter_off, int x, int y, bool down)
 {
     /* counter byte: high bit clear when down, low 7 bits are a counter */
-    report[1 + counter_off] = down ? 0x01 : 0x81;
-    report[1 + counter_off + 1] = (Uint8)(x & 0xff);
-    report[1 + counter_off + 2] = (Uint8)((x >> 8) & 0x0f) | (Uint8)((y & 0x0f) << 4);
-    report[1 + counter_off + 3] = (Uint8)((y >> 4) & 0xff);
+    report[payload_start + counter_off] = down ? 0x01 : 0x81;
+    report[payload_start + counter_off + 1] = (Uint8)(x & 0xff);
+    report[payload_start + counter_off + 2] = (Uint8)((x >> 8) & 0x0f) | (Uint8)((y & 0x0f) << 4);
+    report[payload_start + counter_off + 3] = (Uint8)((y >> 4) & 0xff);
 }
 
 int main(int argc, char **argv)
 {
-    Uint8 report[64];
+    /* Large enough for the 78-byte Bluetooth packets and for build_ds5's
+     * zero-fill, which covers the whole buffer. */
+    Uint8 report[128];
     int size;
     SDLop_PS_State st;
 
@@ -227,7 +240,7 @@ int main(int argc, char **argv)
     /* ---- 5. DS4 touchpad: 12-bit packing and the down flag ------------- */
     {
         /* x = 960 (half of 1920), y = 460 (half of 920) */
-        set_touch(report, T_DS4_TOUCH1, 960, 460, true);
+        set_touch(report, 1, T_DS4_TOUCH1, 960, 460, true);
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
         CHECK(st.has_touchpad, "the enhanced DS4 report must carry a touchpad");
         CHECK(st.num_touch_fingers == 2, "the DS4 touchpad has two finger slots, got %d",
@@ -237,13 +250,13 @@ int main(int argc, char **argv)
         CHECK_NEAR(st.touch[0].y, 0.5f, 2e-3f, "y=460 must be half way down, got %f", st.touch[0].y);
 
         /* A set high bit lifts the finger. */
-        set_touch(report, T_DS4_TOUCH1, 960, 460, false);
+        set_touch(report, 1, T_DS4_TOUCH1, 960, 460, false);
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
         CHECK(!st.touch[0].down, "a set high bit must mean the finger is up");
 
         /* The 12-bit split must survive a value whose high nibble is set:
          * x = 0xf5a exercises both the low byte and the nibble. */
-        set_touch(report, T_DS4_TOUCH1, 0xf5a, 0xabc, true);
+        set_touch(report, 1, T_DS4_TOUCH1, 0xf5a, 0xabc, true);
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
         CHECK_NEAR(st.touch[0].x, 0xf5a * 5.20833333e-4f, 1e-3f,
                    "a 12-bit x must decode from both halves");
@@ -251,8 +264,8 @@ int main(int argc, char **argv)
                    "a 12-bit y must decode from both halves");
 
         /* The two fingers are independent. */
-        set_touch(report, T_DS4_TOUCH1, 100, 100, true);
-        set_touch(report, T_DS4_TOUCH2, 1800, 900, false);
+        set_touch(report, 1, T_DS4_TOUCH1, 100, 100, true);
+        set_touch(report, 1, T_DS4_TOUCH2, 1800, 900, false);
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
         CHECK(st.touch[0].down && !st.touch[1].down,
               "the two touch slots must be decoded independently");
@@ -271,8 +284,8 @@ int main(int argc, char **argv)
      * whole packet two bytes early and produced perfect-looking nonsense.
      */
     {
-        Uint8 bt[64];
-        int bt_size = 1 + 2 + 43;
+        Uint8 bt[80];
+        int bt_size = 78; /* a real Bluetooth state packet is 78 bytes */
 
         memset(bt, 0, sizeof(bt));
         bt[0] = 0x11;
@@ -337,42 +350,117 @@ int main(int argc, char **argv)
               "a zero-length report must be refused");
     }
 
-    /* ---- 8. DualSense ------------------------------------------------- */
-    build_ds5(report, &size,
-              0x00, 0x80, 0xff, 0x80, 0x00, 0xff, 0x28, 0x01, 0x04,
-              1024, 0, -1024, 8192, 0, -8192);
-    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st), "the DS5 report must parse");
-    CHECK(st.axes[0] == -32768, "DS5 stick 0x00 must be -32768, got %d", st.axes[0]);
-    CHECK(st.axes[1] == 128, "DS5 stick 0x80 must be 128 by SDL's scaling, got %d", st.axes[1]);
-    CHECK(st.axes[2] == 32767, "DS5 stick 0xff must be 32767, got %d", st.axes[2]);
-    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_SOUTH], "DS5 face bit 0x02 must be SOUTH");
-    CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_NORTH], "DS5 face bit 0x08 must not be set for 0x28");
-    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER], "DS5 0x01 in byte 1 must be the left shoulder");
-    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_MISC1], "DS5 0x04 in byte 2 must be the microphone button");
-    CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD], "0x04 in byte 2 must not set the touchpad click");
-    CHECK(st.hat == SDL_HAT_CENTERED, "DS5 hat 0x08 must be centred, got 0x%02x", st.hat);
+    /* ---- 7b. SDL's acceptance rule, length by length -------------------- *
+     *
+     * HIDAPI_DriverPS4_IsPacketValid accepts a 0x01 packet only at 10 bytes
+     * (simple mode) or at 64+ bytes with the dongle's "no pad connected" bit
+     * clear, and a 0x11 packet only at 78+ bytes with bit 0x80 of byte 1 set.
+     * This parser decodes only the enhanced packets, so it must say no to
+     * every length below the enhanced one -- a 26-byte 0x01 report has no IMU
+     * in it at all. */
+    {
+        Uint8 buf[128];
+        int len;
 
-    /* The DualSense gyro is 1024 units per degree/s, 64x the DS4's, so the same
-     * numeric sample must decode to a different rate. */
-    CHECK(st.has_gyro && st.has_accel, "the DS5 report must carry IMU data");
-    CHECK_NEAR(st.gyro[0], (SDL_PI_F / 180.0f), 1e-5f,
-               "1024 DS5 gyro units must be one degree/s in rad/s");
-    CHECK_NEAR(st.accel[0], SDL_STANDARD_GRAVITY, 1e-3f,
-               "8192 DS5 accel units must be one g");
-    CHECK_NEAR(st.accel[2], -SDL_STANDARD_GRAVITY, 1e-3f, "the DS5 accel sign must survive");
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 0x01;
+        for (len = 0; len < 128; ++len) {
+            bool parsed = SDLOP_PS_ParseReport(SDLOP_PS_DS4, buf, len, &st);
+            if (len < 64) {
+                CHECK(!parsed, "a %d-byte 0x01 report must be refused", len);
+            } else {
+                CHECK(parsed, "a %d-byte 0x01 report must parse", len);
+            }
+        }
 
-    /* DS5 touchpad uses a different Y scale from the DS4 (1/1070 vs 1/920). */
-    set_touch(report, T_DS5_TOUCH1, 960, 535, true);
-    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st), "the DS5 report must parse");
-    CHECK(st.has_touchpad, "the DS5 report must carry a touchpad");
-    CHECK_NEAR(st.touch[0].x, 0.5f, 2e-3f, "DS5 x=960 must be half way across, got %f", st.touch[0].x);
-    CHECK_NEAR(st.touch[0].y, 0.5f, 2e-3f, "DS5 y=535 must be half way down, got %f", st.touch[0].y);
+        /* The dongle marks "no pad behind me" in bit 0x04 of byte 31. */
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 0x01;
+        buf[31] = 0x04;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, buf, 64, &st) == false,
+              "a dongle report saying no pad is connected must be refused");
+        buf[31] = 0x00;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, buf, 64, &st) == true,
+              "the same report with a pad connected must parse");
 
-    /* The DS5 simple report carries no IMU; parsing it as if it did would
-     * report the trigger bytes as gyro values. */
-    report[0] = 0x01;
-    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st) == false,
-          "the DS5 simple report must be refused rather than misread");
+        /* Bluetooth: 78 bytes *and* the data-present bit. */
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 0x11;
+        buf[1] = 0x80;
+        for (len = 0; len < 128; ++len) {
+            bool parsed = SDLOP_PS_ParseReport(SDLOP_PS_DS4, buf, len, &st);
+            if (len < 78) {
+                CHECK(!parsed, "a %d-byte 0x11 report must be refused", len);
+            } else {
+                CHECK(parsed, "a %d-byte 0x11 report must parse", len);
+            }
+        }
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 0x11;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, buf, 78, &st) == false,
+              "a Bluetooth report without the data-present bit must be refused");
+    }
+
+    /* ---- 8. DualSense ------------------------------------------------- *
+     *
+     * Built once per transport. 0x01 is USB with the payload at 1; 0x31 is
+     * Bluetooth with one extra byte, so its payload starts at 2. Getting this
+     * backwards shifts every field by a byte and still looks like plausible
+     * controller data, which is exactly how the DS4 version of this bug
+     * survived a test written from the same wrong assumption. */
+    for (int bt = 0; bt <= 1; ++bt) {
+        const int o = bt ? 2 : 1;
+
+        build_ds5(report, &size, bt != 0,
+                  0x00, 0x80, 0xff, 0x80, 0x00, 0xff, 0x28, 0x01, 0x04,
+                  1024, 0, -1024, 8192, 0, -8192);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st),
+              "the %s DS5 report must parse", bt ? "Bluetooth" : "USB");
+        CHECK(st.axes[0] == -32768, "DS5 stick 0x00 must be -32768, got %d", st.axes[0]);
+        CHECK(st.axes[1] == 128, "DS5 stick 0x80 must be 128 by SDL's scaling, got %d", st.axes[1]);
+        CHECK(st.axes[2] == 32767, "DS5 stick 0xff must be 32767, got %d", st.axes[2]);
+        CHECK(st.buttons[SDL_GAMEPAD_BUTTON_SOUTH], "DS5 face bit 0x02 must be SOUTH");
+        CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_NORTH], "DS5 face bit 0x08 must not be set for 0x28");
+        CHECK(st.buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER], "DS5 0x01 in byte 1 must be the left shoulder");
+        CHECK(st.buttons[SDL_GAMEPAD_BUTTON_MISC1], "DS5 0x04 in byte 2 must be the microphone button");
+        CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD], "0x04 in byte 2 must not set the touchpad click");
+        CHECK(st.hat == SDL_HAT_CENTERED, "DS5 hat 0x08 must be centred, got 0x%02x", st.hat);
+
+        /* The DualSense gyro is 1024 units per degree/s, 64x the DS4's, so the
+         * same numeric sample must decode to a different rate. */
+        CHECK(st.has_gyro && st.has_accel, "the DS5 report must carry IMU data");
+        CHECK_NEAR(st.gyro[0], (SDL_PI_F / 180.0f), 1e-5f,
+                   "1024 DS5 gyro units must be one degree/s in rad/s");
+        CHECK_NEAR(st.accel[0], SDL_STANDARD_GRAVITY, 1e-3f,
+                   "8192 DS5 accel units must be one g");
+        CHECK_NEAR(st.accel[2], -SDL_STANDARD_GRAVITY, 1e-3f, "the DS5 accel sign must survive");
+
+        /* DS5 touchpad uses a different Y scale from the DS4 (1/1070 vs 1/920). */
+        set_touch(report, o, T_DS5_TOUCH1, 960, 535, true);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st),
+              "the %s DS5 report must parse", bt ? "Bluetooth" : "USB");
+        CHECK(st.has_touchpad, "the DS5 report must carry a touchpad");
+        CHECK_NEAR(st.touch[0].x, 0.5f, 2e-3f, "DS5 x=960 must be half way across, got %f", st.touch[0].x);
+        CHECK_NEAR(st.touch[0].y, 0.5f, 2e-3f, "DS5 y=535 must be half way down, got %f", st.touch[0].y);
+    }
+
+    /* The DS5 sends a 10-byte simple 0x01 report with no IMU in it;
+     * HIDAPI_DriverPS5_HandleSimpleStatePacket treats 10 and 78 as simple.
+     * Decoding one as an enhanced packet would report trigger bytes as gyro. */
+    {
+        Uint8 simple[10];
+
+        memset(simple, 0x55, sizeof(simple));
+        simple[0] = 0x01;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, simple, (int)sizeof(simple), &st) == false,
+              "the 10-byte DS5 simple report must be refused rather than misread");
+
+        /* A 0x31 shorter than a real Bluetooth packet is not a state packet. */
+        memset(report, 0, sizeof(report));
+        report[0] = 0x31;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, 40, &st) == false,
+              "a short 0x31 report must be refused");
+    }
 
     /* ---- 9. the enhanced-mode output report --------------------------- */
     {
@@ -395,6 +483,126 @@ int main(int argc, char **argv)
 
         CHECK(SDLOP_PS_OutputInit(SDLOP_PS_NONE, out, (int)sizeof(out)) == 0,
               "an unknown model must not produce an init report");
+    }
+
+    /* ---- 10. the init report is bus-aware ------------------------------ *
+     *
+     * On Bluetooth a DS4 is not sent the USB enhanced-mode report: SDL reads a
+     * report first and only asks for enhanced mode if the pad is still sending
+     * simple ones, and the USB effect report is not a valid BT packet. Writing
+     * it to a BT node is at best ignored and at worst a dropped packet, so the
+     * builder refuses and the backend never writes. */
+    {
+        Uint8 out[64];
+
+        CHECK(SDLOP_PS_OutputInitForBus(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, out, sizeof(out)) == 6,
+              "a USB DS4 must still get its init report");
+        CHECK(SDLOP_PS_OutputInitForBus(SDLOP_PS_DS5, SDLOP_PS_BUS_USB, out, sizeof(out)) == 49,
+              "a USB DS5 must still get its init report");
+        CHECK(SDLOP_PS_OutputInitForBus(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, out, sizeof(out)) == 0,
+              "a Bluetooth DS4 must NOT be sent the USB init report");
+        CHECK(SDLOP_PS_OutputInitForBus(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH, out, sizeof(out)) == 0,
+              "a Bluetooth DS5 must NOT be sent the USB init report");
+    }
+
+    /* ---- 11. rumble output reports ------------------------------------- *
+     *
+     * Every one of these fields matters: the DS4 ignores rumble entirely
+     * unless the effect mask at [1] has bit 0x01 set, so a report with the
+     * right bytes and the wrong mask is a silently dead motor. */
+    {
+        Uint8 out[80];
+        int n;
+
+        /* DS4 USB: report 0x05, 32 bytes, mask 0x01, right [4], left [5]. */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 0x8000, 0xFFFF, out, sizeof(out));
+        CHECK(n == 32, "the DS4 rumble report is 32 bytes, got %d", n);
+        CHECK(out[0] == 0x05, "the DS4 rumble report id must be 0x05, got %02x", out[0]);
+        CHECK(out[1] == 0x01, "the DS4 rumble mask must be 0x01, got %02x", out[1]);
+        CHECK(out[4] == 255, "high rumble 0xffff must scale to 255 at [4], got %u", out[4]);
+        CHECK(out[5] == 128, "low rumble 0x8000 must scale to 128 at [5], got %u", out[5]);
+        CHECK(out[2] == 0 && out[3] == 0, "unused DS4 effect bytes must be zeroed");
+        CHECK(out[6] == 0 && out[7] == 0 && out[8] == 0,
+              "rumble must not touch the DS4 LED bytes");
+
+        /* A zero-rumble report is still a valid stop: mask kept, values 0. */
+        n = SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 0, 0, out, sizeof(out));
+        CHECK(n == 32 && out[1] == 0x01 && out[4] == 0 && out[5] == 0,
+              "a stop must keep the DS4 rumble mask, else the pad ignores it");
+
+        /* DS5 USB: report 0x02, 48 bytes, effects base 1, right [3], left [4]. */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildRumble(SDLOP_PS_DS5, SDLOP_PS_BUS_USB, 0x4000, 0xC000, out, sizeof(out));
+        CHECK(n == 48, "the DS5 rumble report is 48 bytes, got %d", n);
+        CHECK(out[0] == 0x02, "the DS5 rumble report id must be 0x02, got %02x", out[0]);
+        CHECK(out[1] == 0x00 && out[2] == 0x00,
+              "rumble alone must set neither DS5 enable byte, got %02x %02x", out[1], out[2]);
+        CHECK(out[3] == 192, "high rumble 0xc000 must scale to 192 at [3], got %u", out[3]);
+        CHECK(out[4] == 64, "low rumble 0x4000 must scale to 64 at [4], got %u", out[4]);
+        CHECK(out[44] == 0 && out[45] == 0 && out[46] == 0,
+              "rumble must not touch the DS5 lightbar");
+
+        /* Bluetooth is refused outright rather than sent a USB report. */
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, 0xFFFF, 0xFFFF, out, sizeof(out)) == 0,
+              "Bluetooth DS4 rumble must be refused, not sent a USB report");
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH, 0xFFFF, 0xFFFF, out, sizeof(out)) == 0,
+              "Bluetooth DS5 rumble must be refused, not sent a USB report");
+
+        /* Buffers too small, unknown model, null buffer. */
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 1, 1, out, 31) == 0,
+              "a 31-byte buffer must be refused for the 32-byte DS4 report");
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 1, 1, out, 32) == 32,
+              "a 32-byte buffer must be accepted for the DS4 report");
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS5, SDLOP_PS_BUS_USB, 1, 1, out, 47) == 0,
+              "a 47-byte buffer must be refused for the 48-byte DS5 report");
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_NONE, SDLOP_PS_BUS_USB, 1, 1, out, sizeof(out)) == 0,
+              "an unknown model must produce no rumble report");
+        CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 1, 1, NULL, 64) == 0,
+              "a null buffer must be refused");
+    }
+
+    /* ---- 12. lightbar output reports ----------------------------------- */
+    {
+        Uint8 out[80];
+        int n;
+
+        /* DS4: mask 0x02, colour at [6..8]. */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildLED(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 0x12, 0x34, 0x56, out, sizeof(out));
+        CHECK(n == 32, "the DS4 LED report is 32 bytes, got %d", n);
+        CHECK(out[0] == 0x05, "the DS4 LED report id must be 0x05, got %02x", out[0]);
+        CHECK(out[1] == 0x02, "the DS4 LED mask must be 0x02, got %02x", out[1]);
+        CHECK(out[4] == 0 && out[5] == 0, "setting the LED must not spin the DS4 motors");
+        CHECK(out[6] == 0x12 && out[7] == 0x34 && out[8] == 0x56,
+              "the DS4 colour must land at [6..8], got %02x %02x %02x", out[6], out[7], out[8]);
+
+        /* DS5: effects base 1, lightbar enabled by bit 0x10 of enable bits 2,
+         * colour at [1+44 .. 1+46] = [45..47]. */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildLED(SDLOP_PS_DS5, SDLOP_PS_BUS_USB, 0x12, 0x34, 0x56, out, sizeof(out));
+        CHECK(n == 48, "the DS5 LED report is 48 bytes, got %d", n);
+        CHECK(out[0] == 0x02, "the DS5 LED report id must be 0x02, got %02x", out[0]);
+        CHECK(out[2] == 0x10,
+              "the DS5 lightbar enable (0x10) must be at [2], got %02x -- without it the pad ignores the colour",
+              out[2]);
+        CHECK(out[3] == 0 && out[4] == 0, "setting the DS5 LED must not spin the motors");
+        CHECK(out[45] == 0x12 && out[46] == 0x34 && out[47] == 0x56,
+              "the DS5 colour must land at [45..47], got %02x %02x %02x", out[45], out[46], out[47]);
+
+        /* The DS5 brightness/anim bytes are zeroed (brightness 0 would mean
+         * "dark" if it were an active field; SDL leaves it 0 and relies on the
+         * enable bit, so a nonzero brightness would be the surprising case). */
+        CHECK(out[43] == 0, "the DS5 LED brightness byte must be left at 0, got %u", out[43]);
+
+        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, 1, 2, 3, out, sizeof(out)) == 0,
+              "Bluetooth DS4 LED must be refused, not sent a USB report");
+        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH, 1, 2, 3, out, sizeof(out)) == 0,
+              "Bluetooth DS5 LED must be refused, not sent a USB report");
+        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, 1, 2, 3, out, 31) == 0,
+              "a buffer too small for the DS4 LED report must be refused");
+        CHECK(SDLOP_PS_BuildLED(SDLOP_PS_NONE, SDLOP_PS_BUS_USB, 1, 2, 3, out, sizeof(out)) == 0,
+              "an unknown model must produce no LED report");
     }
 
     if (failures == 0) {
