@@ -17,11 +17,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* exit status ctest reads as "skipped", not "passed". Kept outside the XCB
+ * guard: the Wayland and dummy runs skip too, and a build without xcb still
+ * has to compile this line. */
+#define SDLOP_TEST_SKIP 77
+
 #ifdef SDLOP_TEST_HAVE_XCB
 #include <xcb/xcb.h>
-
-/* exit status ctest reads as "skipped", not "passed" */
-#define SDLOP_TEST_SKIP 77
 #endif
 
 static int failures = 0;

@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 #define CHECK(cond, ...)                                           \
     do {                                                           \
         if (!(cond)) {                                             \
