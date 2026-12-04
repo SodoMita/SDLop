@@ -715,9 +715,6 @@ set(SDLop_SOURCES
   src/SDL_misc.c
   src/SDL_joystick.c
   src/SDL_gamepad_mapping.c
-  src/internal/sdlop_hidraw_ps.c
-  src/internal/sdlop_hidraw_conn.c
-  src/SDL_joystick_hidraw.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
@@ -779,6 +776,13 @@ endif()
 # evdev backend is not built at all.
 if(SDL_JOYSTICK AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND SDLop_SOURCES src/SDL_joystick_evdev.c)
+  # The hidraw backend is Linux-only for the same reason evdev is: it reads
+  # /sys/class/hidraw and /dev/hidraw*, and linux/hidraw.h does not exist on
+  # MinGW. The decoder is portable and stays available on every platform.
+  list(APPEND SDLop_SOURCES
+       src/internal/sdlop_hidraw_ps.c
+       src/internal/sdlop_hidraw_conn.c
+       src/SDL_joystick_hidraw.c)
 else()
   list(APPEND SDLop_SOURCES src/SDL_joystick_dummy_backend.c)
 endif()
@@ -1071,6 +1075,15 @@ if(SDLop_BUILD_TESTS)
   endif()
 
   if(WIN32)
+    # The DualShock 4 / DualSense decoder is pure arithmetic and says so: it
+    # must decode the same bytes identically wherever it is built, so it is
+    # tested here too rather than only on Linux. No hidraw node is involved.
+    add_executable(test_hidraw_ps tests/test_hidraw_ps.c src/internal/sdlop_hidraw_ps.c)
+    target_link_libraries(test_hidraw_ps PRIVATE sdlop)
+    target_include_directories(test_hidraw_ps PRIVATE src tests include)
+    target_compile_options(test_hidraw_ps PRIVATE -UNDEBUG)
+    add_test(NAME test_hidraw_ps COMMAND test_hidraw_ps)
+
     # The Win32 driver, WGL, Vulkan and the VK -> SDL3 keycode table.
     foreach(t test_win32_keycodes test_win32_scancodes test_win32_icc
               test_win32_raw_keyboard test_win32_raw_input
@@ -1194,13 +1207,16 @@ if(SDLop_BUILD_TESTS)
     add_test(NAME test_hidraw_ps COMMAND test_hidraw_ps)
 
     # hidraw discovery: uevent parsing and sysfs enumeration, driven against a
-    # fake /sys/class/hidraw tree the test builds itself.
-    add_executable(test_hidraw_conn tests/test_hidraw_conn.c
-                   src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_conn.c)
-    target_link_libraries(test_hidraw_conn PRIVATE sdlop m)
-    target_include_directories(test_hidraw_conn PRIVATE src tests include)
-    target_compile_options(test_hidraw_conn PRIVATE -Wall -Wextra -UNDEBUG)
-    add_test(NAME test_hidraw_conn COMMAND test_hidraw_conn)
+    # fake /sys/class/hidraw tree the test builds itself. Its source names
+    # linux/input.h constants, so it is built only where the hidraw backend is.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(test_hidraw_conn tests/test_hidraw_conn.c
+                     src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_conn.c)
+      target_link_libraries(test_hidraw_conn PRIVATE sdlop m)
+      target_include_directories(test_hidraw_conn PRIVATE src tests include)
+      target_compile_options(test_hidraw_conn PRIVATE -Wall -Wextra -UNDEBUG)
+      add_test(NAME test_hidraw_conn COMMAND test_hidraw_conn)
+    endif()
     set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30)
 
     # End-to-end evdev joystick/gamepad backend through uinput.
