@@ -767,6 +767,91 @@ int main(int argc, char **argv)
               "an unknown bus must be refused");
     }
 
+    /* ---- 15. DualSense Edge -------------------------------------------- *
+     *
+     * The Edge shares the DualSense report layout and adds two paddles in the
+     * last two bits of the third button byte. That byte is also where a plain
+     * DualSense puts its function buttons, so the bits mean different things
+     * depending on the model -- reading them as paddles on a non-Edge pad
+     * would invent two buttons that do not exist.
+     */
+    {
+        Uint8 edge[128];
+        int esize;
+        SDLop_PS_State est;
+
+        CHECK(SDLOP_PS_Identify(0x054c, 0x0df2) == SDLOP_PS_DS5_EDGE,
+              "the DualSense Edge (0x0df2) must be identified");
+        CHECK(SDLOP_PS_Identify(0x054c, 0x0ce6) == SDLOP_PS_DS5,
+              "a plain DualSense must stay a DS5, not become an Edge");
+
+        /* Both models must still get their output reports: an Edge that could
+         * not be switched to enhanced mode or have its lightbar set would be
+         * a silent regression. */
+        {
+            Uint8 out[128];
+            CHECK(SDLOP_PS_OutputInit(SDLOP_PS_DS5_EDGE, out, sizeof(out)) == 49,
+                  "the Edge must get the DS5 init report");
+            CHECK(SDLOP_PS_OutputInitForBus(SDLOP_PS_DS5_EDGE, SDLOP_PS_BUS_USB, out, sizeof(out)) == 49,
+                  "the Edge must get the DS5 init report over USB");
+            CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS5_EDGE, SDLOP_PS_BUS_USB, 1, 1, out, sizeof(out)) == 48,
+                  "the Edge must accept the DS5 rumble report");
+            CHECK(SDLOP_PS_BuildRumble(SDLOP_PS_DS5_EDGE, SDLOP_PS_BUS_BLUETOOTH, 1, 1, out, sizeof(out)) == 78,
+                  "the Edge must accept the DS5 Bluetooth rumble report");
+            CHECK(SDLOP_PS_BuildLED(SDLOP_PS_DS5_EDGE, SDLOP_PS_BUS_USB, 1, 2, 3, out, sizeof(out)) == 48,
+                  "the Edge must accept the DS5 LED report");
+            CHECK(SDLOP_PS_BuildEffect(SDLOP_PS_DS5_EDGE, SDLOP_PS_BUS_USB, edge, 10, out, sizeof(out)) == 48,
+                  "the Edge must accept an effects struct");
+        }
+
+        /* Paddles set: the last two bits of button byte 2. */
+        build_ds5(edge, &esize, false, 0x80, 0x80, 0x80, 0x80, 0, 0, 0x08, 0x00, 0xC0,
+                  0, 0, 0, 0, 0, 0);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5_EDGE, edge, esize, &est),
+              "an Edge report must parse");
+        CHECK(est.buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1],
+              "bit 0x40 of the third button byte must be the left paddle on an Edge");
+        CHECK(est.buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1],
+              "bit 0x80 of the third button byte must be the right paddle on an Edge");
+
+        /* Same bytes, plain DualSense: those must NOT become paddles. */
+        build_ds5(edge, &esize, false, 0x80, 0x80, 0x80, 0x80, 0, 0, 0x08, 0x00, 0xC0,
+                  0, 0, 0, 0, 0, 0);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, edge, esize, &est),
+              "the same report must parse on a plain DualSense");
+        CHECK(!est.buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1],
+              "a plain DualSense must not report a left paddle from the function-button bit");
+        CHECK(!est.buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1],
+              "a plain DualSense must not report a right paddle from the function-button bit");
+
+        /* The Fn buttons are the *other* two bits, and they are the part of
+         * this mapping that is inferred from SDL's header rather than read off
+         * a capture -- so pin them separately. A swap between the Fn bits and
+         * the primary paddles is the most likely way to get this wrong. */
+        build_ds5(edge, &esize, false, 0x80, 0x80, 0x80, 0x80, 0, 0, 0x08, 0x00, 0x30,
+                  0, 0, 0, 0, 0, 0);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5_EDGE, edge, esize, &est),
+              "an Edge report with only the Fn bits set must parse");
+        CHECK(est.buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE2],
+              "bit 0x10 must be LEFT_PADDLE2 (the left Fn button)");
+        CHECK(est.buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2],
+              "bit 0x20 must be RIGHT_PADDLE2 (the right Fn button)");
+        CHECK(!est.buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1] &&
+              !est.buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1],
+              "the Fn bits must not also set the primary paddles");
+
+        /* And the Edge over Bluetooth shifts by one like everything else. */
+        build_ds5(edge, &esize, true, 0x80, 0x80, 0x80, 0x80, 0, 0, 0x08, 0x00, 0xC0,
+                  0, 0, 0, 0, 0, 0);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5_EDGE, edge, esize, &est),
+              "an Edge Bluetooth report must parse");
+        CHECK(est.buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1] &&
+              est.buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1],
+              "the Edge paddles must decode over Bluetooth too");
+        CHECK(est.axes[0] == 128,
+              "the Edge Bluetooth stick must still come from the payload at 2, got %d", est.axes[0]);
+    }
+
     if (failures == 0) {
         printf("test_hidraw_ps: all checks passed\n");
         return 0;

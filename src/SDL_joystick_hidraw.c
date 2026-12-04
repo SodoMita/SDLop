@@ -506,6 +506,9 @@ SDL_Joystick *SDLOP_HidrawCreateJoystick(void *driverdata, const char *name,
     desc.is_gamepad = true;
     desc.gamepad_type = SDL_GAMEPAD_TYPE_STANDARD;
     desc.num_axes = SDL_GAMEPAD_AXIS_COUNT;
+    /* A DualSense Edge has two paddles in addition to the standard set; the
+     * enum is the same width either way, so this only decides how many of
+     * those slots are reported as present. */
     desc.num_buttons = SDL_GAMEPAD_BUTTON_COUNT;
     desc.num_hats = 1;
     desc.has_rumble = true;

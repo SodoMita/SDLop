@@ -47,6 +47,8 @@ int SDLOP_PS_Identify(Uint16 vendor, Uint16 product)
         return SDLOP_PS_DS4;
     case 0x0ce6: /* DualSense */
         return SDLOP_PS_DS5;
+    case 0x0df2: /* DualSense Edge: same reports, plus two paddles */
+        return SDLOP_PS_DS5_EDGE;
     default:
         return SDLOP_PS_NONE;
     }
@@ -262,7 +264,7 @@ static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out, int st
 #define PS5_GYRO_UNITS_PER_DEG (1024.0f)
 #define PS5_ACCEL_UNITS_PER_G  (8192.0f)
 
-static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out, int start)
+static bool parse_ds5(int model, const Uint8 *report, int size, SDLop_PS_State *out, int start)
 {
     const Uint8 *p = report;
     int payload = size - start;
@@ -303,26 +305,30 @@ static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out, int st
         out->buttons[SDL_GAMEPAD_BUTTON_GUIDE] = (b2 & 0x01) != 0;
         out->buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD] = (b2 & 0x02) != 0;
         out->buttons[SDL_GAMEPAD_BUTTON_MISC1] = (b2 & 0x04) != 0; /* microphone */
-        /* The four below exist only on a DualSense Edge. On a plain
-         * DualSense these bits are unused and stay false, which is the case
-         * that matters for 0x0ce6.
-         *
-         * The bit -> paddle assignment is derived from SDL's own comments in
-         * include/SDL3/SDL_gamepad.h, which pair the Edge's "right Fn button"
-         * with RIGHT_PADDLE2 (the lower/secondary paddle) and "left Fn button"
-         * with LEFT_PADDLE2; the remaining two bits are therefore the
-         * upper/primary paddles. It is NOT verified on an Edge: SDL exposes
-         * these as internal button numbers (SDL_GAMEPAD_BUTTON_PS5_LEFT_PADDLE
-         * etc. in SDL_hidapi_ps5.c) and the public paddle enum is renumbered,
-         * so this is the one place in the parser where the mapping is inferred
-         * rather than read off. It is also dormant: 0x0df2 (the Edge) is not in
-         * the identify table below, so nothing reaches it until that is added
-         * together with a capture from real hardware. */
-        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE2] = (b2 & 0x10) != 0;  /* L Fn */
-        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2] = (b2 & 0x20) != 0; /* R Fn */
-        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1] = (b2 & 0x40) != 0;
-        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1] = (b2 & 0x80) != 0;
 
+        /* The top four bits of this byte are paddles, but only on an Edge.
+         *
+         *   bit 0x40 -> LEFT_PADDLE1   (primary/upper)
+         *   bit 0x80 -> RIGHT_PADDLE1  (primary/upper)
+         *   bit 0x10 -> LEFT_PADDLE2   (the "left Fn" button)
+         *   bit 0x20 -> RIGHT_PADDLE2  (the "right Fn" button)
+         *
+         * The Fn pairing is SDL's own: include/SDL3/SDL_gamepad.h describes
+         * RIGHT_PADDLE2 as the Edge's "right Fn button" and LEFT_PADDLE2 as its
+         * "left Fn button", which leaves the other two bits as the primary
+         * paddles. That assignment is inferred from the header rather than read
+         * off a capture.
+         *
+         * Gated on the model on purpose. SDL's driver sends these bits for every
+         * DualSense and relies on a non-Edge pad having too few buttons for them
+         * to be stored; doing the same here would depend on that count staying
+         * right elsewhere, so this says it explicitly instead. */
+        if (model == SDLOP_PS_DS5_EDGE) {
+            out->buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1] = (b2 & 0x40) != 0;
+            out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1] = (b2 & 0x80) != 0;
+            out->buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE2] = (b2 & 0x10) != 0;
+            out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2] = (b2 & 0x20) != 0;
+        }
         /* Digital trigger fallback, as on the DS4. */
         if ((b1 & 0x04) && p[start + PS5_OFF_TRIGGERS + 0] == 0) {
             out->axes[4] = 32767;
@@ -398,6 +404,7 @@ bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_Sta
         return false;
 
     case SDLOP_PS_DS5:
+    case SDLOP_PS_DS5_EDGE:
         /* In SDL (HIDAPI_DriverPS5_UpdateDevice), 0x01 is the USB state
          * report, whose payload starts right after the id, and 0x31 is the
          * *Bluetooth* report, which carries one extra leading byte so its
@@ -405,7 +412,7 @@ bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_Sta
          * 1 would shift every axis, button and IMU sample by one byte -- the
          * same failure the DS4 had, and just as convincing to look at. */
         if (report[0] == PS5_REPORT_ID_USB_STATE) {
-            return parse_ds5(report, size, out, 1);
+            return parse_ds5(model, report, size, out, 1);
         }
         if (report[0] == PS5_REPORT_ID_ENHANCED) {
             if (size < 78) {
@@ -413,7 +420,7 @@ bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_Sta
                  * short one is not a state packet. */
                 return false;
             }
-            return parse_ds5(report, size, out, 2);
+            return parse_ds5(model, report, size, out, 2);
         }
         return false;
 
@@ -443,6 +450,7 @@ int SDLOP_PS_OutputInit(int model, Uint8 *buffer, int buflen)
         return 6;
 
     case SDLOP_PS_DS5:
+    case SDLOP_PS_DS5_EDGE:
         /* SDL_hidapi_ps5.c sends { 0x02, flags } where 0x01 requests effects
          * and 0x02 requests haptics; 0x03 asks for both. SDL pads it to the
          * report size, which is what the zero fill is for. */
@@ -579,6 +587,7 @@ static int bt_effect_begin(int model, Uint8 *buffer, int buflen)
         buffer[1] = (Uint8)(0xC0 | 0x04); /* HID + CRC | report interval 4 ms */
         return 6;
     case SDLOP_PS_DS5:
+    case SDLOP_PS_DS5_EDGE:
         buffer[0] = 0x31;                 /* k_EPS5ReportIdBluetoothEffects */
         buffer[1] = 0x00;                 /* tag and sequence */
         buffer[2] = 0x10;                 /* magic value */
@@ -671,7 +680,7 @@ int SDLOP_PS_BuildEffect(int model, Uint16 bus, const void *effect, int size,
     if (!buffer || !effect || size <= 0) {
         return 0;
     }
-    if (model != SDLOP_PS_DS4 && model != SDLOP_PS_DS5) {
+    if (model != SDLOP_PS_DS4 && !SDLOP_PS_IS_DS5(model)) {
         return 0;
     }
 
@@ -736,7 +745,8 @@ int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *
         buffer[5] = u16_to_u8(low);     /* ucRumbleLeft */
         return 32;
     }
-    case SDLOP_PS_DS5: {
+    case SDLOP_PS_DS5:
+    case SDLOP_PS_DS5_EDGE: {
         if (buflen < 48) {
             return 0;
         }
@@ -778,7 +788,8 @@ int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *b
         buffer[8] = b;                  /* ucLedBlue */
         return 32;
     }
-    case SDLOP_PS_DS5: {
+    case SDLOP_PS_DS5:
+    case SDLOP_PS_DS5_EDGE: {
         /* The DS5 effects struct starts at offset 1, so DS5EffectsState_t
          * offset N lives at buffer[1 + N]. The colour is at 44..46 and the
          * lightbar is enabled by bit 0x10 of enable bits 2. */

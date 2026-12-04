@@ -17,10 +17,16 @@
 #define SDLOP_PS_BUS_USB 0x03
 #define SDLOP_PS_BUS_BLUETOOTH 0x05
 
-/* Models SDLOP_PS_Identify() can return. */
-#define SDLOP_PS_NONE 0
-#define SDLOP_PS_DS4  1
-#define SDLOP_PS_DS5  2
+/* Models SDLOP_PS_Identify() can return. DS5_EDGE is a DualSense variant: it
+ * shares the DS5 report layout and adds two paddle buttons in the last two bits
+ * of the third button byte. */
+#define SDLOP_PS_NONE    0
+#define SDLOP_PS_DS4     1
+#define SDLOP_PS_DS5     2
+#define SDLOP_PS_DS5_EDGE 3
+
+/* True for the models that speak the DualSense report layout (DS5 and Edge). */
+#define SDLOP_PS_IS_DS5(model) ((model) == SDLOP_PS_DS5 || (model) == SDLOP_PS_DS5_EDGE)
 
 /* One finger on the touchpad. */
 typedef struct SDLop_PS_Touch
