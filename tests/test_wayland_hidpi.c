@@ -28,6 +28,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -144,7 +147,7 @@ int main(int argc, char *argv[])
         int st = 0;
         if (waitpid(server, &st, WNOHANG) == server && WIFEXITED(st) && WEXITSTATUS(st) == 77) {
             printf("test_wayland_hidpi (%s): SKIP (libwayland-server too old)\n", m->name);
-            return 0;
+            return SDLOP_TEST_SKIP;
         }
         fprintf(stderr, "mini compositor did not create %s\n", sockpath);
         kill(server, SIGKILL);

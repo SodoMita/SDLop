@@ -26,6 +26,9 @@
 #include <string.h>
 #include <unistd.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -136,7 +139,7 @@ int main(void)
     const char *xkb_env = getenv("SDLOP_LIB_XKB");
     if (xkb_env && strcmp(xkb_env, "none") == 0) {
         printf("test_layouts: SKIP (libxkbcommon disabled)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     /* ---- ru: non-Latin layout ------------------------------------------ */
@@ -149,7 +152,7 @@ int main(void)
         if (strcmp(probe.text, "\xd0\xb9") != 0) {
             printf("test_layouts: SKIP (no xkb layout data for 'ru': Q types '%s')\n", probe.text);
             stop();
-            return getenv("SDLOP_TEST_STRICT") ? 1 : 0; /* CI: data must be there */
+            return getenv("SDLOP_TEST_STRICT") ? 1 : SDLOP_TEST_SKIP; /* CI: data must be there */
         }
     }
     {

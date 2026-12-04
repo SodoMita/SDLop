@@ -21,6 +21,9 @@
 #include <xcb/shape.h>
 #include <xcb/xcb.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -94,7 +97,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_shape: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     obs = xcb_connect(NULL, NULL);
@@ -106,7 +109,7 @@ int main(void)
     if (!ext || !ext->present) {
         printf("test_x11_shape: SKIP (no SHAPE extension)\n");
         xcb_disconnect(obs);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());

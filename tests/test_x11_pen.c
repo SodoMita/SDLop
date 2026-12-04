@@ -43,6 +43,9 @@
 #include <xcb/xcb.h>
 #include <xcb/xinput.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -701,14 +704,14 @@ int main(int argc, char *argv[])
     const char *disp = getenv("DISPLAY");
     if (!disp || !*disp) {
         printf("test_x11_pen: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     snprintf(real_display, sizeof(real_display), "%s", disp);
 
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("test_x11_pen: SKIP (cannot connect)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     root_win = xcb_setup_roots_iterator(xcb_get_setup(obs)).data->root;
     const xcb_query_extension_reply_t *ext = xcb_get_extension_data(obs, &xcb_input_id);
@@ -718,7 +721,7 @@ int main(int argc, char *argv[])
     free(v);
     if (!xi22) {
         printf("test_x11_pen: SKIP (no XInput 2.2)\n");
-        return getenv("SDLOP_TEST_STRICT") ? 1 : 0;
+        return getenv("SDLOP_TEST_STRICT") ? 1 : SDLOP_TEST_SKIP;
     }
     xi_opcode = ext->major_opcode;
 
@@ -729,7 +732,7 @@ int main(int argc, char *argv[])
     int n = start_proxy();
     if (n < 0) {
         printf("test_x11_pen: SKIP (no free proxy display)\n");
-        return getenv("SDLOP_TEST_STRICT") ? 1 : 0;
+        return getenv("SDLOP_TEST_STRICT") ? 1 : SDLOP_TEST_SKIP;
     }
     char proxy_disp[32];
     snprintf(proxy_disp, sizeof(proxy_disp), ":%d", n);
@@ -740,7 +743,7 @@ int main(int argc, char *argv[])
     if (!probe_ok) {
         stop_proxy();
         printf("test_x11_pen: SKIP (server refuses the unauthenticated proxy connection)\n");
-        return getenv("SDLOP_TEST_STRICT") ? 1 : 0;
+        return getenv("SDLOP_TEST_STRICT") ? 1 : SDLOP_TEST_SKIP;
     }
     printf("test_x11_pen (%s): proxy %s -> %s, XI opcode %u\n", on ? "on" : "off", proxy_disp, disp, xi_opcode);
 

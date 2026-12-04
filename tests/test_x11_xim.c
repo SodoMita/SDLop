@@ -34,6 +34,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -348,7 +351,7 @@ int main(int argc, char *argv[])
     const bool composition = argc >= 2 && strcmp(argv[1], "composition") == 0;
     if (!getenv("DISPLAY")) {
         printf("test_x11_xim: SKIP (no DISPLAY)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     char dir[] = "/tmp/sdlop-xim-XXXXXX";
     if (!mkdtemp(dir)) {

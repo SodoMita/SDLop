@@ -26,6 +26,9 @@
 #include <xcb/xkb.h>
 #include <xcb/xtest.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -196,11 +199,11 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_layout: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     if (system("command -v setxkbmap >/dev/null 2>&1") != 0) {
         printf("test_x11_layout: SKIP (setxkbmap not installed)\n");
-        return getenv("SDLOP_TEST_STRICT") ? 1 : 0;
+        return getenv("SDLOP_TEST_STRICT") ? 1 : SDLOP_TEST_SKIP;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
     setenv("SDL_VIDEODRIVER", "x11", 1);
@@ -210,7 +213,7 @@ int main(void)
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("test_x11_layout: SKIP (cannot connect)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     xcb_xkb_use_extension_reply_t *ue =
         xcb_xkb_use_extension_reply(obs, xcb_xkb_use_extension(obs, 1, 0), NULL);
@@ -218,7 +221,7 @@ int main(void)
     free(ue);
     if (!have_xkb) {
         printf("test_x11_layout: SKIP (no XKB)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     save_layout();
     printf("test_x11_layout: %s, server layout '%s'\n", getenv("DISPLAY"), saved_layout);
@@ -226,7 +229,7 @@ int main(void)
     if (!run("setxkbmap -option '' -variant '' -layout us") || server_keysym(XK_Q) != 'q') {
         printf("test_x11_layout: SKIP (cannot set the server keymap)\n");
         restore_layout();
-        return getenv("SDLOP_TEST_STRICT") ? 1 : 0;
+        return getenv("SDLOP_TEST_STRICT") ? 1 : SDLOP_TEST_SKIP;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {

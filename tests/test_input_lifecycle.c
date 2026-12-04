@@ -8,6 +8,9 @@
 #include <stdatomic.h>
 #define __wrap_ioctl pipe_ioctl
 #include "../bench/raw_pipe.c"
+
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
 #undef __wrap_ioctl
 static bool highres;
 int __wrap_ioctl(int fd, unsigned long request, ...)
@@ -110,7 +113,7 @@ int main(int argc, char **argv)
         send_event(EV_KEY, KEY_A, 1); drain();
         if (!sdlop.repeat_active) {
             puts("SKIP: repeat requires xkbcommon repeat metadata");
-            SDL_Quit(); uinput_synth_destroy(device); return 0;
+            SDL_Quit(); uinput_synth_destroy(device); return SDLOP_TEST_SKIP;
         }
         SDL_FlushEvents(0, SDL_EVENT_LAST);
         /* X11 FocusOut(Grab) sets this without clearing keyboard_focus or
@@ -173,7 +176,7 @@ int main(int argc, char **argv)
     } else if (compose) {
         if (!SDLOP_KeyboardSetDefaultKeymap()) {
             puts("SKIP: composition requires xkbcommon and German layout/Compose data");
-            SDL_Quit(); uinput_synth_destroy(device); return 0;
+            SDL_Quit(); uinput_synth_destroy(device); return SDLOP_TEST_SKIP;
         }
         /* German '=' position is dead_acute. First verify the real table. */
         char text[64];
@@ -181,7 +184,7 @@ int main(int argc, char **argv)
         tap(SDL_SCANCODE_EQUALS, 13); tap(SDL_SCANCODE_E, 18); get_text(text, sizeof(text));
         if (strcmp(text, "é")) {
             puts("SKIP: German Compose data unavailable");
-            SDL_Quit(); uinput_synth_destroy(device); return 0;
+            SDL_Quit(); uinput_synth_destroy(device); return SDLOP_TEST_SKIP;
         }
         assert(SDL_StopTextInput(window));
         tap(SDL_SCANCODE_EQUALS, 13); /* outside a text session */

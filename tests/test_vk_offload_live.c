@@ -693,7 +693,7 @@ cleanup:
             fprintf(stderr, "FAIL: test_vk_offload_live skipped under SDLOP_TEST_STRICT=1\n");
             return 1;
         }
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 #ifdef VK_EXT_debug_utils
     if (vstate.error_count > 0) {

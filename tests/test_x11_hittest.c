@@ -25,6 +25,9 @@
 #include <xcb/xcb.h>
 #include <xcb/xtest.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -156,7 +159,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_hittest: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);

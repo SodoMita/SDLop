@@ -40,6 +40,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                          \
@@ -471,17 +474,17 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_glx: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     if (!load_glx()) {
         printf("test_glx: SKIP (no libGL with GLX)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     /* the backend choice is what is tested: environment overrides would
      * turn every GLX expectation into a failure */
     if (SDL_getenv("SDL_VIDEO_FORCE_EGL") || SDL_getenv("SDL_OPENGL_ES_DRIVER")) {
         printf("test_glx: SKIP (SDL_VIDEO_FORCE_EGL / SDL_OPENGL_ES_DRIVER set in the environment)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     start_video();
 
@@ -504,7 +507,7 @@ int main(void)
         printf("test_glx: SKIP (%s)\n", SDL_GetError());
         SDL_DestroyWindow(w);
         SDL_Quit();
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     CHECK(core != NULL, "core 3.3 context");
     if (core) {

@@ -15,6 +15,9 @@
 #include <string.h>
 #include <dirent.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 #define CHECK(cond, ...)                          \
     do {                                          \
         if (!(cond)) {                            \
@@ -64,7 +67,7 @@ int main(void)
 
     if (!kms_present()) {
         printf("test_kmsdrm: SKIP (no /dev/dri/cardN)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     setenv("SDL_VIDEODRIVER", "kmsdrm", 1);
@@ -72,7 +75,7 @@ int main(void)
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         printf("test_kmsdrm: SKIP (kmsdrm unavailable: %s)\n", SDL_GetError());
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     CHECK(strcmp(SDL_GetCurrentVideoDriver(), "kmsdrm") == 0,
           "video driver is kmsdrm (got %s)", SDL_GetCurrentVideoDriver());

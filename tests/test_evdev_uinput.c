@@ -22,6 +22,9 @@
 
 #include "uinput_synth.h"
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static atomic_int cb_count;
 static atomic_ullong cb_last_ts;
 
@@ -58,7 +61,7 @@ int main(void)
     UInputDevice *synth = uinput_synth_create("sdlop-test-device");
     if (!synth) {
         printf("test_evdev_uinput: SKIP (/dev/uinput not accessible)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -71,7 +74,7 @@ int main(void)
         SDL_ClearError();
         SDL_Quit();
         uinput_synth_destroy(synth);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     SDL_Window *w = SDL_CreateWindow("evdev test", 320, 200, 0);

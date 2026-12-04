@@ -23,6 +23,9 @@
 #include <xcb/randr.h>
 #include <xcb/xcb.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -195,18 +198,18 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("SKIP: no DISPLAY\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("SKIP: cannot connect\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     root = xcb_setup_roots_iterator(xcb_get_setup(obs)).data->root;
     if (!add_test_mode()) {
         printf("SKIP: server takes no user RandR mode\n");
         xcb_disconnect(obs);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     int desk_w, desk_h, root_w, root_h;
     crtc_size(&desk_w, &desk_h);

@@ -29,6 +29,9 @@
 #include <dirent.h>
 #include <stdint.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static bool kms_present(void)
 {
     DIR *folder = opendir("/dev/dri");
@@ -190,7 +193,7 @@ int main(void)
 
     if (!kms_present()) {
         printf("bench_kmsdrm: SKIP (no /dev/dri/cardN)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDL_VIDEODRIVER", "kmsdrm", 1);
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
@@ -204,7 +207,7 @@ int main(void)
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         printf("bench_kmsdrm: SKIP (kmsdrm unavailable: %s)\n", SDL_GetError());
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     printf("bench_kmsdrm: driver=%s atomic=%s frames=%d\n",
            SDL_GetCurrentVideoDriver(),

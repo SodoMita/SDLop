@@ -20,6 +20,9 @@
 #include <xcb/xcb.h>
 #include <xcb/xtest.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -317,7 +320,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     /* keep the test deterministic: window-system input only */
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
@@ -327,7 +330,7 @@ int main(void)
     obs = xcb_connect(NULL, &screen_num);
     if (xcb_connection_has_error(obs)) {
         printf("test_x11: SKIP (cannot connect to %s)\n", getenv("DISPLAY"));
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     xcb_screen_iterator_t si = xcb_setup_roots_iterator(xcb_get_setup(obs));
     for (int i = 0; i < screen_num; i++) {

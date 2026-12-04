@@ -25,6 +25,9 @@
 #include <xcb/xfixes.h>
 #include <xcb/xtest.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -125,12 +128,12 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("SKIP: no DISPLAY\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("SKIP: cannot connect\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     root = xcb_setup_roots_iterator(xcb_get_setup(obs)).data->root;
     xcb_xfixes_query_version_reply_t *v =
@@ -140,7 +143,7 @@ int main(void)
     if (!xfixes5) {
         printf("SKIP: no XFixes 5\n");
         xcb_disconnect(obs);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     SDL_setenv_unsafe("SDL_VIDEO_DRIVER", "x11", 1);
@@ -159,7 +162,7 @@ int main(void)
         printf("SKIP: the window never got the keyboard focus\n");
         SDL_Quit();
         xcb_disconnect(obs);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     pump(300); /* let the move settle */
     int ox, oy;

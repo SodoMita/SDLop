@@ -21,6 +21,9 @@
 #include <string.h>
 #include <xcb/xcb.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -116,7 +119,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_transparent: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     int scr = 0;
@@ -133,7 +136,7 @@ int main(void)
     if (!is_argb(0)) {
         printf("test_x11_transparent: SKIP (no ARGB visual)\n");
         xcb_disconnect(obs);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());

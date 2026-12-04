@@ -11,6 +11,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 int main(int argc, char **argv)
 {
     assert(argc >= 2);
@@ -41,7 +44,7 @@ int main(int argc, char **argv)
     if (!SDLOP_KeyboardSetDefaultKeymap()) {
         puts("SKIP: Wayland keyboard test needs xkbcommon and US layout data");
         SDL_Quit(); kill(server, SIGTERM); waitpid(server, NULL, 0);
-        unlink(socket); rmdir(dir); return 0;
+        unlink(socket); rmdir(dir); return SDLOP_TEST_SKIP;
     }
     SDL_Window *window = SDL_CreateWindow("keyboard", 320, 200, 0);
     assert(window && SDL_StartTextInput(window));

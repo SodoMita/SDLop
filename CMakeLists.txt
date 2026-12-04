@@ -1050,6 +1050,14 @@ endif()
 # ---------------------------------------------------------------------------
 if(SDLop_BUILD_TESTS)
   enable_testing()
+  # A test that cannot run (no DISPLAY, no /dev/uinput, no compositor) must say
+  # so, not print a green tick: `return 0` from a skip is recorded as `Passed
+  # 0.00 sec`, which is indistinguishable from a passing test and hides every
+  # check inside it. The convention is exit status 77 (automake's "skip"), and
+  # SDLOP_TEST_SKIP_RETURN_CODE applies it to every registered test below, so a
+  # newly added test cannot forget it. Tests that genuinely fail still return 1
+  # and tests that run return 0; only the skip path changes.
+  set(SDLOP_TEST_SKIP_RETURN_CODE 77)
   # Portable tests build and pass on every platform SDLop targets. The rest
   # drive POSIX-only backends (evdev, fbdev, KMS, X11, Wayland, D-Bus) and are
   # registered further down.
@@ -1830,4 +1838,14 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_surface
       PROPERTIES ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
   endif()  # NOT WIN32
+
+  # Every test reports a skip as exit status 77 (see SDLOP_TEST_SKIP_RETURN_CODE
+  # at the top of this block), so ctest prints `***Skipped` instead of `Passed`.
+  # Doing it here rather than at each add_test() is deliberate: the list above
+  # is ~95 registrations and grows, and a test that forgets the property silently
+  # goes back to looking green when it never ran.
+  get_property(SDLOP_ALL_TESTS DIRECTORY PROPERTY TESTS)
+  if(SDLOP_ALL_TESTS)
+    set_tests_properties(${SDLOP_ALL_TESTS} PROPERTIES SKIP_RETURN_CODE ${SDLOP_TEST_SKIP_RETURN_CODE})
+  endif()
 endif()

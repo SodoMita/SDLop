@@ -33,6 +33,9 @@
 
 #include "uinput_synth.h"
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static atomic_int cb_count;
 static atomic_uint_least64_t cb_last_ts;
 static atomic_int cb_thread_seen;
@@ -89,7 +92,7 @@ int main(void)
         printf("test_sensor_evdev: SKIP (/dev/uinput not accessible)\n");
         uinput_synth_destroy(sensor_dev);
         uinput_synth_destroy(gyro_dev);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     if (!SDL_Init(SDL_INIT_SENSOR)) {

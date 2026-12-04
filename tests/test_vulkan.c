@@ -16,6 +16,9 @@
 #include <strings.h>
 #include <dirent.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 #define CHECK(cond, ...)                          \
     do {                                          \
         if (!(cond)) {                            \
@@ -68,11 +71,11 @@ int main(void)
     bool kmsdrm = vdrv && strcasecmp(vdrv, "kmsdrm") == 0;
     if (kmsdrm && !kmsdrm_has_dri()) {
         printf("test_vulkan: SKIP (no /dev/dri cards for SDL_VIDEODRIVER=kmsdrm)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY") && !kmsdrm) {
         printf("test_vulkan: SKIP (neither WAYLAND_DISPLAY nor DISPLAY set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 
@@ -337,7 +340,7 @@ cleanup:
     SDL_Quit();
 
     if (skipped) {
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     if (failures) {
         printf("test_vulkan: FAIL (%d checks)\n", failures);

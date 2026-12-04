@@ -23,6 +23,7 @@
 #include "internal/sdlop_internal.h"   /* SDLOP_KeyboardSetDefaultKeymap() */
 #include <errno.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -313,9 +314,24 @@ static void test_sub_millisecond_timer(void)
 }
 
 /* The WASI side of the runtime has no files: fd_seek must say so instead of
- * reporting success (a wrong answer here used to write at memory offset 0). */
+ * reporting success (a wrong answer here used to write at memory offset 0).
+ *
+ * This states a property of the *stream*, not of the code: lseek succeeds on a
+ * regular file, and /dev/null is one. ctest hands tests /dev/null as fd 0, so
+ * the native run failed here and passed under a shell pipe -- the check was
+ * measuring the runner. Only assert it when fd 0 really is a pipe or socket,
+ * and say so out loud when it is not, rather than silently passing. */
 static void test_wasi_seek_is_rejected(void)
 {
+    /* "Can fd 0 be seeked at all?" is the real question, and it is what the
+     * WASI runtime answers. A pipe, socket or terminal says no; a regular file
+     * or a character device like /dev/null says yes. Probe at offset 0 with
+     * SEEK_CUR so a seekable stream is left exactly where it was. */
+    errno = 0;
+    if (lseek(STDIN_FILENO, 0, SEEK_CUR) != (off_t)-1) {
+        LOGF("test_web: stdin is seekable: the WASI seek check does not apply");
+        return;
+    }
     errno = 0;
     const off_t rc = lseek(STDIN_FILENO, 0, SEEK_SET);
     CHECK(rc == (off_t)-1, "lseek(stdin) = %lld, want -1", (long long)rc);

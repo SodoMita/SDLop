@@ -25,6 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 static int skipped = 0;
 
@@ -108,7 +111,7 @@ int main(void)
 {
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) {
         printf("test_gl_matrix: SKIP (neither WAYLAND_DISPLAY nor DISPLAY set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
     if (!SDL_Init(SDL_INIT_VIDEO)) {

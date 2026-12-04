@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 #define EGL_NONE_ 0x3038
 #define EGL_RENDER_BUFFER_ 0x3086
 #define EGL_BACK_BUFFER_ 0x3084
@@ -76,7 +79,7 @@ int main(int argc, char **argv)
     const char *need = strcmp(driver, "wayland") == 0 ? "WAYLAND_DISPLAY" : "DISPLAY";
     if (!getenv(need)) {
         printf("test_egl_api: SKIP (%s not set)\n", need);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     SDL_setenv_unsafe("SDL_VIDEODRIVER", driver, 1);
     /* X11 uses GLX for desktop GL and, with GLX_EXT_create_context_es_profile,

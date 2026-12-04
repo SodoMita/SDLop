@@ -45,10 +45,15 @@
 
 #include "uinput_synth.h"
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 #define FF_PAD    "SDLop Test Rumble Gamepad"
 #define NOFF_PAD  "SDLop Test Silent Gamepad"
 
 static int failures;
+/* a skip that still has to unwind (pads open) has to survive to cleanup: */
+static int skipped;
 
 #define CHECK(cond, ...)                                         \
     do {                                                         \
@@ -105,7 +110,7 @@ int main(int argc, char **argv)
         printf("SKIP: this kernel cannot emulate force feedback through uinput "
                "(UI_GET_VERSION is 0 / EVIOCGEFFECTS refuses a probe device), so "
                "the FF path is UNTESTED here -- not passing\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     UInputDevice *ff_pad = uinput_synth_create_joystick_full(FF_PAD, axes, 2, buttons, 5,
@@ -124,13 +129,13 @@ int main(int argc, char **argv)
         } else {
             printf("SKIP: /dev/uinput unavailable\n");
         }
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     UInputDevice *silent = uinput_synth_create_joystick(NOFF_PAD, axes, 2, buttons, 5);
     if (!silent) {
         uinput_synth_destroy(ff_pad);
         printf("SKIP: /dev/uinput gamepad creation failed\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
@@ -160,6 +165,7 @@ int main(int argc, char **argv)
                (void *)pad, (void *)quiet, SDL_GetError());
         SDL_CloseGamepad(pad);
         SDL_CloseGamepad(quiet);
+        skipped = 1;
         goto cleanup;
     }
 
@@ -245,6 +251,9 @@ cleanup:
     }
     SDL_Quit();
 
+    if (skipped) {
+        return SDLOP_TEST_SKIP;
+    }
     if (failures == 0) {
         printf("test_gamepad_rumble: all checks passed\n");
         return 0;

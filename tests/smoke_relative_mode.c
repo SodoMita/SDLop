@@ -13,11 +13,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 int main(void)
 {
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) {
         printf("smoke_relative_mode: SKIP (neither WAYLAND_DISPLAY nor DISPLAY set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 

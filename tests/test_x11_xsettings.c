@@ -25,6 +25,9 @@
 #include <string.h>
 #include <xcb/xcb.h>
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                         \
@@ -230,7 +233,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_xsettings: SKIP (DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     unsetenv("GDK_SCALE");
@@ -258,7 +261,7 @@ int main(void)
     if (managed || has_xft_dpi()) {
         printf("test_x11_xsettings: SKIP (session has a settings manager or Xft.dpi)\n");
         xcb_disconnect(obs);
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     const char *off = getenv("SDLOP_X11_NO_XSETTINGS");
     const bool disabled = off && strcmp(off, "1") == 0;

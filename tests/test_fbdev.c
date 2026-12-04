@@ -29,6 +29,9 @@
 #include "qemu/vt_mask_check.h"
 #include "video/sdlop_xcursor.h"
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 /* CHECK is used both from main (int failures) and from helpers that take an
  * int *failures. Increment through a pointer in both cases so the helpers'
  * failures actually reach the caller's counter. */
@@ -621,7 +624,7 @@ int main(void)
 
     if (!dump_mode && !fb_present()) {
         printf("test_fbdev: SKIP (no /dev/fb0 and SDLOP_FBDEV_DUMP not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     /* what the user was looking at before we touched anything */
@@ -638,7 +641,7 @@ int main(void)
             return 1;
         }
         printf("test_fbdev: SKIP (fbdev unavailable: %s)\n", SDL_GetError());
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     const char *driver = SDL_GetCurrentVideoDriver();
     CHECK(driver && strcmp(driver, "fbdev") == 0, "video driver is fbdev (got %s)",
