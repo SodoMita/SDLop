@@ -15,7 +15,6 @@ int main(void)
 
     SDL_VirtualJoystickDesc d;
     SDL_INIT_INTERFACE(&d);
-    d.version = 2;                 /* see vers.c: the documented value is rejected */
     d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     d.naxes = 2;                   /* fewer than the six a gamepad can have */
     d.nbuttons = 4;

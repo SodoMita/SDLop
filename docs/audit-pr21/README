@@ -19,3 +19,14 @@ inert.c  -- a full mapping string for a pad's own GUID, then HasAxis/HasButton.
 
 build (the library, then):
   cc -o vers vers.c -I<repo>/include <build>/libsdlop.a -lm -lpthread -ldl
+
+r3/ -- third-pass probes against the mapping transforms (3b86287), all needing
+      no privileges:
+        transforms.c  inversion, half-axis, button->axis, hat->button
+        halfaxis.c    leftx:+a0 / lefty:-a0; the negative half is unreachable
+        hatbutton.c   dpup:h0.2 answers GetGamepadButton but the event stream
+                      still shows the built-in dpad direction
+        dupaxis.c     lefttrigger:b2; unrelated button/axis motion emits
+                      spurious LEFTRIGGER events
+      Build each with:
+        cc -o X X.c -I<repo>/include <build>/libsdlop.a -lm -lpthread -ldl
