@@ -723,14 +723,8 @@ bool SDLOP_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 
         return joystick->virtual_state->desc.SetLED(joystick->virtual_state->desc.userdata,
                                                     red, green, blue);
     }
-    if (joystick->device_effect) {
-        /* A packed r,g,b triple; that is what the hidraw backend's writer
-         * expects for a lightbar. */
-        Uint8 rgb[3];
-        rgb[0] = red;
-        rgb[1] = green;
-        rgb[2] = blue;
-        return joystick->device_effect(joystick, rgb, (int)sizeof(rgb));
+    if (joystick->device_led) {
+        return joystick->device_led(joystick, red, green, blue);
     }
     /* No evdev path reaches a lightbar: the kernel exposes it only through the
      * raw HID stream (see issue #22). */
@@ -746,16 +740,20 @@ bool SDLOP_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size
         return joystick->virtual_state->desc.SendEffect(joystick->virtual_state->desc.userdata,
                                                         data, size);
     }
+    if (joystick->device_effect) {
+        return joystick->device_effect(joystick, data, size);
+    }
     return SDL_Unsupported();
 }
 
 void SDLOP_JoystickSetRumbleDevice(SDL_Joystick *joystick, SDLop_JoystickRumbleFn rumble,
-                                   SDLop_JoystickEffectFn effect)
+                                   SDLop_JoystickLEDFn led, SDLop_JoystickEffectFn effect)
 {
     if (!SDLOP_JoystickValid(joystick)) {
         return;
     }
     joystick->device_rumble = rumble;
+    joystick->device_led = led;
     joystick->device_effect = effect;
 }
 

@@ -452,23 +452,39 @@ static bool hidraw_rumble(SDL_Joystick *joystick, Uint16 low, Uint16 high, Uint3
     return write(dev->fd, buffer, (size_t)len) == (ssize_t)len;
 }
 
+static bool hidraw_led(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
+{
+    SDLOP_HidrawDevice *dev = (SDLOP_HidrawDevice *)joystick->driverdata;
+    Uint8 buffer[SDLOP_HIDRAW_OUTPUT_MAX];
+    int len;
+
+    if (!dev || dev->fd < 0) {
+        return false;
+    }
+    len = SDLOP_PS_BuildLED(dev->model, dev->bus, red, green, blue,
+                            buffer, (int)sizeof(buffer));
+    if (len <= 0) {
+        return SDL_Unsupported();
+    }
+    return write(dev->fd, buffer, (size_t)len) == (ssize_t)len;
+}
+
+/* SDL_SendGamepadEffect(): the caller's raw effects struct, forwarded as-is.
+ * This is the only route to the DualSense's adaptive triggers, because SDL has
+ * no API for them and no SDL driver ever fills those fields in itself. It is
+ * deliberately NOT shared with the LED path: an effect packet that happens to
+ * be three bytes long must not be read as a colour. */
 static bool hidraw_effect(SDL_Joystick *joystick, const void *data, int size)
 {
     SDLOP_HidrawDevice *dev = (SDLOP_HidrawDevice *)joystick->driverdata;
     Uint8 buffer[SDLOP_HIDRAW_OUTPUT_MAX];
     int len;
 
-    if (!dev || dev->fd < 0 || !data) {
+    if (!dev || dev->fd < 0 || !data || size <= 0) {
         return false;
     }
-    /* SDL_SetJoystickLED() hands us a packed r,g,b triple. */
-    if (size == 3) {
-        const Uint8 *rgb = (const Uint8 *)data;
-        len = SDLOP_PS_BuildLED(dev->model, dev->bus, rgb[0], rgb[1], rgb[2],
-                                buffer, (int)sizeof(buffer));
-    } else {
-        return SDL_Unsupported();
-    }
+    len = SDLOP_PS_BuildEffect(dev->model, dev->bus, data, size,
+                               buffer, (int)sizeof(buffer));
     if (len <= 0) {
         return SDL_Unsupported();
     }
@@ -518,7 +534,7 @@ SDL_Joystick *SDLOP_HidrawCreateJoystick(void *driverdata, const char *name,
     joystick->gpad_hat = 0;
 
     SDLOP_JoystickAddTouchpad(joystick, 2);
-    SDLOP_JoystickSetRumbleDevice(joystick, hidraw_rumble, hidraw_effect);
+    SDLOP_JoystickSetRumbleDevice(joystick, hidraw_rumble, hidraw_led, hidraw_effect);
 
     return joystick;
 }

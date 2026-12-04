@@ -86,6 +86,18 @@ int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *
  * over USB, 78 with a CRC over Bluetooth. */
 int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int buflen);
 
+/* Build the output report SDL_SendGamepadEffect() implies: `effect` is a raw
+ * backend effects struct (DS4EffectsState_t or DS5EffectsState_t) and is copied
+ * verbatim at the offset that struct sits at on this transport -- 4 or 6 on the
+ * DS4, 1 or 3 on the DS5. Returns the report size, or 0.
+ *
+ * This is how adaptive trigger effects are reachable at all: SDL has no API for
+ * them, and no SDL driver ever fills in the DS5's trigger effect fields, so the
+ * only way an application can set them is to send the struct itself. The
+ * enable bits are the caller's to set, not this function's. */
+int SDLOP_PS_BuildEffect(int model, Uint16 bus, const void *effect, int size,
+                         Uint8 *buffer, int buflen);
+
 /* hid-playstation accepts Bluetooth output reports only with a CRC32 appended,
  * computed over the 0xA2 HIDP header followed by the report. Returns the new
  * size, or 0 if it does not fit. */

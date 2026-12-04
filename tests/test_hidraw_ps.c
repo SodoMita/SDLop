@@ -678,6 +678,95 @@ int main(int argc, char **argv)
 
     }
 
+    /* ---- 14. SDL_SendGamepadEffect: raw effect structs ------------------ *
+     *
+     * SDL copies the caller's effects struct to the transport's offset and
+     * changes nothing else. That matters because the DualSense's adaptive
+     * trigger fields (rgucRightTriggerEffect at 10, rgucLeftTriggerEffect at
+     * 21) are only reachable this way -- SDL has no API for them and no SDL
+     * driver ever writes them.
+     *
+     * So: the struct must arrive intact, at the right offset, for both
+     * models and both transports, and the surrounding header must be what the
+     * pad expects.
+     */
+    {
+        Uint8 effect[64];
+        Uint8 out[128];
+        int n;
+
+        /* A DS5 effects struct as an application would fill it in: enable
+         * bits 2 = 0x04|0x10, rumble right/left, and a right-trigger effect. */
+        SDL_memset(effect, 0, sizeof(effect));
+        effect[1] = 0x14;   /* ucEnableBits2 */
+        effect[2] = 0x22;   /* ucRumbleRight */
+        effect[3] = 0x33;   /* ucRumbleLeft */
+        effect[10] = 0xA1;  /* rgucRightTriggerEffect[0] */
+        effect[11] = 0xA2;
+        effect[21] = 0xB1;  /* rgucLeftTriggerEffect[0] */
+        effect[46] = 0xFF;  /* ucLedBlue */
+
+        /* --- DS5 over USB: struct at 1, report 0x02, 48 bytes --- */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildEffect(SDLOP_PS_DS5, SDLOP_PS_BUS_USB, effect, 47, out, sizeof(out));
+        CHECK(n == 48, "the DS5 USB effect report is 48 bytes, got %d", n);
+        CHECK(out[0] == 0x02, "the DS5 USB effect report id must be 0x02, got %02x", out[0]);
+        CHECK(out[1 + 1] == 0x14, "the DS5 enable bits must land at [2], got %02x", out[1 + 1]);
+        CHECK(out[1 + 2] == 0x22 && out[1 + 3] == 0x33,
+              "DS5 rumble must stay at struct offsets 2 and 3, got %02x %02x", out[1 + 2], out[1 + 3]);
+        CHECK(out[1 + 10] == 0xA1 && out[1 + 11] == 0xA2,
+              "the right trigger effect must survive verbatim at struct offset 10 -- this is the only "
+              "route to adaptive triggers, got %02x %02x", out[1 + 10], out[1 + 11]);
+        CHECK(out[1 + 21] == 0xB1, "the left trigger effect must survive at struct offset 21, got %02x",
+              out[1 + 21]);
+        CHECK(out[1 + 46] == 0xFF, "the LED byte must survive at struct offset 46, got %02x", out[1 + 46]);
+
+        /* --- DS5 over Bluetooth: struct at 3, report 0x31, 78 bytes, CRC --- */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildEffect(SDLOP_PS_DS5, SDLOP_PS_BUS_BLUETOOTH, effect, 47, out, sizeof(out));
+        CHECK(n == 78, "the DS5 Bluetooth effect report is 78 bytes, got %d", n);
+        CHECK(out[0] == 0x31, "the DS5 Bluetooth effect report id must be 0x31, got %02x", out[0]);
+        CHECK(out[3 + 10] == 0xA1,
+              "the right trigger effect must be at [13] over Bluetooth, got %02x", out[3 + 10]);
+        CHECK(out[78] == 0xAA, "the report must not run past 78 bytes");
+
+        /* --- DS4 over USB: struct at 4 --- */
+        SDL_memset(effect, 0, sizeof(effect));
+        effect[0] = 0x11; /* ucRumbleRight */
+        effect[1] = 0x22; /* ucRumbleLeft */
+        effect[2] = 0x33; /* ucLedRed */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildEffect(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, effect, 9, out, sizeof(out));
+        CHECK(n == 32, "the DS4 USB effect report is 32 bytes, got %d", n);
+        CHECK(out[0] == 0x05, "the DS4 USB effect report id must be 0x05, got %02x", out[0]);
+        CHECK(out[4] == 0x11 && out[5] == 0x22 && out[6] == 0x33,
+              "the DS4 struct must land at 4, got %02x %02x %02x", out[4], out[5], out[6]);
+
+        /* --- DS4 over Bluetooth: struct at 6 --- */
+        SDL_memset(out, 0xAA, sizeof(out));
+        n = SDLOP_PS_BuildEffect(SDLOP_PS_DS4, SDLOP_PS_BUS_BLUETOOTH, effect, 9, out, sizeof(out));
+        CHECK(n == 78, "the DS4 Bluetooth effect report is 78 bytes, got %d", n);
+        CHECK(out[0] == 0x11, "the DS4 Bluetooth effect report id must be 0x11, got %02x", out[0]);
+        CHECK(out[6] == 0x11 && out[7] == 0x22 && out[8] == 0x33,
+              "the DS4 struct must land at 6 over Bluetooth, got %02x %02x %02x",
+              out[6], out[7], out[8]);
+
+        /* --- truncation and refusal ---
+         *
+         * SDL truncates an oversized struct to what fits rather than failing;
+         * copying beyond the report would corrupt the CRC. */
+        CHECK(SDLOP_PS_BuildEffect(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, effect, 200, out, sizeof(out)) == 32,
+              "an oversized effect struct must be truncated to the report, not rejected");
+        CHECK(SDLOP_PS_BuildEffect(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, effect, 9, out, 31) == 0,
+              "a buffer too small for the report must be refused");
+        CHECK(SDLOP_PS_BuildEffect(SDLOP_PS_DS4, SDLOP_PS_BUS_USB, NULL, 9, out, sizeof(out)) == 0,
+              "a null effect must be refused");
+        CHECK(SDLOP_PS_BuildEffect(SDLOP_PS_DS5, SDLOP_PS_BUS_USB, effect, 0, out, sizeof(out)) == 0,
+              "a zero-size effect must be refused");
+        CHECK(SDLOP_PS_BuildEffect(SDLOP_PS_DS5, 0x0002, effect, 9, out, sizeof(out)) == 0,
+              "an unknown bus must be refused");
+    }
+
     if (failures == 0) {
         printf("test_hidraw_ps: all checks passed\n");
         return 0;

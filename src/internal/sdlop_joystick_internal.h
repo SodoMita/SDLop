@@ -105,6 +105,11 @@ typedef struct SDLop_VirtualJoystickState
 /* A backend's own rumble transport for one device. Declared here because
  * struct SDL_Joystick stores them. */
 typedef bool (*SDLop_JoystickRumbleFn)(SDL_Joystick *, Uint16, Uint16, Uint32);
+/* The lightbar. Separate from the effect transport below: SDL_SetJoystickLED()
+ * and SDL_SendGamepadEffect() are different APIs, and a backend that read one
+ * as the other would turn a three-byte effect packet into a colour change. */
+typedef bool (*SDLop_JoystickLEDFn)(SDL_Joystick *, Uint8, Uint8, Uint8);
+/* SDL_SendGamepadEffect(): a raw backend effects struct, verbatim. */
 typedef bool (*SDLop_JoystickEffectFn)(SDL_Joystick *, const void *, int);
 
 /* The real SDL_Joystick object (opaque in the public headers). */
@@ -170,6 +175,7 @@ struct SDL_Joystick
      * cannot use the global evdev one (the hidraw backend, whose pads have had
      * their evdev node taken away). NULL for every other device. */
     SDLop_JoystickRumbleFn device_rumble;
+    SDLop_JoystickLEDFn device_led;
     SDLop_JoystickEffectFn device_effect;
 
     void *driverdata;                 /* evdev device (SDLOP_EvdevJoystick *) */
@@ -217,7 +223,7 @@ bool SDLOP_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left, Uint16 ri
  * neither evdev nor that global -- the hidraw backend, whose pads have already
  * had their evdev node taken away and so must rumble over HID. */
 void SDLOP_JoystickSetRumbleDevice(SDL_Joystick *joystick, SDLop_JoystickRumbleFn rumble,
-                                   SDLop_JoystickEffectFn effect);
+                                   SDLop_JoystickLEDFn led, SDLop_JoystickEffectFn effect);
 bool SDLOP_JoystickHasDeviceRumble(SDL_Joystick *joystick);
 
 /* Backend registration used by SDLop_core.c. A backend that returns false from

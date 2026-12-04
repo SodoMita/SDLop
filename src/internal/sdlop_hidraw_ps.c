@@ -643,6 +643,75 @@ static int build_bt_led(int model, Uint8 r, Uint8 g, Uint8 b, Uint8 *buffer, int
     return bt_effect_finish(model, buffer);
 }
 
+/*
+  SDL_SendGamepadEffect(): a raw backend effects struct, placed at the same
+  offsets SDL itself uses (HIDAPI_DriverPS5_InternalSendJoystickEffect copies
+  `effect` to data[offset] and nothing else).
+
+  This is the only route to adaptive trigger effects, because SDL has no API
+  for them: DS5EffectsState_t has rgucRightTriggerEffect[11] at 10 and
+  rgucLeftTriggerEffect[11] at 21, but no SDL driver ever writes those fields.
+  An application that fills in a DS5 effects struct itself can therefore set
+  them through SDL_SendGamepadEffect, and this function must not get in the
+  way -- it copies the caller's bytes verbatim.
+
+  Note what is deliberately NOT done here: ucEnableBits2 bits 0x01/0x02
+  ("right/left trigger effect") are not set on the caller's behalf. Those bits
+  enable *trigger rumble* on the DS5, not the adaptive effects, and SDL does
+  not set them either. Setting them would switch on behaviour the caller did
+  not ask for.
+*/
+int SDLOP_PS_BuildEffect(int model, Uint16 bus, const void *effect, int size,
+                         Uint8 *buffer, int buflen)
+{
+    int offset;
+    int report_size;
+    int copy;
+
+    if (!buffer || !effect || size <= 0) {
+        return 0;
+    }
+    if (model != SDLOP_PS_DS4 && model != SDLOP_PS_DS5) {
+        return 0;
+    }
+
+    if (bus == SDLOP_PS_BUS_BLUETOOTH) {
+        /* Both effect reports are 78 bytes, and bt_effect_begin() is the one
+         * place that knows where each model's struct goes on Bluetooth (6 on
+         * the DS4, 3 on the DS5). It returns that offset; there is no second
+         * copy of the number here to drift out of step with it. */
+        report_size = BT_EFFECT_REPORT_SIZE;
+        offset = bt_effect_begin(model, buffer, buflen);
+    } else if (bus == SDLOP_PS_BUS_USB) {
+        /* USB: 32 bytes with the struct at 4 on the DS4, 48 with it at 1 on
+         * the DS5. */
+        report_size = (model == SDLOP_PS_DS4) ? 32 : 48;
+        offset = (model == SDLOP_PS_DS4) ? 4 : 1;
+        if (buflen >= report_size) {
+            memset(buffer, 0, (size_t)report_size);
+            buffer[0] = (model == SDLOP_PS_DS4) ? 0x05 : 0x02;
+        }
+    } else {
+        return 0; /* not a transport this backend knows */
+    }
+
+    if (offset < 0 || buflen < report_size) {
+        return 0;
+    }
+
+    /* Verbatim, truncated to what fits -- exactly SDL's own copying rule. */
+    copy = size;
+    if (copy > report_size - offset) {
+        copy = report_size - offset;
+    }
+    memcpy(buffer + offset, effect, (size_t)copy);
+
+    if (bus == SDLOP_PS_BUS_BLUETOOTH) {
+        return bt_effect_finish(model, buffer);
+    }
+    return report_size;
+}
+
 int SDLOP_PS_BuildRumble(int model, Uint16 bus, Uint16 low, Uint16 high, Uint8 *buffer, int buflen)
 {
     if (!buffer) {
