@@ -1,0 +1,30 @@
+Reproducer for finding #1 in ../audit-pr21-gamepad.md: an Xbox 360 pad's right
+stick is announced as a gyroscope and disappears from the gamepad axes.
+
+The shim makes one path look like the evdev node `xpad` creates
+(`drivers/input/joystick/xpad.c`: ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ,
+no INPUT_PROP_ACCELEROMETER). SDLop has to be built with the evdev backend
+Linux, i.e. any normal build.
+
+  cc -shared -fPIC -o fake-xpad-evdev.so fake-xpad-evdev.c -ldl
+  cc -o probe-pad probe-pad.c -I<repo>/include <build>/libsdlop.a -lm -lpthread -ldl
+
+  # does the backend open the node our shim serves?
+  LD_PRELOAD=$PWD/fake-xpad-evdev.so ./probe-pad
+
+On the PR head the shim's node is never opened by SDLop, because the probe is
+done in the per-device worker thread of the raw input backend, not on the
+thread that walks /dev/input. Until that path becomes interceptable, the
+finding is confirmed by reading instead: `probe_device` sets
+`sensor_axis[ABS_RX/RY/RZ]` whenever the node reports all three
+(`src/SDL_joystick_evdev.c:405-407`), and the axis loop then skips them
+(`:444`). xpad reports all three on every Xbox 360 pad.
+
+The two things to print for a real pad, or for a uinput fixture that mirrors
+xpad's axis set, are:
+
+  RIGHTX present / RIGHTY present   must be yes; on the PR head they are NO
+  gamepad gyro                      must be no;  on the PR head it is YES
+
+`tests/test_gamepad_sensors.c` can host that fixture: its plain-pad case only
+declares ABS_X/ABS_Y (line 174), which is why it passes.
