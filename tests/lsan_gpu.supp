@@ -11,3 +11,14 @@ leak:libgallium
 leak:libEGL_mesa.so
 leak:libGLX_mesa.so
 leak:swrast_dri.so
+
+# The Wayland EGL arm (ensure_egl_display -> eglGetPlatformDisplayEXT /
+# eglInitialize) allocates inside Mesa's driver, and on Ubuntu 24.04 those
+# frames come back as "<unknown module>", so the module names above cannot
+# match them. Suppress by the SDLop frames instead: anything allocated while
+# the process is inside these two functions and never freed belongs to the
+# EGL driver, not to SDLop. Everything SDLop allocates elsewhere is still
+# reported. Seen only once a compositor exists, i.e. only after CI started
+# a headless weston.
+leak:SDLOP_EGL_PlatformDisplay
+leak:ensure_egl_display
