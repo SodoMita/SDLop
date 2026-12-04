@@ -74,6 +74,17 @@ typedef struct SDLop_GamepadMapping
 
 static SDLop_GamepadMapping *sdlop_gp_mappings;
 
+/* "xinput" is a pseudo-GUID, not a device GUID. Collapsing it to the all-zero
+ * GUID -- which is what SDL_StringToGUID() would give -- makes it collide with
+ * a real all-zero mapping: adding one silently replaced the other, and a
+ * gamecontrollerdb.txt carrying both lost a line. SDL3 keeps it as a separate
+ * entry. This is a value no real device can produce: real GUIDs carry a bus
+ * and vendor in the first bytes. */
+static const SDL_GUID sdlop_gp_xinput_guid = {
+    { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }
+};
+
 /* --- parsing ---------------------------------------------------------- */
 
 /* A 32-character GUID in SDL_GUIDToString() form, or the reserved names SDL3
@@ -92,7 +103,7 @@ static bool sdlop_gp_parse_guid(const char *text, size_t len, SDL_GUID *guid)
     if (SDL_strcasecmp(buf, "xinput") == 0) {
         /* No XInput on this tree's platforms; SDL3 only honours it on Windows.
          * Parsing it is still correct: it just never matches a device. */
-        *guid = (SDL_GUID){ 0 };
+        *guid = sdlop_gp_xinput_guid;
         return true;
     }
     /* SDL_StringToGUID() cannot fail visibly: it returns a zero GUID for junk.

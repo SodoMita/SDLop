@@ -464,6 +464,31 @@ int main(int argc, char **argv)
           harness.sensors_enabled_calls);
     CHECK(harness.sensors_enabled == true, "SetSensorsEnabled must receive the new state");
 
+    /* Feeding the announced sensors: this used to answer "Joystick has no
+     * sensors" for a device that had just announced two of them, so
+     * nsensors > 0 promised a stream nothing could produce. */
+    {
+        float accel[3] = { 0.0f, SDL_STANDARD_GRAVITY, 0.0f };
+        CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL,
+                                                SDL_GetTicksNS(), accel, 3),
+              "feeding an announced virtual sensor must succeed");
+        {
+            float got[3] = { 0.0f, 0.0f, 0.0f };
+            CHECK(SDL_GetGamepadSensorData(gamepad, SDL_SENSOR_ACCEL, got, 3),
+                  "the sample just fed in must be readable");
+            CHECK(got[1] > SDL_STANDARD_GRAVITY * 0.99f && got[1] < SDL_STANDARD_GRAVITY * 1.01f,
+                  "the stored sample must be the one that was fed in, got %f", got[1]);
+        }
+        /* A type the description did not declare is a caller error, not a
+         * silent drop. */
+        {
+            float dummy[3] = { 0.0f, 0.0f, 0.0f };
+            CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL_L,
+                                                    SDL_GetTicksNS(), dummy, 3) == false,
+                  "an undeclared sensor type must be rejected");
+        }
+    }
+
     /* ---- 7. player index ----------------------------------------------- */
 
     CHECK(SDL_SetJoystickPlayerIndex(joystick, 3), "SDL_SetJoystickPlayerIndex failed");

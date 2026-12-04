@@ -161,6 +161,29 @@ static void test_validation(void)
           "re-adding xinput must return 0");
 }
 
+/* ---- "xinput" is a pseudo-GUID, not the all-zero GUID ---- */
+static void test_xinput_is_not_the_zero_guid(void)
+{
+    /* Collapsing xinput to the all-zero GUID made the two collide: whichever
+     * was added second replaced the first, so a gamecontrollerdb.txt carrying
+     * both lost a line without saying so. They must be separate entries. */
+    CHECK(SDL_AddGamepadMapping("00000000000000000000000000000000,Zero GUID,a:b2,") == 1,
+          "a real all-zero GUID mapping must be accepted alongside xinput");
+    CHECK(g_find("xinput", NULL) == 1, "the xinput entry must still be there");
+    CHECK(g_find("00000000000000000000000000000000", NULL) == 1,
+          "the all-zero GUID entry must be there too");
+
+    /* And they must answer with their own text, not each other's. */
+    {
+        char *zero = SDL_GetGamepadMappingForGUID(SDL_StringToGUID("00000000000000000000000000000000"));
+        CHECK(zero != NULL && SDL_strstr(zero, "Zero GUID") != NULL,
+              "the all-zero GUID must return its own mapping, got %s", zero ? zero : "(null)");
+        SDL_free(zero);
+    }
+    /* No duplicate crept in behind the collision. */
+    CHECK(g_find("xinput", NULL) == 1, "exactly one xinput entry must exist");
+}
+
 /* ---- hints and platform fields are tolerated, not treated as bindings ---- */
 static void test_extended_fields(void)
 {
@@ -243,6 +266,7 @@ int main(void)
     test_return_contract();
     test_priority_replace();
     test_validation();
+    test_xinput_is_not_the_zero_guid();
     test_extended_fields();
     test_from_file();
     test_set_needs_instance();

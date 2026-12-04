@@ -1461,14 +1461,31 @@ bool SDL_SetJoystickVirtualTouchpad(SDL_Joystick *joystick, int touchpad, int fi
     return true;
 }
 
+/* A virtual joystick whose description declared sensors (SDL_VirtualJoystickDesc
+ * nsensors/sensors) can now feed them. Before this, the call answered "Joystick
+ * has no sensors" even for a device that had just announced some in
+ * SDL_AttachVirtualJoystick, so `nsensors > 0` promised a stream nothing could
+ * ever produce. Same contract as the other virtual setters: only a virtual
+ * joystick qualifies, and the announced sensor has to be one it declared. */
 bool SDL_SendJoystickVirtualSensorData(SDL_Joystick *joystick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values)
 {
-    (void)type;
-    (void)sensor_timestamp;
-    (void)data;
-    (void)num_values;
-    if (sdloP_bad_joystick(joystick)) return false;
-    return SDL_SetError("Joystick has no sensors");
+    if (!sdloP_virtual_gate(joystick, "sensor")) {
+        return false;
+    }
+    if (!data || num_values <= 0) {
+        return SDL_InvalidParamError("data");
+    }
+    if (!SDLOP_JoystickSensor(joystick, type)) {
+        return SDL_SetError("This virtual joystick has no sensor of that type");
+    }
+    /* SDL3 delivers whatever the caller declares; the sensor model stores three
+     * values, and a short or long vector is the caller's error, not silently
+     * reshaped. */
+    if (num_values != 3) {
+        return SDL_SetError("Sensor data must have 3 values, got %d", num_values);
+    }
+    SDLOP_JoystickSendSensor(joystick, type, sensor_timestamp, data, num_values);
+    return true;
 }
 
 SDL_PropertiesID SDL_GetJoystickProperties(SDL_Joystick *joystick)

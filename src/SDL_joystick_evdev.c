@@ -702,7 +702,22 @@ static void remove_device(SDLOP_EvdevJoystick *dev)
     if (joystick) {
         joystick->driverdata = NULL;
     }
+    /* Stop and free any uploaded rumble effect before the descriptor goes.
+     * Without this the kernel keeps the effect allocated for as long as the
+     * device exists, and a rumble still playing when the joystick is closed
+     * carries on. EVIOCRMFF is best effort: a dead node is the usual reason it
+     * fails here, and there is nothing to report at teardown. */
     if (dev->fd >= 0) {
+        if (dev->ff_effect_id >= 0) {
+            struct input_event stop;
+            SDL_zero(stop);
+            stop.type = EV_FF;
+            stop.code = (Uint16)dev->ff_effect_id;
+            stop.value = 0;
+            (void)write(dev->fd, &stop, sizeof(stop));
+            (void)ioctl(dev->fd, EVIOCRMFF, (int)dev->ff_effect_id);
+            dev->ff_effect_id = -1;
+        }
         close(dev->fd);
     }
     SDL_free(dev);

@@ -282,6 +282,13 @@ static void hidraw_dispatch(SDLOP_HidrawDevice *dev, const SDLop_PS_State *st)
 
     if (st->has_touchpad) {
         for (int f = 0; f < st->num_touch_fingers && f < 2; ++f) {
+            /* Pressure is 1.0 while the finger is down and 0.0 otherwise,
+             * because that is what the physical packet carries: the DS4/DS5
+             * touch record is counter, X (12 bits) and Y (12 bits), with no
+             * pressure field. SDL3 does exactly this for both pads
+             * (SDL_hidapi_ps4.c:1055, SDL_hidapi_ps5.c:1421). An audit note
+             * once called this "invented"; it is not, and changing it to a
+             * real value would need a byte the report does not have. */
             SDLOP_JoystickSendTouchpadFinger(joystick, 0, f, st->touch[f].down,
                                              st->touch[f].x, st->touch[f].y,
                                              st->touch[f].down ? 1.0f : 0.0f);
