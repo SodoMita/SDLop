@@ -174,12 +174,19 @@ struct SDL_Joystick
          * half", which clamped a digital source instead of deflecting it. */
         Uint8 from;
         Uint8 half;     /* SDLOP_GP_HALF_*: which side of a centred axis */
+        /* Last value delivered from the button path, so the push happens on an
+         * edge rather than on every call: the event queue does not filter an
+         * unchanged axis motion. */
+        Sint16 last_from_button;
     } gpad_axis_src[SDL_GAMEPAD_AXIS_COUNT];
     struct {
         Uint8 source;
         Uint8 from;     /* hat number, or axis index for an axis->button */
         Uint8 mask;     /* hat bit, for a hat-driven button */
     } gpad_button_src[SDL_GAMEPAD_BUTTON_COUNT];
+    /* Last press state delivered for a button driven from an axis, so the
+     * button event is emitted once per edge rather than on every axis move. */
+    bool gpad_button_edge[SDL_GAMEPAD_BUTTON_COUNT];
 
     /* Force feedback, advertised by the backend at add time. Until a rumble is
      * actually requested nothing is allocated, so a pad with FF support costs

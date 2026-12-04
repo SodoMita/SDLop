@@ -295,12 +295,14 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
         j->gpad_axis_src[a].invert = 0;
         j->gpad_axis_src[a].from = 0;
         j->gpad_axis_src[a].half = (Uint8)SDLOP_GP_HALF_NONE;
+        j->gpad_axis_src[a].last_from_button = 0;
         half = (int)SDLOP_GP_HALF_NONE;
     }
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
         j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
         j->gpad_button_src[b].from = 0;
         j->gpad_button_src[b].mask = 0;
+        j->gpad_button_edge[b] = false;
     }
     if (!m) {
         return;
@@ -594,12 +596,51 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
      * event would disagree about the same instant. */
     if (clamp_half) {
         const Uint8 half = j->gpad_axis_src[g].half;
-        if ((half == SDLOP_GP_HALF_POSITIVE && *out < 0) ||
-            (half == SDLOP_GP_HALF_NEGATIVE && *out > 0)) {
+        if (half == SDLOP_GP_HALF_POSITIVE && *out < 0) {
             *out = 0;
+        } else if (half == SDLOP_GP_HALF_NEGATIVE && *out > 0) {
+            *out = 0;
+        } else if (half != (Uint8)SDLOP_GP_HALF_NONE) {
+            /* The event path negates a negative half so it reads positive; the
+             * getter stopped one step short of doing the same and returned the
+             * raw -20000. Both must agree about the same instant. */
+            *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)((*out < 0) ? -*out : *out);
         }
     }
     return true;
+}
+
+/* Push the gamepad button events for every button a mapping bound to an *axis*
+ * ("a:a1" is pressed while axis 1 is positive). Called from both the axis and
+ * the button path, so it is edge-triggered: the queue does not drop an
+ * unchanged push. */
+static void sdloP_update_button_from_axes(SDL_Joystick *joystick)
+{
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+        const int axis = joystick->gpad_button_src[b].from;
+        bool pressed;
+
+        if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_AXIS) {
+            continue;
+        }
+        if (axis < 0 || axis >= joystick->num_axes) {
+            continue;
+        }
+        pressed = joystick->axes[axis] > 0;
+        if (joystick->gpad_button_edge[b] == pressed) {
+            continue; /* unchanged: nothing to deliver */
+        }
+        joystick->gpad_button_edge[b] = pressed;
+        {
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.gbutton.type = pressed ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+            ev.gbutton.which = joystick->instance_id;
+            ev.gbutton.button = (Uint8)b;
+            ev.gbutton.down = pressed;
+            sdloP_push_input(&ev);
+        }
+    }
 }
 
 /* Push the gamepad axis events for every axis a mapping bound to a *button*.
@@ -622,8 +663,14 @@ static void sdloP_update_axis_from_buttons(SDL_Joystick *joystick)
         if (joystick->gpad_axis_src[g].invert) {
             out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
         }
-        /* gamepad[g] is not tracked separately, so an unchanged push is
-         * harmless: SDL filters duplicates for axis events the same way. */
+        /* Edge-triggered. The comment here used to claim the queue drops an
+         * unchanged push -- it does not, so a call from every button press and
+         * every axis move meant one spurious motion per button-driven axis per
+         * unrelated input. */
+        if (joystick->gpad_axis_src[g].last_from_button == out) {
+            continue;
+        }
+        joystick->gpad_axis_src[g].last_from_button = out;
         {
             SDL_Event ev;
             SDL_zero(ev);
@@ -691,9 +738,13 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
                 sdloP_push_input(&ev);
             }
         }
-        /* Axes a mapping bound to a *button*: a digital source has no "value
-         * changed" event of its own, so the deflection is derived from the
-         * button state here whenever any button moves. */
+        /* Buttons a mapping bound to an *axis* ("dpup:a2", "a:a1"): the press
+         * is derived from the axis value, and this is where an axis moves.
+         * SendButton could not deliver these: it skipped every non-button
+         * entry, so the binding answered SDL_GetGamepadButton() and stayed
+         * silent. */
+        sdloP_update_button_from_axes(joystick);
+        /* And the mirror case: axes a mapping bound to a *button*. */
         sdloP_update_axis_from_buttons(joystick);
     }
 }
@@ -1019,30 +1070,7 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
             }
         }
         /* An axis bound to a button: press past the centre. */
-        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
-            int axis;
-            Sint16 v;
-            bool pressed;
-
-            if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_AXIS) {
-                continue;
-            }
-            axis = joystick->gpad_button_src[b].from;
-            if (axis < 0 || axis >= joystick->num_axes) {
-                continue;
-            }
-            v = joystick->axes[axis];
-            pressed = (v > 0);
-            {
-                SDL_Event ev;
-                SDL_zero(ev);
-                ev.gbutton.type = pressed ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
-                ev.gbutton.which = joystick->instance_id;
-                ev.gbutton.button = (Uint8)b;
-                ev.gbutton.down = pressed;
-                sdloP_push_input(&ev);
-            }
-        }
+        sdloP_update_button_from_axes(joystick);
         /* And an axis a mapping bound to a button, which sends an axis event. */
         sdloP_update_axis_from_buttons(joystick);
     }
@@ -1075,6 +1103,13 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
             { SDL_HAT_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT },
         };
         for (size_t i = 0; i < SDL_arraysize(dpad); ++i) {
+            /* An explicit binding for this direction (dpup:h0.4, dpup:a2, ...)
+             * wins over the built-in table here; sending both would deliver
+             * the button twice, and from two different directions. */
+            if (joystick->gpad_button_src[dpad[i].button].source != (Uint8)SDLOP_GP_SOURCE_BUTTON ||
+                joystick->gpad_button[dpad[i].button] != 0xff) {
+                continue;
+            }
             if ((old ^ value) & dpad[i].bit) {
                 bool down = (value & dpad[i].bit) != 0;
                 SDL_Event ev;
@@ -1082,6 +1117,37 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
                 ev.gbutton.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
                 ev.gbutton.which = joystick->instance_id;
                 ev.gbutton.button = dpad[i].button;
+                ev.gbutton.down = down;
+                sdloP_push_input(&ev);
+            }
+        }
+    }
+    /* Buttons a mapping bound to a *hat* ("dpup:h0.4"): one hat bit is one
+     * button. The loop above covers only the four directions of the default
+     * hat, so an explicit binding like this one answered SDL_GetGamepadButton()
+     * correctly while emitting nothing. */
+    if (joystick->is_gamepad && gamepad_events_enabled) {
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+            int bit;
+            bool down;
+
+            if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_HAT) {
+                continue;
+            }
+            if (joystick->gpad_button_src[b].from != hat) {
+                continue;
+            }
+            bit = joystick->gpad_button_src[b].mask;
+            if (!((old ^ value) & bit)) {
+                continue;
+            }
+            down = (value & bit) != 0;
+            {
+                SDL_Event ev;
+                SDL_zero(ev);
+                ev.gbutton.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+                ev.gbutton.which = joystick->instance_id;
+                ev.gbutton.button = (Uint8)b;
                 ev.gbutton.down = down;
                 sdloP_push_input(&ev);
             }
@@ -2471,7 +2537,11 @@ bool SDL_GamepadHasButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
     SDL_Joystick *j = gamepad->joystick;
     if (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
         button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
-        return j->gpad_hat >= 0;
+        if (j->gpad_button_src[button].source == (Uint8)SDLOP_GP_SOURCE_BUTTON &&
+            j->gpad_button[button] == 0xff) {
+            return j->gpad_hat >= 0;
+        }
+        return true; /* explicitly bound, so present by construction */
     }
     /* Driven from an axis or a hat: present, though the table holds no button
      * index for it. */
@@ -2493,6 +2563,13 @@ bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
     };
     for (size_t i = 0; i < SDL_arraysize(dpad); ++i) {
         if (button == dpad[i].button) {
+            /* Only while the built-in table still owns this direction; an
+             * explicit dpup:h0.4 / dpup:a2 binding is answered below, so the
+             * query and the events agree. */
+            if (j->gpad_button_src[button].source != (Uint8)SDLOP_GP_SOURCE_BUTTON ||
+                j->gpad_button[button] == 0xff) {
+                break;
+            }
             return j->gpad_hat >= 0 && (j->hats[j->gpad_hat] & dpad[i].bit) != 0;
         }
     }

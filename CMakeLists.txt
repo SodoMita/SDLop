@@ -1182,6 +1182,17 @@ if(SDLop_BUILD_TESTS)
     add_test(NAME test_gamepad_mapping COMMAND test_gamepad_mapping)
     set_tests_properties(test_gamepad_mapping PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
 
+    # The value transforms (inversion, half-axes, button<->axis, hat->button) on
+    # a virtual pad, so this needs no /dev/uinput either. Asserts the events as
+    # well as the getters: every one of these paths once had a correct getter
+    # and a dead (or duplicated) event path, which a getter-only test cannot see.
+    add_executable(test_gamepad_transform tests/test_gamepad_transform.c)
+    target_link_libraries(test_gamepad_transform PRIVATE sdlop)
+    target_include_directories(test_gamepad_transform PRIVATE src tests)
+    target_compile_options(test_gamepad_transform PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME test_gamepad_transform COMMAND test_gamepad_transform)
+    set_tests_properties(test_gamepad_transform PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+
     # Force feedback end to end: a synthetic pad advertising FF_RUMBLE.
     add_executable(test_gamepad_rumble tests/test_gamepad_rumble.c tests/uinput_synth.c)
     target_link_libraries(test_gamepad_rumble PRIVATE sdlop)

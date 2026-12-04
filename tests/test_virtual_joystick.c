@@ -842,10 +842,16 @@ int main(int argc, char **argv)
                       "the negative half must clamp at 0 while the axis is positive, got %d",
                       (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
 
-                /* And the other way round. */
+                /* And the other way round. The magnitude is what matters: a
+                 * half-axis reads as a trigger, so which sign it surfaces is a
+                 * convention (SDL3 rescales by input range rather than
+                 * negating). What is not negotiable is that the getter and the
+                 * event agree about the same instant -- they used to differ
+                 * here, the getter returning -20000 while the event said
+                 * +20000. */
                 SDL_SetJoystickVirtualAxis(j, 4, -20000);
                 SDL_UpdateJoysticks();
-                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == -20000,
+                CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == 20000,
                       "the negative half must follow the axis, got %d",
                       (int)SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
                 CHECK(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == 0,
