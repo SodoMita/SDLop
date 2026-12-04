@@ -1065,6 +1065,11 @@ SDL_Joystick *SDL_GetJoystickFromPlayerIndex(int player_index)
     return NULL;
 }
 
+/* How many virtual devices SDL_UpdateJoysticks() will service per call. A
+ * fixed bound keeps that function allocation-free; virtual devices are
+ * application-created, so a handful is the realistic case. */
+#define SDLOP_MAX_PENDING_UPDATES 32
+
 /* The version SDL3 defines for SDL_VirtualJoystickDesc. Callers put it in
  * desc.version; a mismatched version is rejected rather than reinterpreted,
  * because the struct layout is versioned. SDL_virtualjoystick.h holds it as
@@ -1089,24 +1094,6 @@ static void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs)
     SDL_free(vs);
 }
 
-/* A virtual joystick's state lives in ours until the harness detaches it; the
- * Cleanup callback is the only place the application gets to free its own
- * userdata, so it is called exactly once, from here. */
-static void sdloP_cleanup_virtual(SDL_Joystick *joystick)
-{
-    SDLop_VirtualJoystickState *vs;
-    if (!joystick || !joystick->virtual_state) {
-        return;
-    }
-    vs = joystick->virtual_state;
-    if (vs->desc.Cleanup) {
-        vs->desc.Cleanup(vs->desc.userdata);
-    }
-    sdloP_free_virtual_state(vs);
-    joystick->virtual_state = NULL;
-    joystick->virtual_device = false;
-}
-
 SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
 {
     SDLop_JoystickDeviceDesc d;
@@ -1123,8 +1110,14 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
         return SDL_SetError("Unsupported virtual joystick description version %" SDL_PRIu32,
                             desc->version), 0;
     }
-    if (desc->naxes > 0xFFFF || desc->nbuttons > SDL_GAMEPAD_BUTTON_COUNT + 128) {
-        return SDL_SetError("Virtual joystick has too many axes or buttons"), 0;
+    /* The gamepad mapping is stored as byte indices (gpad_axis[], gpad_button[]
+     * in struct SDL_Joystick), so an element beyond 255 cannot be named and
+     * two gamepad axes would end up pointing at one physical axis. An earlier
+     * version of this checked `naxes > 0xFFFF`, which is always false because
+     * naxes is a Uint16 -- dead code that let a 300-axis device alias axis 256
+     * onto LEFTX. */
+    if (desc->naxes > 256 || desc->nbuttons > 256) {
+        return SDL_SetError("Virtual joystick is limited to 256 axes and 256 buttons"), 0;
     }
 
     vs = (SDLop_VirtualJoystickState *)SDL_calloc(1, sizeof(*vs));
@@ -1217,11 +1210,14 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
      * a device with no device node does not have. */
     if (d.is_gamepad) {
         for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
-            bool present = (desc->axis_mask & (1u << a)) && a < joystick->num_axes;
+            /* Bit 31 of a Uint32 mask would shift into undefined territory for
+             * a >= 32, but SDL_GAMEPAD_AXIS_COUNT is 6, so this stays in range;
+             * the cast is guarded anyway so the invariant is explicit. */
+            bool present = a < 32 && a < joystick->num_axes && (desc->axis_mask & (1u << a)) != 0;
             joystick->gpad_axis[a] = present ? (Uint8)a : 0xff;
         }
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
-            bool present = (desc->button_mask & (1u << b)) && b < joystick->num_buttons;
+            bool present = b < 32 && b < joystick->num_buttons && (desc->button_mask & (1u << b)) != 0;
             joystick->gpad_button[b] = present ? (Uint8)b : 0xff;
         }
     }
@@ -1259,11 +1255,24 @@ bool SDL_DetachVirtualJoystick(SDL_JoystickID instance_id)
     if (!j->virtual_device) {
         return SDL_SetError("Joystick %" SDL_PRIu32 " is not virtual", instance_id);
     }
-    /* Remove, then release the caller-visible resources. The joystick object
-     * itself can outlive this if the application still holds a handle to it --
-     * SDL allows that, delivering a REMOVED event and a closed handle. */
+    /* Detach the caller's state *before* removing the device. RemoveDevice
+     * frees the joystick outright when nobody holds a handle to it, so reading
+     * j->virtual_state afterwards would be a use-after-free -- which is exactly
+     * what an earlier version of this did. Taking the pointer out first means
+     * the cleanup works whether or not the joystick survives, and the joystick
+     * then has nothing left to free on its own destruction. */
+    SDLop_VirtualJoystickState *vs = j->virtual_state;
+    j->virtual_state = NULL;
+    j->virtual_device = false;
+
     SDLOP_JoystickRemoveDevice(j);
-    sdloP_cleanup_virtual(j);
+
+    if (vs) {
+        if (vs->desc.Cleanup) {
+            vs->desc.Cleanup(vs->desc.userdata);
+        }
+        sdloP_free_virtual_state(vs);
+    }
     return true;
 }
 
@@ -1516,15 +1525,41 @@ void SDL_UpdateJoysticks(void)
 
     /* A virtual joystick has no fd to poll, so this is the only chance its
      * owner gets to push new state in. SDL calls the Update callback from
-     * SDL_UpdateJoysticks() for the same reason (SDL_joystick.c:2952). */
+     * SDL_UpdateJoysticks() for the same reason.
+     *
+     * The callback may call SDL_DetachVirtualJoystick() on its own device --
+     * a natural way to say "I am done" -- and detaching frees the joystick
+     * when no handle to it is open. Walking the live list while calling out
+     * would then dereference a freed node on the next step (which it did).
+     * So collect the callbacks first, then invoke them with no pointer into
+     * the list held. A device detached meanwhile is simply not reached, since
+     * by then its entry has already been removed from the snapshot. */
+    SDL_JoystickID pending[SDLOP_MAX_PENDING_UPDATES];
+    int num_pending = 0;
+
     SDL_LockJoysticks();
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = joysticks; j && num_pending < SDLOP_MAX_PENDING_UPDATES; j = j->next) {
         if (j->connected && j->virtual_device && j->virtual_state &&
+            j->virtual_state->desc.Update) {
+            pending[num_pending++] = j->instance_id;
+        }
+    }
+    SDL_UnlockJoysticks();
+
+    /* Re-resolve each id at the moment of the call. Snapshotting the callback
+     * and userdata instead is not enough: one device's Update may detach
+     * another, and that device's Cleanup frees the application's userdata --
+     * after which calling its stored Update would hand the application a
+     * pointer it has already released. That is what an earlier version of this
+     * did, and it is exactly the case this re-check exists to prevent. A device
+     * detached by someone else in this same pass is simply skipped. */
+    for (int i = 0; i < num_pending; ++i) {
+        SDL_Joystick *j = SDLOP_JoystickFromInstanceID(pending[i]);
+        if (j && j->connected && j->virtual_device && j->virtual_state &&
             j->virtual_state->desc.Update) {
             j->virtual_state->desc.Update(j->virtual_state->desc.userdata);
         }
     }
-    SDL_UnlockJoysticks();
 }
 
 Sint16 SDL_GetJoystickAxis(SDL_Joystick *joystick, int axis)

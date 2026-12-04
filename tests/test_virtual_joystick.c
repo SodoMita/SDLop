@@ -55,6 +55,20 @@ static int failures;
         }                                                        \
     } while (0)
 
+/* For the self-detach regression: an Update callback that detaches the device
+ * it is being called for. */
+static SDL_JoystickID detach_self_id;
+static bool detach_self_done;
+static void SDLCALL detach_self_update(void *userdata)
+{
+    bool *flag = (bool *)userdata;
+    if (!detach_self_done) {
+        detach_self_done = true;
+        SDL_DetachVirtualJoystick(detach_self_id);
+        *flag = true;
+    }
+}
+
 /* ---- the application side of a virtual joystick ---- */
 
 typedef struct Harness
@@ -492,6 +506,89 @@ int main(int argc, char **argv)
     SDL_CloseGamepad(gamepad);
     SDL_CloseJoystick(joystick);
     CHECK(harness.cleanup_calls == 1, "Cleanup must not run a second time on close");
+
+    /* ---- 9b. lifetime regressions --------------------------------------
+     *
+     * Each of these crashed or corrupted memory before the audit that found
+     * them; they are here so the fixes cannot quietly regress.
+     */
+
+    /* (a) Detaching frees the joystick when no handle is open. The cleanup
+     * must not read the freed object afterwards. */
+    {
+        SDL_VirtualJoystickDesc d;
+        SDL_JoystickID vid;
+
+        SDL_zero(d);
+        d.version = 2;
+        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        d.naxes = 6;
+        d.nbuttons = 16;
+        d.button_mask = 0xFFFFFFFFu;
+        d.axis_mask = 0xFFFFFFFFu;
+        d.name = "detach-no-handle";
+        d.Cleanup = on_cleanup;
+        d.SetLED = on_set_led;
+        d.userdata = &harness;   /* the callbacks dereference this */
+        harness.cleanup_calls = 0;
+
+        vid = SDL_AttachVirtualJoystick(&d);
+        CHECK(vid != 0, "attach for the detach-no-handle case failed");
+        /* No SDL_OpenJoystick: this is the path that frees the object. */
+        CHECK(SDL_DetachVirtualJoystick(vid), "detach with no open handle must succeed");
+        CHECK(harness.cleanup_calls == 1,
+              "Cleanup must still run exactly once when the joystick is freed by the detach, got %d",
+              harness.cleanup_calls);
+    }
+
+    /* (b) An Update callback that detaches its own device must not walk a freed
+     * list. */
+    {
+        SDL_VirtualJoystickDesc d;
+        SDL_JoystickID vid;
+        bool detached = false;
+
+        SDL_zero(d);
+        d.version = 2;
+        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        d.naxes = 6;
+        d.nbuttons = 16;
+        d.button_mask = 0xFFFFFFFFu;
+        d.axis_mask = 0xFFFFFFFFu;
+        d.name = "self-detach";
+        d.Update = detach_self_update;
+        d.userdata = &detached;
+
+        vid = SDL_AttachVirtualJoystick(&d);
+        detach_self_id = vid;
+        CHECK(vid != 0, "attach for the self-detach case failed");
+        SDL_UpdateJoysticks();
+        CHECK(detached, "the Update callback must have run and detached its own device");
+        CHECK(SDL_IsJoystickVirtual(vid) == false || SDL_GetJoysticks(&count) == NULL,
+              "the self-detached device must be gone");
+    }
+
+    /* (c) The gamepad mapping is stored as byte indices, so an axis above 255
+     * would alias an existing gamepad axis. It must be refused instead. */
+    {
+        SDL_VirtualJoystickDesc d;
+
+        SDL_zero(d);
+        d.version = 2;
+        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        d.naxes = 300;      /* > 255 */
+        d.nbuttons = 16;
+        d.button_mask = 0xFFFFFFFFu;
+        d.axis_mask = 0xFFFFFFFFu;
+        d.name = "too-many-axes";
+        CHECK(SDL_AttachVirtualJoystick(&d) == 0,
+              "a virtual joystick with more axes than the mapping can name must be refused");
+
+        d.naxes = 6;
+        d.nbuttons = 300;
+        CHECK(SDL_AttachVirtualJoystick(&d) == 0,
+              "a virtual joystick with more buttons than the mapping can name must be refused");
+    }
 
     /* ---- 10. bad descriptions ------------------------------------------ */
 

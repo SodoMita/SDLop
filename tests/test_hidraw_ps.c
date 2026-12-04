@@ -258,11 +258,51 @@ int main(int argc, char **argv)
               "the two touch slots must be decoded independently");
     }
 
-    /* ---- 6. Bluetooth report id --------------------------------------- */
-    build_ds4(report, &size, 0x11, 0x80, 0x80, 0x80, 0x80, 0x08, 0x00, 0x00, 0x00, 0x00,
-              0, 0, 0, 0, 0, 0);
-    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st),
-          "report id 0x11 is the Bluetooth DS4 state report and must parse");
+    /* ---- 6. Bluetooth report id ---------------------------------------
+     *
+     * A Bluetooth DS4 report is NOT the USB report with a different id: it
+     * carries two extra bytes after the id, so the same state packet starts at
+     * offset 3 rather than 1 (SDL_hidapi_ps4.c parses from data[3] and says so
+     * in a comment). This builds a real Bluetooth report -- id, two filler
+     * bytes, then the packet -- and asserts the decoder finds the sticks where
+     * they actually are.
+     *
+     * An earlier version of the parser used offset 1 for both, which read the
+     * whole packet two bytes early and produced perfect-looking nonsense.
+     */
+    {
+        Uint8 bt[64];
+        int bt_size = 1 + 2 + 43;
+
+        memset(bt, 0, sizeof(bt));
+        bt[0] = 0x11;
+        /* The two Bluetooth-only bytes. */
+        bt[1] = 0xc0;
+        bt[2] = 0x00;
+        /* The state packet, laid out exactly as the USB one. */
+        bt[3 + T_DS4_AXES + 0] = 0x80;   /* left X centred */
+        bt[3 + T_DS4_AXES + 1] = 0x00;   /* left Y at minimum */
+        bt[3 + T_DS4_AXES + 2] = 0xff;   /* right X at maximum */
+        bt[3 + T_DS4_BUTTONS + 0] = 0x20; /* SOUTH, hat up */
+        bt[3 + T_DS4_BUTTONS + 1] = 0x01; /* left shoulder */
+        bt[3 + T_DS4_TRIGGERS + 0] = 0xff;
+        store16(bt + 3 + T_DS4_GYRO + 0, 16);   /* one degree/s */
+        store16(bt + 3 + T_DS4_ACCEL + 2, 8192); /* one g on Y */
+        bt[3 + T_DS4_TOUCH1] = 0x80;
+        bt[3 + T_DS4_TOUCH2] = 0x80;
+
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, bt, bt_size, &st),
+              "report id 0x11 is the Bluetooth DS4 state report and must parse");
+        CHECK(st.axes[0] == 128, "BT left X must come from offset 3, got %d", st.axes[0]);
+        CHECK(st.axes[1] == -32768, "BT left Y must come from offset 3, got %d", st.axes[1]);
+        CHECK(st.axes[2] == 32767, "BT right X must come from offset 3, got %d", st.axes[2]);
+        CHECK(st.buttons[SDL_GAMEPAD_BUTTON_SOUTH], "BT face buttons must come from offset 3");
+        CHECK(st.buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER], "BT shoulders must come from offset 3");
+        CHECK(st.hat == SDL_HAT_UP, "BT hat must come from offset 3, got 0x%02x", st.hat);
+        CHECK(st.axes[4] == 32767, "BT left trigger must come from offset 3, got %d", st.axes[4]);
+        CHECK_NEAR(st.gyro[0], SDL_PI_F / 180.0f, 1e-5f, "BT gyro must come from offset 3");
+        CHECK_NEAR(st.accel[1], SDL_STANDARD_GRAVITY, 1e-3f, "BT accel must come from offset 3");
+    }
 
     /* A report id that is not a state report must be refused, not misread. */
     report[0] = 0x05;
@@ -272,8 +312,25 @@ int main(int argc, char **argv)
     /* ---- 7. short reports --------------------------------------------- */
     {
         Uint8 tiny[3] = { 0x01, 0x00, 0x00 };
+        Uint8 mid[12];
+        Uint8 ds5short[12];
+
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, tiny, (int)sizeof(tiny), &st) == false,
               "a truncated DS4 report must be refused, not read past its end");
+
+        /* 10 bytes is the real "simple" report length: it carries the sticks
+         * and buttons but no IMU. It is refused here because this parser only
+         * decodes the enhanced state packet; what it must not do is invent
+         * axes from bytes that are not present. */
+        memset(mid, 0x55, sizeof(mid));
+        mid[0] = 0x01;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, mid, 10, &st) == false,
+              "a report too short for its axes must be refused, not decoded into fabricated values");
+
+        memset(ds5short, 0x55, sizeof(ds5short));
+        ds5short[0] = 0x31;
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, ds5short, 10, &st) == false,
+              "a short DS5 report must be refused as well");
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, NULL, 10, &st) == false,
               "a null report must be refused");
         CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, tiny, 0, &st) == false,

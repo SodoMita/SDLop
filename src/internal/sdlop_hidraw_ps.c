@@ -133,31 +133,44 @@ static void parse_touch(const Uint8 *p, float scale_x, float scale_y, SDLop_PS_T
 #define PS4_GYRO_UNITS_PER_DEG (16.0f)
 #define PS4_ACCEL_UNITS_PER_G  (8192.0f)
 
-static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out)
+static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out, int start)
 {
-    const Uint8 *p = report; /* report[0] is the report id */
-    int payload = size - 1;
+    /* `start` is where the PS4StatePacket_t begins: 1 after the report id for
+     * USB and for the 10-byte "simple" reports, but 3 over Bluetooth, where
+     * SDL's own driver notes "Bluetooth state packets have two additional
+     * bytes at the beginning" and parses from data[3]. Using 1 for both -- as
+     * an earlier version of this did -- reads every Bluetooth field two bytes
+     * early: sticks from the padding, buttons from the axes, IMU from whatever
+     * precedes it. Nothing crashes; the values are simply wrong, which is the
+     * worst way for this to fail. */
+    const Uint8 *p = report;
+    int payload = size - start;
 
-    if (payload < PS4_OFF_BUTTONS + 3) {
-        return false; /* not even the buttons fit */
+    /* Refuse a report that cannot carry the axes. Reporting six axes decoded
+     * from bytes that are not there would look like a working controller
+     * sending nonsense rather than like a report this parser should not have
+     * accepted. */
+    /* Require the whole state packet this function claims to decode, offsets
+     * 0..24: sticks, buttons, hat, triggers and the IMU. A shorter report is
+     * refused rather than decoded from whatever happens to follow it. The
+     * 10-byte "simple" report a pad sends before enhanced mode has no IMU, so
+     * treating it as this packet would report fabricated sensor values. */
+    if (payload < PS4_OFF_ACCEL + 6) {
+        return false;
     }
 
     out->num_axes = 6;
-    out->axes[0] = u8_to_axis(p[1 + PS4_OFF_AXES + 0]);
-    out->axes[1] = u8_to_axis(p[1 + PS4_OFF_AXES + 1]);
-    out->axes[2] = u8_to_axis(p[1 + PS4_OFF_AXES + 2]);
-    out->axes[3] = u8_to_axis(p[1 + PS4_OFF_AXES + 3]);
-    if (payload > PS4_OFF_TRIGGERS + 1) {
-        out->axes[4] = u8_to_axis(p[1 + PS4_OFF_TRIGGERS + 0]);
-        out->axes[5] = u8_to_axis(p[1 + PS4_OFF_TRIGGERS + 1]);
-    } else {
-        out->axes[4] = out->axes[5] = -32768;
-    }
+    out->axes[0] = u8_to_axis(p[start + PS4_OFF_AXES + 0]);
+    out->axes[1] = u8_to_axis(p[start + PS4_OFF_AXES + 1]);
+    out->axes[2] = u8_to_axis(p[start + PS4_OFF_AXES + 2]);
+    out->axes[3] = u8_to_axis(p[start + PS4_OFF_AXES + 3]);
+    out->axes[4] = u8_to_axis(p[start + PS4_OFF_TRIGGERS + 0]);
+    out->axes[5] = u8_to_axis(p[start + PS4_OFF_TRIGGERS + 1]);
 
     {
-        Uint8 b0 = p[1 + PS4_OFF_BUTTONS + 0];
-        Uint8 b1 = p[1 + PS4_OFF_BUTTONS + 1];
-        Uint8 b2 = (payload > PS4_OFF_BUTTONS + 2) ? p[1 + PS4_OFF_BUTTONS + 2] : 0;
+        Uint8 b0 = p[start + PS4_OFF_BUTTONS + 0];
+        Uint8 b1 = p[start + PS4_OFF_BUTTONS + 1];
+        Uint8 b2 = p[start + PS4_OFF_BUTTONS + 2];
         Uint8 face = (Uint8)(b0 >> 4);
 
         /* Face buttons in the high nibble, hat in the low nibble. */
@@ -190,20 +203,20 @@ static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out)
 
     if (payload >= PS4_OFF_ACCEL + 6) {
         out->has_gyro = true;
-        out->gyro[0] = ((float)load16(p + 1 + PS4_OFF_GYRO + 0) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
-        out->gyro[1] = ((float)load16(p + 1 + PS4_OFF_GYRO + 2) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
-        out->gyro[2] = ((float)load16(p + 1 + PS4_OFF_GYRO + 4) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[0] = ((float)load16(p + start + PS4_OFF_GYRO + 0) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[1] = ((float)load16(p + start + PS4_OFF_GYRO + 2) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[2] = ((float)load16(p + start + PS4_OFF_GYRO + 4) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
         out->has_accel = true;
-        out->accel[0] = ((float)load16(p + 1 + PS4_OFF_ACCEL + 0) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
-        out->accel[1] = ((float)load16(p + 1 + PS4_OFF_ACCEL + 2) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
-        out->accel[2] = ((float)load16(p + 1 + PS4_OFF_ACCEL + 4) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[0] = ((float)load16(p + start + PS4_OFF_ACCEL + 0) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[1] = ((float)load16(p + start + PS4_OFF_ACCEL + 2) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[2] = ((float)load16(p + start + PS4_OFF_ACCEL + 4) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
     }
 
     if (payload >= PS4_OFF_TOUCH2 + 4) {
         out->has_touchpad = true;
         out->num_touch_fingers = 2;
-        parse_touch(p + 1 + PS4_OFF_TOUCH1, PS4_TOUCHPAD_SCALE_X, PS4_TOUCHPAD_SCALE_Y, &out->touch[0]);
-        parse_touch(p + 1 + PS4_OFF_TOUCH2, PS4_TOUCHPAD_SCALE_X, PS4_TOUCHPAD_SCALE_Y, &out->touch[1]);
+        parse_touch(p + start + PS4_OFF_TOUCH1, PS4_TOUCHPAD_SCALE_X, PS4_TOUCHPAD_SCALE_Y, &out->touch[0]);
+        parse_touch(p + start + PS4_OFF_TOUCH2, PS4_TOUCHPAD_SCALE_X, PS4_TOUCHPAD_SCALE_Y, &out->touch[1]);
     }
     return true;
 }
@@ -249,7 +262,10 @@ static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out)
     const Uint8 *p = report;
     int payload = size - 1;
 
-    if (payload < PS5_OFF_BUTTONS + 3) {
+    /* Same rule as the DS4: a report that cannot carry the axes is refused
+     * rather than decoded into plausible-looking zeros. */
+    /* The whole 0x31 packet including the IMU: offsets 0..26. */
+    if (payload < PS5_OFF_ACCEL + 6) {
         return false;
     }
 
@@ -348,7 +364,8 @@ bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_Sta
         if (report[0] != PS4_REPORT_ID_USB && report[0] != PS4_REPORT_ID_BT) {
             return false;
         }
-        return parse_ds4(report, size, out);
+        /* 0x11 is the Bluetooth report and carries two extra leading bytes. */
+        return parse_ds4(report, size, out, report[0] == PS4_REPORT_ID_BT ? 3 : 1);
 
     case SDLOP_PS_DS5:
         /* Only 0x31 carries the IMU and touchpad. The 0x01 report does not,
