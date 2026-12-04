@@ -228,8 +228,31 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
                                                  const uint16_t *buttons, int num_buttons,
                                                  bool accelerometer)
 {
-    return uinput_synth_create_joystick_full(name, axes, num_axes, buttons, num_buttons,
-                                             accelerometer, false, false);
+    return uinput_synth_create_joystick_res(name, axes, num_axes, buttons, num_buttons,
+                                            accelerometer, 0);
+}
+
+/* absinfo.resolution for the next uinput_synth_create_joystick_full() call.
+ * It cannot be set afterwards: UI_ABS_SETUP only applies before UI_DEV_CREATE,
+ * and a live device ignores or rejects it. 0 keeps the old behaviour, which is
+ * what most of these fixtures want (a node that does not report a resolution).
+ * A real sensor node does report one -- hid-playstation calls
+ * input_abs_set_res(sensor, ABS_X, DS_ACC_RES_PER_G) -- so a test that only
+ * ever sees 0 is not exercising the path a real pad takes. */
+static int32_t synth_axis_resolution;
+
+UInputDevice *uinput_synth_create_joystick_res(const char *name,
+                                               const uint16_t *axes, int num_axes,
+                                               const uint16_t *buttons, int num_buttons,
+                                               bool accelerometer, int32_t resolution)
+{
+    UInputDevice *dev;
+
+    synth_axis_resolution = resolution;
+    dev = uinput_synth_create_joystick_full(name, axes, num_axes, buttons,
+                                            num_buttons, accelerometer, false, false);
+    synth_axis_resolution = 0;
+    return dev;
 }
 
 UInputDevice *uinput_synth_create_joystick_full(const char *name,
@@ -262,6 +285,7 @@ UInputDevice *uinput_synth_create_joystick_full(const char *name,
         abs.code = axes[i];
         abs.absinfo.minimum = -32768;
         abs.absinfo.maximum = 32767;
+        abs.absinfo.resolution = synth_axis_resolution;
         if (ioctl(fd, UI_SET_ABSBIT, axes[i]) < 0 ||
             ioctl(fd, UI_ABS_SETUP, &abs) < 0) {
             close(fd);

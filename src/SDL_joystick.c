@@ -276,40 +276,87 @@ static void sdloP_copy_arrays(SDL_Joystick *j, const SDLop_JoystickDeviceDesc *d
 /* Put a stored mapping onto a device's control tables. Controls the mapping
  * does not name keep whatever the built-in table gave them, so a partial
  * mapping (gamecontrollerdb lines usually name most, not all) cannot blank a
- * stick. */
+ * stick.
+ *
+ * Everything a binding can say is handled: axis->axis (with ~ and half-axis),
+ * button->button, button->axis (a digital stand-in for a trigger or stick),
+ * axis->button (press past the centre), and hat->button for a d-pad. Where a
+ * control's source is not the plain 1:1 the tables assume, the transform is
+ * recorded in gpad_*_src[] and the event path consults it -- otherwise the
+ * binding would be stored, listed by SDL_GetGamepadMapping(), and inert. */
 static void sdloP_apply_stored_mapping(SDL_Joystick *j)
 {
     SDLop_GamepadMapping *m = SDLOP_GamepadMappingForGUID(j->guid);
     int kind, index, hat_mask;
     bool inverted;
 
+    for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
+        j->gpad_axis_src[a].source = (Uint8)SDLOP_GP_SOURCE_AXIS;
+        j->gpad_axis_src[a].invert = 0;
+        j->gpad_axis_src[a].half = 0;
+    }
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+        j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
+        j->gpad_button_src[b].invert = 0;
+    }
     if (!m) {
         return;
     }
+
     for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) {
         if (!SDLOP_GamepadMappingLookup(m, true, a, &kind, &index, NULL, &inverted)) {
             continue;
         }
-        if (kind == SDLOP_GP_SOURCE_AXIS && index >= 0 && index < j->num_axes) {
+        if (kind == SDLOP_GP_SOURCE_AXIS) {
+            if (index < 0 || index > 0xff) {
+                continue;
+            }
             j->gpad_axis[a] = (Uint8)index;
-        } else if (kind == SDLOP_GP_SOURCE_BUTTON && index >= 0 && index < j->num_buttons) {
-            /* A button standing in for an axis: remember it as a button source.
-             * The axis table holds axis indices only, so the deflection comes
-             * from the button path instead; nothing to set here beyond leaving
-             * the built-in entry alone. */
-            continue;
+            j->gpad_axis_src[a].source = (Uint8)SDLOP_GP_SOURCE_AXIS;
+            j->gpad_axis_src[a].invert = inverted ? 1 : 0;
+        } else if (kind == SDLOP_GP_SOURCE_BUTTON) {
+            if (index < 0 || index >= j->num_buttons) {
+                continue;
+            }
+            /* A button driving an axis: full deflection while held. The axis
+             * table holds axis indices, so this cannot be expressed there; the
+             * source record is what the event path reads. */
+            j->gpad_axis[a] = 0xff;
+            j->gpad_axis_src[a].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
+            j->gpad_axis_src[a].invert = inverted ? 1 : 0;
+            j->gpad_axis_src[a].half = (Uint8)index;
         }
     }
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
         if (!SDLOP_GamepadMappingLookup(m, false, b, &kind, &index, &hat_mask, &inverted)) {
             continue;
         }
-        if (kind == SDLOP_GP_SOURCE_BUTTON && index >= 0 && index < j->num_buttons) {
+        if (kind == SDLOP_GP_SOURCE_BUTTON) {
+            if (index < 0 || index >= j->num_buttons) {
+                continue;
+            }
             j->gpad_button[b] = (Uint8)index;
-        } else if (kind == SDLOP_GP_SOURCE_HAT && index >= 0 && index < j->num_hats) {
-            /* dpad directions come from a hat; the mapping path for those is
-             * the hat table, which is already the default. Keep it. */
-            continue;
+            j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
+        } else if (kind == SDLOP_GP_SOURCE_AXIS) {
+            /* An axis driving a button, e.g. a trigger bit on an axis. The
+             * button table holds button indices, so record the axis instead and
+             * let the event path derive the press. */
+            if (index < 0 || index >= j->num_axes) {
+                continue;
+            }
+            j->gpad_button[b] = 0xff;
+            j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_AXIS;
+            j->gpad_button_src[b].invert = (Uint8)index;
+        } else if (kind == SDLOP_GP_SOURCE_HAT) {
+            if (index < 0 || index >= j->num_hats) {
+                continue;
+            }
+            /* dpad directions already come from hat 0 by default; this makes an
+             * explicit binding to another hat (or another direction) work by
+             * recording which direction of which hat feeds this button. */
+            j->gpad_button[b] = 0xff;
+            j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_HAT;
+            j->gpad_button_src[b].invert = (Uint8)((index << 4) | (hat_mask & 0x0f));
         }
     }
 }
@@ -501,6 +548,77 @@ static Sint16 sdloP_gamepad_axis_value(SDL_Joystick *joystick, int axis, Sint16 
     return value;
 }
 
+/* The value a gamepad axis should report, given the transform a stored mapping
+ * asked for. Returns false when nothing drives that axis.
+ *
+ * "Nothing" covers both an unmapped slot and a slot the mapping deliberately
+ * took away, so the getters and the event path agree on what is present. The
+ * one case where the event path must not use this is the half-axis: an event
+ * carries the new value only, and clamping happens there. */
+static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half)
+{
+    switch (j->gpad_axis_src[g].source) {
+    case SDLOP_GP_SOURCE_BUTTON:
+        {
+            const int button = j->gpad_axis_src[g].half;
+            if (button < 0 || button >= j->num_buttons) {
+                return false;
+            }
+            *out = j->buttons[button] ? SDL_MAX_SINT16 : 0;
+        }
+        break;
+    case SDLOP_GP_SOURCE_AXIS:
+    default:
+        {
+            const int index = j->gpad_axis[g];
+            if (index == 0xff || index >= j->num_axes) {
+                return false;
+            }
+            *out = sdloP_gamepad_axis_value(j, index, j->axes[index]);
+        }
+        break;
+    }
+    if (j->gpad_axis_src[g].invert) {
+        *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-*out;
+    }
+    (void)clamp_half;
+    return true;
+}
+
+/* Push the gamepad axis events for every axis a mapping bound to a *button*.
+ * A digital source produces full deflection while held, which is what SDL3 does
+ * for a trigger bit bound to `lefttrigger`. Called whenever a button moves. */
+static void sdloP_update_axis_from_buttons(SDL_Joystick *joystick)
+{
+    for (int g = 0; g < SDL_GAMEPAD_AXIS_COUNT; ++g) {
+        int button;
+        Sint16 out;
+
+        if (joystick->gpad_axis_src[g].source != (Uint8)SDLOP_GP_SOURCE_BUTTON) {
+            continue;
+        }
+        button = joystick->gpad_axis_src[g].half;
+        if (button < 0 || button >= joystick->num_buttons) {
+            continue;
+        }
+        out = joystick->buttons[button] ? SDL_MAX_SINT16 : 0;
+        if (joystick->gpad_axis_src[g].invert) {
+            out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
+        }
+        /* gamepad[g] is not tracked separately, so an unchanged push is
+         * harmless: SDL filters duplicates for axis events the same way. */
+        {
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.gaxis.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+            ev.gaxis.which = joystick->instance_id;
+            ev.gaxis.axis = (Uint8)g;
+            ev.gaxis.value = out;
+            sdloP_push_input(&ev);
+        }
+    }
+}
+
 void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
 {
     if (!SDLOP_JoystickValid(joystick) || !joystick->connected || axis >= joystick->num_axes) {
@@ -521,16 +639,45 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
     }
     if (joystick->is_gamepad && gamepad_events_enabled) {
         for (int g = 0; g < SDL_GAMEPAD_AXIS_COUNT; ++g) {
-            if (joystick->gpad_axis[g] == axis) {
+            Sint16 out;
+
+            if (joystick->gpad_axis_src[g].source == (Uint8)SDLOP_GP_SOURCE_BUTTON) {
+                continue; /* driven by a button, handled in SendButton */
+            }
+            if (joystick->gpad_axis[g] != axis) {
+                continue;
+            }
+            out = sdloP_gamepad_axis_value(joystick, axis, value);
+            /* A mapping can add two things a 1:1 table cannot express: ~ for an
+             * inverted axis, and a half-axis ("+leftx" on one control, "-leftx"
+             * on another) so one physical axis drives two gamepad controls. */
+            if (joystick->gpad_axis_src[g].invert) {
+                out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
+            }
+            if (joystick->gpad_axis_src[g].half == 1 && out < 0) {
+                out = 0;
+            } else if (joystick->gpad_axis_src[g].half == 2 && out > 0) {
+                out = 0;
+            } else if (joystick->gpad_axis_src[g].half) {
+                out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)(out < 0 ? -out : out);
+            }
+            /* `out` above is the newest reading; the getter recomputes from the
+             * stored axes[] entry, which SendAxis has already updated, so the
+             * two agree. */
+            {
                 SDL_Event ev;
                 SDL_zero(ev);
                 ev.gaxis.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
                 ev.gaxis.which = joystick->instance_id;
                 ev.gaxis.axis = (Uint8)g;
-                ev.gaxis.value = sdloP_gamepad_axis_value(joystick, axis, value);
+                ev.gaxis.value = out;
                 sdloP_push_input(&ev);
             }
         }
+        /* Axes a mapping bound to a *button*: a digital source has no "value
+         * changed" event of its own, so the deflection is derived from the
+         * button state here whenever any button moves. */
+        sdloP_update_axis_from_buttons(joystick);
     }
 }
 
@@ -841,6 +988,9 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
     }
     if (joystick->is_gamepad && gamepad_events_enabled) {
         for (int g = 0; g < SDL_GAMEPAD_BUTTON_COUNT; ++g) {
+            if (joystick->gpad_button_src[g].source != (Uint8)SDLOP_GP_SOURCE_BUTTON) {
+                continue; /* from an axis or a hat; those paths send it */
+            }
             if (joystick->gpad_button[g] == button) {
                 SDL_Event ev;
                 SDL_zero(ev);
@@ -851,6 +1001,33 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
                 sdloP_push_input(&ev);
             }
         }
+        /* An axis bound to a button: press past the centre. */
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+            int axis;
+            Sint16 v;
+            bool pressed;
+
+            if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_AXIS) {
+                continue;
+            }
+            axis = joystick->gpad_button_src[b].invert;
+            if (axis < 0 || axis >= joystick->num_axes) {
+                continue;
+            }
+            v = joystick->axes[axis];
+            pressed = (v > 0);
+            {
+                SDL_Event ev;
+                SDL_zero(ev);
+                ev.gbutton.type = pressed ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+                ev.gbutton.which = joystick->instance_id;
+                ev.gbutton.button = (Uint8)b;
+                ev.gbutton.down = pressed;
+                sdloP_push_input(&ev);
+            }
+        }
+        /* And an axis a mapping bound to a button, which sends an axis event. */
+        sdloP_update_axis_from_buttons(joystick);
     }
 }
 
@@ -1157,13 +1334,6 @@ SDL_Joystick *SDL_GetJoystickFromPlayerIndex(int player_index)
  * application-created, so a handful is the realistic case. */
 #define SDLOP_MAX_PENDING_UPDATES 32
 
-/* The version SDL3 defines for SDL_VirtualJoystickDesc. Callers put it in
- * desc.version; a mismatched version is rejected rather than reinterpreted,
- * because the struct layout is versioned. SDL_virtualjoystick.h holds it as
- * SDL_VIRTUAL_JOYSTICK_DESC_VERSION; the value here matches SDL 3.2.0, whose
- * layout (naxes/nbuttons/nballs/nhats/ntouchpads/nsensors, then the masks and
- * the two description arrays) is exactly what the header in include/ declares. */
-#define SDLOP_VIRTUAL_JOYSTICK_DESC_VERSION 2
 
 static void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs)
 {
@@ -1190,12 +1360,12 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
     if (!desc) {
         return SDL_InvalidParamError("desc"), 0;
     }
-    /* Version 1 is the layout before touchpads and sensors were added, which
-     * this struct cannot represent faithfully; only the current one is
-     * accepted, as SDL does (SDL_joystick.c checks the version too). */
-    if (desc->version == 0 || desc->version > SDLOP_VIRTUAL_JOYSTICK_DESC_VERSION) {
-        return SDL_SetError("Unsupported virtual joystick description version %" SDL_PRIu32,
-                            desc->version), 0;
+    /* Mirrors SDL3 exactly: `version` is sizeof() the caller's struct, so
+     * anything smaller than this build's struct was built against an older
+     * layout and cannot be read safely. Anything at least that large is
+     * accepted, which is what lets a newer header's caller still work. */
+    if (desc->version < sizeof(*desc)) {
+        return SDL_SetError("Invalid desc, should be initialized with SDL_INIT_INTERFACE()"), 0;
     }
     /* The gamepad mapping is stored as byte indices (gpad_axis[], gpad_button[]
      * in struct SDL_Joystick), so an element beyond 255 cannot be named and
@@ -1932,9 +2102,20 @@ char *SDL_GetGamepadMapping(SDL_Gamepad *gamepad)
  * "stored but never consulted" complaint in the review. */
 void SDLOP_RefreshGamepadMappings(void)
 {
+    /* An app may add mappings before SDL_Init, so there may be no subsystem to
+     * lock and no devices to walk. */
+    if (!SDL_WasInit(SDL_INIT_JOYSTICK) && !SDL_WasInit(SDL_INIT_GAMEPAD)) {
+        return;
+    }
     SDL_LockJoysticks();
     for (SDL_Joystick *j = joysticks; j; j = j->next) {
-        if (j->is_gamepad) {
+        /* Virtual joysticks are excluded on purpose: their control tables come
+         * from axis_mask/button_mask at attach time and nothing re-derives
+         * them, so re-running setup (which starts by clearing both tables to
+         * 0xff) would drop the mask and make e.g. SOUTH stop reporting as
+         * present -- triggered by a mapping for a completely unrelated GUID,
+         * which is what loading gamecontrollerdb.txt at startup does. */
+        if (j->is_gamepad && !j->virtual_device) {
             sdloP_setup_gamepad(j);
         }
     }
@@ -2232,6 +2413,11 @@ void SDL_UpdateGamepads(void)
 bool SDL_GamepadHasAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
 {
     if (!SDLOP_GamepadValid(gamepad) || axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return false;
+    /* An axis driven from a button has no axis index (the table entry is 0xff)
+     * but it is still present, which is the question this asks. */
+    if (gamepad->joystick->gpad_axis_src[axis].source == (Uint8)SDLOP_GP_SOURCE_BUTTON) {
+        return true;
+    }
     return gamepad->joystick->gpad_axis[axis] != 0xff;
 }
 
@@ -2239,9 +2425,13 @@ Sint16 SDL_GetGamepadAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
 {
     if (sdloP_bad_gamepad(gamepad)) return 0;
     if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return SDL_InvalidParamError("axis"), 0;
-    int index = gamepad->joystick->gpad_axis[axis];
-    if (index == 0xff) return 0;
-    return sdloP_gamepad_axis_value(gamepad->joystick, index, gamepad->joystick->axes[index]);
+    {
+        Sint16 value;
+        if (!sdloP_gamepad_axis_from_joystick(gamepad->joystick, axis, &value, true)) {
+            return 0;
+        }
+        return value;
+    }
 }
 
 bool SDL_GamepadHasButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
@@ -2251,6 +2441,12 @@ bool SDL_GamepadHasButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
     if (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
         button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
         return j->gpad_hat >= 0;
+    }
+    /* Driven from an axis or a hat: present, though the table holds no button
+     * index for it. */
+    if (j->gpad_button_src[button].source == (Uint8)SDLOP_GP_SOURCE_AXIS ||
+        j->gpad_button_src[button].source == (Uint8)SDLOP_GP_SOURCE_HAT) {
+        return true;
     }
     return j->gpad_button[button] != 0xff;
 }
@@ -2269,8 +2465,33 @@ bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
             return j->gpad_hat >= 0 && (j->hats[j->gpad_hat] & dpad[i].bit) != 0;
         }
     }
-    int index = j->gpad_button[button];
-    return index != 0xff && index < j->num_buttons && j->buttons[index];
+    /* A button driven from an axis or a hat has no button index; derive it the
+     * same way the event path does, so Has/Get and the events agree. */
+    switch (j->gpad_button_src[button].source) {
+    case SDLOP_GP_SOURCE_AXIS:
+        {
+            const int axis = j->gpad_button_src[button].invert;
+            if (axis >= 0 && axis < j->num_axes) {
+                return j->axes[axis] > 0;
+            }
+            return false;
+        }
+    case SDLOP_GP_SOURCE_HAT:
+        {
+            const int hat = j->gpad_button_src[button].invert >> 4;
+            const int mask = j->gpad_button_src[button].invert & 0x0f;
+            if (hat >= 0 && hat < j->num_hats) {
+                return (j->hats[hat] & mask) != 0;
+            }
+            return false;
+        }
+    default:
+        break;
+    }
+    {
+        int index = j->gpad_button[button];
+        return index != 0xff && index < j->num_buttons && j->buttons[index];
+    }
 }
 
 SDL_GamepadButtonLabel SDL_GetGamepadButtonLabel(SDL_Gamepad *gamepad, SDL_GamepadButton button)

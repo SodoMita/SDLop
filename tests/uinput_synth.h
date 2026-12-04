@@ -26,6 +26,12 @@ UInputDevice *uinput_synth_create_joystick_props(const char *name,
                                                  const uint16_t *axes, int num_axes,
                                                  const uint16_t *buttons, int num_buttons,
                                                  bool accelerometer);
+/* Same, with absinfo.resolution set to `resolution` on every axis -- what a
+   real sensor node reports (hid-playstation: DS_ACC_RES_PER_G = 8192). */
+UInputDevice *uinput_synth_create_joystick_res(const char *name,
+                                               const uint16_t *axes, int num_axes,
+                                               const uint16_t *buttons, int num_buttons,
+                                               bool accelerometer, int32_t resolution);
 /* Same, with force-feedback effects advertised. `ff_rumble` gives FF_RUMBLE
    (two motors), `ff_sine` also FF_SINE (the fallback SDL accepts). */
 UInputDevice *uinput_synth_create_joystick_full(const char *name,

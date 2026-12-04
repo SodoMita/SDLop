@@ -42,6 +42,7 @@
 #define SENSOR_PAD "SDLop Test Motion Gamepad"
 #define PLAIN_PAD  "SDLop Test Plain Gamepad"
 /* Shaped like what xpad advertises for a wired Xbox 360 pad. */
+#define RES_PAD "SDLop Test Sensor Pad (explicit resolution)"
 #define XPAD_PAD   "SDLop Test xpad-shaped Gamepad"
 
 static int failures;
@@ -354,6 +355,63 @@ int main(int argc, char **argv)
         CHECK(approx(one[0], data[0]), "1-value read returned %f, expected %f", one[0], data[0]);
     }
 
+    /* ---- a node that reports its resolution converts the same way ----
+     *
+     * The default above only matters for a node that leaves absinfo.resolution
+     * at 0, which is what uinput does. A real DualShock/DualSense sensor node
+     * does report one (hid-playstation: input_abs_set_res(..., DS_ACC_RES_PER_G)
+     * = 8192), so the interesting claim is that the two paths agree: the same
+     * counts must produce the same m/s^2 whether the resolution came from the
+     * device or from the default. This is the check that makes the default
+     * defensible instead of a number nobody can verify. */
+    {
+        static const uint16_t res_axes[] = { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ };
+        static const uint16_t res_buttons[] = { BTN_GAMEPAD, BTN_SOUTH };
+        UInputDevice *resp = uinput_synth_create_joystick_res(RES_PAD, res_axes,
+                                                             (int)SDL_arraysize(res_axes),
+                                                             res_buttons, (int)SDL_arraysize(res_buttons),
+                                                             true, 8192);
+        if (!resp) {
+            printf("NOTE: could not create the explicit-resolution pad; skipping the comparison\n");
+        } else {
+            SDL_Gamepad *res_gp = NULL;
+            for (int attempt = 0; attempt < 200 && !res_gp; ++attempt) {
+                SDL_JoystickID sid = find_id_by_name(RES_PAD);
+                if (sid) {
+                    res_gp = SDL_OpenGamepad(sid);
+                    break;
+                }
+                SDL_PumpEvents();
+                SDL_Delay(10);
+            }
+            if (!res_gp) {
+                printf("NOTE: the explicit-resolution pad did not enumerate; skipping\n");
+            } else {
+                CHECK(SDL_GamepadHasSensor(res_gp, SDL_SENSOR_ACCEL),
+                      "a pad tagged as an accelerometer must report one whatever its resolution");
+                CHECK(SDL_SetGamepadSensorEnabled(res_gp, SDL_SENSOR_ACCEL, true),
+                      "enabling the accelerometer must succeed");
+                drain_events();
+                CHECK(uinput_synth_abs(resp, ABS_X, 8192), "inject 1g on ABS_X");
+                CHECK(uinput_synth_syn(resp), "inject SYN_REPORT");
+                {
+                    float acc[3] = { 0.0f, 0.0f, 0.0f };
+                    if (wait_for_sensor_event(SDL_GetGamepadID(res_gp), SDL_SENSOR_ACCEL,
+                                              acc, NULL, 2000)) {
+                        CHECK(acc[0] > SDL_STANDARD_GRAVITY * 0.99f &&
+                              acc[0] < SDL_STANDARD_GRAVITY * 1.01f,
+                              "resolution=8192 from the device must give the same one g "
+                              "as the default does, got %f", acc[0]);
+                    } else {
+                        CHECK(false, "no accel sample from the explicit-resolution pad");
+                    }
+                }
+                SDL_CloseGamepad(res_gp);
+            }
+            uinput_synth_destroy(resp);
+        }
+    }
+
     /* ---- the accelerometer reports m/s^2, not the raw axis number ---- */
     CHECK(SDL_SetGamepadSensorEnabled(gp, SDL_SENSOR_ACCEL, true) == true,
           "enabling the accelerometer must succeed");
@@ -521,6 +579,79 @@ int main(int argc, char **argv)
                 CHECK(rightx > 0,
                       "with rightx:a0, RIGHTX must carry ABS_X (+20000), got %d",
                       (int)rightx);
+            }
+
+            /* ---- and the binding kinds that used to be inert ----
+             *
+             * The review's second point: only axis->axis and button->button
+             * were applied, so a gamecontrollerdb line's triggers-on-buttons,
+             * d-pads and inverted axes were stored and ignored while
+             * SDL_GetGamepadMapping() claimed them. Each case below sets a
+             * binding and checks that the *value* moves. */
+            {
+                char m2[512];
+                /* ABS_X (axis 0) drives LEFTX inverted; BTN_A (button 0)
+                 * drives RIGHTX as a digital source; ABS_Y (axis 1) drives
+                 * SOUTH as a button. */
+                SDL_snprintf(m2, sizeof(m2),
+                             "%s,Kind Pad,leftx:a0~,lefty:a3,rightx:b0,righty:a1,"
+                             "lefttrigger:b4,righttrigger:b4,"
+                             "a:a1,b:b1,x:b2,y:b3,back:b7,start:b6,guide:b8,"
+                             "leftshoulder:b4,rightshoulder:b5,"
+                             "leftstick:b9,rightstick:b10",
+                             guid);
+                /* Same GUID as the mapping above, so this REPLACES it: 0, not 1.
+                 * SDL3's return contract is 1 = added, 0 = updated. */
+                CHECK(SDL_AddGamepadMapping(m2) == 0,
+                      "re-mapping the same GUID must return 0 (updated)");
+
+                /* Inverted axis: +20000 on ABS_X must read negative LEFTX. */
+                CHECK(uinput_synth_abs(xpad, ABS_X, 20000), "inject ABS_X +20000");
+                CHECK(uinput_synth_syn(xpad), "inject SYN_REPORT");
+                SDL_PumpEvents();
+                {
+                    SDL_Event ev;
+                    while (SDL_PollEvent(&ev)) {
+                    }
+                }
+                SDL_PumpEvents();
+                CHECK(SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_LEFTX) < 0,
+                      "leftx:a0~ must invert the axis: +20000 in, got %d",
+                      (int)SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_LEFTX));
+
+                /* Button as an axis: RIGHTX is `rightx:b0`, so a digital press
+                 * must deflect it fully. Under the old code the mapping was
+                 * recorded and this stayed 0. */
+                CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTX),
+                      "an axis driven by a button must still report as present");
+                CHECK(uinput_synth_key(xpad, BTN_A, 1), "press BTN_A");
+                CHECK(uinput_synth_syn(xpad), "inject SYN_REPORT");
+                SDL_PumpEvents();
+                {
+                    SDL_Event ev;
+                    while (SDL_PollEvent(&ev)) {
+                    }
+                }
+                SDL_PumpEvents();
+                CHECK(SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTX) > 0,
+                      "rightx:b0 must deflect the axis while the button is held, got %d",
+                      (int)SDL_GetGamepadAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTX));
+
+                /* Axis as a button: SOUTH is `a:a1`, so ABS_Y above centre must
+                 * press it. */
+                CHECK(SDL_GamepadHasButton(xpad_gp, SDL_GAMEPAD_BUTTON_SOUTH),
+                      "a button driven by an axis must report as present");
+                CHECK(uinput_synth_abs(xpad, ABS_Y, 30000), "raise ABS_Y");
+                CHECK(uinput_synth_syn(xpad), "inject SYN_REPORT");
+                SDL_PumpEvents();
+                {
+                    SDL_Event ev;
+                    while (SDL_PollEvent(&ev)) {
+                    }
+                }
+                SDL_PumpEvents();
+                CHECK(SDL_GetGamepadButton(xpad_gp, SDL_GAMEPAD_BUTTON_SOUTH),
+                      "a:a1 must press SOUTH while ABS_Y is above centre");
             }
         }
     }

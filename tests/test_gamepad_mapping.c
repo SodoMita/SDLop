@@ -154,6 +154,11 @@ static void test_validation(void)
     CHECK(g_find("zzzz", NULL) == 0, "rejected GUID must not be in the table");
     CHECK(g_find(GUID_TEXT, NULL) == 1, "rejects must not have added or removed the good entry");
 
+    /* An index that cannot fit the Uint8 the tables use must be a parse error,
+     * not a binding that maps nothing: (Uint8)300 wraps to 44. */
+    CHECK(SDL_AddGamepadMapping(GUID_TEXT ",Bad,leftx:a300,") == -1,
+          "an axis index above 255 must be rejected rather than wrapped");
+
     /* SDL3 accepts the xinput pseudo-GUID. */
     CHECK(SDL_AddGamepadMapping("xinput,Xbox Test,a:b0,b:b1,back:b4,start:b6,") == 1,
           "the xinput pseudo-GUID must be accepted");

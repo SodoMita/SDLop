@@ -237,8 +237,11 @@ int main(int argc, char **argv)
 
     /* ---- 1. attach ---------------------------------------------------- */
 
-    SDL_zero(desc);
-    desc.version = 2;
+    /* SDL_INIT_INTERFACE() is the only initialisation SDL3 accepts: it sets
+     * `version` to sizeof(the struct). Writing a literal here is what hid the
+     * fact that SDL_AttachVirtualJoystick() rejected every description built
+     * the documented way. */
+    SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     desc.vendor_id = 0x1234;
     desc.product_id = 0x5678;
@@ -545,7 +548,7 @@ int main(int argc, char **argv)
         SDL_JoystickID vid;
 
         SDL_zero(d);
-        d.version = 2;
+        SDL_INIT_INTERFACE(&d);
         d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         d.naxes = 6;
         d.nbuttons = 16;
@@ -574,7 +577,7 @@ int main(int argc, char **argv)
         bool detached = false;
 
         SDL_zero(d);
-        d.version = 2;
+        SDL_INIT_INTERFACE(&d);
         d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         d.naxes = 6;
         d.nbuttons = 16;
@@ -599,7 +602,7 @@ int main(int argc, char **argv)
         SDL_VirtualJoystickDesc d;
 
         SDL_zero(d);
-        d.version = 2;
+        SDL_INIT_INTERFACE(&d);
         d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         d.naxes = 300;      /* > 255 */
         d.nbuttons = 16;
@@ -619,8 +622,7 @@ int main(int argc, char **argv)
 
     {
         SDL_VirtualJoystickDesc bad;
-        SDL_zero(bad);
-        bad.version = 2;
+        SDL_INIT_INTERFACE(&bad);
         bad.name = "bad";
         bad.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         bad.ntouchpads = 1;
@@ -629,9 +631,30 @@ int main(int argc, char **argv)
               "a description with touchpads but no descriptions must be rejected");
 
         bad.ntouchpads = 0;
-        bad.version = 99;
+        /* `version` is a struct size, so a value smaller than this build's
+         * struct means the caller compiled against an older layout. A value
+         * *larger* is not an error: SDL accepts it so a newer caller still
+         * works against an older library. */
+        bad.version = (Uint32)(sizeof(bad) - 1);
         CHECK(SDL_AttachVirtualJoystick(&bad) == 0,
-              "an unknown description version must be rejected");
+              "a description smaller than the known layout must be rejected");
+        bad.version = (Uint32)sizeof(bad);
+        CHECK(SDL_AttachVirtualJoystick(&bad) != 0,
+              "version == sizeof(desc) is the documented initialisation and must be accepted");
+        if (bad.version == (Uint32)sizeof(bad)) {
+            /* The accept above really did create a device; clean it up. */
+            int n = 0;
+            SDL_JoystickID *ids = SDL_GetJoysticks(&n);
+            if (ids) {
+                for (int i = 0; i < n; ++i) {
+                    SDL_Joystick *j = SDL_GetJoystickFromID(ids[i]);
+                    if (j && SDL_strcmp(SDL_GetJoystickName(j), "bad") == 0) {
+                        SDL_DetachVirtualJoystick(ids[i]);
+                    }
+                }
+                SDL_free(ids);
+            }
+        }
     }
 
     /* ---- 11. a physical joystick did not gain fake capabilities -------- */

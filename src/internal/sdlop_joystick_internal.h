@@ -158,6 +158,22 @@ struct SDL_Joystick
     Uint8 gpad_button[SDL_GAMEPAD_BUTTON_COUNT];
     int gpad_hat;
 
+    /* How the *raw* input is turned into a gamepad control when a stored
+     * mapping asked for something other than the 1:1 default. Indexed by
+     * gamepad axis/button; 0 is "nothing special". A mapping of `lefttrigger`
+     * to a button sets source=AXIS_FROM_BUTTON here; an inverted axis sets
+     * invert; a half-axis sets half. Kept beside the tables because the event
+     * path needs it and re-parsing the mapping string there would be absurd. */
+    struct {
+        Uint8 source;   /* SDLOP_GP_SOURCE_* */
+        Uint8 invert;
+        Uint8 half;     /* 1 = positive half, 2 = negative half, 0 = full */
+    } gpad_axis_src[SDL_GAMEPAD_AXIS_COUNT];
+    struct {
+        Uint8 source;
+        Uint8 invert;
+    } gpad_button_src[SDL_GAMEPAD_BUTTON_COUNT];
+
     /* Force feedback, advertised by the backend at add time. Until a rumble is
      * actually requested nothing is allocated, so a pad with FF support costs
      * only these two flags. */
@@ -303,14 +319,17 @@ SDLop_GamepadMapping *SDLOP_GamepadMappingForGUID(SDL_GUID guid);
 #define SDLOP_GP_SOURCE_HAT    2
 
 const char *SDLOP_GamepadMappingText(SDLop_GamepadMapping *mapping);
-/* Ask what a stored mapping binds one axis or button to. Returns false when the
- * mapping does not name it. kind is SDLOP_GP_SOURCE_{AXIS,BUTTON,HAT}. */
-/* Re-run mapping setup on every connected gamepad, after the table changes. */
-void SDLOP_RefreshGamepadMappings(void);
 
+/* Ask what a stored mapping binds one axis or button to. Returns false when the
+ * mapping does not name it. kind is one of SDLOP_GP_SOURCE_*. */
 bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
                                 int control, int *kind, int *index,
                                 int *hat_mask, bool *inverted);
+
+/* Re-run mapping setup on every connected gamepad, after the table changes.
+ * Skips virtual devices: their control tables come from the description's
+ * masks, which this function cannot rebuild. */
+void SDLOP_RefreshGamepadMappings(void);
 void SDLOP_GamepadMappingsQuit(void);
 
 #endif /* sdloP_joystick_internal_h_ */

@@ -248,18 +248,21 @@ static SDLOP_RejectedDevice *rejected;
  * (src/joystick/linux/SDL_sysjoystick.c: values are scaled by
  * absinfo.resolution, gravity being 9.80665 m/s^2 and a degree pi/180 rad).
  *
- * absinfo.resolution is in the *kernel's* units per count, i.e. m/s^2 per
- * count for an accelerometer, and the kernel drivers for the pads we care
- * about never fill it in: hid-playstation creates the sensor node with
- * input_set_abs_params(sensors, ABS_X, -DS_ACC_RANGE, DS_ACC_RANGE, 16, 0),
- * and the 5th and 6th arguments are fuzz and flat, not resolution -- the
- * absinfo.resolution that EVIOCGABS returns is left at 0. So the default
- * matters for every real DualShock/DualSense pad, not just for odd ones.
+ * absinfo.resolution is counts per unit: counts per g for an accelerometer,
+ * counts per deg/s for a gyro. A real sensor node *does* report it --
+ * hid-playstation follows input_set_abs_params() with
+ * input_abs_set_res(sensors, ABS_X, DS_ACC_RES_PER_G) and the gyro equivalent
+ * (drivers/hid/hid-playstation.c:928-938) -- so a DualShock/DualSense pad gets
+ * its resolution from the device and never touches the default below.
  *
- * Both are 8192 counts per g and 1024 counts per deg/s on the DS4 and the
- * DS5 (DS_ACC_RES_PER_G / DS4_ACC_RES_PER_G), and the nodes are declared
- * +-32768 counts, so full scale is 4g and 2048 deg/s. Dividing by the
- * counts-per-unit above therefore needs 8192 and 1024. */
+ * The default therefore only covers nodes that leave resolution at 0, which a
+ * raw uinput device does. It is set to the same numbers those pads report, so
+ * that a node which cannot say still lands in the right units rather than
+ * being off by orders of magnitude: 8192 counts per g and 1024 counts per
+ * deg/s (DS_ACC_RES_PER_G / DS_GYRO_RES_PER_DEG_S), over the +-32768 counts
+ * the driver declares, i.e. 4g and 2048 deg/s full scale.
+ * tests/test_gamepad_sensors.c checks both halves: the default path, and a
+ * fixture that reports 8192 explicitly and must convert identically. */
 #define SDLOP_EVDEV_STANDARD_GRAVITY 9.80665f
 #define SDLOP_EVDEV_DEG2RAD          0.017453292519943295f
 /* The divisor below is counts per unit, matching the units absinfo carries

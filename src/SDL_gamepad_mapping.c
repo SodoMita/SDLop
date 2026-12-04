@@ -139,6 +139,8 @@ static int sdlop_gp_find_button(const char *name, size_t len)
     return -1;
 }
 
+static int sdlop_gp_binding_index(const char *digits);
+
 /* Is `value` a legal binding source? This mirrors the grammar SDL3 itself
  * accepts in SDL_PrivateParseGamepadConfigString() (src/joystick/SDL_gamepad.c
  * 1726-1762): an optional half-axis sign, then an axis "a<N>", a button
@@ -162,17 +164,32 @@ static bool sdlop_gp_valid_value(const char *v, size_t len)
     }
     if (len - i >= 2 && (v[i] == 'a' || v[i] == 'b') &&
         v[i + 1] >= '0' && v[i + 1] <= '9') {
+        char digits[8];
+        size_t ndigits = 0;
+        bool ok = true;
         for (size_t k = i + 1; k < len; ++k) {
             if (v[k] == '~') {
                 /* invert flag only means anything on an axis, but an inverted
                  * button is harmless and SDL3 tolerates it */
-                return k == len - 1;
+                ok = (k == len - 1);
+                break;
             }
-            if (v[k] < '0' || v[k] > '9') {
-                return false;
+            if (v[k] < '0' || v[k] > '9' || ndigits + 1 >= sizeof(digits)) {
+                ok = false;
+                break;
             }
+            digits[ndigits++] = v[k];
         }
-        return true;
+        if (!ok) {
+            return false;
+        }
+        /* The control index is a Uint8 everywhere downstream, so a binding that
+         * names 300 would wrap to 44 and map nothing. Rejecting it here keeps
+         * the "a typo is an error, not a silently dead control" promise this
+         * validator exists for -- the same reason an unknown button name is a
+         * parse failure rather than a no-op. */
+        digits[ndigits] = '\0';
+        return sdlop_gp_binding_index(digits) >= 0;
     }
     if (len - i >= 4 && v[i] == 'h') {
         /* h<N>.<M> */
@@ -197,7 +214,35 @@ static bool sdlop_gp_valid_value(const char *v, size_t len)
         if (k < len && v[k] == '~') {
             ++k;
         }
-        return k == len;
+        if (k != len) {
+            return false;
+        }
+        {
+            /* h<N>.<M>: both numbers have to fit downstream. */
+            char digits[8];
+            size_t n = 0, j;
+            for (j = i + 1; j < len && v[j] >= '0' && v[j] <= '9' && n + 1 < sizeof(digits); ++j) {
+                digits[n++] = v[j];
+            }
+            digits[n] = '\0';
+            if (sdlop_gp_binding_index(digits) < 0) {
+                return false;
+            }
+            while (j < len && v[j] != '.') {
+                ++j;
+            }
+            if (j < len) {
+                n = 0;
+                for (++j; j < len && v[j] >= '0' && v[j] <= '9' && n + 1 < sizeof(digits); ++j) {
+                    digits[n++] = v[j];
+                }
+                digits[n] = '\0';
+                if (sdlop_gp_binding_index(digits) < 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     return false;
 }
@@ -294,6 +339,20 @@ static bool sdlop_gp_parse(const char *mapping, SDL_GUID *guid)
 
 /* --- storage ---------------------------------------------------------- */
 
+/* Index from a binding like "a12". The parser's grammar allows any number of
+ * digits, so this has to bound it: (Uint8)SDL_atoi("a300") wraps to 44 and the
+ * binding then silently maps nothing. Returning -1 marks "unusable", and the
+ * caller leaves the control unbound rather than pointing it at a random axis. */
+static int sdlop_gp_binding_index(const char *digits)
+{
+    long value = SDL_strtol(digits, NULL, 10);
+
+    if (value < 0 || value > 0xFF) {
+        return -1;
+    }
+    return (int)value;
+}
+
 /* Turn the validated binding list into per-control sources. Called only after
  * sdlop_gp_validate_bindings() has accepted the string, so the shapes handled
  * here are the ones that function allowed: [+-]a<N>[~], [+-]b<N>[~], h<N>.<M>[~]. */
@@ -353,12 +412,12 @@ static void sdlop_gp_parse_bindings(const char *bindings, SDLop_GamepadMapping *
             SDLop_MappingBinding *b = &m->axis[control];
             if (v[0] == 'a') {
                 b->kind = (Uint8)SDLOP_GP_SOURCE_AXIS;
-                b->index = (Uint8)SDL_atoi(v + 1);
+                b->index = (Uint8)sdlop_gp_binding_index(v + 1);
             } else if (v[0] == 'b') {
                 /* A button bound to an axis is a digital source; the value
                  * path turns it into full deflection. */
                 b->kind = (Uint8)SDLOP_GP_SOURCE_BUTTON;
-                b->index = (Uint8)SDL_atoi(v + 1);
+                b->index = (Uint8)sdlop_gp_binding_index(v + 1);
             } else {
                 /* An axis bound to a hat is accepted by the grammar but not
                  * applied: a hat has no magnitude to give a stick or trigger.
@@ -379,18 +438,18 @@ static void sdlop_gp_parse_bindings(const char *bindings, SDLop_GamepadMapping *
             SDLop_MappingBinding *b = &m->button[control];
             if (v[0] == 'b') {
                 b->kind = (Uint8)SDLOP_GP_SOURCE_BUTTON;
-                b->index = (Uint8)SDL_atoi(v + 1);
+                b->index = (Uint8)sdlop_gp_binding_index(v + 1);
             } else if (v[0] == 'a') {
                 /* An axis driving a button: press on the half past centre.
                  * Recorded; the button path treats a mapped axis as digital. */
                 b->kind = (Uint8)SDLOP_GP_SOURCE_AXIS;
-                b->index = (Uint8)SDL_atoi(v + 1);
+                b->index = (Uint8)sdlop_gp_binding_index(v + 1);
             } else {
                 /* h<N>.<M>: dpad directions */
                 const char *dot = SDL_strchr(v, '.');
                 b->kind = (Uint8)SDLOP_GP_SOURCE_HAT;
-                b->index = (Uint8)SDL_atoi(v + 1);
-                b->hat_mask = dot ? (Uint8)SDL_atoi(dot + 1) : 0;
+                b->index = (Uint8)sdlop_gp_binding_index(v + 1);
+                b->hat_mask = dot ? (Uint8)sdlop_gp_binding_index(dot + 1) : 0;
             }
             b->inverted = inverted;
         }
