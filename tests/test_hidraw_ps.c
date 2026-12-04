@@ -1,0 +1,349 @@
+/*
+  SDLop test: DualShock 4 / DualSense HID report parsing.
+
+  This is the part of the hidraw work that can be verified without hardware.
+  A hidraw device cannot be synthesised here (uinput only makes evdev nodes,
+  and uhid is absent from this kernel), so the parsers are pure functions and
+  this drives them with reports assembled from the byte offsets documented in
+  sdlop_hidraw_ps.c, which in turn come from SDL's own PS4/PS5 drivers.
+
+  The point is not merely "the code runs": each assertion pins a specific
+  decoding decision, and a sign error, a swapped nibble or a wrong offset
+  would fail it.
+
+  This software is provided 'as-is', without any express or implied
+  warranty (zlib license, see LICENSE).
+*/
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_gamepad.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "internal/sdlop_hidraw_ps.h"
+
+static int failures;
+
+#define CHECK(cond, ...)                                         \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+            fprintf(stderr, __VA_ARGS__);                        \
+            fprintf(stderr, "\n");                               \
+            failures++;                                          \
+        }                                                        \
+    } while (0)
+
+#define CHECK_NEAR(a, b, eps, ...)                                             \
+    do {                                                                       \
+        if (fabsf((float)(a) - (float)(b)) > (eps)) {                          \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);               \
+            fprintf(stderr, __VA_ARGS__);                                      \
+            fprintf(stderr, " (got %f, expected %f)\n", (double)(a), (double)(b)); \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+/* ---- helpers to build a report ----------------------------------------- */
+
+static void store16(Uint8 *p, Sint16 v)
+{
+    Uint16 u = (Uint16)v;
+    p[0] = (Uint8)(u & 0xff);
+    p[1] = (Uint8)((u >> 8) & 0xff);
+}
+
+/* DS4 payload field offsets, repeated here so the test does not inherit a typo
+ * from the implementation it is checking. */
+#define T_DS4_AXES     0
+#define T_DS4_BUTTONS  4
+#define T_DS4_TRIGGERS 7
+#define T_DS4_GYRO     13
+#define T_DS4_ACCEL    19
+#define T_DS4_TOUCH1   33
+#define T_DS4_TOUCH2   37
+
+#define T_DS5_AXES     0
+#define T_DS5_TRIGGERS 4
+#define T_DS5_BUTTONS  7
+#define T_DS5_GYRO     15
+#define T_DS5_ACCEL    21
+#define T_DS5_TOUCH1   32
+#define T_DS5_TOUCH2   36
+
+/*
+  Build a DS4 report. `report[0]` is the id, then the payload, so a field at
+  payload offset N lives at report[1 + N].
+*/
+static void build_ds4(Uint8 *report, int *size, Uint8 id, Uint8 lx, Uint8 ly, Uint8 rx, Uint8 ry,
+                      Uint8 buttons0, Uint8 buttons1, Uint8 buttons2, Uint8 lt, Uint8 rt,
+                      Sint16 gx, Sint16 gy, Sint16 gz, Sint16 ax, Sint16 ay, Sint16 az)
+{
+    memset(report, 0, 64);
+    report[0] = id;
+    report[1 + T_DS4_AXES + 0] = lx;
+    report[1 + T_DS4_AXES + 1] = ly;
+    report[1 + T_DS4_AXES + 2] = rx;
+    report[1 + T_DS4_AXES + 3] = ry;
+    report[1 + T_DS4_BUTTONS + 0] = buttons0;
+    report[1 + T_DS4_BUTTONS + 1] = buttons1;
+    report[1 + T_DS4_BUTTONS + 2] = buttons2;
+    report[1 + T_DS4_TRIGGERS + 0] = lt;
+    report[1 + T_DS4_TRIGGERS + 1] = rt;
+    store16(report + 1 + T_DS4_GYRO + 0, gx);
+    store16(report + 1 + T_DS4_GYRO + 2, gy);
+    store16(report + 1 + T_DS4_GYRO + 4, gz);
+    store16(report + 1 + T_DS4_ACCEL + 0, ax);
+    store16(report + 1 + T_DS4_ACCEL + 2, ay);
+    store16(report + 1 + T_DS4_ACCEL + 4, az);
+    /* Both fingers released. */
+    report[1 + T_DS4_TOUCH1] = 0x80;
+    report[1 + T_DS4_TOUCH2] = 0x80;
+    *size = 1 + 43; /* payload is 43 bytes in the enhanced report */
+}
+
+static void build_ds5(Uint8 *report, int *size, Uint8 lx, Uint8 ly, Uint8 rx, Uint8 ry,
+                      Uint8 lt, Uint8 rt, Uint8 buttons0, Uint8 buttons1, Uint8 buttons2,
+                      Sint16 gx, Sint16 gy, Sint16 gz, Sint16 ax, Sint16 ay, Sint16 az)
+{
+    memset(report, 0, 64);
+    report[0] = 0x31;
+    report[1 + T_DS5_AXES + 0] = lx;
+    report[1 + T_DS5_AXES + 1] = ly;
+    report[1 + T_DS5_AXES + 2] = rx;
+    report[1 + T_DS5_AXES + 3] = ry;
+    report[1 + T_DS5_TRIGGERS + 0] = lt;
+    report[1 + T_DS5_TRIGGERS + 1] = rt;
+    report[1 + T_DS5_BUTTONS + 0] = buttons0;
+    report[1 + T_DS5_BUTTONS + 1] = buttons1;
+    report[1 + T_DS5_BUTTONS + 2] = buttons2;
+    store16(report + 1 + T_DS5_GYRO + 0, gx);
+    store16(report + 1 + T_DS5_GYRO + 2, gy);
+    store16(report + 1 + T_DS5_GYRO + 4, gz);
+    store16(report + 1 + T_DS5_ACCEL + 0, ax);
+    store16(report + 1 + T_DS5_ACCEL + 2, ay);
+    store16(report + 1 + T_DS5_ACCEL + 4, az);
+    report[1 + T_DS5_TOUCH1] = 0x80;
+    report[1 + T_DS5_TOUCH2] = 0x80;
+    *size = 1 + 63;
+}
+
+static void set_touch(Uint8 *report, int counter_off, int x, int y, bool down)
+{
+    /* counter byte: high bit clear when down, low 7 bits are a counter */
+    report[1 + counter_off] = down ? 0x01 : 0x81;
+    report[1 + counter_off + 1] = (Uint8)(x & 0xff);
+    report[1 + counter_off + 2] = (Uint8)((x >> 8) & 0x0f) | (Uint8)((y & 0x0f) << 4);
+    report[1 + counter_off + 3] = (Uint8)((y >> 4) & 0xff);
+}
+
+int main(int argc, char **argv)
+{
+    Uint8 report[64];
+    int size;
+    SDLop_PS_State st;
+
+    (void)argc;
+    (void)argv;
+
+    /* ---- 1. identification -------------------------------------------- */
+    CHECK(SDLOP_PS_Identify(0x054c, 0x05c4) == SDLOP_PS_DS4, "DS4 0x05c4 must be recognised");
+    CHECK(SDLOP_PS_Identify(0x054c, 0x09cc) == SDLOP_PS_DS4, "DS4 0x09cc must be recognised");
+    CHECK(SDLOP_PS_Identify(0x054c, 0x0ba0) == SDLOP_PS_DS4, "the DS4 dongle must be recognised");
+    CHECK(SDLOP_PS_Identify(0x054c, 0x0ce6) == SDLOP_PS_DS5, "DualSense 0x0ce6 must be recognised");
+    CHECK(SDLOP_PS_Identify(0x054c, 0x1234) == SDLOP_PS_NONE, "an unknown Sony product must be ignored");
+    CHECK(SDLOP_PS_Identify(0x045e, 0x05c4) == SDLOP_PS_NONE,
+          "a non-Sony vendor must be ignored even with a colliding product id");
+
+    /* ---- 2. DS4 axes and triggers ------------------------------------- */
+    build_ds4(report, &size, 0x01,
+              0x00, 0x80, 0xff, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00,
+              0, 0, 0, 0, 0, 0);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+    CHECK(st.num_axes == 6, "the DS4 reports six axes, got %d", st.num_axes);
+    CHECK(st.axes[0] == -32768, "stick byte 0x00 must be -32768, got %d", st.axes[0]);
+    /* Note: 0x80 maps to 128, not exactly 0. That is SDL's own arithmetic
+     * (128 * 257 - 32768 == 128) and the reason it does not matter is that
+     * SDL_GetJoystickAxis reports an SDL_JoystickAxis for games to apply dead
+     * zones to; the raw byte is never centred exactly. Asserting 0 here would
+     * be asserting a different function than the one SDL uses. */
+    CHECK(st.axes[1] == 128, "stick byte 0x80 must be 128 by SDL's scaling, got %d", st.axes[1]);
+    CHECK(st.axes[2] == 32767, "stick byte 0xff must be 32767, got %d", st.axes[2]);
+    CHECK(st.axes[3] == (0x40 * 257) - 32768, "stick byte 0x40 must scale linearly, got %d", st.axes[3]);
+
+    /* Triggers scale the same way, and 0 maps to the bottom, not the middle. */
+    build_ds4(report, &size, 0x01, 0x80, 0x80, 0x80, 0x80, 0x08, 0x00, 0x00, 0x00, 0xff,
+              0, 0, 0, 0, 0, 0);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+    CHECK(st.axes[4] == -32768, "trigger byte 0x00 must be -32768, got %d", st.axes[4]);
+    CHECK(st.axes[5] == 32767, "trigger byte 0xff must be 32767, got %d", st.axes[5]);
+
+    /* ---- 3. DS4 buttons, hat and the touchpad click -------------------- */
+    /* 0x20 = face 0x2 (SOUTH) with hat 0 (up). */
+    build_ds4(report, &size, 0x01, 0x80, 0x80, 0x80, 0x80, 0x20, 0x01, 0x02, 0x00, 0x00,
+              0, 0, 0, 0, 0, 0);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_SOUTH], "face bit 0x02 must be SOUTH");
+    CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_WEST], "face bit 0x01 must not be set");
+    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER], "0x01 in byte 1 must be the left shoulder");
+    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD], "0x02 in byte 2 must be the touchpad click");
+    CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_GUIDE], "0x01 in byte 2 must not be set");
+    CHECK(st.hat == SDL_HAT_UP, "Sony hat 0 must be SDL_HAT_UP, got 0x%02x", st.hat);
+
+    /* Every hat value, since the encoding runs clockwise and is not SDL's. */
+    {
+        static const Uint8 ps_hat[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+        static const Uint8 expect[9] = {
+            SDL_HAT_UP, SDL_HAT_RIGHTUP, SDL_HAT_RIGHT, SDL_HAT_RIGHTDOWN, SDL_HAT_DOWN,
+            SDL_HAT_LEFTDOWN, SDL_HAT_LEFT, SDL_HAT_LEFTUP, SDL_HAT_CENTERED
+        };
+        for (int i = 0; i < 9; ++i) {
+            build_ds4(report, &size, 0x01, 0x80, 0x80, 0x80, 0x80, ps_hat[i], 0x00, 0x00, 0, 0,
+                      0, 0, 0, 0, 0, 0);
+            CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "hat report must parse");
+            CHECK(st.hat == expect[i], "Sony hat %d must map to SDL hat 0x%02x, got 0x%02x",
+                  ps_hat[i], expect[i], st.hat);
+        }
+    }
+
+    /* ---- 4. DS4 gyro and accelerometer scaling ------------------------ */
+    /* Full-scale-ish values, checked against the documented resolution: the
+     * DS4 gyro is 16 units per degree/s and the accel 8192 units per g. */
+    build_ds4(report, &size, 0x01, 0x80, 0x80, 0x80, 0x80, 0x08, 0x00, 0x00, 0x00, 0x00,
+              16, 0, -16, 8192, 0, -8192);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+    CHECK(st.has_gyro, "the enhanced DS4 report must carry a gyro");
+    CHECK(st.has_accel, "the enhanced DS4 report must carry an accelerometer");
+    CHECK_NEAR(st.gyro[0], SDL_PI_F / 180.0f, 1e-5f,
+               "16 gyro units must be one degree/s in rad/s");
+    CHECK_NEAR(st.gyro[1], 0.0f, 1e-6f, "a zero gyro sample must be 0 rad/s");
+    CHECK_NEAR(st.gyro[2], -(SDL_PI_F / 180.0f), 1e-5f,
+               "a negative gyro sample must keep its sign");
+    CHECK_NEAR(st.accel[0], SDL_STANDARD_GRAVITY, 1e-3f,
+               "8192 accel units must be one g in m/s^2");
+    CHECK_NEAR(st.accel[2], -SDL_STANDARD_GRAVITY, 1e-3f,
+               "a negative accel sample must keep its sign");
+
+    /* ---- 5. DS4 touchpad: 12-bit packing and the down flag ------------- */
+    {
+        /* x = 960 (half of 1920), y = 460 (half of 920) */
+        set_touch(report, T_DS4_TOUCH1, 960, 460, true);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+        CHECK(st.has_touchpad, "the enhanced DS4 report must carry a touchpad");
+        CHECK(st.num_touch_fingers == 2, "the DS4 touchpad has two finger slots, got %d",
+              st.num_touch_fingers);
+        CHECK(st.touch[0].down, "a clear high bit must mean the finger is down");
+        CHECK_NEAR(st.touch[0].x, 0.5f, 2e-3f, "x=960 must be half way across, got %f", st.touch[0].x);
+        CHECK_NEAR(st.touch[0].y, 0.5f, 2e-3f, "y=460 must be half way down, got %f", st.touch[0].y);
+
+        /* A set high bit lifts the finger. */
+        set_touch(report, T_DS4_TOUCH1, 960, 460, false);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+        CHECK(!st.touch[0].down, "a set high bit must mean the finger is up");
+
+        /* The 12-bit split must survive a value whose high nibble is set:
+         * x = 0xf5a exercises both the low byte and the nibble. */
+        set_touch(report, T_DS4_TOUCH1, 0xf5a, 0xabc, true);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+        CHECK_NEAR(st.touch[0].x, 0xf5a * 5.20833333e-4f, 1e-3f,
+                   "a 12-bit x must decode from both halves");
+        CHECK_NEAR(st.touch[0].y, 0xabc * 1.08695652e-3f, 1e-3f,
+                   "a 12-bit y must decode from both halves");
+
+        /* The two fingers are independent. */
+        set_touch(report, T_DS4_TOUCH1, 100, 100, true);
+        set_touch(report, T_DS4_TOUCH2, 1800, 900, false);
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st), "the DS4 report must parse");
+        CHECK(st.touch[0].down && !st.touch[1].down,
+              "the two touch slots must be decoded independently");
+    }
+
+    /* ---- 6. Bluetooth report id --------------------------------------- */
+    build_ds4(report, &size, 0x11, 0x80, 0x80, 0x80, 0x80, 0x08, 0x00, 0x00, 0x00, 0x00,
+              0, 0, 0, 0, 0, 0);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st),
+          "report id 0x11 is the Bluetooth DS4 state report and must parse");
+
+    /* A report id that is not a state report must be refused, not misread. */
+    report[0] = 0x05;
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, report, size, &st) == false,
+          "the calibration feature report must not be parsed as state");
+
+    /* ---- 7. short reports --------------------------------------------- */
+    {
+        Uint8 tiny[3] = { 0x01, 0x00, 0x00 };
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, tiny, (int)sizeof(tiny), &st) == false,
+              "a truncated DS4 report must be refused, not read past its end");
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, NULL, 10, &st) == false,
+              "a null report must be refused");
+        CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS4, tiny, 0, &st) == false,
+              "a zero-length report must be refused");
+    }
+
+    /* ---- 8. DualSense ------------------------------------------------- */
+    build_ds5(report, &size,
+              0x00, 0x80, 0xff, 0x80, 0x00, 0xff, 0x28, 0x01, 0x04,
+              1024, 0, -1024, 8192, 0, -8192);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st), "the DS5 report must parse");
+    CHECK(st.axes[0] == -32768, "DS5 stick 0x00 must be -32768, got %d", st.axes[0]);
+    CHECK(st.axes[1] == 128, "DS5 stick 0x80 must be 128 by SDL's scaling, got %d", st.axes[1]);
+    CHECK(st.axes[2] == 32767, "DS5 stick 0xff must be 32767, got %d", st.axes[2]);
+    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_SOUTH], "DS5 face bit 0x02 must be SOUTH");
+    CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_NORTH], "DS5 face bit 0x08 must not be set for 0x28");
+    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER], "DS5 0x01 in byte 1 must be the left shoulder");
+    CHECK(st.buttons[SDL_GAMEPAD_BUTTON_MISC1], "DS5 0x04 in byte 2 must be the microphone button");
+    CHECK(!st.buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD], "0x04 in byte 2 must not set the touchpad click");
+    CHECK(st.hat == SDL_HAT_CENTERED, "DS5 hat 0x08 must be centred, got 0x%02x", st.hat);
+
+    /* The DualSense gyro is 1024 units per degree/s, 64x the DS4's, so the same
+     * numeric sample must decode to a different rate. */
+    CHECK(st.has_gyro && st.has_accel, "the DS5 report must carry IMU data");
+    CHECK_NEAR(st.gyro[0], (SDL_PI_F / 180.0f), 1e-5f,
+               "1024 DS5 gyro units must be one degree/s in rad/s");
+    CHECK_NEAR(st.accel[0], SDL_STANDARD_GRAVITY, 1e-3f,
+               "8192 DS5 accel units must be one g");
+    CHECK_NEAR(st.accel[2], -SDL_STANDARD_GRAVITY, 1e-3f, "the DS5 accel sign must survive");
+
+    /* DS5 touchpad uses a different Y scale from the DS4 (1/1070 vs 1/920). */
+    set_touch(report, T_DS5_TOUCH1, 960, 535, true);
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st), "the DS5 report must parse");
+    CHECK(st.has_touchpad, "the DS5 report must carry a touchpad");
+    CHECK_NEAR(st.touch[0].x, 0.5f, 2e-3f, "DS5 x=960 must be half way across, got %f", st.touch[0].x);
+    CHECK_NEAR(st.touch[0].y, 0.5f, 2e-3f, "DS5 y=535 must be half way down, got %f", st.touch[0].y);
+
+    /* The DS5 simple report carries no IMU; parsing it as if it did would
+     * report the trigger bytes as gyro values. */
+    report[0] = 0x01;
+    CHECK(SDLOP_PS_ParseReport(SDLOP_PS_DS5, report, size, &st) == false,
+          "the DS5 simple report must be refused rather than misread");
+
+    /* ---- 9. the enhanced-mode output report --------------------------- */
+    {
+        Uint8 out[64];
+        int n;
+
+        n = SDLOP_PS_OutputInit(SDLOP_PS_DS4, out, (int)sizeof(out));
+        CHECK(n == 6, "the DS4 init report is 6 bytes, got %d", n);
+        CHECK(out[0] == 0x05 && out[1] == 0xff, "the DS4 init report must be 05 ff ..., got %02x %02x",
+              out[0], out[1]);
+        CHECK(SDLOP_PS_OutputInit(SDLOP_PS_DS4, out, 2) == 0,
+              "a buffer too small for the DS4 init report must be refused, not overrun");
+
+        n = SDLOP_PS_OutputInit(SDLOP_PS_DS5, out, (int)sizeof(out));
+        CHECK(n == 49, "the DS5 init report is 49 bytes, got %d", n);
+        CHECK(out[0] == 0x02 && out[1] == 0x03,
+              "the DS5 init report must request effects and haptics, got %02x %02x", out[0], out[1]);
+        CHECK(SDLOP_PS_OutputInit(SDLOP_PS_DS5, out, 10) == 0,
+              "a buffer too small for the DS5 init report must be refused");
+
+        CHECK(SDLOP_PS_OutputInit(SDLOP_PS_NONE, out, (int)sizeof(out)) == 0,
+              "an unknown model must not produce an init report");
+    }
+
+    if (failures == 0) {
+        printf("test_hidraw_ps: all checks passed\n");
+        return 0;
+    }
+    printf("test_hidraw_ps: %d check(s) failed\n", failures);
+    return 1;
+}

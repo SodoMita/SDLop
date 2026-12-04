@@ -1,0 +1,402 @@
+/*
+  SDLop - hidraw report parsing for Sony DualShock 4 / DualSense.
+
+  This file contains no I/O and no SDL state: it turns one HID input report into
+  a neutral description of what it carried. That split is deliberate. A hidraw
+  device cannot be synthesised by /dev/uinput (uinput only creates evdev nodes),
+  and uhid -- which can -- is absent from some kernels and containers, so the
+  only part of a hidraw backend that can be checked without hardware is the
+  parsing. Keeping it pure means the parsers can be tested against reports
+  built from known offsets, which is what tests/test_hidraw_ps.c does.
+
+  The report layouts, bit masks, 12-bit touchpad packing and scaling factors
+  below are taken from SDL3's own drivers -- src/joystick/hidapi/SDL_hidapi_ps4.c
+  and SDL_hidapi_ps5.c -- not guessed. Where SDL applies a calibration read
+  from the device at open time, this uses the documented fallback values, which
+  is exactly what SDL itself uses when that read fails.
+
+  This software is provided 'as-is', without any express or implied
+  warranty (zlib license, see LICENSE).
+*/
+
+#include "internal/sdlop_hidraw_ps.h"
+
+#include <string.h>
+
+/* Sony's USB vendor id. */
+#define SDLOP_USB_VENDOR_SONY 0x054c
+
+/* DS4 report ids: 0x01 over USB, 0x11 over Bluetooth. */
+#define PS4_REPORT_ID_USB 0x01
+#define PS4_REPORT_ID_BT  0x11
+
+/* DS5: 0x31 is the enhanced report, the only one with IMU and touchpad. */
+#define PS5_REPORT_ID_ENHANCED 0x31
+
+int SDLOP_PS_Identify(Uint16 vendor, Uint16 product)
+{
+    if (vendor != SDLOP_USB_VENDOR_SONY) {
+        return SDLOP_PS_NONE;
+    }
+    switch (product) {
+    case 0x05c4: /* DualShock 4 */
+    case 0x09cc: /* DualShock 4, later revision */
+    case 0x0ba0: /* DualShock 4 USB wireless adapter */
+        return SDLOP_PS_DS4;
+    case 0x0ce6: /* DualSense */
+        return SDLOP_PS_DS5;
+    default:
+        return SDLOP_PS_NONE;
+    }
+}
+
+/* The reports carry little-endian 16-bit IMU samples. */
+static Sint16 load16(const Uint8 *p)
+{
+    return (Sint16)(Uint16)((Uint16)p[0] | ((Uint16)p[1] << 8));
+}
+
+/* SDL scales an 8-bit stick or trigger byte to the signed full range. */
+static Sint16 u8_to_axis(Uint8 v)
+{
+    return (Sint16)(((int)v * 257) - 32768);
+}
+
+/*
+  Sony's hat encoding is not SDL's: 0 is up, the values run clockwise, and 8 is
+  centred. SDL maps it with a switch rather than arithmetic, and so does this --
+  the low nibble does not decompose into independent north/east bits.
+*/
+static Uint8 ps_hat_to_sdl(Uint8 ps_hat)
+{
+    switch (ps_hat & 0x0f) {
+    case 0: return SDL_HAT_UP;
+    case 1: return SDL_HAT_RIGHTUP;
+    case 2: return SDL_HAT_RIGHT;
+    case 3: return SDL_HAT_RIGHTDOWN;
+    case 4: return SDL_HAT_DOWN;
+    case 5: return SDL_HAT_LEFTDOWN;
+    case 6: return SDL_HAT_LEFT;
+    case 7: return SDL_HAT_LEFTUP;
+    default: return SDL_HAT_CENTERED;
+    }
+}
+
+/*
+  One finger is packed into four bytes: a counter/flag byte whose high bit is
+  clear while the finger is down, then 12 bits of X and 12 bits of Y:
+      x = data[0] | ((data[1] & 0x0f) << 8)
+      y = (data[1] >> 4) | (data[2] << 4)
+*/
+static void parse_touch(const Uint8 *p, float scale_x, float scale_y, SDLop_PS_Touch *out)
+{
+    int raw_x, raw_y;
+
+    out->down = ((p[0] & 0x80) == 0);
+    raw_x = p[1] | (((int)p[2] & 0x0f) << 8);
+    raw_y = (p[2] >> 4) | ((int)p[3] << 4);
+    out->x = (float)raw_x * scale_x;
+    out->y = (float)raw_y * scale_y;
+}
+
+/* ------------------------------------------------------------------------- */
+/* DualShock 4                                                                */
+/* ------------------------------------------------------------------------- */
+
+/*
+  DS4 enhanced report, offsets into the payload after the report id
+  (SDL_hidapi_ps4.c, PS4StatePacket_t):
+
+    0..3    left X, left Y, right X, right Y
+    4..6    buttons / hat / counter
+    7,8     left trigger, right trigger
+    9,10    timestamp
+    13..18  gyro X/Y/Z   (int16 LE)
+    19..24  accel X/Y/Z  (int16 LE)
+    30      battery
+    33      touch 1 counter, 34..36 touch 1 data
+    37      touch 2 counter, 38..40 touch 2 data
+*/
+#define PS4_OFF_AXES     0
+#define PS4_OFF_BUTTONS  4
+#define PS4_OFF_TRIGGERS 7
+#define PS4_OFF_GYRO     13
+#define PS4_OFF_ACCEL    19
+#define PS4_OFF_TOUCH1   33
+#define PS4_OFF_TOUCH2   37
+
+/* SDL_hidapi_ps4.c uses 1/1920 by 1/920 of the physical touchpad. */
+#define PS4_TOUCHPAD_SCALE_X (5.20833333e-4f)
+#define PS4_TOUCHPAD_SCALE_Y (1.08695652e-3f)
+
+/* SDL's fallback when the device's calibration cannot be read. */
+#define PS4_GYRO_UNITS_PER_DEG (16.0f)
+#define PS4_ACCEL_UNITS_PER_G  (8192.0f)
+
+static bool parse_ds4(const Uint8 *report, int size, SDLop_PS_State *out)
+{
+    const Uint8 *p = report; /* report[0] is the report id */
+    int payload = size - 1;
+
+    if (payload < PS4_OFF_BUTTONS + 3) {
+        return false; /* not even the buttons fit */
+    }
+
+    out->num_axes = 6;
+    out->axes[0] = u8_to_axis(p[1 + PS4_OFF_AXES + 0]);
+    out->axes[1] = u8_to_axis(p[1 + PS4_OFF_AXES + 1]);
+    out->axes[2] = u8_to_axis(p[1 + PS4_OFF_AXES + 2]);
+    out->axes[3] = u8_to_axis(p[1 + PS4_OFF_AXES + 3]);
+    if (payload > PS4_OFF_TRIGGERS + 1) {
+        out->axes[4] = u8_to_axis(p[1 + PS4_OFF_TRIGGERS + 0]);
+        out->axes[5] = u8_to_axis(p[1 + PS4_OFF_TRIGGERS + 1]);
+    } else {
+        out->axes[4] = out->axes[5] = -32768;
+    }
+
+    {
+        Uint8 b0 = p[1 + PS4_OFF_BUTTONS + 0];
+        Uint8 b1 = p[1 + PS4_OFF_BUTTONS + 1];
+        Uint8 b2 = (payload > PS4_OFF_BUTTONS + 2) ? p[1 + PS4_OFF_BUTTONS + 2] : 0;
+        Uint8 face = (Uint8)(b0 >> 4);
+
+        /* Face buttons in the high nibble, hat in the low nibble. */
+        out->buttons[SDL_GAMEPAD_BUTTON_WEST] = (face & 0x01) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_SOUTH] = (face & 0x02) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_EAST] = (face & 0x04) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_NORTH] = (face & 0x08) != 0;
+
+        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER] = (b1 & 0x01) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER] = (b1 & 0x02) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_BACK] = (b1 & 0x10) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_START] = (b1 & 0x20) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_STICK] = (b1 & 0x40) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_STICK] = (b1 & 0x80) != 0;
+
+        out->buttons[SDL_GAMEPAD_BUTTON_GUIDE] = (b2 & 0x01) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD] = (b2 & 0x02) != 0;
+
+        /* Some arcade sticks set only the digital trigger bits and leave the
+         * analog value at zero; SDL promotes a set bit to full throttle. */
+        if ((b1 & 0x04) && out->axes[4] == -32768) {
+            out->axes[4] = 32767;
+        }
+        if ((b1 & 0x08) && out->axes[5] == -32768) {
+            out->axes[5] = 32767;
+        }
+
+        out->hat = ps_hat_to_sdl(b0 & 0x0f);
+    }
+
+    if (payload >= PS4_OFF_ACCEL + 6) {
+        out->has_gyro = true;
+        out->gyro[0] = ((float)load16(p + 1 + PS4_OFF_GYRO + 0) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[1] = ((float)load16(p + 1 + PS4_OFF_GYRO + 2) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[2] = ((float)load16(p + 1 + PS4_OFF_GYRO + 4) / PS4_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->has_accel = true;
+        out->accel[0] = ((float)load16(p + 1 + PS4_OFF_ACCEL + 0) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[1] = ((float)load16(p + 1 + PS4_OFF_ACCEL + 2) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[2] = ((float)load16(p + 1 + PS4_OFF_ACCEL + 4) / PS4_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+    }
+
+    if (payload >= PS4_OFF_TOUCH2 + 4) {
+        out->has_touchpad = true;
+        out->num_touch_fingers = 2;
+        parse_touch(p + 1 + PS4_OFF_TOUCH1, PS4_TOUCHPAD_SCALE_X, PS4_TOUCHPAD_SCALE_Y, &out->touch[0]);
+        parse_touch(p + 1 + PS4_OFF_TOUCH2, PS4_TOUCHPAD_SCALE_X, PS4_TOUCHPAD_SCALE_Y, &out->touch[1]);
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* DualSense                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/*
+  DS5 report 0x31, offsets into the payload after the report id
+  (SDL_hidapi_ps5.c, PS5StatePacket_t):
+
+    0..3    left X, left Y, right X, right Y
+    4,5     left trigger, right trigger
+    6       counter
+    7..10   buttons / hat, 4 bytes
+    11..14  packet sequence
+    15..20  gyro X/Y/Z   (int16 LE)
+    21..26  accel X/Y/Z  (int16 LE)
+    27..30  sensor timestamp
+    31      sensor temperature
+    32      touch 1 counter, 33..35 touch 1 data
+    36      touch 2 counter, 37..39 touch 2 data
+*/
+#define PS5_OFF_AXES     0
+#define PS5_OFF_TRIGGERS 4
+#define PS5_OFF_BUTTONS  7
+#define PS5_OFF_GYRO     15
+#define PS5_OFF_ACCEL    21
+#define PS5_OFF_TOUCH1   32
+#define PS5_OFF_TOUCH2   36
+
+/* SDL_hidapi_ps5.c: 1/1920 by 1/1070. The Y scale differs from the DS4's. */
+#define PS5_TOUCHPAD_SCALE_X (5.20833333e-4f)
+#define PS5_TOUCHPAD_SCALE_Y (9.34579439e-4f)
+
+/* SDL_hidapi_ps5.c: 1024 units per degree/s, 8192 units per g. */
+#define PS5_GYRO_UNITS_PER_DEG (1024.0f)
+#define PS5_ACCEL_UNITS_PER_G  (8192.0f)
+
+static bool parse_ds5(const Uint8 *report, int size, SDLop_PS_State *out)
+{
+    const Uint8 *p = report;
+    int payload = size - 1;
+
+    if (payload < PS5_OFF_BUTTONS + 3) {
+        return false;
+    }
+
+    out->num_axes = 6;
+    out->axes[0] = u8_to_axis(p[1 + PS5_OFF_AXES + 0]);
+    out->axes[1] = u8_to_axis(p[1 + PS5_OFF_AXES + 1]);
+    out->axes[2] = u8_to_axis(p[1 + PS5_OFF_AXES + 2]);
+    out->axes[3] = u8_to_axis(p[1 + PS5_OFF_AXES + 3]);
+    out->axes[4] = u8_to_axis(p[1 + PS5_OFF_TRIGGERS + 0]);
+    out->axes[5] = u8_to_axis(p[1 + PS5_OFF_TRIGGERS + 1]);
+
+    {
+        Uint8 b0 = p[1 + PS5_OFF_BUTTONS + 0];
+        Uint8 b1 = p[1 + PS5_OFF_BUTTONS + 1];
+        Uint8 b2 = p[1 + PS5_OFF_BUTTONS + 2];
+        Uint8 face = (Uint8)(b0 >> 4);
+
+        out->buttons[SDL_GAMEPAD_BUTTON_WEST] = (face & 0x01) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_SOUTH] = (face & 0x02) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_EAST] = (face & 0x04) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_NORTH] = (face & 0x08) != 0;
+
+        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER] = (b1 & 0x01) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER] = (b1 & 0x02) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_BACK] = (b1 & 0x10) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_START] = (b1 & 0x20) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_STICK] = (b1 & 0x40) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_STICK] = (b1 & 0x80) != 0;
+
+        out->buttons[SDL_GAMEPAD_BUTTON_GUIDE] = (b2 & 0x01) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_TOUCHPAD] = (b2 & 0x02) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_MISC1] = (b2 & 0x04) != 0; /* microphone */
+        /* The four below exist only on a DualSense Edge. On a plain
+         * DualSense these bits are unused and stay false, which is the case
+         * that matters for 0x0ce6.
+         *
+         * The bit -> paddle assignment is derived from SDL's own comments in
+         * include/SDL3/SDL_gamepad.h, which pair the Edge's "right Fn button"
+         * with RIGHT_PADDLE2 (the lower/secondary paddle) and "left Fn button"
+         * with LEFT_PADDLE2; the remaining two bits are therefore the
+         * upper/primary paddles. It is NOT verified on an Edge: SDL exposes
+         * these as internal button numbers (SDL_GAMEPAD_BUTTON_PS5_LEFT_PADDLE
+         * etc. in SDL_hidapi_ps5.c) and the public paddle enum is renumbered,
+         * so this is the one place in the parser where the mapping is inferred
+         * rather than read off. It is also dormant: 0x0df2 (the Edge) is not in
+         * the identify table below, so nothing reaches it until that is added
+         * together with a capture from real hardware. */
+        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE2] = (b2 & 0x10) != 0;  /* L Fn */
+        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2] = (b2 & 0x20) != 0; /* R Fn */
+        out->buttons[SDL_GAMEPAD_BUTTON_LEFT_PADDLE1] = (b2 & 0x40) != 0;
+        out->buttons[SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1] = (b2 & 0x80) != 0;
+
+        /* Digital trigger fallback, as on the DS4. */
+        if ((b1 & 0x04) && p[1 + PS5_OFF_TRIGGERS + 0] == 0) {
+            out->axes[4] = 32767;
+        }
+        if ((b1 & 0x08) && p[1 + PS5_OFF_TRIGGERS + 1] == 0) {
+            out->axes[5] = 32767;
+        }
+
+        out->hat = ps_hat_to_sdl(b0 & 0x0f);
+    }
+
+    if (payload >= PS5_OFF_ACCEL + 6) {
+        out->has_gyro = true;
+        out->gyro[0] = ((float)load16(p + 1 + PS5_OFF_GYRO + 0) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[1] = ((float)load16(p + 1 + PS5_OFF_GYRO + 2) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->gyro[2] = ((float)load16(p + 1 + PS5_OFF_GYRO + 4) / PS5_GYRO_UNITS_PER_DEG) * (SDL_PI_F / 180.0f);
+        out->has_accel = true;
+        out->accel[0] = ((float)load16(p + 1 + PS5_OFF_ACCEL + 0) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[1] = ((float)load16(p + 1 + PS5_OFF_ACCEL + 2) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+        out->accel[2] = ((float)load16(p + 1 + PS5_OFF_ACCEL + 4) / PS5_ACCEL_UNITS_PER_G) * SDL_STANDARD_GRAVITY;
+    }
+
+    if (payload >= PS5_OFF_TOUCH2 + 4) {
+        out->has_touchpad = true;
+        out->num_touch_fingers = 2;
+        parse_touch(p + 1 + PS5_OFF_TOUCH1, PS5_TOUCHPAD_SCALE_X, PS5_TOUCHPAD_SCALE_Y, &out->touch[0]);
+        parse_touch(p + 1 + PS5_OFF_TOUCH2, PS5_TOUCHPAD_SCALE_X, PS5_TOUCHPAD_SCALE_Y, &out->touch[1]);
+    }
+    return true;
+}
+
+bool SDLOP_PS_ParseReport(int model, const Uint8 *report, int size, SDLop_PS_State *out)
+{
+    if (!report || !out || size < 1) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->hat = SDL_HAT_CENTERED;
+
+    switch (model) {
+    case SDLOP_PS_DS4:
+        /* 0x01 over USB, 0x11 over Bluetooth. Anything else is not a state
+         * report -- 0x05 is the calibration feature report, for instance. */
+        if (report[0] != PS4_REPORT_ID_USB && report[0] != PS4_REPORT_ID_BT) {
+            return false;
+        }
+        return parse_ds4(report, size, out);
+
+    case SDLOP_PS_DS5:
+        /* Only 0x31 carries the IMU and touchpad. The 0x01 report does not,
+         * and reporting its bytes as those fields would be worse than saying
+         * nothing. */
+        if (report[0] != PS5_REPORT_ID_ENHANCED) {
+            return false;
+        }
+        return parse_ds5(report, size, out);
+
+    default:
+        return false;
+    }
+}
+
+int SDLOP_PS_OutputInit(int model, Uint8 *buffer, int buflen)
+{
+    if (!buffer) {
+        return 0;
+    }
+    switch (model) {
+    case SDLOP_PS_DS4:
+        /* SDL_hidapi_ps4.c: { 0x05, 0xFF, 0x00, 0x00, 0x00, 0x00 } switches
+         * the pad to enhanced reports. */
+        if (buflen < 6) {
+            return 0;
+        }
+        buffer[0] = 0x05;
+        buffer[1] = 0xFF;
+        buffer[2] = 0x00;
+        buffer[3] = 0x00;
+        buffer[4] = 0x00;
+        buffer[5] = 0x00;
+        return 6;
+
+    case SDLOP_PS_DS5:
+        /* SDL_hidapi_ps5.c sends { 0x02, flags } where 0x01 requests effects
+         * and 0x02 requests haptics; 0x03 asks for both. SDL pads it to the
+         * report size, which is what the zero fill is for. */
+        if (buflen < 49) {
+            return 0;
+        }
+        memset(buffer, 0, 49);
+        buffer[0] = 0x02;
+        buffer[1] = 0x03;
+        return 49;
+
+    default:
+        return 0;
+    }
+}

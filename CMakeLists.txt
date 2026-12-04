@@ -715,6 +715,7 @@ set(SDLop_SOURCES
   src/SDL_misc.c
   src/SDL_joystick.c
   src/SDL_gamepad_mapping.c
+  src/internal/sdlop_hidraw_ps.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
@@ -1181,6 +1182,14 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_virtual_joystick PRIVATE src tests)
     target_compile_options(test_virtual_joystick PRIVATE -Wall -Wextra -UNDEBUG)
     add_test(NAME test_virtual_joystick COMMAND test_virtual_joystick)
+
+    # DualShock 4 / DualSense report parsing. Pure functions, so this runs
+    # anywhere: no hidraw node and no privileges needed.
+    add_executable(test_hidraw_ps tests/test_hidraw_ps.c src/internal/sdlop_hidraw_ps.c)
+    target_link_libraries(test_hidraw_ps PRIVATE sdlop m)
+    target_include_directories(test_hidraw_ps PRIVATE src tests include)
+    target_compile_options(test_hidraw_ps PRIVATE -Wall -Wextra -UNDEBUG)
+    add_test(NAME test_hidraw_ps COMMAND test_hidraw_ps)
     set_tests_properties(test_gamepad_sensors PROPERTIES TIMEOUT 30)
 
     # End-to-end evdev joystick/gamepad backend through uinput.
