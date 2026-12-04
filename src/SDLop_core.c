@@ -184,21 +184,32 @@ Uint64 SDLOP_MonotonicNS(void)
 
 static bool subsystem_init(SDL_InitFlags flags)
 {
+#ifdef SDL_HAPTIC_DISABLED
+    if (flags & SDL_INIT_HAPTIC) {
+        SDL_SetError("The haptic subsystem is disabled in this build");
+        return false;
+    }
+#else
     if (flags & SDL_INIT_HAPTIC) {
         if (!SDLOP_InitHaptics()) {
             return false;
         }
     }
+#endif
+#ifndef SDL_SENSOR_DISABLED
     if (flags & SDL_INIT_SENSOR) {
         /* never fails for lack of /dev/input: that just means no sensors,
            like SDL3's dummy backend on Linux */
         SDLOP_InitSensors();
     }
+#endif
+#ifndef SDL_JOYSTICK_DISABLED
     if (flags & (SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
         if (!SDLOP_InitJoysticks()) {
             return false;
         }
     }
+#endif
     if (flags & SDL_INIT_VIDEO) {
 #ifndef _WIN32
         if (!SDLOP_VideoInit()) {
@@ -239,12 +250,15 @@ static void subsystem_quit(SDL_InitFlags flags)
     if (flags & SDL_INIT_HAPTIC) {
         SDLOP_QuitHaptics();
     }
-    const bool quit_sensors = (flags & SDL_INIT_SENSOR) != 0;
+    bool quit_sensors = false;
+#ifndef SDL_SENSOR_DISABLED
+    quit_sensors = (flags & SDL_INIT_SENSOR) != 0;
     if (quit_sensors) {
         /* Disables callbacks and clears the sensor list. Retired callback
          * snapshots are reclaimed below, only after the worker is joined. */
         SDLOP_QuitSensors();
     }
+#endif
     bool worker_stopped = false;
     if (flags & SDL_INIT_VIDEO) {
         /* the evdev worker on Linux, the Raw Input worker on Windows; a no-op
