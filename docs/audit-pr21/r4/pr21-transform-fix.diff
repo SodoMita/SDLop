@@ -1,0 +1,664 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index eb34583..121532c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1182,6 +1182,17 @@ if(SDLop_BUILD_TESTS)
+     add_test(NAME test_gamepad_mapping COMMAND test_gamepad_mapping)
+     set_tests_properties(test_gamepad_mapping PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+ 
++    # The value transforms (inversion, half-axes, button<->axis, hat->button) on
++    # a virtual pad, so this needs no /dev/uinput either. Asserts the events as
++    # well as the getters: every one of these paths once had a correct getter
++    # and a dead (or duplicated) event path, which a getter-only test cannot see.
++    add_executable(test_gamepad_transform tests/test_gamepad_transform.c)
++    target_link_libraries(test_gamepad_transform PRIVATE sdlop)
++    target_include_directories(test_gamepad_transform PRIVATE src tests)
++    target_compile_options(test_gamepad_transform PRIVATE -Wall -Wextra -UNDEBUG)
++    add_test(NAME test_gamepad_transform COMMAND test_gamepad_transform)
++    set_tests_properties(test_gamepad_transform PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
++
+     # Force feedback end to end: a synthetic pad advertising FF_RUMBLE.
+     add_executable(test_gamepad_rumble tests/test_gamepad_rumble.c tests/uinput_synth.c)
+     target_link_libraries(test_gamepad_rumble PRIVATE sdlop)
+diff --git a/src/SDL_joystick.c b/src/SDL_joystick.c
+index b424e4e..90f29df 100644
+--- a/src/SDL_joystick.c
++++ b/src/SDL_joystick.c
+@@ -295,12 +295,14 @@ static void sdloP_apply_stored_mapping(SDL_Joystick *j)
+         j->gpad_axis_src[a].invert = 0;
+         j->gpad_axis_src[a].from = 0;
+         j->gpad_axis_src[a].half = (Uint8)SDLOP_GP_HALF_NONE;
++        j->gpad_axis_src[a].last_from_button = 0;
+         half = (int)SDLOP_GP_HALF_NONE;
+     }
+     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+         j->gpad_button_src[b].source = (Uint8)SDLOP_GP_SOURCE_BUTTON;
+         j->gpad_button_src[b].from = 0;
+         j->gpad_button_src[b].mask = 0;
++        j->gpad_button_edge[b] = false;
+     }
+     if (!m) {
+         return;
+@@ -594,14 +596,53 @@ static bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out
+      * event would disagree about the same instant. */
+     if (clamp_half) {
+         const Uint8 half = j->gpad_axis_src[g].half;
+-        if ((half == SDLOP_GP_HALF_POSITIVE && *out < 0) ||
+-            (half == SDLOP_GP_HALF_NEGATIVE && *out > 0)) {
++        if (half == SDLOP_GP_HALF_POSITIVE && *out < 0) {
+             *out = 0;
++        } else if (half == SDLOP_GP_HALF_NEGATIVE && *out > 0) {
++            *out = 0;
++        } else if (half != (Uint8)SDLOP_GP_HALF_NONE) {
++            /* The event path negates a negative half so it reads positive; the
++             * getter stopped one step short of doing the same and returned the
++             * raw -20000. Both must agree about the same instant. */
++            *out = (*out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)((*out < 0) ? -*out : *out);
+         }
+     }
+     return true;
+ }
+ 
++/* Push the gamepad button events for every button a mapping bound to an *axis*
++ * ("a:a1" is pressed while axis 1 is positive). Called from both the axis and
++ * the button path, so it is edge-triggered: the queue does not drop an
++ * unchanged push. */
++static void sdloP_update_button_from_axes(SDL_Joystick *joystick)
++{
++    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
++        const int axis = joystick->gpad_button_src[b].from;
++        bool pressed;
++
++        if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_AXIS) {
++            continue;
++        }
++        if (axis < 0 || axis >= joystick->num_axes) {
++            continue;
++        }
++        pressed = joystick->axes[axis] > 0;
++        if (joystick->gpad_button_edge[b] == pressed) {
++            continue; /* unchanged: nothing to deliver */
++        }
++        joystick->gpad_button_edge[b] = pressed;
++        {
++            SDL_Event ev;
++            SDL_zero(ev);
++            ev.gbutton.type = pressed ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
++            ev.gbutton.which = joystick->instance_id;
++            ev.gbutton.button = (Uint8)b;
++            ev.gbutton.down = pressed;
++            sdloP_push_input(&ev);
++        }
++    }
++}
++
+ /* Push the gamepad axis events for every axis a mapping bound to a *button*.
+  * A digital source produces full deflection while held, which is what SDL3 does
+  * for a trigger bit bound to `lefttrigger`. Called whenever a button moves. */
+@@ -622,8 +663,14 @@ static void sdloP_update_axis_from_buttons(SDL_Joystick *joystick)
+         if (joystick->gpad_axis_src[g].invert) {
+             out = (out == SDL_MIN_SINT16) ? SDL_MAX_SINT16 : (Sint16)-out;
+         }
+-        /* gamepad[g] is not tracked separately, so an unchanged push is
+-         * harmless: SDL filters duplicates for axis events the same way. */
++        /* Edge-triggered. The comment here used to claim the queue drops an
++         * unchanged push -- it does not, so a call from every button press and
++         * every axis move meant one spurious motion per button-driven axis per
++         * unrelated input. */
++        if (joystick->gpad_axis_src[g].last_from_button == out) {
++            continue;
++        }
++        joystick->gpad_axis_src[g].last_from_button = out;
+         {
+             SDL_Event ev;
+             SDL_zero(ev);
+@@ -691,9 +738,13 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
+                 sdloP_push_input(&ev);
+             }
+         }
+-        /* Axes a mapping bound to a *button*: a digital source has no "value
+-         * changed" event of its own, so the deflection is derived from the
+-         * button state here whenever any button moves. */
++        /* Buttons a mapping bound to an *axis* ("dpup:a2", "a:a1"): the press
++         * is derived from the axis value, and this is where an axis moves.
++         * SendButton could not deliver these: it skipped every non-button
++         * entry, so the binding answered SDL_GetGamepadButton() and stayed
++         * silent. */
++        sdloP_update_button_from_axes(joystick);
++        /* And the mirror case: axes a mapping bound to a *button*. */
+         sdloP_update_axis_from_buttons(joystick);
+     }
+ }
+@@ -1019,30 +1070,7 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
+             }
+         }
+         /* An axis bound to a button: press past the centre. */
+-        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
+-            int axis;
+-            Sint16 v;
+-            bool pressed;
+-
+-            if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_AXIS) {
+-                continue;
+-            }
+-            axis = joystick->gpad_button_src[b].from;
+-            if (axis < 0 || axis >= joystick->num_axes) {
+-                continue;
+-            }
+-            v = joystick->axes[axis];
+-            pressed = (v > 0);
+-            {
+-                SDL_Event ev;
+-                SDL_zero(ev);
+-                ev.gbutton.type = pressed ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+-                ev.gbutton.which = joystick->instance_id;
+-                ev.gbutton.button = (Uint8)b;
+-                ev.gbutton.down = pressed;
+-                sdloP_push_input(&ev);
+-            }
+-        }
++        sdloP_update_button_from_axes(joystick);
+         /* And an axis a mapping bound to a button, which sends an axis event. */
+         sdloP_update_axis_from_buttons(joystick);
+     }
+@@ -1075,6 +1103,13 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
+             { SDL_HAT_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT },
+         };
+         for (size_t i = 0; i < SDL_arraysize(dpad); ++i) {
++            /* An explicit binding for this direction (dpup:h0.4, dpup:a2, ...)
++             * wins over the built-in table here; sending both would deliver
++             * the button twice, and from two different directions. */
++            if (joystick->gpad_button_src[dpad[i].button].source != (Uint8)SDLOP_GP_SOURCE_BUTTON ||
++                joystick->gpad_button[dpad[i].button] != 0xff) {
++                continue;
++            }
+             if ((old ^ value) & dpad[i].bit) {
+                 bool down = (value & dpad[i].bit) != 0;
+                 SDL_Event ev;
+@@ -1087,6 +1122,37 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
+             }
+         }
+     }
++    /* Buttons a mapping bound to a *hat* ("dpup:h0.4"): one hat bit is one
++     * button. The loop above covers only the four directions of the default
++     * hat, so an explicit binding like this one answered SDL_GetGamepadButton()
++     * correctly while emitting nothing. */
++    if (joystick->is_gamepad && gamepad_events_enabled) {
++        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
++            int bit;
++            bool down;
++
++            if (joystick->gpad_button_src[b].source != (Uint8)SDLOP_GP_SOURCE_HAT) {
++                continue;
++            }
++            if (joystick->gpad_button_src[b].from != hat) {
++                continue;
++            }
++            bit = joystick->gpad_button_src[b].mask;
++            if (!((old ^ value) & bit)) {
++                continue;
++            }
++            down = (value & bit) != 0;
++            {
++                SDL_Event ev;
++                SDL_zero(ev);
++                ev.gbutton.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
++                ev.gbutton.which = joystick->instance_id;
++                ev.gbutton.button = (Uint8)b;
++                ev.gbutton.down = down;
++                sdloP_push_input(&ev);
++            }
++        }
++    }
+ }
+ 
+ void SDLOP_JoystickSendDeviceEvent(SDL_Joystick *joystick, SDL_EventType type)
+@@ -2471,7 +2537,11 @@ bool SDL_GamepadHasButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
+     SDL_Joystick *j = gamepad->joystick;
+     if (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
+         button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
+-        return j->gpad_hat >= 0;
++        if (j->gpad_button_src[button].source == (Uint8)SDLOP_GP_SOURCE_BUTTON &&
++            j->gpad_button[button] == 0xff) {
++            return j->gpad_hat >= 0;
++        }
++        return true; /* explicitly bound, so present by construction */
+     }
+     /* Driven from an axis or a hat: present, though the table holds no button
+      * index for it. */
+@@ -2493,6 +2563,13 @@ bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
+     };
+     for (size_t i = 0; i < SDL_arraysize(dpad); ++i) {
+         if (button == dpad[i].button) {
++            /* Only while the built-in table still owns this direction; an
++             * explicit dpup:h0.4 / dpup:a2 binding is answered below, so the
++             * query and the events agree. */
++            if (j->gpad_button_src[button].source != (Uint8)SDLOP_GP_SOURCE_BUTTON ||
++                j->gpad_button[button] == 0xff) {
++                break;
++            }
+             return j->gpad_hat >= 0 && (j->hats[j->gpad_hat] & dpad[i].bit) != 0;
+         }
+     }
+diff --git a/src/internal/sdlop_joystick_internal.h b/src/internal/sdlop_joystick_internal.h
+index 581cd18..c7237d7 100644
+--- a/src/internal/sdlop_joystick_internal.h
++++ b/src/internal/sdlop_joystick_internal.h
+@@ -174,12 +174,19 @@ struct SDL_Joystick
+          * half", which clamped a digital source instead of deflecting it. */
+         Uint8 from;
+         Uint8 half;     /* SDLOP_GP_HALF_*: which side of a centred axis */
++        /* Last value delivered from the button path, so the push happens on an
++         * edge rather than on every call: the event queue does not filter an
++         * unchanged axis motion. */
++        Sint16 last_from_button;
+     } gpad_axis_src[SDL_GAMEPAD_AXIS_COUNT];
+     struct {
+         Uint8 source;
+         Uint8 from;     /* hat number, or axis index for an axis->button */
+         Uint8 mask;     /* hat bit, for a hat-driven button */
+     } gpad_button_src[SDL_GAMEPAD_BUTTON_COUNT];
++    /* Last press state delivered for a button driven from an axis, so the
++     * button event is emitted once per edge rather than on every axis move. */
++    bool gpad_button_edge[SDL_GAMEPAD_BUTTON_COUNT];
+ 
+     /* Force feedback, advertised by the backend at add time. Until a rumble is
+      * actually requested nothing is allocated, so a pad with FF support costs
+diff --git a/tests/test_gamepad_transform.c b/tests/test_gamepad_transform.c
+new file mode 100644
+index 0000000..1db0b08
+--- /dev/null
++++ b/tests/test_gamepad_transform.c
+@@ -0,0 +1,392 @@
++/*
++  SDLop test: the value transforms a stored mapping can ask for (SDL_joystick.c).
++
++  The mapping database test (test_gamepad_mapping.c) covers the grammar and the
++  priority rules; the sensors test covers the transforms end to end through
++  uinput, which needs /dev/uinput. This test needs neither: it attaches a
++  virtual gamepad, stores a mapping for its GUID, and asserts the four things a
++  mapping can ask of a value that the 1:1 table cannot express --
++
++    - an inverted axis ("leftx:a0~") reports the negated value
++    - a half-axis pair ("leftx:+a0" and "lefty:-a0") splits one source axis
++      between two gamepad controls, each of which only sees its own half
++    - a button driving an axis ("lefttrigger:b2") deflects it while held
++    - an axis driving a button ("a:a1") presses it past the centre
++    - a hat bit driving a button ("dpup:h0.4") presses it, and wins over the
++      built-in dpad table
++
++  Note on half-axes: a negative half ("-aN") is asserted to report the
++  magnitude of the negative side (so -20000 reads +20000, a trigger-shaped
++  0..32767 value) and to agree between the event path and the getter. SDL3
++  itself does not negate: it rescales the input range to the output range, so a
++  negative half on a trigger surfaces the raw negative value. Either rule is
++  defensible; having the event and the getter disagree is not, and that was the
++  state of the tree when this test was written.
++
++  Every one of those is checked twice: as an *event* and through the getter.
++  The distinction matters. Each of these paths had a version where the getter
++  answered correctly and no event was ever delivered (and one where repeated
++  events were delivered), so a test that only polls
++  SDL_GetGamepadButton()/SDL_GetGamepadAxis() passes over a dead event path.
++
++  This software is provided 'as-is', without any express or implied
++  warranty (zlib license, see LICENSE).
++*/
++#include <SDL3/SDL.h>
++
++#include <stdio.h>
++#include <string.h>
++
++static int failures = 0;
++
++#define CHECK(cond, ...)                                          \
++    do {                                                          \
++        if (!(cond)) {                                            \
++            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);  \
++            fprintf(stderr, __VA_ARGS__);                         \
++            fprintf(stderr, " [SDL: %s]\n", SDL_GetError());      \
++            failures++;                                           \
++        }                                                         \
++    } while (0)
++
++/* One virtual gamepad, re-attached per case so each case starts from the state
++ * a program would see on a fresh device. */
++typedef struct Fixture
++{
++    SDL_VirtualJoystickDesc desc;
++    char guid[64];
++    SDL_JoystickID id;
++    SDL_Gamepad *gp;
++} Fixture;
++
++/* The mapping has to exist before the device attaches: attaching applies the
++ * stored mapping for the GUID, and nothing re-applies it afterwards. So the
++ * GUID is learned from a throwaway attach first. */
++static void fixture_learn_guid(Fixture *f, int naxes, int nbuttons, int nhats)
++{
++    SDL_JoystickID probe;
++
++    SDL_INIT_INTERFACE(&f->desc);
++    f->desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
++    f->desc.naxes = naxes;
++    f->desc.nbuttons = nbuttons;
++    f->desc.nhats = nhats;
++    f->desc.axis_mask = (naxes >= 6) ? 0x3f : (Uint32)((1u << naxes) - 1u);
++    f->desc.button_mask = (Uint32)((1ull << nbuttons) - 1ull);
++
++    probe = SDL_AttachVirtualJoystick(&f->desc);
++    CHECK(probe != 0, "attaching the probe device failed");
++    SDL_GUIDToString(SDL_GetJoystickGUIDForID(probe), f->guid, sizeof(f->guid));
++    SDL_DetachVirtualJoystick(probe);
++}
++
++static void fixture_open(Fixture *f, const char *bindings)
++{
++    char mapping[1024];
++    int rc;
++    SDL_Event ev;
++
++    SDL_snprintf(mapping, sizeof(mapping), "%s,Transform Pad,%s", f->guid, bindings);
++    rc = SDL_AddGamepadMapping(mapping);
++    /* 1 = added, 0 = updated; either is success, -1 is not. */
++    CHECK(rc >= 0, "mapping \"%s\" rejected: %s", bindings, SDL_GetError());
++
++    f->id = SDL_AttachVirtualJoystick(&f->desc);
++    CHECK(f->id != 0, "attaching the device failed");
++    f->gp = SDL_OpenGamepad(f->id);
++    CHECK(f->gp != NULL, "SDL_OpenGamepad failed");
++
++    SDL_UpdateJoysticks();
++    SDL_PumpEvents();
++    while (SDL_PollEvent(&ev)) {
++        /* drain the ADDED traffic */
++    }
++}
++
++static void fixture_close(Fixture *f)
++{
++    if (f->gp) {
++        SDL_CloseGamepad(f->gp);
++        f->gp = NULL;
++    }
++    if (f->id) {
++        SDL_DetachVirtualJoystick(f->id);
++        f->id = 0;
++    }
++}
++
++/* Push one axis/hat and return the gamepad events it produced. */
++static void push_axis(Fixture *f, int axis, Sint16 value)
++{
++    SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(f->id), axis, value);
++    SDL_UpdateJoysticks();
++    SDL_PumpEvents();
++}
++
++static void push_button(Fixture *f, int button, bool down)
++{
++    SDL_SetJoystickVirtualButton(SDL_GetJoystickFromID(f->id), button, down);
++    SDL_UpdateJoysticks();
++    SDL_PumpEvents();
++}
++
++/* Count the motions for one axis, draining the queue: call it ONCE per push,
++ * with the axis you care about, or use count_two_axis_events(). */
++static int count_axis_events(int gaxis, Sint16 *last)
++{
++    SDL_Event ev;
++    int n = 0;
++
++    while (SDL_PollEvent(&ev)) {
++        if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && ev.gaxis.axis == gaxis) {
++            n++;
++            if (last) {
++                *last = ev.gaxis.value;
++            }
++        }
++    }
++    return n;
++}
++
++/* One drain, two axes: a mapping can turn one source into two gamepad axes, so
++ * the two have to be counted from the same pass over the queue. */
++static void count_two_axis_events(int a1, Sint16 *v1, int *n1,
++                                  int a2, Sint16 *v2, int *n2)
++{
++    SDL_Event ev;
++
++    *n1 = 0;
++    *n2 = 0;
++    while (SDL_PollEvent(&ev)) {
++        if (ev.type != SDL_EVENT_GAMEPAD_AXIS_MOTION) {
++            continue;
++        }
++        if (ev.gaxis.axis == a1) {
++            (*n1)++;
++            *v1 = ev.gaxis.value;
++        } else if (ev.gaxis.axis == a2) {
++            (*n2)++;
++            *v2 = ev.gaxis.value;
++        }
++    }
++}
++
++static int count_button_events(int gbutton, bool down)
++{
++    SDL_Event ev;
++    int n = 0;
++
++    while (SDL_PollEvent(&ev)) {
++        if ((ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
++             ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
++            ev.gbutton.button == gbutton && ev.gbutton.down == down) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/* ---- "leftx:a0~": the value is negated ---- */
++static void test_inverted_axis(void)
++{
++    Fixture f;
++    Sint16 got = 0;
++    int n;
++
++    memset(&f, 0, sizeof(f));
++    fixture_learn_guid(&f, 2, 2, 0);
++    fixture_open(&f, "leftx:a0~,lefty:a1");
++
++    push_axis(&f, 0, 20000);
++    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFTX, &got);
++    CHECK(n == 1, "leftx:a0~ must emit exactly one motion (got %d)", n);
++    CHECK(got == -20000, "leftx:a0~ must negate +20000 (event said %d)", (int)got);
++    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTX) == -20000,
++          "leftx:a0~ getter must agree (got %d)",
++          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTX));
++
++    fixture_close(&f);
++}
++
++/* ---- "leftx:+a0" and "lefty:-a0": one source, two controls, one half each ---- */
++static void test_half_axes(void)
++{
++    Fixture f;
++    Sint16 lx = 0, ly = 0;
++    int nx, ny;
++
++    memset(&f, 0, sizeof(f));
++    fixture_learn_guid(&f, 2, 2, 0);
++    fixture_open(&f, "leftx:+a0,lefty:-a0");
++
++    /* Negative source: LEFTX clamps to 0, LEFTY takes the half as positive. */
++    push_axis(&f, 0, -20000);
++    count_two_axis_events(SDL_GAMEPAD_AXIS_LEFTX, &lx, &nx, SDL_GAMEPAD_AXIS_LEFTY, &ly, &ny);
++    CHECK(nx == 1 && lx == 0, "leftx:+a0 with -20000 must report 0 (got %d events, value %d)", nx, (int)lx);
++    CHECK(ny == 1 && ly == 20000, "lefty:-a0 with -20000 must report +20000 (got %d events, value %d)", ny, (int)ly);
++    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTX) == 0,
++          "leftx:+a0 getter must agree (got %d)",
++          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTX));
++    /* The assertion that matters is that the two paths agree about the same
++     * instant; whether a negative half reads positive or negative is a
++     * contract decision (see the note in this file), not a bug either way.
++     * What was a bug: the event said +20000 and the getter said -20000. */
++    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTY) == ly,
++          "lefty:-a0 getter must agree with the event: event %d, getter %d",
++          (int)ly, (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTY));
++    CHECK(SDL_abs((int)ly) == 20000,
++          "lefty:-a0 must report the full magnitude of -20000 (got %d)", (int)ly);
++
++    /* Positive source: the other way round. */
++    push_axis(&f, 0, 20000);
++    count_two_axis_events(SDL_GAMEPAD_AXIS_LEFTX, &lx, &nx, SDL_GAMEPAD_AXIS_LEFTY, &ly, &ny);
++    CHECK(nx == 1 && lx == 20000, "leftx:+a0 with +20000 must report 20000 (got %d events, value %d)", nx, (int)lx);
++    CHECK(ny == 1 && ly == 0, "lefty:-a0 with +20000 must report 0 (got %d events, value %d)", ny, (int)ly);
++    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTY) == 0,
++          "lefty:-a0 getter must agree the negative half is idle (got %d)",
++          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFTY));
++
++    fixture_close(&f);
++}
++
++/* ---- "lefttrigger:b2": a button deflects an axis while held ---- */
++static void test_button_drives_axis(void)
++{
++    Fixture f;
++    Sint16 got = 0;
++    int n;
++
++    memset(&f, 0, sizeof(f));
++    fixture_learn_guid(&f, 2, 4, 0);
++    fixture_open(&f, "leftx:a0,lefty:a1,lefttrigger:b2");
++
++    CHECK(SDL_GamepadHasAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
++          "an axis driven by a button must report as present");
++
++    push_button(&f, 2, true);
++    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
++    CHECK(n == 1, "pressing b2 must emit exactly one LEFTRIGGER motion (got %d)", n);
++    CHECK(got == SDL_MAX_SINT16, "b2 held must deflect LEFTRIGGER fully (got %d)", (int)got);
++    CHECK(SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) == SDL_MAX_SINT16,
++          "getter must agree (got %d)",
++          (int)SDL_GetGamepadAxis(f.gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
++
++    /* The button path runs whenever any button moves, so an unrelated button
++     * must not re-deliver the deflection. */
++    push_button(&f, 0, true);
++    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
++    CHECK(n == 0, "an unrelated button press must not re-emit LEFTRIGGER (got %d)", n);
++    push_axis(&f, 0, 1234);
++    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
++    CHECK(n == 0, "an unrelated axis move must not re-emit LEFTRIGGER (got %d)", n);
++
++    push_button(&f, 2, false);
++    n = count_axis_events(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &got);
++    CHECK(n == 1 && got == 0, "releasing b2 must return the axis to 0 once (got %d events, value %d)", n, (int)got);
++
++    fixture_close(&f);
++}
++
++/* ---- "a:a1": an axis presses a button past the centre ---- */
++static void test_axis_drives_button(void)
++{
++    Fixture f;
++    int n;
++
++    memset(&f, 0, sizeof(f));
++    fixture_learn_guid(&f, 2, 2, 0);
++    fixture_open(&f, "leftx:a0,lefty:a1,a:a1");
++
++    CHECK(SDL_GamepadHasButton(f.gp, SDL_GAMEPAD_BUTTON_SOUTH),
++          "a button driven by an axis must report as present");
++
++    push_axis(&f, 1, 20000);
++    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, true);
++    CHECK(n == 1, "crossing above centre must emit exactly one SOUTH down (got %d)", n);
++    CHECK(SDL_GetGamepadButton(f.gp, SDL_GAMEPAD_BUTTON_SOUTH),
++          "getter must agree SOUTH is held");
++
++    /* Still positive: not a new edge. */
++    push_axis(&f, 1, 30000);
++    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, true);
++    CHECK(n == 0, "a further positive move must not repeat SOUTH down (got %d)", n);
++
++    push_axis(&f, 1, 0);
++    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, false);
++    CHECK(n == 1, "returning to centre must emit exactly one SOUTH up (got %d)", n);
++    CHECK(!SDL_GetGamepadButton(f.gp, SDL_GAMEPAD_BUTTON_SOUTH),
++          "getter must agree SOUTH is released");
++
++    push_axis(&f, 1, -20000);
++    n = count_button_events(SDL_GAMEPAD_BUTTON_SOUTH, false);
++    CHECK(n == 0, "a negative move is not a press (got %d)", n);
++
++    fixture_close(&f);
++}
++
++/* ---- "dpup:h0.4": a hat bit presses a button, and beats the built-in table ---- */
++static void test_hat_drives_button(void)
++{
++    Fixture f;
++    int n;
++
++    memset(&f, 0, sizeof(f));
++    fixture_learn_guid(&f, 2, 4, 1);
++    /* SDL_HAT_DOWN is 4. The built-in table maps hat UP to DPAD_UP, so a
++     * DPAD_UP press on hat DOWN can only come from this mapping. */
++    fixture_open(&f, "leftx:a0,lefty:a1,a:b0,dpup:h0.4");
++
++    CHECK(SDL_GamepadHasButton(f.gp, SDL_GAMEPAD_BUTTON_DPAD_UP), "DPAD_UP is present");
++
++    SDL_SetJoystickVirtualHat(SDL_GetJoystickFromID(f.id), 0, SDL_HAT_DOWN);
++    SDL_UpdateJoysticks();
++    SDL_PumpEvents();
++    n = count_button_events(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
++    CHECK(n == 1, "hat DOWN with dpup:h0.4 must emit exactly one DPAD_UP down (got %d)", n);
++    CHECK(SDL_GetGamepadButton(f.gp, SDL_GAMEPAD_BUTTON_DPAD_UP),
++          "getter must agree DPAD_UP is held");
++
++    SDL_SetJoystickVirtualHat(SDL_GetJoystickFromID(f.id), 0, SDL_HAT_UP);
++    SDL_UpdateJoysticks();
++    SDL_PumpEvents();
++    n = count_button_events(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
++    CHECK(n == 0, "hat UP must not press DPAD_UP when the mapping says h0.4 (got %d)", n);
++    CHECK(!SDL_GetGamepadButton(f.gp, SDL_GAMEPAD_BUTTON_DPAD_UP),
++          "getter must agree DPAD_UP is released");
++
++    fixture_close(&f);
++
++    /* And a mapping that agrees with the built-in table must not deliver the
++     * press twice: the built-in dpad path has to yield to it. */
++    fixture_open(&f, "leftx:a0,lefty:a1,a:b0,dpup:h0.1");
++    SDL_SetJoystickVirtualHat(SDL_GetJoystickFromID(f.id), 0, SDL_HAT_UP);
++    SDL_UpdateJoysticks();
++    SDL_PumpEvents();
++    n = count_button_events(SDL_GAMEPAD_BUTTON_DPAD_UP, true);
++    CHECK(n == 1, "dpup:h0.1 must emit DPAD_UP exactly once, not twice (got %d)", n);
++
++    fixture_close(&f);
++}
++
++int main(void)
++{
++    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
++        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
++        return 77; /* skip: no virtual joystick support in this build */
++    }
++
++    test_inverted_axis();
++    test_half_axes();
++    test_button_drives_axis();
++    test_axis_drives_button();
++    test_hat_drives_button();
++
++    SDL_Quit();
++
++    if (failures == 0) {
++        printf("test_gamepad_transform: all checks passed\n");
++        return 0;
++    }
++    printf("test_gamepad_transform: %d check(s) failed\n", failures);
++    return 1;
++}

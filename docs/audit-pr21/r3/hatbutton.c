@@ -17,11 +17,12 @@ int main(void)
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(g), guids, sizeof(guids));
     SDL_DetachVirtualJoystick(g);
 
-    /* Deliberately bind DPAD_UP to hat direction 2 (DOWN). A mapping that is
-     * honoured makes hat-down produce DPAD_UP; the built-in dpad path would
-     * ignore this and make hat-up produce DPAD_UP anyway. */
+    /* Bind DPAD_UP to hat DOWN (h0.4; the hat direction is an SDL_HAT_* bit:
+     * 1 up, 2 right, 4 down, 8 left). A mapping that is honoured makes
+     * hat-down produce DPAD_UP; the built-in dpad path makes hat-up do it
+     * instead, which is exactly the divergence this probe measures. */
     char m[512];
-    SDL_snprintf(m, sizeof(m), "%s,hat Pad,leftx:a0,lefty:a1,a:b0,dpup:h0.2", guids);
+    SDL_snprintf(m, sizeof(m), "%s,hat Pad,leftx:a0,lefty:a1,a:b0,dpup:h0.4", guids);
     CHECK(SDL_AddGamepadMapping(m) == 1, "mapping accepted");
 
     g = SDL_AttachVirtualJoystick(&d);
@@ -43,8 +44,8 @@ int main(void)
 
     printf("DPAD_UP down events: hat-up=%d hat-down=%d\n", up_on_hat_up, up_on_hat_down);
     printf("GetButton(DPAD_UP) with hat DOWN = %d\n", SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_UP));
-    CHECK(up_on_hat_down > 0, "with dpup:h0.2, hat-down must raise DPAD_UP");
-    CHECK(up_on_hat_up == 0, "with dpup:h0.2, hat-up must not raise DPAD_UP");
+    CHECK(up_on_hat_down > 0, "with dpup:h0.4, hat-down must raise DPAD_UP");
+    CHECK(up_on_hat_up == 0, "with dpup:h0.4, hat-up must not raise DPAD_UP");
 
     SDL_CloseGamepad(gp); SDL_DetachVirtualJoystick(g); SDL_Quit();
     printf(fails ? "FAILED %d\n" : "all ok\n", fails);
