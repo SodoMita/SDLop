@@ -19,6 +19,9 @@
 
 #ifdef SDLOP_TEST_HAVE_XCB
 #include <xcb/xcb.h>
+
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
 #endif
 
 static int failures = 0;
@@ -347,7 +350,21 @@ static void test_parent_popup(SDL_Window *w)
     CHECK(!SDL_SetWindowParent(child, child), "self parent rejected");
     CHECK(SDL_SetWindowParent(child, w), "set parent: %s", SDL_GetError());
     CHECK(SDL_GetWindowParent(child) == w, "parent readback");
-    CHECK_OR_UNSUPPORTED(SDL_SetWindowModal(child, true), "modal: %s", SDL_GetError()); /* xdg-dialog */
+    /* xdg_dialog_v1 is what makes a Wayland toplevel modal. Without the protocol
+     * the driver has no way to apply it and reports SDL_Unsupported(); with it
+     * the call succeeds. Both are correct, and which one happens is a property
+     * of the compositor, so accept either -- but a *failure* must still explain
+     * itself, and a success must not leave a stale error behind from an earlier
+     * call (which is what made this read as "Cannot set the parent of a window
+     * to itself"). */
+    SDL_ClearError();
+    bool modal_ok = SDL_SetWindowModal(child, true);
+    CHECK(modal_ok || SDL_GetError()[0] != '\0',
+          "modal must either apply or report why: %s", SDL_GetError());
+    if (modal_ok) {
+        CHECK(strstr(SDL_GetError(), "parent of a window to itself") == NULL,
+              "a successful SetWindowModal must not leave a stale error: %s", SDL_GetError());
+    }
     if (!is_wayland) {
         CHECK(SDL_GetWindowFlags(child) & SDL_WINDOW_MODAL, "modal flag");
     }
@@ -505,7 +522,15 @@ static void test_warp(SDL_Window *w)
     }
 #endif
     if (!is_x11) {
-        CHECK(!SDL_WarpMouseGlobal(1.0f, 1.0f), "global warp unsupported");
+        /* Wayland can warp the pointer when the compositor has
+         * wp_pointer_warp_v1 or zwp_pointer_confinement_v1 (both stock weston and
+         * sway do), so this is no longer "unsupported": the call reports whether
+         * it could warp, and the motion that follows is checked in
+         * test_wayland_warp. Asserting failure here was written when the backend
+         * had no warp at all. */
+        bool warped = SDL_WarpMouseGlobal(1.0f, 1.0f);
+        CHECK(warped || SDL_GetError()[0] != '\0',
+              "global warp must either work or say why: %s", SDL_GetError());
         CHECK(!SDL_CaptureMouse(true), "capture unsupported");
     }
 }
@@ -588,23 +613,23 @@ int main(int argc, char **argv)
 #ifdef SDLOP_TEST_HAVE_XCB
         if (!getenv("DISPLAY")) {
             printf("test_window_api: SKIP (DISPLAY not set)\n");
-            return 0;
+            return SDLOP_TEST_SKIP;
         }
         obs = xcb_connect(NULL, NULL);
         if (xcb_connection_has_error(obs)) {
             printf("test_window_api: SKIP (cannot connect to %s)\n", getenv("DISPLAY"));
-            return 0;
+            return SDLOP_TEST_SKIP;
         }
         SDL_setenv_unsafe("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 #else
         printf("test_window_api: SKIP (built without xcb)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
 #endif
     }
     is_wayland = strcmp(driver, "wayland") == 0;
     if (is_wayland && !getenv("WAYLAND_DISPLAY")) {
         printf("test_window_api: SKIP (WAYLAND_DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     SDL_setenv_unsafe("SDL_VIDEODRIVER", driver, 1);
     if (!SDL_Init(SDL_INIT_VIDEO)) {

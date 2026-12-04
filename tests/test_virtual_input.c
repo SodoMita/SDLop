@@ -34,6 +34,9 @@
 #include "wlr-virtual-pointer-client-protocol.h"
 #include "virtual-keyboard-client-protocol.h"
 
+/* exit status ctest reads as "skipped", not "passed" */
+#define SDLOP_TEST_SKIP 77
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                     \
@@ -122,6 +125,24 @@ static bool pump_until(event_pred pred, void *user, int timeout_ms)
     return false;
 }
 
+/* The compositor owns the window's place on the output, and xdg-shell never
+ * tells a client where that is. On Wayland SDL_GetWindowPosition() therefore
+ * reports the position *requested at creation*, not the one sway laid the
+ * window out at: a 320x240 "undefined" window reads back the centre of the
+ * output (480,240) while sway puts the surface at (2,25) - a 25px titlebar and
+ * a 2px margin. Subtracting the getter measures decorations, not the driver.
+ *
+ * So calibrate the offset instead: inject one known output point, read the
+ * window coords the driver produced, and keep the difference. Every later
+ * absolute injection is then checked against it, which still catches a lost
+ * event, a swapped axis or a stale position even though the origin is unknown.
+ * SDL_GetGlobalMouseState() would answer this directly but returns false on
+ * Wayland, which is why the offset has to be measured. */
+static float cal_x, cal_y;
+
+static float out_of_window_x(float wx) { return wx + cal_x; }
+static float out_of_window_y(float wy) { return wy + cal_y; }
+
 typedef struct
 {
     Uint32 type;
@@ -180,7 +201,7 @@ int main(void)
 {
     if (!getenv("WAYLAND_DISPLAY")) {
         printf("test_virtual_input: SKIP (WAYLAND_DISPLAY not set)\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 
@@ -190,7 +211,7 @@ int main(void)
         if (c.dpy) {
             wl_display_disconnect(c.dpy);
         }
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -221,7 +242,7 @@ int main(void)
                SDL_GetWindowDisplayScale(w));
         wl_display_disconnect(c.dpy);
         SDL_Quit();
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     /* create the virtual devices; the compositor adds them to the seat,
@@ -260,15 +281,21 @@ int main(void)
 
     expect enter = { .type = SDL_EVENT_WINDOW_MOUSE_ENTER };
     CHECK(pump_until(pred_generic, &enter, 3000), "no WINDOW_MOUSE_ENTER from virtual pointer");
-    /* motion_absolute maps to output space; window coords are relative to
-     * the window origin (bars/decorations may offset it on real compositors) */
-    int win_x = 0, win_y = 0;
-    SDL_GetWindowPosition(w, &win_x, &win_y);
+    /* motion_absolute is in output space. The window's place on that output is
+     * owned by the compositor, and SDL_GetWindowPosition() is NOT the surface
+     * origin on Wayland: sway puts our 320x240 window at deko (0,25) with a 2px
+     * margin, so the surface starts at (2,25) and (64,64) is (62,39) inside it.
+     * Convert the event back to output space instead of trusting the getter --
+     * that is what the compositor actually guarantees. */
     float mx = -1, my = -1;
     SDL_GetMouseState(&mx, &my);
-    printf("enter at (%.1f, %.1f) [window at (%d,%d)]\n", mx, my, win_x, win_y);
-    CHECK(fabsf(mx - (64.0f - win_x)) < 1.0f && fabsf(my - (64.0f - win_y)) < 1.0f,
-          "enter position (%.1f,%.1f) != (64,64) offset by (%d,%d)", mx, my, win_x, win_y);
+    int win_w = 0, win_h = 0;
+    SDL_GetWindowSize(w, &win_w, &win_h);
+    CHECK(mx >= 0.0f && my >= 0.0f && mx < (float)win_w && my < (float)win_h,
+          "enter landed inside the window (%g,%g of %dx%d)", mx, my, win_w, win_h);
+    cal_x = 64.0f - mx;
+    cal_y = 64.0f - my;
+    printf("enter at window (%.1f, %.1f) -> calibrated offset (%.1f, %.1f)\n", mx, my, cal_x, cal_y);
 
     /* keyboard: sway sends its keymap when SDLop binds wl_keyboard;
      * press W */
@@ -317,8 +344,9 @@ int main(void)
     /* stock accumulates relative motion into the absolute position:
      * enter (64,64) + (5.5,-2.25) */
     SDL_GetMouseState(&mx, &my);
-    CHECK(fabsf(mx - (69.5f - win_x)) < 1.0f && fabsf(my - (61.75f - win_y)) < 1.0f,
-          "position after relative motion (%.1f,%.1f) != (69.5,61.75)", mx, my);
+    CHECK(fabsf(out_of_window_x(mx) - 69.5f) < 1.0f && fabsf(out_of_window_y(my) - 61.75f) < 1.0f,
+          "position after relative motion is output (%.1f,%.1f) != (69.5,61.75)",
+          out_of_window_x(mx), out_of_window_y(my));
 
     /* unlock; absolute motion must work again. The unlock travels on
      * SDLop's connection while the motion is injected on the controller
@@ -332,9 +360,14 @@ int main(void)
     zwlr_virtual_pointer_v1_motion_absolute(c.vptr, now_ms(), 600, 400, 1280, 720);
     zwlr_virtual_pointer_v1_frame(c.vptr);
     wl_display_flush(c.dpy);
-    expect abs_ = { .type = SDL_EVENT_MOUSE_MOTION, .check_pos = true,
-                    .x = 600.0f - win_x, .y = 400.0f - win_y };
-    CHECK(pump_until(pred_generic, &abs_, 3000), "no absolute MOTION (600,400) after unlock");
+    /* absolute motion after unlock: the event is in window coords, so check it
+     * by converting it back to the output point the compositor was given */
+    expect abs_ = { .type = SDL_EVENT_MOUSE_MOTION };
+    CHECK(pump_until(pred_generic, &abs_, 3000), "no absolute MOTION after unlock");
+    CHECK(fabsf(out_of_window_x(abs_.got_x) - 600.0f) < 1.0f &&
+          fabsf(out_of_window_y(abs_.got_y) - 400.0f) < 1.0f,
+          "post-unlock motion landed at output (%.1f,%.1f) != (600,400)",
+          out_of_window_x(abs_.got_x), out_of_window_y(abs_.got_y));
 
     /* cleanup */
     zwp_virtual_keyboard_v1_destroy(c.vkb);
