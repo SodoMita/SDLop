@@ -141,7 +141,8 @@ if(SDLOP_WEB_BUILD)
     src/video/web/sdlop_web.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
     src/video/dummy/sdlop_dummy.c
-    src/video/offscreen/sdlop_offscreen.c)
+    src/video/offscreen/sdlop_offscreen.c
+    src/video/offscreen/sdlop_offscreen_gl.c)
 
   add_library(sdlop STATIC ${SDLop_WEB_SOURCES})
   add_library(SDLop::SDLop ALIAS sdlop)
@@ -378,6 +379,7 @@ if(ANDROID)
     src/SDL_vulkan.c
     src/video/dummy/sdlop_dummy.c
     src/video/offscreen/sdlop_offscreen.c
+    src/video/offscreen/sdlop_offscreen_gl.c
     src/video/sdlop_vk_offload.c
     src/video/sdlop_gl_offload.c
     src/video/sdlop_egl_dyn.c
@@ -749,6 +751,7 @@ set(SDLop_SOURCES
   src/video/sdlop_xcursor.c
   src/video/dummy/sdlop_dummy.c
   src/video/offscreen/sdlop_offscreen.c
+  src/video/offscreen/sdlop_offscreen_gl.c
 )
 
 if(SDL_WAYLAND)

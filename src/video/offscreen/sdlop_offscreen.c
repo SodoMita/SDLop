@@ -2,17 +2,26 @@
   SDLop - offscreen video driver.
 
   SDL3's offscreen driver: a headless driver for offscreen rendering and
-  testing. Windows are virtual, the software window surface is a plain RAM
-  framebuffer. Accelerated OpenGL/Vulkan contexts are not provided by this
-  driver; those requests follow SDLop's generic headless offload path.
+  testing. Windows are virtual; the software window surface is a plain RAM
+  framebuffer, and OpenGL gets a real EGL context on a pbuffer (see
+  sdlop_offscreen_gl.c), as in stock SDL3's offscreen driver.
 
   Selected with SDL_VIDEODRIVER=offscreen (or SDL_HINT_VIDEO_DRIVER). It is
   deliberately not part of the automatic fallback order: the dummy driver
   remains the last-resort fallback, so headless auto-detection is unchanged.
 
-  This driver has no native OpenGL/Vulkan hooks. Requests follow the generic
-  headless offload path shared with dummy, which requires an available
-  hardware GPU; software-only EGL devices are not sufficient.
+  OpenGL is created here, not through the generic offload path in SDL_gl.c:
+  offload exists to render on a GPU and *copy* the result into someone else's
+  software buffer (a KMS dumb buffer, a wl_shm pool). Offscreen has no such
+  buffer and never copies anything, so offload would only add a wasted
+  readback; on a software renderer it would be a CPU render copied into RAM by
+  the CPU.
+
+  Vulkan is not implemented natively (stock SDL3 has SDL_offscreenvulkan.c;
+  this tree has not ported it). VK_EXT_headless_surface requests fall through
+  to the generic Vulkan offload in SDL_vulkan.c, which renders on a device and
+  reads back into this driver's RAM framebuffer. That readback is meaningful
+  here because the framebuffer is the only output.
 
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).
@@ -23,14 +32,18 @@
 
 static bool offscreen_Init(SDLop_VideoDevice *device)
 {
-    (void)device;
     SDLOP_AddDisplay("offscreen", 1024, 768, 60000, SDL_ORIENTATION_LANDSCAPE, NULL, sdlop.init_done);
+    /* Fill in the GL hooks when an EGL device exists. Without one the hooks
+     * stay NULL and SDL_GL_* reports the usual "not supported", rather than
+     * pretending and failing later. */
+    SDLOP_Offscreen_GL_Init(device);
     return true;
 }
 
 static void offscreen_Quit(SDLop_VideoDevice *device)
 {
     (void)device;
+    SDLOP_Offscreen_GL_Quit();
     while (sdlop.num_displays > 0) {
         SDLOP_DelDisplay(sdlop.displays[sdlop.num_displays - 1].id, false);
     }
@@ -46,7 +59,7 @@ static bool offscreen_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window
 static void offscreen_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    (void)window;
+    SDLOP_Offscreen_GL_DestroyWindow(window);
 }
 
 static void offscreen_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window)
@@ -88,6 +101,8 @@ static bool offscreen_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *windo
         }
         SDLOP_SetSurfacePixels(window->surface, pixels, window->w, window->h, window->w * 4);
     }
+    /* a pbuffer is fixed-size at creation, so GL has to follow a resize */
+    SDLOP_Offscreen_GL_ResizeWindow(window);
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, window->w, window->h);
     return true;
@@ -312,7 +327,7 @@ SDLop_VideoDevice SDLop_offscreen_device = {
     offscreen_CreateWindowFramebuffer,
     offscreen_UpdateWindowFramebuffer,
     offscreen_DestroyWindowFramebuffer,
-    NULL, /* GL_CreateContext: generic GL offload in SDL_gl.c when hardware GPU available */
+    NULL, /* GL_CreateContext: set by offscreen_Init -> SDLOP_Offscreen_GL_Init */
     NULL, /* GL_MakeCurrent */
     NULL, /* GL_SwapBuffers */
     NULL, /* GL_DeleteContext */
