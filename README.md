@@ -51,7 +51,7 @@ int main(void) {
 | Pointer lock (`zwp_pointer_constraints` + `zwp_relative_pointer`) | ✅ done, tested against a mini compositor |
 | Linux / KMSDRM (dumb buffers, GBM/EGL, VK_KHR_display, hardware cursor) | ✅ done (no DRM device in CI; build-tested) |
 | `dummy` driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
-| `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, incl. `SDL_VIDEO_OFFSCREEN_SAVE_FRAMES` BMP dumps (`tests/test_offscreen.c`) |
+| `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, incl. RAM-framebuffer surfaces (`tests/test_offscreen.c`) |
 | Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
