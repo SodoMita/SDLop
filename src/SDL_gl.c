@@ -978,7 +978,13 @@ bool SDL_GL_SwapWindow(SDL_Window *window)
                 return false;
             }
         }
-        SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
+        /* No EXPOSED here. Stock SDL3 does not treat a swap as an expose
+         * source (SDL_GL_SwapWindow / SDL_video.c's expose handling), and
+         * announcing one per frame is actively harmful: an application that
+         * presents from inside its EXPOSED handler -- a common pattern -- then
+         * presents again from the event it just queued, and never returns.
+         * That is not hypothetical: it made an engine's X11 capture run for 15
+         * minutes and never finish. */
         return true;
     }
 #endif
@@ -989,8 +995,9 @@ bool SDL_GL_SwapWindow(SDL_Window *window)
     if (!sdlop.video->GL_SwapBuffers(sdlop.video, window)) {
         return false;
     }
-    /* stock SDL3 announces presented content with an expose event */
-    SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
+    /* No EXPOSED here either: see the offload branch above. The drivers send it
+     * themselves when the platform really exposes the window (an X Expose with
+     * count 0, an applied Wayland resize, WM_PAINT on Windows). */
     return true;
 }
 

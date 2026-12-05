@@ -1486,6 +1486,14 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_gl_offload_offscreen PROPERTIES
       ENVIRONMENT "SDLOP_TEST_GL_DRIVER=offscreen")
 
+    # A swap must not announce an expose: stock does not, and the spurious
+    # event makes an app that presents inside its EXPOSED handler loop forever.
+    add_executable(test_gl_exposed tests/test_gl_exposed.c)
+    target_link_libraries(test_gl_exposed PRIVATE sdlop)
+    target_include_directories(test_gl_exposed PRIVATE src)
+    target_compile_options(test_gl_exposed PRIVATE -UNDEBUG)
+    add_test(NAME test_gl_exposed COMMAND test_gl_exposed)
+
     add_executable(test_vk_offload tests/test_vk_offload.c)
     target_link_libraries(test_vk_offload PRIVATE sdlop)
     target_include_directories(test_vk_offload PRIVATE src)
