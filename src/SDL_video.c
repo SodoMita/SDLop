@@ -35,6 +35,9 @@ static SDLop_VideoDevice *const video_drivers[] = {
     &SDLop_fbdev_device,
 #endif
     &SDLop_dummy_device,
+    /* Explicit-only (SDL_VIDEODRIVER=offscreen): listed after dummy so the
+     * automatic fallback still ends at dummy, as before. */
+    &SDLop_offscreen_device,
 };
 
 #define SDLOP_NUM_VIDEO_DRIVERS ((int)SDL_arraysize(video_drivers))

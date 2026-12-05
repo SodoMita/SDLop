@@ -50,7 +50,8 @@ int main(void) {
 | Vulkan WSI (`SDL_Vulkan_*`, lavapipe) | ✅ done, verified by swapchain read-back |
 | Pointer lock (`zwp_pointer_constraints` + `zwp_relative_pointer`) | ✅ done, tested against a mini compositor |
 | Linux / KMSDRM (dumb buffers, GBM/EGL, VK_KHR_display, hardware cursor) | ✅ done (no DRM device in CI; build-tested) |
-| `dummy` (offscreen) driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
+| `dummy` driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
+| `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, incl. `SDL_VIDEO_OFFSCREEN_SAVE_FRAMES` BMP dumps (`tests/test_offscreen.c`) |
 | Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
@@ -433,6 +434,8 @@ with `SDLOP_LIB_WAYLAND` / `SDLOP_LIB_XKB` / `SDLOP_LIB_EGL` /
 
 Driver order is wayland → x11 → kmsdrm → fbdev → dummy (X11 is used when
 `WAYLAND_DISPLAY` is unset or the compositor is unreachable);
+`offscreen` is explicit-only (`SDL_VIDEODRIVER=offscreen`) and never part of
+the automatic fallback, so headless auto-detection still ends at `dummy`;
 `SDL_VIDEODRIVER=x11` forces it, e.g. to run under XWayland. Building the X11
 driver needs only the xcb **headers** (`libxcb*-dev`, `libxkbcommon-x11-dev`);
 without them it is skipped (`-DSDLOP_VIDEO_X11=OFF` disables it explicitly).

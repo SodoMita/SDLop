@@ -303,6 +303,7 @@ extern SDLop_VideoDevice SDLop_x11_device;
 extern SDLop_VideoDevice SDLop_kmsdrm_device;
 extern SDLop_VideoDevice SDLop_fbdev_device;
 extern SDLop_VideoDevice SDLop_dummy_device;
+extern SDLop_VideoDevice SDLop_offscreen_device;
 
 /* ------------------------------------------------------------------ */
 /* Global state                                                        */
