@@ -5,7 +5,7 @@
   Uses SDL_Vulkan_GetVkGetInstanceProcAddr() + vkGetDeviceProcAddr() (the
   conformant SDL3 Vulkan dispatch pattern) so the offload wrapper handles
   VK_EXT_headless_surface, swapchain TRANSFER_SRC injection, and vkQueuePresentKHR
-  readback into the dummy window's XRGB8888 framebuffer.
+  readback into the selected headless driver's XRGB8888 framebuffer.
 
   Skips cleanly (exit 0) if libvulkan.so.1 or VK_EXT_headless_surface is absent.
 
@@ -123,7 +123,11 @@ int main(void)
 
     test_auto_probe_no_crash();
 
-    setenv("SDL_VIDEODRIVER", "dummy", 1);
+    const char *driver = getenv("SDLOP_TEST_VIDEO_DRIVER");
+    if (!driver || !driver[0]) {
+        driver = "dummy";
+    }
+    setenv("SDL_VIDEODRIVER", driver, 1);
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
     setenv("SDLOP_VULKAN_OFFLOAD", "force", 1);
 

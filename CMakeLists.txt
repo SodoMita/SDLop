@@ -1472,6 +1472,12 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_gl_offload PRIVATE src)
     target_compile_options(test_gl_offload PRIVATE -UNDEBUG)
     add_test(NAME test_gl_offload COMMAND test_gl_offload)
+    # Exercise the same centralized generic GL readback path through the new
+    # offscreen driver. This live portion skips cleanly without an eligible
+    # hardware EGL device; on GPU runners it verifies rendered surface pixels.
+    add_test(NAME test_gl_offload_offscreen COMMAND test_gl_offload)
+    set_tests_properties(test_gl_offload_offscreen PROPERTIES
+      ENVIRONMENT "SDLOP_TEST_GL_DRIVER=offscreen")
 
     add_executable(test_vk_offload tests/test_vk_offload.c)
     target_link_libraries(test_vk_offload PRIVATE sdlop)
@@ -1680,6 +1686,12 @@ if(SDLop_BUILD_TESTS)
       target_include_directories(test_vk_offload_live PRIVATE src)
       target_compile_options(test_vk_offload_live PRIVATE -UNDEBUG)
       add_test(NAME test_vk_offload_live COMMAND test_vk_offload_live)
+      # Verify VK_EXT_headless_surface swapchain/present readback using the
+      # offscreen driver's RAM framebuffer. Skips when the loader/extension is
+      # unavailable unless SDLOP_TEST_STRICT=1 is set.
+      add_test(NAME test_vk_offload_live_offscreen COMMAND test_vk_offload_live)
+      set_tests_properties(test_vk_offload_live_offscreen PROPERTIES
+        ENVIRONMENT "SDLOP_TEST_VIDEO_DRIVER=offscreen")
     else()
       message(STATUS "Vulkan not found - skipping test_vulkan, test_vulkan_compute, test_vk_offload_live")
     endif()
