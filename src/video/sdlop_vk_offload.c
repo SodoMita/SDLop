@@ -1095,6 +1095,37 @@ static const char *query_gpu_name(PFN_vkGetInstanceProcAddr_ gipa,
     return scratch;
 }
 
+/* Fetch the physical-device list into caller-supplied storage, going through
+ * the real vkEnumeratePhysicalDevices array path only. Returns false when the
+ * list does not fit or the enumeration fails. */
+static bool resolve_device_list(VkInstance_ instance,
+                                VkPhysicalDevice_ *devs, char (*names)[160],
+                                uint32_t *count_io)
+{
+    if (!devs || !names || !count_io || *count_io == 0) {
+        return false;
+    }
+    PFN_vkEnumeratePhysicalDevices_ p_real =
+        VK_CAST(PFN_vkEnumeratePhysicalDevices_, vk_offload.real_gipa(instance, "vkEnumeratePhysicalDevices"));
+    if (!p_real) {
+        return false;
+    }
+    const uint32_t cap = *count_io;
+    uint32_t n = cap;
+    if (p_real(instance, &n, devs) != VK_SUCCESS || n != cap) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = query_gpu_name(vk_offload.real_gipa, instance, devs[i],
+                                          names[i], sizeof(names[i]));
+        if (!name) {
+            names[i][0] = '\0';
+        }
+    }
+    *count_io = n;
+    return true;
+}
+
 static void probe_vulkan_devices(PFN_vkGetInstanceProcAddr_ gipa,
                                  bool check_native_wsi,
                                  bool *has_hw_gpu_out,
@@ -2219,28 +2250,29 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
     if (!pPhysicalDevices) {
         /* The count-only query of the standard two-call enumeration. Selection
          * cannot run here (there is no array to inspect yet), but a strict
-         * selector that matches nothing has to make *this* call fail: if the
-         * count succeeds, an application never sees an error at all and simply
-         * renders on whatever device the list ends up holding. The real check
-         * runs on the second call; this one only mirrors the verdict. */
+         * selector that matches nothing has to make *this* call fail too: if
+         * the count succeeds, an application never sees an error at all and
+         * simply renders on whatever device the list ends up holding.
+         *
+         * The verdict comes from the real list, so resolve it once into a
+         * stack buffer here and let the array call reuse it. An earlier version
+         * queried the loader again with a NULL array from inside this call,
+         * which pushes the ICD through a second count-only path; Mesa's loader
+         * keeps an allocation there that is never freed before exit and
+         * LeakSanitizer reports it against us (2 x 128 bytes in CI). Going
+         * through the array path only costs one memcpy and keeps the loader's
+         * own bookkeeping in the shape it expects. */
         if (SDLOP_GPU_HasSelection(SDLOP_GPU_API_VULKAN) && SDLOP_GPU_SelectionIsStrict()) {
-            PFN_vkGetPhysicalDeviceProperties_ p_props_q =
-                VK_CAST(PFN_vkGetPhysicalDeviceProperties_, vk_offload.real_gipa(instance, "vkGetPhysicalDeviceProperties"));
-            if (p_props_q) {
-                /* Cheap precondition: if every name is available, resolve now so
-                 * an impossible selector fails on the first call. */
+            if (*pPhysicalDeviceCount <= 32) {
                 SDLOP_GPUDeviceInfo stack_info[32];
                 char stack_names[32][160];
                 VkPhysicalDevice_ stack_devs[32];
-                uint32_t cn = *pPhysicalDeviceCount > 32 ? 32 : *pPhysicalDeviceCount;
-                VkResult_ r2 = VK_SUCCESS;
-                if (cn == *pPhysicalDeviceCount) {
-                    r2 = p_real(instance, &cn, stack_devs);
-                }
-                if (r2 == VK_SUCCESS && cn == *pPhysicalDeviceCount) {
+                const uint32_t cap = *pPhysicalDeviceCount;
+                uint32_t cn = cap;
+                if (resolve_device_list(instance, stack_devs, stack_names, &cn) &&
+                    cn == cap) {
                     for (uint32_t i = 0; i < cn; i++) {
-                        stack_info[i].name = query_gpu_name(vk_offload.real_gipa, instance, stack_devs[i],
-                                                            stack_names[i], sizeof(stack_names[i]));
+                        stack_info[i].name = stack_names[i];
                         stack_info[i].is_software =
                             !is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, stack_devs[i]));
                         stack_info[i].handle = (void *)stack_devs[i];
