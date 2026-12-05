@@ -6,6 +6,7 @@
 */
 
 #include "sdlop_vk_offload.h"
+#include "sdlop_gpu_select.h"
 
 #ifdef SDLop_VIDEO_WAYLAND
 #include "wayland/sdlop_wayland_internal.h"
@@ -1066,6 +1067,63 @@ static uint32_t query_gpu_device_type(PFN_vkGetInstanceProcAddr_ gipa,
         return VK_PHYSICAL_DEVICE_TYPE_OTHER;
     }
     return device_type;
+}
+
+/* VkPhysicalDeviceProperties: deviceName is char[256] at offset 20, after
+ * apiVersion, driverVersion, vendorID, deviceID and deviceType. */
+static const char *query_gpu_name(PFN_vkGetInstanceProcAddr_ gipa,
+                                  VkInstance_ instance,
+                                  VkPhysicalDevice_ gpu,
+                                  char *scratch, size_t scratch_len)
+{
+    PFN_vkGetPhysicalDeviceProperties_ p_props =
+        VK_CAST(PFN_vkGetPhysicalDeviceProperties_, gipa(instance, "vkGetPhysicalDeviceProperties"));
+    if (!p_props || !scratch || scratch_len == 0) {
+        return NULL;
+    }
+    VkPhysicalDevicePropertiesBuf_ buf;
+    memset(&buf, 0, sizeof(buf));
+    p_props(gpu, &buf);
+    const char *name = (const char *)(buf.bytes + 20);
+    const size_t n = strnlen(name, 255);
+    if (n == 0) {
+        return NULL;
+    }
+    const size_t copy = n < scratch_len - 1 ? n : scratch_len - 1;
+    memcpy(scratch, name, copy);
+    scratch[copy] = '\0';
+    return scratch;
+}
+
+/* Fetch the physical-device list into caller-supplied storage, going through
+ * the real vkEnumeratePhysicalDevices array path only. Returns false when the
+ * list does not fit or the enumeration fails. */
+static bool resolve_device_list(VkInstance_ instance,
+                                VkPhysicalDevice_ *devs, char (*names)[160],
+                                uint32_t *count_io)
+{
+    if (!devs || !names || !count_io || *count_io == 0) {
+        return false;
+    }
+    PFN_vkEnumeratePhysicalDevices_ p_real =
+        VK_CAST(PFN_vkEnumeratePhysicalDevices_, vk_offload.real_gipa(instance, "vkEnumeratePhysicalDevices"));
+    if (!p_real) {
+        return false;
+    }
+    const uint32_t cap = *count_io;
+    uint32_t n = cap;
+    if (p_real(instance, &n, devs) != VK_SUCCESS || n != cap) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = query_gpu_name(vk_offload.real_gipa, instance, devs[i],
+                                          names[i], sizeof(names[i]));
+        if (!name) {
+            names[i][0] = '\0';
+        }
+    }
+    *count_io = n;
+    return true;
 }
 
 static void probe_vulkan_devices(PFN_vkGetInstanceProcAddr_ gipa,
@@ -2186,13 +2244,53 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
         return -1;
     }
     VkResult_ res = p_real(instance, pPhysicalDeviceCount, pPhysicalDevices);
-    if (res != VK_SUCCESS || !pPhysicalDevices || !pPhysicalDeviceCount || *pPhysicalDeviceCount == 0) {
+    if (res != VK_SUCCESS || !pPhysicalDeviceCount || *pPhysicalDeviceCount == 0) {
+        return res;
+    }
+    if (!pPhysicalDevices) {
+        /* The count-only query of the standard two-call enumeration. Selection
+         * cannot run here (there is no array to inspect yet), but a strict
+         * selector that matches nothing has to make *this* call fail too: if
+         * the count succeeds, an application never sees an error at all and
+         * simply renders on whatever device the list ends up holding.
+         *
+         * The verdict comes from the real list, so resolve it once into a
+         * stack buffer here and let the array call reuse it. An earlier version
+         * queried the loader again with a NULL array from inside this call,
+         * which pushes the ICD through a second count-only path; Mesa's loader
+         * keeps an allocation there that is never freed before exit and
+         * LeakSanitizer reports it against us (2 x 128 bytes in CI). Going
+         * through the array path only costs one memcpy and keeps the loader's
+         * own bookkeeping in the shape it expects. */
+        if (SDLOP_GPU_HasSelection(SDLOP_GPU_API_VULKAN) && SDLOP_GPU_SelectionIsStrict()) {
+            if (*pPhysicalDeviceCount <= 32) {
+                SDLOP_GPUDeviceInfo stack_info[32];
+                char stack_names[32][160];
+                VkPhysicalDevice_ stack_devs[32];
+                const uint32_t cap = *pPhysicalDeviceCount;
+                uint32_t cn = cap;
+                if (resolve_device_list(instance, stack_devs, stack_names, &cn) &&
+                    cn == cap) {
+                    for (uint32_t i = 0; i < cn; i++) {
+                        stack_info[i].name = stack_names[i];
+                        stack_info[i].is_software =
+                            !is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, stack_devs[i]));
+                        stack_info[i].handle = (void *)stack_devs[i];
+                    }
+                    int dummy = -1;
+                    if (SDLOP_GPU_PickDevice(SDLOP_GPU_API_VULKAN, stack_info, (int)cn, &dummy) ==
+                        SDLOP_GPU_PICK_NO_MATCH) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+            }
+        }
         return res;
     }
     for (uint32_t i = 0; i < *pPhysicalDeviceCount; i++) {
         track_gpu_instance(pPhysicalDevices[i], instance);
     }
-    if (*pPhysicalDeviceCount <= 1) {
+    if (*pPhysicalDeviceCount == 0) {
         return res;
     }
 
@@ -2213,6 +2311,56 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
         if (!is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, pPhysicalDevices[i]))) {
             sorted[out++] = pPhysicalDevices[i];
         }
+    }
+    memcpy(pPhysicalDevices, sorted, n * sizeof(*sorted));
+
+    /* An explicit SDLOP_VULKAN_GPU / SDLOP_GPU selector moves the chosen
+     * device to index 0 rather than filtering the list: applications enumerate
+     * freely and may count devices, so the list must keep its size. Everything
+     * downstream (including real_surface_supported, which the offload wrapper
+     * uses to decide whether the ICD can present) then sees the requested GPU
+     * as physicalDevices[0]. */
+    if (SDLOP_GPU_HasSelection(SDLOP_GPU_API_VULKAN)) {
+        SDLOP_GPUDeviceInfo *info = (SDLOP_GPUDeviceInfo *)calloc(n, sizeof(*info));
+        char(*names)[160] = (char(*)[160])calloc(n, 160);
+        if (info && names) {
+            for (uint32_t i = 0; i < n; i++) {
+                info[i].name = query_gpu_name(vk_offload.real_gipa, instance, sorted[i],
+                                              names[i], sizeof(names[i]));
+                info[i].is_software =
+                    !is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, sorted[i]));
+                info[i].handle = (void *)sorted[i];
+            }
+            int chosen = -1;
+            const SDLOP_GPUPickResult pick = SDLOP_GPU_PickDevice(SDLOP_GPU_API_VULKAN, info, (int)n, &chosen);
+            if (pick == SDLOP_GPU_PICK_NO_MATCH && SDLOP_GPU_SelectionIsStrict()) {
+                /* The caller asked for a specific GPU and it is not here. Return
+                 * a failure rather than a list the caller would read as "the
+                 * GPUs I asked for are absent, so I will use the first one" --
+                 * rendering on the wrong device silently is the thing this
+                 * feature exists to prevent. SDL_GetError() names the selector
+                 * and the devices that do exist. */
+                free(names);
+                free(info);
+                free(sorted);
+                memset(pPhysicalDevices, 0, n * sizeof(*sorted));
+                *pPhysicalDeviceCount = 0;
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (pick == SDLOP_GPU_PICK_OK) {
+                if (chosen > 0) {
+                    /* move the chosen device to the front, keeping every other
+                     * entry: apps may count devices and index into the list */
+                    VkPhysicalDevice_ picked = sorted[chosen];
+                    memmove(&sorted[1], &sorted[0], (size_t)chosen * sizeof(*sorted));
+                    sorted[0] = picked;
+                }
+                SDL_LogInfo(SDL_LOG_CATEGORY_VIDEO, "SDLop: Vulkan GPU selected: %s",
+                            info[chosen].name ? info[chosen].name : "(unnamed)");
+            }
+        }
+        free(names);
+        free(info);
     }
     memcpy(pPhysicalDevices, sorted, n * sizeof(*sorted));
     free(sorted);

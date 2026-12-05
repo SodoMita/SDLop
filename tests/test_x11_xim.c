@@ -348,7 +348,7 @@ int main(int argc, char *argv[])
     const bool composition = argc >= 2 && strcmp(argv[1], "composition") == 0;
     if (!getenv("DISPLAY")) {
         printf("test_x11_xim: SKIP (no DISPLAY)\n");
-        return 0;
+        return 77;
     }
     char dir[] = "/tmp/sdlop-xim-XXXXXX";
     if (!mkdtemp(dir)) {

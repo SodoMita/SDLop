@@ -35,6 +35,9 @@ static SDLop_VideoDevice *const video_drivers[] = {
     &SDLop_fbdev_device,
 #endif
     &SDLop_dummy_device,
+    /* Explicit-only (SDL_VIDEODRIVER=offscreen): listed after dummy so the
+     * automatic fallback still ends at dummy, as before. */
+    &SDLop_offscreen_device,
 };
 
 #define SDLOP_NUM_VIDEO_DRIVERS ((int)SDL_arraysize(video_drivers))
@@ -1036,7 +1039,12 @@ SDL_Window *SDL_CreateWindowWithProperties(SDL_PropertiesID props)
         return NULL;
     }
     if ((flags & SDL_WINDOW_OPENGL) && !SDLOP_GL_CanCreateWindow()) {
-        SDL_SetError("OpenGL support is either not configured in SDL or not available in current SDL video driver (%s) or platform", sdlop.video->name);
+        /* Keep a specific reason if the driver gave one (e.g. an explicit GPU
+         * selector that matched nothing); otherwise say what stock SDL says. */
+        const char *why = SDL_GetError();
+        if (!why || !*why) {
+            SDL_SetError("OpenGL support is either not configured in SDL or not available in current SDL video driver (%s) or platform", sdlop.video->name);
+        }
         return NULL;
     }
     if ((flags & SDL_WINDOW_VULKAN) && !SDLOP_Vulkan_CanCreateWindow()) {
@@ -1964,6 +1972,9 @@ bool SDL_SetWindowParent(SDL_Window *window, SDL_Window *parent)
     }
     const bool ret = sdlop.video->SetWindowParent(sdlop.video, window, parent);
     window->parent = ret ? parent : NULL;
+    if (ret) {
+        SDL_ClearError();
+    }
     return ret;
 }
 
@@ -1985,9 +1996,20 @@ bool SDL_SetWindowModal(SDL_Window *window, bool modal)
         return true;
     }
     if (window->flags & SDL_WINDOW_HIDDEN) {
+        /* A success path leaves SDL_GetError() alone in SDL, but a hidden
+         * window returning true while a previous failure is still readable is
+         * what made test_window_api believe this call had failed: the test
+         * calls SDL_SetWindowParent(child, child) above, which sets
+         * "Cannot set the parent of a window to itself.", then reads the error
+         * string here. Clear it so a successful call reports no error. */
+        SDL_ClearError();
         return true;
     }
-    return sdlop.video->SetWindowModal(sdlop.video, window, modal);
+    const bool ret = sdlop.video->SetWindowModal(sdlop.video, window, modal);
+    if (ret) {
+        SDL_ClearError();
+    }
+    return ret;
 }
 
 bool SDL_SetWindowFocusable(SDL_Window *window, bool focusable)

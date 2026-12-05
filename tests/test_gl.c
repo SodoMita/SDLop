@@ -28,7 +28,7 @@ int main(void)
     int failures = 0;
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) {
         printf("test_gl: SKIP (neither WAYLAND_DISPLAY nor DISPLAY set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 

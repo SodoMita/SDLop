@@ -58,7 +58,7 @@ int main(void)
     UInputDevice *synth = uinput_synth_create("sdlop-test-device");
     if (!synth) {
         printf("test_evdev_uinput: SKIP (/dev/uinput not accessible)\n");
-        return 0;
+        return 77;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {

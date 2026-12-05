@@ -136,7 +136,7 @@ int main(void)
     const char *xkb_env = getenv("SDLOP_LIB_XKB");
     if (xkb_env && strcmp(xkb_env, "none") == 0) {
         printf("test_layouts: SKIP (libxkbcommon disabled)\n");
-        return 0;
+        return 77;
     }
 
     /* ---- ru: non-Latin layout ------------------------------------------ */

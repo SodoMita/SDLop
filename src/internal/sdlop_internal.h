@@ -303,6 +303,18 @@ extern SDLop_VideoDevice SDLop_x11_device;
 extern SDLop_VideoDevice SDLop_kmsdrm_device;
 extern SDLop_VideoDevice SDLop_fbdev_device;
 extern SDLop_VideoDevice SDLop_dummy_device;
+extern SDLop_VideoDevice SDLop_offscreen_device;
+
+/* offscreen OpenGL (sdlop_offscreen_gl.c): EGL device + a pbuffer per window,
+ * no readback and no copy -- SDL_GL_SwapWindow is eglSwapBuffers on the
+ * pbuffer, which is what stock SDL3's offscreen driver does. */
+void SDLOP_Offscreen_GL_Init(SDLop_VideoDevice *device);
+void SDLOP_Offscreen_GL_Quit(void);
+void SDLOP_Offscreen_GL_ResizeWindow(SDL_Window *window);
+void SDLOP_Offscreen_GL_DestroyWindow(SDL_Window *window);
+/* non-NULL when OpenGL was refused for a reason worth reporting to the app
+ * (an explicit GPU selector that matched nothing); NULL for plain "no EGL" */
+const char *SDLOP_Offscreen_GL_InitError(void);
 
 /* ------------------------------------------------------------------ */
 /* Global state                                                        */

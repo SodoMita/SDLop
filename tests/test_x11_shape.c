@@ -94,7 +94,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_shape: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     obs = xcb_connect(NULL, NULL);

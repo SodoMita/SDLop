@@ -471,17 +471,17 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_glx: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     if (!load_glx()) {
         printf("test_glx: SKIP (no libGL with GLX)\n");
-        return 0;
+        return 77;
     }
     /* the backend choice is what is tested: environment overrides would
      * turn every GLX expectation into a failure */
     if (SDL_getenv("SDL_VIDEO_FORCE_EGL") || SDL_getenv("SDL_OPENGL_ES_DRIVER")) {
         printf("test_glx: SKIP (SDL_VIDEO_FORCE_EGL / SDL_OPENGL_ES_DRIVER set in the environment)\n");
-        return 0;
+        return 77;
     }
     start_video();
 

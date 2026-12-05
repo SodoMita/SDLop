@@ -140,7 +140,9 @@ if(SDLOP_WEB_BUILD)
     src/SDL_vulkan.c
     src/video/web/sdlop_web.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
-    src/video/dummy/sdlop_dummy.c)
+    src/video/dummy/sdlop_dummy.c
+    src/video/offscreen/sdlop_offscreen.c
+    src/video/offscreen/sdlop_offscreen_gl.c)
 
   add_library(sdlop STATIC ${SDLop_WEB_SOURCES})
   add_library(SDLop::SDLop ALIAS sdlop)
@@ -376,8 +378,11 @@ if(ANDROID)
     src/SDL_gl.c
     src/SDL_vulkan.c
     src/video/dummy/sdlop_dummy.c
+    src/video/offscreen/sdlop_offscreen.c
+    src/video/offscreen/sdlop_offscreen_gl.c
     src/video/sdlop_vk_offload.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gpu_select.c
     src/video/sdlop_egl_dyn.c
     src/video/android/sdlop_android.c
     src/video/android/sdlop_android_window.c
@@ -742,10 +747,13 @@ set(SDLop_SOURCES
   src/internal/sdlop_evdev.c
   src/sdlop_xkb_dyn.c
   src/video/sdlop_gl_offload.c
+  src/video/sdlop_gpu_select.c
   src/video/sdlop_vk_offload.c
   src/video/sdlop_egl_dyn.c
   src/video/sdlop_xcursor.c
   src/video/dummy/sdlop_dummy.c
+  src/video/offscreen/sdlop_offscreen.c
+  src/video/offscreen/sdlop_offscreen_gl.c
 )
 
 if(SDL_WAYLAND)
@@ -864,6 +872,7 @@ if(WIN32)
     src/sdlop_xkb_dyn.c
     src/video/sdlop_egl_dyn.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gpu_select.c
     src/video/sdlop_vk_offload.c
     src/SDL_dbus.c)
   set(SDLop_VIDEO_DEFS SDLop_VIDEO_WINDOWS=1)
@@ -1058,6 +1067,7 @@ if(SDLop_BUILD_TESTS)
         test_core test_main_callbacks test_threads test_iconv)
   else()
     set(SDLOP_PORTABLE_TESTS test_ring test_scancode test_events test_surface
+        test_offscreen
         test_web test_keycodes test_layouts test_core test_main_callbacks
         test_misc test_threads test_vt_mask test_options
         test_dropin_compat test_iconv test_raw_translate test_dbus test_ime_dbus test_ime_txn)
@@ -1076,6 +1086,7 @@ if(SDLop_BUILD_TESTS)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   set_tests_properties(test_core PROPERTIES RUN_SERIAL TRUE)
+
   if(NOT WIN32 AND TARGET test_fbdev_device)
     target_link_options(test_fbdev_device PRIVATE -Wl,--wrap=ioctl)
   endif()
@@ -1468,6 +1479,12 @@ if(SDLop_BUILD_TESTS)
     target_include_directories(test_gl_offload PRIVATE src)
     target_compile_options(test_gl_offload PRIVATE -UNDEBUG)
     add_test(NAME test_gl_offload COMMAND test_gl_offload)
+    # Exercise the same centralized generic GL readback path through the new
+    # offscreen driver. This live portion skips cleanly without an eligible
+    # hardware EGL device; on GPU runners it verifies rendered surface pixels.
+    add_test(NAME test_gl_offload_offscreen COMMAND test_gl_offload)
+    set_tests_properties(test_gl_offload_offscreen PROPERTIES
+      ENVIRONMENT "SDLOP_TEST_GL_DRIVER=offscreen")
 
     add_executable(test_vk_offload tests/test_vk_offload.c)
     target_link_libraries(test_vk_offload PRIVATE sdlop)
@@ -1671,11 +1688,25 @@ if(SDLop_BUILD_TESTS)
       target_compile_options(test_vulkan_compute PRIVATE -UNDEBUG)
       add_test(NAME test_vulkan_compute COMMAND test_vulkan_compute)
 
+      # Explicit GPU selection: parsing, the strict-miss contract, the offscreen
+      # driver's EGL device pick, and the Vulkan device reorder.
+      add_executable(test_gpu_select tests/test_gpu_select.c)
+      target_link_libraries(test_gpu_select PRIVATE sdlop Vulkan::Vulkan)
+      target_include_directories(test_gpu_select PRIVATE src)
+      target_compile_options(test_gpu_select PRIVATE -UNDEBUG)
+      add_test(NAME test_gpu_select COMMAND test_gpu_select)
+
       add_executable(test_vk_offload_live tests/test_vk_offload_live.c)
       target_link_libraries(test_vk_offload_live PRIVATE sdlop Vulkan::Vulkan)
       target_include_directories(test_vk_offload_live PRIVATE src)
       target_compile_options(test_vk_offload_live PRIVATE -UNDEBUG)
       add_test(NAME test_vk_offload_live COMMAND test_vk_offload_live)
+      # Verify VK_EXT_headless_surface swapchain/present readback using the
+      # offscreen driver's RAM framebuffer. Skips when the loader/extension is
+      # unavailable unless SDLOP_TEST_STRICT=1 is set.
+      add_test(NAME test_vk_offload_live_offscreen COMMAND test_vk_offload_live)
+      set_tests_properties(test_vk_offload_live_offscreen PROPERTIES
+        ENVIRONMENT "SDLOP_TEST_VIDEO_DRIVER=offscreen")
     else()
       message(STATUS "Vulkan not found - skipping test_vulkan, test_vulkan_compute, test_vk_offload_live")
     endif()
@@ -1819,7 +1850,14 @@ if(SDLop_BUILD_TESTS)
     endforeach()
     # test_vulkan / test_vk_offload_live / test_gl_offload keep leak checking,
     # minus allocations made inside Mesa / the Vulkan loader (tests/lsan_gpu.supp)
-    foreach(t test_vulkan test_vk_offload_live test_gl_offload)
+    # test_offscreen / test_gl_offload_offscreen reach Mesa's EGL loader too:
+    # when libEGL is dlclose'd at shutdown Mesa's own per-device state is
+    # reported as leaked through a stack that cannot be symbolized at that
+    # point (the library is already unmapped). It is Mesa's allocation, not
+    # SDLop's -- the same 2696-byte block appears on the wayland driver and in
+    # a standalone dlopen harness with no SDLop in it at all.
+    foreach(t test_vulkan test_vk_offload_live test_gl_offload
+            test_offscreen test_gl_offload_offscreen test_vk_offload_live_offscreen)
       if (TARGET ${t})
         set_tests_properties(${t} PROPERTIES ENVIRONMENT
           "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_gpu.supp:print_suppressions=0")
@@ -1830,4 +1868,16 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_surface
       PROPERTIES ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
   endif()  # NOT WIN32
+
+  # Exit 77 means "this test could not run here": no DISPLAY, no compositor, no
+  # /dev/fb0, no /dev/dri/cardN, no libGL, no Vulkan ICD, no /dev/uinput. The
+  # test sources return 77 from those paths. Applying it globally means ctest
+  # prints "Skipped" instead of a green tick and 0.00s for a run that asserted
+  # nothing -- the difference between a missing capability and a working test,
+  # which is how test_window_api_wayland stayed green for its whole life. Set
+  # here rather than per-add_test so every registration path is covered.
+  get_property(_sdlop_tests DIRECTORY PROPERTY TESTS)
+  foreach(t ${_sdlop_tests})
+    set_property(TEST ${t} PROPERTY SKIP_RETURN_CODE 77)
+  endforeach()
 endif()

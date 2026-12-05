@@ -190,7 +190,7 @@ int main(void)
 
     if (!kms_present()) {
         printf("bench_kmsdrm: SKIP (no /dev/dri/cardN)\n");
-        return 0;
+        return 77;
     }
     setenv("SDL_VIDEODRIVER", "kmsdrm", 1);
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);

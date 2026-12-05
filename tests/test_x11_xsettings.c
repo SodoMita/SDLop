@@ -230,7 +230,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_xsettings: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     unsetenv("GDK_SCALE");

@@ -180,7 +180,7 @@ int main(void)
 {
     if (!getenv("WAYLAND_DISPLAY")) {
         printf("test_virtual_input: SKIP (WAYLAND_DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 
