@@ -1856,7 +1856,11 @@ if(SDLop_BUILD_TESTS)
     # point (the library is already unmapped). It is Mesa's allocation, not
     # SDLop's -- the same 2696-byte block appears on the wayland driver and in
     # a standalone dlopen harness with no SDLop in it at all.
-    foreach(t test_vulkan test_vk_offload_live test_gl_offload
+    # test_gpu_select drives the same loader (it enumerates physical devices to
+    # check the selector), so it needs the same treatment: Ubuntu 24.04's
+    # lavapipe leaves one 128-byte block per VkInstance behind, and without this
+    # the suppression file is simply not loaded for it.
+    foreach(t test_vulkan test_vk_offload_live test_gl_offload test_gpu_select
             test_offscreen test_gl_offload_offscreen test_vk_offload_live_offscreen)
       if (TARGET ${t})
         set_tests_properties(${t} PROPERTIES ENVIRONMENT
