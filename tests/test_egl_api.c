@@ -76,7 +76,7 @@ int main(int argc, char **argv)
     const char *need = strcmp(driver, "wayland") == 0 ? "WAYLAND_DISPLAY" : "DISPLAY";
     if (!getenv(need)) {
         printf("test_egl_api: SKIP (%s not set)\n", need);
-        return 0;
+        return 77;
     }
     SDL_setenv_unsafe("SDL_VIDEODRIVER", driver, 1);
     /* X11 uses GLX for desktop GL and, with GLX_EXT_create_context_es_profile,

@@ -156,7 +156,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_hittest: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);

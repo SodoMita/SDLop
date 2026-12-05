@@ -144,7 +144,7 @@ int main(int argc, char *argv[])
         int st = 0;
         if (waitpid(server, &st, WNOHANG) == server && WIFEXITED(st) && WEXITSTATUS(st) == 77) {
             printf("test_wayland_hidpi (%s): SKIP (libwayland-server too old)\n", m->name);
-            return 0;
+            return 77;
         }
         fprintf(stderr, "mini compositor did not create %s\n", sockpath);
         kill(server, SIGKILL);

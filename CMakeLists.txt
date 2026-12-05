@@ -1838,7 +1838,14 @@ if(SDLop_BUILD_TESTS)
     endforeach()
     # test_vulkan / test_vk_offload_live / test_gl_offload keep leak checking,
     # minus allocations made inside Mesa / the Vulkan loader (tests/lsan_gpu.supp)
-    foreach(t test_vulkan test_vk_offload_live test_gl_offload)
+    # test_offscreen / test_gl_offload_offscreen reach Mesa's EGL loader too:
+    # when libEGL is dlclose'd at shutdown Mesa's own per-device state is
+    # reported as leaked through a stack that cannot be symbolized at that
+    # point (the library is already unmapped). It is Mesa's allocation, not
+    # SDLop's -- the same 2696-byte block appears on the wayland driver and in
+    # a standalone dlopen harness with no SDLop in it at all.
+    foreach(t test_vulkan test_vk_offload_live test_gl_offload
+            test_offscreen test_gl_offload_offscreen test_vk_offload_live_offscreen)
       if (TARGET ${t})
         set_tests_properties(${t} PROPERTIES ENVIRONMENT
           "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_gpu.supp:print_suppressions=0")
@@ -1849,4 +1856,16 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_surface
       PROPERTIES ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
   endif()  # NOT WIN32
+
+  # Exit 77 means "this test could not run here": no DISPLAY, no compositor, no
+  # /dev/fb0, no /dev/dri/cardN, no libGL, no Vulkan ICD, no /dev/uinput. The
+  # test sources return 77 from those paths. Applying it globally means ctest
+  # prints "Skipped" instead of a green tick and 0.00s for a run that asserted
+  # nothing -- the difference between a missing capability and a working test,
+  # which is how test_window_api_wayland stayed green for its whole life. Set
+  # here rather than per-add_test so every registration path is covered.
+  get_property(_sdlop_tests DIRECTORY PROPERTY TESTS)
+  foreach(t ${_sdlop_tests})
+    set_property(TEST ${t} PROPERTY SKIP_RETURN_CODE 77)
+  endforeach()
 endif()

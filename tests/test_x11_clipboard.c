@@ -380,7 +380,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_clipboard: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
     setenv("SDL_VIDEODRIVER", "x11", 1);
@@ -392,7 +392,7 @@ int main(void)
     ow = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(rq) || xcb_connection_has_error(ow)) {
         printf("test_x11_clipboard: SKIP (cannot connect to %s)\n", getenv("DISPLAY"));
-        return 0;
+        return 77;
     }
     rq_win = make_window(rq, screen_of(rq, sn));
     ow_win = make_window(ow, screen_of(ow, sn));

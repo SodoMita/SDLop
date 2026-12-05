@@ -621,7 +621,7 @@ int main(void)
 
     if (!dump_mode && !fb_present()) {
         printf("test_fbdev: SKIP (no /dev/fb0 and SDLOP_FBDEV_DUMP not set)\n");
-        return 0;
+        return 77;
     }
 
     /* what the user was looking at before we touched anything */

@@ -130,7 +130,7 @@ int main(int argc, char **argv)
     if (!silent) {
         uinput_synth_destroy(ff_pad);
         printf("SKIP: /dev/uinput gamepad creation failed\n");
-        return 0;
+        return 77;
     }
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");

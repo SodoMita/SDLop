@@ -48,14 +48,14 @@ int main(void)
 
     if (!SDL_Vulkan_LoadLibrary(NULL)) {
         printf("test_vulkan_compute: SKIP (loader: %s)\n", SDL_GetError());
-        return 0;
+        return 77;
     }
 
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
     if (vkCreateInstance(&ici, NULL, &instance) != VK_SUCCESS) {
         printf("test_vulkan_compute: SKIP (no Vulkan ICD)\n");
-        return 0;
+        return 77;
     }
 
     uint32_t n = 0;

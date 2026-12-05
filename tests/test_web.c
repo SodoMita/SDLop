@@ -313,9 +313,17 @@ static void test_sub_millisecond_timer(void)
 }
 
 /* The WASI side of the runtime has no files: fd_seek must say so instead of
- * reporting success (a wrong answer here used to write at memory offset 0). */
+ * reporting success (a wrong answer here used to write at memory offset 0).
+ *
+ * This is a property of the WASI runtime, not of the product. On a native
+ * build stdin is whatever the caller attached: /dev/null and regular files are
+ * both seekable, and CI hands this test a pipe while a local ctest run hands it
+ * /dev/null, so the answer differs per runner. Asserting it natively tests the
+ * environment rather than the code -- the failure shape this tree keeps
+ * finding elsewhere. */
 static void test_wasi_seek_is_rejected(void)
 {
+#if defined(SDLOP_WEB)
     errno = 0;
     const off_t rc = lseek(STDIN_FILENO, 0, SEEK_SET);
     CHECK(rc == (off_t)-1, "lseek(stdin) = %lld, want -1", (long long)rc);
@@ -323,6 +331,9 @@ static void test_wasi_seek_is_rejected(void)
           "lseek(stdin) errno = %d (want ESPIPE)", errno);
     errno = 0;
     CHECK(lseek(STDOUT_FILENO, 0, SEEK_CUR) == (off_t)-1, "lseek(stdout) = -1");
+#else
+    LOGF("test_web: WASI seek rejection not applicable on a native build");
+#endif
 }
 
 /* Drain the queue looking for a key event (and the text that follows it). */

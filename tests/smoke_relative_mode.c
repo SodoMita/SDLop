@@ -17,7 +17,7 @@ int main(void)
 {
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) {
         printf("smoke_relative_mode: SKIP (neither WAYLAND_DISPLAY nor DISPLAY set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 

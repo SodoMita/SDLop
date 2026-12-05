@@ -569,7 +569,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_raw_source: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     signal(SIGPIPE, SIG_IGN);
     SDL_unsetenv_unsafe("SDLOP_RAW_INPUT");
@@ -579,7 +579,7 @@ int main(void)
     obs = xcb_connect(NULL, &screen_num);
     if (xcb_connection_has_error(obs)) {
         printf("test_x11_raw_source: SKIP (cannot connect to %s)\n", getenv("DISPLAY"));
-        return 0;
+        return 77;
     }
     xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(obs));
     for (int i = 0; i < screen_num; i++) {

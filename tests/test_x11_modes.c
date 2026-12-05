@@ -195,12 +195,12 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("SKIP: no DISPLAY\n");
-        return 0;
+        return 77;
     }
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("SKIP: cannot connect\n");
-        return 0;
+        return 77;
     }
     root = xcb_setup_roots_iterator(xcb_get_setup(obs)).data->root;
     if (!add_test_mode()) {

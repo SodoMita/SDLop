@@ -1967,6 +1967,9 @@ bool SDL_SetWindowParent(SDL_Window *window, SDL_Window *parent)
     }
     const bool ret = sdlop.video->SetWindowParent(sdlop.video, window, parent);
     window->parent = ret ? parent : NULL;
+    if (ret) {
+        SDL_ClearError();
+    }
     return ret;
 }
 
@@ -1988,9 +1991,20 @@ bool SDL_SetWindowModal(SDL_Window *window, bool modal)
         return true;
     }
     if (window->flags & SDL_WINDOW_HIDDEN) {
+        /* A success path leaves SDL_GetError() alone in SDL, but a hidden
+         * window returning true while a previous failure is still readable is
+         * what made test_window_api believe this call had failed: the test
+         * calls SDL_SetWindowParent(child, child) above, which sets
+         * "Cannot set the parent of a window to itself.", then reads the error
+         * string here. Clear it so a successful call reports no error. */
+        SDL_ClearError();
         return true;
     }
-    return sdlop.video->SetWindowModal(sdlop.video, window, modal);
+    const bool ret = sdlop.video->SetWindowModal(sdlop.video, window, modal);
+    if (ret) {
+        SDL_ClearError();
+    }
+    return ret;
 }
 
 bool SDL_SetWindowFocusable(SDL_Window *window, bool focusable)
