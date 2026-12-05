@@ -1039,7 +1039,12 @@ SDL_Window *SDL_CreateWindowWithProperties(SDL_PropertiesID props)
         return NULL;
     }
     if ((flags & SDL_WINDOW_OPENGL) && !SDLOP_GL_CanCreateWindow()) {
-        SDL_SetError("OpenGL support is either not configured in SDL or not available in current SDL video driver (%s) or platform", sdlop.video->name);
+        /* Keep a specific reason if the driver gave one (e.g. an explicit GPU
+         * selector that matched nothing); otherwise say what stock SDL says. */
+        const char *why = SDL_GetError();
+        if (!why || !*why) {
+            SDL_SetError("OpenGL support is either not configured in SDL or not available in current SDL video driver (%s) or platform", sdlop.video->name);
+        }
         return NULL;
     }
     if ((flags & SDL_WINDOW_VULKAN) && !SDLOP_Vulkan_CanCreateWindow()) {

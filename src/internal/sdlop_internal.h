@@ -312,6 +312,9 @@ void SDLOP_Offscreen_GL_Init(SDLop_VideoDevice *device);
 void SDLOP_Offscreen_GL_Quit(void);
 void SDLOP_Offscreen_GL_ResizeWindow(SDL_Window *window);
 void SDLOP_Offscreen_GL_DestroyWindow(SDL_Window *window);
+/* non-NULL when OpenGL was refused for a reason worth reporting to the app
+ * (an explicit GPU selector that matched nothing); NULL for plain "no EGL" */
+const char *SDLOP_Offscreen_GL_InitError(void);
 
 /* ------------------------------------------------------------------ */
 /* Global state                                                        */

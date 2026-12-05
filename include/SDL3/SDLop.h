@@ -78,6 +78,17 @@ extern "C" {
 #define SDLOP_HINT_VULKAN_OFFLOAD        "SDLOP_VULKAN_OFFLOAD"    /**< Vulkan offload policy (same values); wins over SDLOP_VK_OFFLOAD and SDLOP_OFFLOAD. Read when Vulkan is loaded / queried */
 #define SDLOP_HINT_VK_OFFLOAD            "SDLOP_VK_OFFLOAD"        /**< alias of SDLOP_VULKAN_OFFLOAD (lower precedence) */
 #define SDLOP_HINT_GL_OFFLOAD_PRIME      "SDLOP_GL_OFFLOAD_PRIME"  /**< bool: kmsdrm: scan out offloaded GL frames via PRIME import (default on; "0" copies through dumb buffers) */
+/* Explicit GPU selection (stock SDL3 has no equivalent). Each accepts an index
+ * into the hardware-first device list, "hardware", "software", or a
+ * case-insensitive substring of the device name ("AMD", "NVIDIA", "llvmpipe").
+ * Read when the API enumerates devices, so setting them before loading (or
+ * before the first window) is what counts. */
+#define SDLOP_HINT_GPU                   "SDLOP_GPU"               /**< default GPU selector for GL and Vulkan; per-API names win over it */
+#define SDLOP_HINT_GPU_DEVICE            "SDLOP_GPU_DEVICE"        /**< alias of SDLOP_GPU (lower precedence) */
+#define SDLOP_HINT_VULKAN_GPU            "SDLOP_VULKAN_GPU"        /**< Vulkan GPU selector; wins over SDLOP_GPU. e.g. "1", "hardware", "software", "NVIDIA" */
+#define SDLOP_HINT_VK_GPU                "SDLOP_VK_GPU"            /**< alias of SDLOP_VULKAN_GPU (lower precedence) */
+#define SDLOP_HINT_GL_GPU                "SDLOP_GL_GPU"            /**< OpenGL/EGL device selector; wins over SDLOP_GPU */
+#define SDLOP_HINT_GPU_STRICT            "SDLOP_GPU_STRICT"        /**< bool: a selector that matches nothing is an error (default on; "0" warns and keeps the default device) */
 /* Wayland */
 #define SDLOP_HINT_WAYLAND_NO_VIEWPORTER "SDLOP_WAYLAND_NO_VIEWPORTER" /**< bool: do not use wp_viewporter (the clear colour is then a filled full-size buffer); read at video init */
 #define SDLOP_HINT_WAYLAND_NO_CURSOR_SHAPE "SDLOP_WAYLAND_NO_CURSOR_SHAPE" /**< bool: draw system cursors from the theme instead of wp_cursor_shape_v1; read at video init */
