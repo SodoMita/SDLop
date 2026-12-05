@@ -198,8 +198,14 @@ int main(int argc, char *argv[])
         SDL_free(txt[i]);
     }
 
-    if (!expect_drop) {
-        /* let the compositor finish the cancelled drag before leaving */
+    /* Let the compositor finish before leaving, on both paths. A drop is not
+     * over when the payload arrives: wl_data_offer.finish is a request the
+     * client sends afterwards, and tearing the connection down before the
+     * compositor has read it loses it -- the bigtext test saw that as
+     * "finished=0" about one run in sixteen under load. It is a property of the
+     * protocol, not of the machine, so waiting is correct in both cases; the
+     * cancelled path just has nothing else to wait for. */
+    {
         Uint64 until = SDL_GetTicks() + 300;
         while (SDL_GetTicks() < until) {
             SDL_PumpEvents();
