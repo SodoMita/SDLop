@@ -136,6 +136,10 @@ int main(void)
     assert(s2->w == 400 && s2->h == 300);
     assert(s2->pitch == 400 * 4);
     assert(s2->pixels);
+    /* Resize must reset the clip rectangle to the new bounds too. */
+    assert(SDL_FillSurfaceRect(s2, NULL, 0x0000FF00)); /* green */
+    assert(SDL_ReadSurfacePixel(s2, 399, 299, &r, &g, &b, &a));
+    assert(r == 0 && g == 0xFF && b == 0);
 
     /* destroy window surface then recreate */
     assert(SDL_DestroyWindowSurface(w));

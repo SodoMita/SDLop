@@ -107,10 +107,7 @@ static bool offscreen_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *windo
         if (!pixels) {
             return SDL_OutOfMemory();
         }
-        window->surface->pixels = pixels;
-        window->surface->w = window->w;
-        window->surface->h = window->h;
-        window->surface->pitch = window->w * 4;
+        SDLOP_SetSurfacePixels(window->surface, pixels, window->w, window->h, window->w * 4);
     }
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, window->w, window->h);
