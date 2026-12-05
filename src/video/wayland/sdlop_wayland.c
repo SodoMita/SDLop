@@ -2895,7 +2895,6 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
 
 static bool wayland_Init(SDLop_VideoDevice *device)
 {
-    (void)device;
     memset(&wl_data, 0, sizeof(wl_data));
 
     const char *display_name = getenv("WAYLAND_DISPLAY");
@@ -3913,6 +3912,14 @@ static bool wayland_WarpMouse(SDLop_VideoDevice *device, SDL_Window *window, flo
 static bool wayland_WarpMouseGlobal(SDLop_VideoDevice *device, float x, float y)
 {
     (void)device;
+    /* A compositor without either protocol cannot move the pointer at all, so
+     * saying "done" would be a lie the caller cannot see through (stock SDL3
+     * returns the same error). Both weston and sway advertise pointer
+     * constraints, so this only triggers on a bare compositor. */
+    if (!wl_data.pointer_warp && !wl_data.pointer_constraints) {
+        return SDL_SetError("wayland: mouse warp failed; compositor lacks support for the required "
+                            "wp_pointer_warp_v1 or zwp_pointer_confinement_v1 protocol");
+    }
     /* only within the window that has the pointer (stock) */
     SDL_Window *window = wl_data.pointer_focus;
     if (!window) {

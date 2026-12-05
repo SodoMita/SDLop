@@ -34,7 +34,8 @@ jobs:
             libxcb1-dev libxcb-shm0-dev libxcb-xkb-dev libxcb-xinput-dev \
             libxcb-randr0-dev libxcb-render0-dev libxcb-xfixes0-dev libxcb-sync-dev libxcb-shape0-dev libxcb-xtest0-dev libx11-6 libxcb-imdkit-dev \
             xkb-data libx11-data x11-xkb-utils \
-            xvfb xauth openbox
+            xvfb xauth openbox \
+            weston
 
       - name: Build SDL 3.4.20 reference (abi_check, api_subset_check, surface_diff)
         run: |
@@ -87,6 +88,16 @@ jobs:
             openbox --sm-disable &
             sleep 2
           fi
+          # A headless weston, so the Wayland tests actually run: they skip
+          # (and, before the exit-status change, silently counted as passes)
+          # without WAYLAND_DISPLAY. No GPU needed - the headless backend
+          # renders with pixman. The socket name is fixed so the readiness
+          # loop below has something to poll for.
+          weston --backend=headless-backend.so --socket=ci-wayland \
+                 --width=1280 --height=720 --idle-time=0 &
+          export WAYLAND_DISPLAY=ci-wayland
+          for i in $(seq 200); do [ -S "$XDG_RUNTIME_DIR/ci-wayland" ] && break; sleep 0.1; done
+          [ -S "$XDG_RUNTIME_DIR/ci-wayland" ] || { echo "::error::weston did not start"; exit 1; }
           cd build
           if ! ctest --output-on-failure --timeout 120 -j"$(nproc)"; then
             # surface the failing checks as one annotation (visible via the

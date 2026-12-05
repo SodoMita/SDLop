@@ -1486,6 +1486,14 @@ if(SDLop_BUILD_TESTS)
     set_tests_properties(test_gl_offload_offscreen PROPERTIES
       ENVIRONMENT "SDLOP_TEST_GL_DRIVER=offscreen")
 
+    # A swap must not announce an expose: stock does not, and the spurious
+    # event makes an app that presents inside its EXPOSED handler loop forever.
+    add_executable(test_gl_exposed tests/test_gl_exposed.c)
+    target_link_libraries(test_gl_exposed PRIVATE sdlop)
+    target_include_directories(test_gl_exposed PRIVATE src)
+    target_compile_options(test_gl_exposed PRIVATE -UNDEBUG)
+    add_test(NAME test_gl_exposed COMMAND test_gl_exposed)
+
     add_executable(test_vk_offload tests/test_vk_offload.c)
     target_link_libraries(test_vk_offload PRIVATE sdlop)
     target_include_directories(test_vk_offload PRIVATE src)
@@ -1856,11 +1864,25 @@ if(SDLop_BUILD_TESTS)
     # point (the library is already unmapped). It is Mesa's allocation, not
     # SDLop's -- the same 2696-byte block appears on the wayland driver and in
     # a standalone dlopen harness with no SDLop in it at all.
-    foreach(t test_vulkan test_vk_offload_live test_gl_offload
+    # test_gpu_select drives the same loader (it enumerates physical devices to
+    # check the selector), so it needs the same treatment: Ubuntu 24.04's
+    # lavapipe leaves one 128-byte block per VkInstance behind, and without this
+    # the suppression file is simply not loaded for it.
+    # ENVIRONMENT is one property, so this appends to whatever the test already
+    # has. Replacing it was a real bug: test_vk_offload_live_offscreen sets
+    # SDLOP_TEST_VIDEO_DRIVER earlier, and the plain set_tests_properties() here
+    # silently dropped its LSAN_OPTIONS -- so the suppression file was never
+    # loaded for the one test whose whole job is to run under the offscreen
+    # driver, and its Mesa/lavapipe leaks were reported as ours.
+    foreach(t test_vulkan test_vk_offload_live test_gl_offload test_gpu_select
             test_offscreen test_gl_offload_offscreen test_vk_offload_live_offscreen)
-      if (TARGET ${t})
+      if (TEST ${t})
+        get_test_property(${t} ENVIRONMENT _env)
+        if (_env STREQUAL "NOTFOUND")
+          set(_env "")
+        endif()
         set_tests_properties(${t} PROPERTIES ENVIRONMENT
-          "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_gpu.supp:print_suppressions=0")
+          "${_env};LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_gpu.supp:print_suppressions=0")
       endif()
     endforeach()
     # test_surface asserts the alloc-failure contract (CreateSurface must
