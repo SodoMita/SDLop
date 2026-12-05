@@ -230,23 +230,38 @@ static void test_timers_do_not_starve(void)
         SDL_Quit();
         return;
     }
-    /* let the deadline pass, then pump once: this must come back */
+    /* Let the deadline pass, then pump until the callback has run. On native
+     * builds the callback runs on the timer thread, on the web build from the
+     * pump, so a bare SDL_Delay(5) races the thread's scheduling: under load
+     * (ctest -j8) it lost that race about one run in eight. The property this
+     * test is about is that the pump does not block on a 20 ms callback, which
+     * is measured separately below. */
     SDL_Delay(5);
     const Uint64 before = SDL_GetTicksNS();
+    const Uint64 wait_ns = (Uint64)2000 * SDL_NS_PER_MS;
+    int pumps = 0;
+    while (fires == 0 && SDL_GetTicksNS() - before < wait_ns) {
+        SDL_PumpEvents();
+        SDL_DelayPrecise(200 * SDL_NS_PER_MS);
+        pumps++;
+    }
+    CHECK(fires > 0, "a due timer did fire (waited %llu ms over %d pumps)",
+          (unsigned long long)((SDL_GetTicksNS() - before) / SDL_NS_PER_MS), pumps);
+    /* the pump itself must come back promptly even while the callback runs */
+    const Uint64 pump0 = SDL_GetTicksNS();
     for (int i = 0; i < 5; i++) {
         SDL_PumpEvents();
     }
-    const Uint64 pumped_ns = SDL_GetTicksNS() - before;
-    CHECK(pumped_ns < (Uint64)400 * SDL_NS_PER_MS,
+    const Uint64 five_pumps_ns = SDL_GetTicksNS() - pump0;
+    CHECK(five_pumps_ns < (Uint64)400 * SDL_NS_PER_MS,
           "5 pumps took %llu ms with a 1ms/20ms timer: the pump is looping",
-          (unsigned long long)(pumped_ns / SDL_NS_PER_MS));
-    CHECK(fires > 0, "a due timer did fire");
-    /* one fire per pump at most: 5 pumps cannot have produced a burst of them
-     * (a lock-up would never get here at all, so this is the secondary check) */
-    CHECK(fires <= 10, "a 1ms timer fired %d times in 5 pumps", fires);
+          (unsigned long long)(five_pumps_ns / SDL_NS_PER_MS));
+    /* a timer that re-arms itself for 1 ms while taking 20 ms must fire at most
+     * once per pump pass; a pump that looped on it would never return at all */
+    CHECK(fires <= 10, "a 1ms timer fired %d times", fires);
     CHECK(SDL_RemoveTimer(timer), "SDL_RemoveTimer");
-    LOGF("test_web: timers: %d fires in 5 pumps (%.1f ms)", fires,
-         (double)pumped_ns / (double)SDL_NS_PER_MS);
+    LOGF("test_web: timers: %d fires, 5 pumps in %.1f ms", fires,
+         (double)five_pumps_ns / (double)SDL_NS_PER_MS);
     SDL_Quit();
 }
 
