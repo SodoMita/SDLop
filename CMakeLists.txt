@@ -382,6 +382,7 @@ if(ANDROID)
     src/video/offscreen/sdlop_offscreen_gl.c
     src/video/sdlop_vk_offload.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gpu_select.c
     src/video/sdlop_egl_dyn.c
     src/video/android/sdlop_android.c
     src/video/android/sdlop_android_window.c
@@ -746,6 +747,7 @@ set(SDLop_SOURCES
   src/internal/sdlop_evdev.c
   src/sdlop_xkb_dyn.c
   src/video/sdlop_gl_offload.c
+  src/video/sdlop_gpu_select.c
   src/video/sdlop_vk_offload.c
   src/video/sdlop_egl_dyn.c
   src/video/sdlop_xcursor.c
@@ -870,6 +872,7 @@ if(WIN32)
     src/sdlop_xkb_dyn.c
     src/video/sdlop_egl_dyn.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gpu_select.c
     src/video/sdlop_vk_offload.c
     src/SDL_dbus.c)
   set(SDLop_VIDEO_DEFS SDLop_VIDEO_WINDOWS=1)
@@ -1083,6 +1086,7 @@ if(SDLop_BUILD_TESTS)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
   set_tests_properties(test_core PROPERTIES RUN_SERIAL TRUE)
+
   if(NOT WIN32 AND TARGET test_fbdev_device)
     target_link_options(test_fbdev_device PRIVATE -Wl,--wrap=ioctl)
   endif()
@@ -1683,6 +1687,14 @@ if(SDLop_BUILD_TESTS)
       target_include_directories(test_vulkan_compute PRIVATE src tests)
       target_compile_options(test_vulkan_compute PRIVATE -UNDEBUG)
       add_test(NAME test_vulkan_compute COMMAND test_vulkan_compute)
+
+      # Explicit GPU selection: parsing, the strict-miss contract, the offscreen
+      # driver's EGL device pick, and the Vulkan device reorder.
+      add_executable(test_gpu_select tests/test_gpu_select.c)
+      target_link_libraries(test_gpu_select PRIVATE sdlop Vulkan::Vulkan)
+      target_include_directories(test_gpu_select PRIVATE src)
+      target_compile_options(test_gpu_select PRIVATE -UNDEBUG)
+      add_test(NAME test_gpu_select COMMAND test_gpu_select)
 
       add_executable(test_vk_offload_live tests/test_vk_offload_live.c)
       target_link_libraries(test_vk_offload_live PRIVATE sdlop Vulkan::Vulkan)

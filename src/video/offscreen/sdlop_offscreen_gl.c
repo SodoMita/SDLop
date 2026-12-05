@@ -28,6 +28,7 @@
 
 #include "../sdlop_egl_dyn.h"
 #include "../sdlop_gl_offload.h"
+#include "../sdlop_gpu_select.h"
 
 #if SDLOP_HAVE_EGL
 
@@ -41,6 +42,14 @@ typedef struct OffscreenWindowData
     EGLSurface surface;
     EGLConfig config;
 } OffscreenWindowData;
+
+static char gl_init_error[512];
+
+/* Read by offscreen_gl_init: the selector value that produced the current
+ * `gl` state, so a new SDL_Init() after SDL_SetHint() re-picks instead of
+ * silently reusing a device chosen under the old setting. */
+static char gl_picked_selector[128];
+static char gl_picked_source[32];
 
 static struct
 {
@@ -60,6 +69,15 @@ static void offscreen_gl_reset(void)
     }
     memset(&gl, 0, sizeof(gl));
     gl.dpy = EGL_NO_DISPLAY;
+}
+
+static bool offscreen_selector_changed(void)
+{
+    const char *source = NULL;
+    const char *now = SDLOP_GPU_GetSelector(SDLOP_GPU_API_OPENGL, &source);
+    const char *now_s = now ? now : "";
+    const char *now_src = (now && source) ? source : "";
+    return strcmp(now_s, gl_picked_selector) != 0 || strcmp(now_src, gl_picked_source) != 0;
 }
 
 /* Ask EGL for a config with the attributes the app requested. Returns
@@ -109,15 +127,72 @@ static EGLConfig offscreen_choose_config(EGLDisplay dpy, EGLenum api)
     return config;
 }
 
+/* Mesa does not implement EGL_RENDERER_EXT (it always returns NULL), so the
+ * only portable way to name a device is to ask GL itself. Create a throwaway
+ * pbuffer context on `dpy` and read GL_RENDERER. Returns false when even that
+ * fails, in which case the caller falls back to the DRM node / "(unnamed)". */
+static bool offscreen_query_renderer(EGLDisplay dpy, char *out, size_t cap)
+{
+    static const EGLint cfg_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_NONE
+    };
+    static const EGLint ctx_attribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    static const EGLint pb_attribs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+
+    if (!SDLOP_EGL_eglBindAPI(EGL_OPENGL_ES_API)) {
+        return false;
+    }
+    EGLConfig cfg = NULL;
+    EGLint num = 0;
+    if (!SDLOP_EGL_eglChooseConfig(dpy, cfg_attribs, &cfg, 1, &num) || num == 0 || !cfg) {
+        return false;
+    }
+    EGLSurface surf = SDLOP_EGL_eglCreatePbufferSurface(dpy, cfg, pb_attribs);
+    if (surf == EGL_NO_SURFACE) {
+        return false;
+    }
+    EGLContext ctx = SDLOP_EGL_eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attribs);
+    if (ctx == EGL_NO_CONTEXT) {
+        SDLOP_EGL_eglDestroySurface(dpy, surf);
+        return false;
+    }
+    bool got = false;
+    if (SDLOP_EGL_eglMakeCurrent(dpy, surf, surf, ctx)) {
+        const char *r = SDLOP_GLOffload_QueryCurrentRenderer();
+        if (r && *r) {
+            snprintf(out, cap, "%s", r);
+            got = true;
+        }
+        SDLOP_EGL_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    SDLOP_EGL_eglDestroyContext(dpy, ctx);
+    SDLOP_EGL_eglDestroySurface(dpy, surf);
+    return got;
+}
+
 /* Enumerate EGL devices and bind the first one that initializes. No hardware
  * filter on purpose: see the file comment. */
 static bool offscreen_gl_init(void)
 {
-    if (gl.tried) {
+    if (gl.tried && !offscreen_selector_changed()) {
         return gl.available;
+    }
+    if (gl.tried) {
+        /* the app changed the selector between SDL_Init() calls: forget the
+         * previous device so the new choice is honoured */
+        gl.tried = false;
+        offscreen_gl_reset();
     }
     gl.tried = true;
     gl.dpy = EGL_NO_DISPLAY;
+    {
+        const char *source = NULL;
+        const char *sel = SDLOP_GPU_GetSelector(SDLOP_GPU_API_OPENGL, &source);
+        snprintf(gl_picked_selector, sizeof(gl_picked_selector), "%s", sel ? sel : "");
+        snprintf(gl_picked_source, sizeof(gl_picked_source), "%s", (sel && source) ? source : "");
+    }
 
     if (!SDLOP_EGL_LoadSymbols()) {
         return false;
@@ -138,7 +213,17 @@ static bool offscreen_gl_init(void)
         return false;
     }
 
+    /* Bind every device up front so names and software/hardware come from EGL
+     * itself, then let SDLOP_GL_GPU / SDLOP_GPU choose among them. Without a
+     * selector this is still "first device that initializes", in the same
+     * order eglQueryDevicesEXT reported. */
+    EGLDisplay dpys[OFFSCREEN_MAX_EGL_DEVICES];
+    SDLOP_GPUDeviceInfo info[OFFSCREEN_MAX_EGL_DEVICES];
+    char names[OFFSCREEN_MAX_EGL_DEVICES][160];
+    bool exts_software[OFFSCREEN_MAX_EGL_DEVICES];
+    EGLint usable = 0;
     for (EGLint i = 0; i < num_devices; i++) {
+        dpys[i] = EGL_NO_DISPLAY;
         EGLDisplay dpy = SDLOP_EGL_PlatformDisplay(EGL_PLATFORM_DEVICE_EXT, devices[i], NULL);
         if (dpy == EGL_NO_DISPLAY) {
             continue;
@@ -147,22 +232,100 @@ static bool offscreen_gl_init(void)
             SDLOP_EGL_eglTerminate(dpy);
             continue;
         }
-
-        /* Name the renderer so a software device is never mistaken for a GPU:
-         * the window surface tests and README both key off this. */
+        dpys[i] = dpy;
+        /* EGL_RENDERER_EXT first (cheap, works on NVIDIA); GL_RENDERER through
+         * a throwaway context otherwise, because Mesa always returns NULL for
+         * the former. Without a name the selector cannot match "AMD"/"llvmpipe"
+         * and error messages would list "(unnamed)". */
         const char *renderer = SDLOP_EGL_eglQueryString(dpy, EGL_RENDERER_EXT);
+        snprintf(names[i], sizeof(names[i]), "%s", renderer ? renderer : "");
+        if (!names[i][0] && !offscreen_query_renderer(dpy, names[i], sizeof(names[i]))) {
+            const char *dev_exts_probe = query_dev_str ? query_dev_str(devices[i], EGL_EXTENSIONS) : NULL;
+            const char *node = NULL;
+            if (dev_exts_probe && strstr(dev_exts_probe, "EGL_EXT_device_drm")) {
+                node = query_dev_str(devices[i], EGL_DRM_RENDER_NODE_FILE_EXT);
+            }
+            snprintf(names[i], sizeof(names[i]), "%s", node && *node ? node : "");
+        }
         const char *dev_exts = query_dev_str ? query_dev_str(devices[i], EGL_EXTENSIONS) : NULL;
-        gl.is_software = SDLOP_GLOffload_IsSoftwareRenderer(renderer) ||
-                         (dev_exts && strstr(dev_exts, "EGL_MESA_device_software") != NULL);
-        snprintf(gl.desc, sizeof(gl.desc), "%s%s", renderer ? renderer : "unknown renderer",
-                 gl.is_software ? " (software)" : "");
-        gl.dpy = dpy;
-        gl.available = true;
-        return true;
+        exts_software[i] = dev_exts && strstr(dev_exts, "EGL_MESA_device_software") != NULL;
+        info[i].name = names[i][0] ? names[i] : NULL;
+        info[i].is_software = SDLOP_GLOffload_IsSoftwareRenderer(names[i]) || exts_software[i];
+        info[i].handle = (void *)devices[i];
+        usable++;
+    }
+    if (usable == 0) {
+        SDLOP_EGL_UnloadSymbols();
+        return false;
     }
 
-    SDLOP_EGL_UnloadSymbols();
-    return false;
+    /* PickDevice expects a compact, hardware-first list, but indexes refer to
+     * this API's device order. Hardware-first matches the Vulkan wrapper and
+     * what SDLOP_GPU=<n> documents, so build that order here. */
+    EGLint *order = (EGLint *)calloc((size_t)num_devices, sizeof(*order));
+    if (!order) {
+        for (EGLint i = 0; i < num_devices; i++) {
+            if (dpys[i] != EGL_NO_DISPLAY) {
+                SDLOP_EGL_eglTerminate(dpys[i]);
+            }
+        }
+        SDLOP_EGL_UnloadSymbols();
+        return false;
+    }
+    SDLOP_GPUDeviceInfo ordered[OFFSCREEN_MAX_EGL_DEVICES];
+    EGLint out = 0;
+    for (EGLint i = 0; i < num_devices; i++) {
+        if (dpys[i] != EGL_NO_DISPLAY && !info[i].is_software) {
+            order[out] = i;
+            ordered[out] = info[i];
+            out++;
+        }
+    }
+    for (EGLint i = 0; i < num_devices; i++) {
+        if (dpys[i] != EGL_NO_DISPLAY && info[i].is_software) {
+            order[out] = i;
+            ordered[out] = info[i];
+            out++;
+        }
+    }
+
+    EGLint chosen = 0;
+    bool ok = true;
+    if (SDLOP_GPU_HasSelection(SDLOP_GPU_API_OPENGL)) {
+        int picked = -1;
+        const SDLOP_GPUPickResult r = SDLOP_GPU_PickDevice(SDLOP_GPU_API_OPENGL, ordered, (int)out, &picked);
+        if (r == SDLOP_GPU_PICK_OK) {
+            chosen = (EGLint)picked;
+            SDL_LogInfo(SDL_LOG_CATEGORY_VIDEO, "SDLop: offscreen OpenGL device selected: %s%s",
+                        ordered[chosen].name ? ordered[chosen].name : "(unnamed)",
+                        ordered[chosen].is_software ? " (software)" : "");
+        } else if (r == SDLOP_GPU_PICK_NO_MATCH && SDLOP_GPU_SelectionIsStrict()) {
+            /* SDL_GetError() already describes the miss; do not silently fall
+             * back to a device the caller explicitly did not ask for. */
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        const EGLint dev_i = order[chosen];
+        gl.is_software = info[dev_i].is_software;
+        snprintf(gl.desc, sizeof(gl.desc), "%s%s",
+                 names[dev_i][0] ? names[dev_i] : "unknown renderer",
+                 gl.is_software ? " (software)" : "");
+        gl.dpy = dpys[dev_i];
+        gl.available = true;
+    }
+    for (EGLint i = 0; i < num_devices; i++) {
+        if (dpys[i] != EGL_NO_DISPLAY && (!ok || i != order[chosen])) {
+            SDLOP_EGL_eglTerminate(dpys[i]);
+        }
+    }
+    free(order);
+    if (!ok) {
+        SDLOP_EGL_UnloadSymbols();
+        return false;
+    }
+    return true;
 }
 
 /* GLES has no 2.1: a 2.1+ request without an ES profile means desktop GL, as
@@ -411,7 +574,22 @@ void SDLOP_Offscreen_GL_DestroyWindow(SDL_Window *window)
 void SDLOP_Offscreen_GL_Init(SDLop_VideoDevice *device)
 {
     if (!offscreen_gl_init()) {
-        return; /* no EGL device: leave the hooks NULL so GL reports unsupported */
+        /* Keep the reason. If it was an explicit GPU selector that matched
+         * nothing, the caller asked for a device that is not here and should
+         * be told that rather than "this driver has no OpenGL". */
+        snprintf(gl_init_error, sizeof(gl_init_error), "%s", SDL_GetError());
+        /* Clear the hooks, not just "leave them NULL": the device struct
+         * outlives SDL_Quit(), so a second SDL_Init() after a first successful
+         * one would otherwise keep pointers into an EGL display that is gone,
+         * and a selector that matched nothing would be ignored. */
+        device->GL_CreateContext = NULL;
+        device->GL_MakeCurrent = NULL;
+        device->GL_SwapBuffers = NULL;
+        device->GL_DeleteContext = NULL;
+        device->GL_GetProcAddress = NULL;
+        device->GL_SetSwapInterval = NULL;
+        device->GL_GetSwapInterval = NULL;
+        return;
     }
     device->GL_CreateContext = offscreen_GL_CreateContext;
     device->GL_MakeCurrent = offscreen_GL_MakeCurrent;
@@ -428,6 +606,14 @@ void SDLOP_Offscreen_GL_Quit(void)
 {
     offscreen_gl_reset();
     SDLOP_EGL_UnloadSymbols();
+    gl_init_error[0] = '\0';
+}
+
+/* Why OpenGL is unavailable, when the reason was more specific than "no EGL
+ * device" -- e.g. an explicit SDLOP_GL_GPU that matched nothing. */
+const char *SDLOP_Offscreen_GL_InitError(void)
+{
+    return gl_init_error[0] ? gl_init_error : NULL;
 }
 
 #else /* !SDLOP_HAVE_EGL */
@@ -449,6 +635,11 @@ void SDLOP_Offscreen_GL_ResizeWindow(SDL_Window *window)
 void SDLOP_Offscreen_GL_DestroyWindow(SDL_Window *window)
 {
     (void)window;
+}
+
+const char *SDLOP_Offscreen_GL_InitError(void)
+{
+    return NULL;
 }
 
 #endif /* SDLOP_HAVE_EGL */

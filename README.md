@@ -51,7 +51,7 @@ int main(void) {
 | Pointer lock (`zwp_pointer_constraints` + `zwp_relative_pointer`) | ✅ done, tested against a mini compositor |
 | Linux / KMSDRM (dumb buffers, GBM/EGL, VK_KHR_display, hardware cursor) | ✅ done (no DRM device in CI; build-tested) |
 | `dummy` driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
-| `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, RAM-framebuffer surfaces, native OpenGL via EGL device + pbuffer (`test_offscreen`, `test_gl_offload_offscreen`), Vulkan via `VK_EXT_headless_surface` readback (`test_vk_offload_live_offscreen`) |
+| `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, RAM-framebuffer surfaces, native OpenGL via EGL device + pbuffer (`test_offscreen`, `test_gl_offload_offscreen`), Vulkan via `VK_EXT_headless_surface` readback (`test_vk_offload_live_offscreen`), explicit GPU selection (`test_gpu_select`) |
 | Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
@@ -439,6 +439,37 @@ the automatic fallback, so headless auto-detection still ends at `dummy`;
 `SDL_VIDEODRIVER=x11` forces it, e.g. to run under XWayland. Building the X11
 driver needs only the xcb **headers** (`libxcb*-dev`, `libxkbcommon-x11-dev`);
 without them it is skipped (`-DSDLOP_VIDEO_X11=OFF` disables it explicitly).
+
+### Choosing a GPU
+
+On a machine with more than one GPU, or one with a software rasterizer and a
+real GPU, SDLop picks the hardware device first. To name a device explicitly:
+
+```sh
+SDLOP_VULKAN_GPU=NVIDIA      ./app    # Vulkan only, by name
+SDLOP_GL_GPU=1               ./app    # OpenGL/EGL only, by index
+SDLOP_GPU=software           ./app    # both APIs
+```
+
+Each accepts an index into the hardware-first device list, the words
+`hardware` / `software`, or a case-insensitive fragment of the device name
+(`AMD`, `NVIDIA`, `RADV`, `llvmpipe`). `SDLOP_VULKAN_GPU` / `SDLOP_VK_GPU` and
+`SDLOP_GL_GPU` beat the shared `SDLOP_GPU` / `SDLOP_GPU_DEVICE`.
+
+The same syntax works from code, because every `SDLOP_*` knob is a hint:
+
+```c
+SDL_SetHint(SDLOP_HINT_GPU, "NVIDIA");           /* SDLOP_GPU */
+SDL_SetHint(SDLOP_HINT_VULKAN_GPU, "software");   /* SDLOP_VULKAN_GPU */
+```
+
+A selector that matches nothing is an **error**, not a silent fallback: the GL
+path refuses to create a window (`SDL_GetError()` names the variable, the value
+and the devices that do exist) and the Vulkan path fails
+`vkEnumeratePhysicalDevices` with `VK_ERROR_INITIALIZATION_FAILED`. Rendering on
+the wrong GPU without saying so is the failure this exists to prevent.
+`SDLOP_GPU_STRICT=0` downgrades it to a warning for applications that would
+rather start anyway.
 
 The `offscreen` driver renders OpenGL the same way stock SDL3's offscreen
 driver does: it takes the first EGL device that initializes and gives each

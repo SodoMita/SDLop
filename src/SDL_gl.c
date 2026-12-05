@@ -761,6 +761,16 @@ bool SDLOP_GL_CanCreateWindow(void)
     if (sdlop.video->GL_CreateContext) {
         return true;
     }
+    /* A driver that refused for a specific reason (an explicit GPU selector
+     * that matched nothing) should have that reason reported, not the generic
+     * "not configured in SDL" text. Setting the error here does not change the
+     * answer, only what the caller prints. */
+    if (sdlop.video == &SDLop_offscreen_device) {
+        const char *why = SDLOP_Offscreen_GL_InitError();
+        if (why) {
+            SDL_SetError("%s", why);
+        }
+    }
 #ifndef SDLOP_WEB
     if (sdlop.video->CreateWindowFramebuffer &&
         SDLOP_GLOffload_GetPolicy() != SDLOP_GL_OFFLOAD_NEVER &&
@@ -801,7 +811,15 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *window)
 #endif
 
     if (!sdlop.video->GL_CreateContext) {
-        SDL_SetError("Video driver '%s' does not support OpenGL", sdlop.video->name);
+        /* A driver that refused for a specific reason (an explicit GPU
+         * selector that matched nothing) already set it at init time; report
+         * that instead of burying it under "does not support OpenGL". */
+        const char *why = (sdlop.video == &SDLop_offscreen_device) ? SDLOP_Offscreen_GL_InitError() : NULL;
+        if (why) {
+            SDL_SetError("Video driver '%s': %s", sdlop.video->name, why);
+        } else {
+            SDL_SetError("Video driver '%s' does not support OpenGL", sdlop.video->name);
+        }
     }
     return NULL;
 }
