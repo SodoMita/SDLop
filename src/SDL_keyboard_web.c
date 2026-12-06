@@ -1,5 +1,5 @@
 /*
-  SDLop - keyboard handling for the web (Emscripten) build.
+  SDLop - keyboard handling for the web (wasm32-wasi) build.
 
   Replaces SDL_keyboard.c when xkbcommon is unavailable. The browser
   delivers layout-independent DOM codes; we keep a static US-layout
