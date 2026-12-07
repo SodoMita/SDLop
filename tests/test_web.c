@@ -691,6 +691,18 @@ static void test_browser_driver(void)
         SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
         CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
         while (SDL_PollEvent(&e)) { }
+
+        /* Shrinking a previously enlarged software surface must also shrink its
+         * clip rect: filling the whole surface must never run past its pixels. */
+        SDL_Rect clip;
+        CHECK(SDL_GetWindowSurface(w) == resized, "the window keeps its resized surface");
+        CHECK(SDL_GetSurfaceClipRect(resized, &clip), "get resized surface clip rect");
+        CHECK(clip.x == 0 && clip.y == 0 && clip.w == w0 && clip.h == h0,
+              "the clip rect follows the shrunken surface (%d,%d %dx%d, want %dx%d)",
+              clip.x, clip.y, clip.w, clip.h, w0, h0);
+        CHECK(SDL_FillSurfaceRect(resized, NULL, SDL_MapSurfaceRGB(resized, 255, 0, 255)),
+              "fill the shrunken window surface: %s", SDL_GetError());
+        CHECK(SDL_UpdateWindowSurface(w), "present the shrunken window surface: %s", SDL_GetError());
     }
 
     /* The page's canvas is the screen: there is no monitor behind it, so the
