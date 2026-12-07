@@ -640,10 +640,35 @@ op that was left at its `WGPU*_INIT` value. `WGPULoadOp_Undefined` is `0`, and
 the enum-to-string table omits zero-valued names, so decoding produced
 `undefined` and the key was silently omitted - producing an attachment that the
 browser rejects, and a pass that draws nothing at all. Any attachment that sets
-only a store op (or only a clear value) was affected. The bridge now reads the
-raw op codes and resolves them per aspect: a read-only aspect emits no ops, both
-ops emit as a pair, a store-only aspect gets a `clear` load op, and stencil
-fields are emitted only when the format has a stencil aspect.
+only a store op (or only a clear value) was affected.
+
+The bridge now reads the raw op codes and describes each aspect in exactly one
+of two shapes: read-only aspects carry `depthReadOnly` / `stencilReadOnly` and no
+ops at all, writable ones carry a complete load/store pair. A lone op is
+completed from the caller's other fields rather than dropped - a load with no
+store is completed with `store`, a store with no load with `clear`, and an
+untouched writable aspect with `clear` then `store`.
+
+Which aspects are emitted at all is decided by the attachment's format, because
+the formats disagree: `depth24plus` rejects any stencil field, while
+`depth24plus-stencil8` rejects an attachment that does not describe both. The
+bridge remembers a texture's format at creation and carries it through
+`createView`, so it knows which aspects exist. Where it cannot honour what the
+caller asked for - a stencil op on a depth-only format, depth ops on a
+stencil-only one, or ops on an aspect marked read-only - it resolves the
+descriptor to something valid and logs what it dropped, rather than either
+forwarding an invalid pass or discarding the request silently.
+
+`test_web_webgpu_aspects_browser` covers those shapes by running each one as a
+real pass under a validation error scope and requiring no error. It ends with a
+control case - a buffer with an illegal usage, which the bridge forwards
+verbatim - that must be rejected, so the test proves its scopes are observing the
+device rather than merely staying quiet.
+
+One thing the tests earned: reverting the read-only handling makes four of those
+shapes fail, and reverting the lone-op completion makes two fail. Both of those
+regressions existed in an earlier draft of this work and were caught by this
+test, not by review.
 
 ##### Async, frames and JSPI
 

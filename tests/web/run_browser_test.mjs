@@ -518,14 +518,38 @@ async function main() {
         code = 1;
     } finally {
         await browser.close();
+        /* browser.close() ends the session but leaves the Chromium child's
+         * stdio pipes open, and those two handles keep the Node event loop
+         * alive for several more seconds after the work is done. Nothing is
+         * left to print, so release them. */
+        const child = browser.process && browser.process();
+        if (child) {
+            for (const stream of [child.stdin, child.stdout, child.stderr]) {
+                if (stream && typeof stream.destroy === "function") stream.destroy();
+            }
+            if (typeof child.unref === "function") child.unref();
+        }
         server.close();
     }
     return code;
 }
 
+/* Once the browser is closed and the verdict is printed there is nothing left
+ * to wait for, but Node keeps the loop alive for several more seconds on the
+ * Chromium child's pipe handles. That had every browser test in the suite
+ * paying an extra ~8 s of idle time. Flush stdout, then exit on purpose. */
+const exitAfterFlush = (code) => {
+    let pending = 2;
+    const done = () => { if (--pending === 0) process.exit(code); };
+    process.stdout.write("", done);
+    process.stderr.write("", done);
+};
+
 main().then((code) => {
     process.exitCode = code;
+    exitAfterFlush(code);
 }).catch((error) => {
     console.error(error);
     process.exitCode = 2;
+    exitAfterFlush(2);
 });

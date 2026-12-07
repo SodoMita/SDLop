@@ -1248,6 +1248,11 @@ export class SDLopWebGPU {
             wgpu_device_create_texture(deviceId, descPtr, descLen) {
                 const dev = self.handles.get(deviceId);
                 if (!dev) return 0;
+                /* The format is needed later, when this texture is used as a
+                 * depth/stencil attachment: a format with no stencil aspect
+                 * rejects any stencil op, so the bridge has to know which
+                 * aspects exist. remembered below once decoded. */
+                let rememberedFormat;
                 const r = self.reader(descPtr, descLen);
                 const desc = {};
                 self.decodeLabel(r, desc);
@@ -1260,6 +1265,7 @@ export class SDLopWebGPU {
                     depthOrArrayLayers: r.u32(),
                 };
                 desc.format = enumStr("texture_format", r.u32());
+                rememberedFormat = desc.format;
                 const mipLevelCount = r.u32();
                 if (mipLevelCount > 0) desc.mipLevelCount = mipLevelCount;
                 const sampleCount = r.u32();
@@ -1276,7 +1282,13 @@ export class SDLopWebGPU {
                 const tbvd = enumStr("texture_view_dimension", r.u32());
                 if (tbvd !== undefined) desc.textureBindingViewDimension = tbvd;
                 try {
-                    return self.handles.intern(dev.createTexture(desc));
+                    const texture = dev.createTexture(desc);
+                    /* Tag it: a later depth/stencil attachment needs to know
+                     * whether this format even has a stencil aspect. A property
+                     * on the texture is enough - it survives into createView(),
+                     * which gets its view from the same texture. */
+                    if (texture && rememberedFormat) texture.__sdlopFormat = rememberedFormat;
+                    return self.handles.intern(texture);
                 } catch (err) {
                     host.emit(`sdlop: device.createTexture failed: ${errorMessage(err)}\n`);
                     return 0;
@@ -1745,7 +1757,9 @@ export class SDLopWebGPU {
                     }
                 }
                 try {
-                    return self.handles.intern(desc ? tex.createView(desc) : tex.createView());
+                    const view = desc ? tex.createView(desc) : tex.createView();
+                    if (view && tex.__sdlopFormat) view.__sdlopFormat = tex.__sdlopFormat;
+                    return self.handles.intern(view);
                 } catch (err) {
                     host.emit(`sdlop: texture.createView failed: ${errorMessage(err)}\n`);
                     return 0;
@@ -2001,48 +2015,120 @@ export class SDLopWebGPU {
                     const sStoreCode = r.u32();
                     const sClear = r.u32();
                     const sRO = r.u8val() !== 0;
-                    /* WGPULoadOp_Undefined is 0, and ENUM_TO_STR deliberately
-                     * omits zero-valued names, so enumStr() returns undefined
-                     * for it. Dropping the key is not the same as sending
-                     * "undefined": WebGPU rejects a depth attachment that has
-                     * neither a load op nor readOnly set, and an engine that
-                     * fills in WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT
-                     * and sets a clear value is doing exactly that.
+                    /* Turning a WGPURenderPassDepthStencilAttachment into a
+                     * GPU one is harder than it looks, for three reasons.
                      *
-                     * A depth/stencil attachment also takes its load and
-                     * store ops as a pair for each aspect: setting one without
-                     * the other is rejected, and so is setting either on a
-                     * read-only aspect. So decide per aspect, in the caller's
-                     * terms, and only emit a complete pair. */
-                    const aspectOps = (loadCode, storeCode, readOnly, defaultValue) => {
-                        if (readOnly) {
-                            return null; /* read-only: no ops may be set at all */
-                        }
-                        const loadOp = enumStr("load_op", loadCode);
-                        const storeOp = enumStr("store_op", storeCode);
-                        if (loadOp !== undefined && storeOp !== undefined) {
-                            return { loadOp, storeOp };
-                        }
-                        /* Both must be present. If the caller set a store op but
-                         * left the load op at Undefined, the only reading that
-                         * cannot silently discard their data is "clear to the
-                         * value they supplied, then store it". */
-                        if (storeOp !== undefined) {
-                            return { loadOp: defaultValue, storeOp };
-                        }
-                        return null;
-                    };
-                    const depthAspect = aspectOps(dLoadCode, dStoreCode, dRO, "clear");
-                    const stencilAspect = aspectOps(sLoadCode, sStoreCode, sRO, "clear");
-                    if (depthAspect) {
-                        ds.depthLoadOp = depthAspect.loadOp;
-                        ds.depthStoreOp = depthAspect.storeOp;
-                        ds.depthClearValue = Number.isNaN(dClear) ? 1.0 : dClear;
+                     * 1. WGPULoadOp_Undefined / WGPUStoreOp_Undefined are 0,
+                     *    and ENUM_TO_STR deliberately omits zero-valued names,
+                     *    so enumStr() returns undefined for them. Omitting a
+                     *    key is not the same as sending "undefined": an aspect
+                     *    with neither an op pair nor its read-only flag is
+                     *    rejected, which invalidates the command buffer and
+                     *    makes the pass draw nothing at all - a blank canvas
+                     *    with no error the caller can see.
+                     *
+                     * 2. A lone op is not a smaller version of a pair. A load
+                     *    with no store, or a store with no load, is rejected.
+                     *    Both are completed here from the caller's own fields
+                     *    instead of being dropped.
+                     *
+                     * 3. Which aspects exist depends on the format, and the
+                     *    formats disagree (measured on Chromium 156):
+                     *      depth24plus       + stencil ops -> rejected
+                     *      depth24plus-stencil8, depth told about only -> rejected
+                     *    so a depth-only format must carry no stencil fields and
+                     *    a stencil format must describe both aspects.
+                     *
+                     * Each emitted aspect ends in exactly one of two shapes: a
+                     * read-only flag with no ops, or a complete load/store pair. */
+                    const view = ds.view;
+                    const fmt = view && typeof view.__sdlopFormat === "string"
+                        ? view.__sdlopFormat
+                        : undefined;
+                    const hasDepthAspect = fmt === undefined ? true : fmt.indexOf("depth") === 0;
+                    const hasStencilAspect = fmt === undefined
+                        ? (sLoadCode !== 0 || sStoreCode !== 0 || sRO)
+                        : fmt.indexOf("stencil") !== -1;
+                    if (fmt === undefined) {
+                        /* Without the format the safe fallback is the caller's
+                         * own intent: emit an aspect only if they mentioned it.
+                         * Say so, because the descriptor may still be wrong. */
+                        self.warn("depth/stencil attachment view has no known format; " +
+                            "inferring aspects from the descriptor. Stencil ops on a " +
+                            "depth-only format, or their absence on a stencil format, " +
+                            "will be rejected by the browser.");
                     }
-                    if (stencilAspect) {
-                        ds.stencilLoadOp = stencilAspect.loadOp;
-                        ds.stencilStoreOp = stencilAspect.storeOp;
-                        ds.stencilClearValue = sClear >>> 0;
+                    /* fallbackLoad/fallbackStore complete a lone op: a load with
+                     * no store is stored (the caller's load was explicit, and
+                     * discarding it is never what they asked for), a store with
+                     * no load is cleared (the only reading that keeps their
+                     * clear value meaningful), and an untouched writable aspect
+                     * is cleared then stored, the default for a new pass target. */
+                    const aspect = (loadCode, storeCode, readOnly, fallbackLoad, fallbackStore) => {
+                        if (readOnly) {
+                            return { readOnly: true };
+                        }
+                        const loadOp = enumStr("load_op", loadCode) || fallbackLoad;
+                        const storeOp = enumStr("store_op", storeCode) || fallbackStore;
+                        return { readOnly: false, loadOp, storeOp };
+                    };
+                    /* An aspect marked read-only that also carries ops is a
+                     * contradiction. WebGPU rejects it, so resolve it the only
+                     * way that is valid - read-only wins - but say so, because
+                     * the caller believes it is writing depth and is not. */
+                    if (dRO && (dLoadCode !== 0 || dStoreCode !== 0)) {
+                        self.warn("depth/stencil attachment marks the depth aspect read-only " +
+                            "but also sets depth load/store ops; the ops were dropped. " +
+                            "A read-only aspect cannot write.");
+                    }
+                    if (sRO && (sLoadCode !== 0 || sStoreCode !== 0)) {
+                        self.warn("depth/stencil attachment marks the stencil aspect read-only " +
+                            "but also sets stencil load/store ops; the ops were dropped. " +
+                            "A read-only aspect cannot write.");
+                    }
+                    if (hasDepthAspect) {
+                        const a = aspect(dLoadCode, dStoreCode, dRO, "clear", "store");
+                        if (a.readOnly) {
+                            ds.depthReadOnly = true;
+                        } else {
+                            ds.depthLoadOp = a.loadOp;
+                            ds.depthStoreOp = a.storeOp;
+                            ds.depthClearValue = Number.isNaN(dClear) ? 1.0 : dClear;
+                        }
+                    }
+                    if (!hasDepthAspect && fmt !== undefined &&
+                        (dLoadCode !== 0 || dStoreCode !== 0 || dRO)) {
+                        /* Symmetric with the stencil case below: the caller
+                         * asked for depth work on a format that has no depth
+                         * aspect. Forwarding it invalidates the pass, so it is
+                         * dropped - and reported, because they are not getting
+                         * the depth test they asked for. */
+                        self.warn(`depth/stencil attachment format '${fmt}' has no depth ` +
+                            `aspect; the depth load/store/read-only fields were dropped. ` +
+                            `Use a depth-bearing format (e.g. depth24plus) if the pass ` +
+                            `needs the depth test.`);
+                    }
+                    if (!hasStencilAspect && fmt !== undefined &&
+                        (sLoadCode !== 0 || sStoreCode !== 0 || sRO)) {
+                        /* The caller described a stencil aspect that this
+                         * format does not have. Sending it is a validation
+                         * error that invalidates the whole pass, so drop it -
+                         * but never quietly: they asked for stencil work and
+                         * are not getting it. */
+                        self.warn(`depth/stencil attachment format '${fmt}' has no stencil ` +
+                            `aspect; the stencil load/store/read-only fields were dropped. ` +
+                            `Use a stencil-bearing format (e.g. depth24plus-stencil8) if the ` +
+                            `pass needs the stencil test.`);
+                    }
+                    if (hasStencilAspect) {
+                        const a = aspect(sLoadCode, sStoreCode, sRO, "clear", "store");
+                        if (a.readOnly) {
+                            ds.stencilReadOnly = true;
+                        } else {
+                            ds.stencilLoadOp = a.loadOp;
+                            ds.stencilStoreOp = a.storeOp;
+                            ds.stencilClearValue = sClear >>> 0;
+                        }
                     }
                     desc.depthStencilAttachment = ds;
                 }
