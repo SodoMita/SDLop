@@ -245,7 +245,6 @@ glUniform2uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:2
 glUniform3uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:3u
 glUniform4uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:4u
 glClearBufferfv|void|GLenum buffer, GLint drawbuffer, const GLfloat *value|uniformclear:f
-
 glClearBufferiv|void|GLenum buffer, GLint drawbuffer, const GLint *value|uniformclear:i
 glClearBufferuiv|void|GLenum buffer, GLint drawbuffer, const GLuint *value|uniformclear:u
 glClearBufferfi|void|GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil|plain

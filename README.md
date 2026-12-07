@@ -712,12 +712,26 @@ reactor** and talks to the page through a small, explicit ABI:
 The browser driver selects WebGL 1 for the GLES 2 baseline and WebGL 2 when an
 ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
 request fails rather than silently becoming WebGL 1 when the browser cannot
-create it. The WebGL 2 entry-point set includes VAOs, 3D textures, indexed
-queries, draw buffers, framebuffer blits/multisampling, integer uniforms, integer vertex-attrib
-pointers, and buffer bindings; use `SDL_GL_GetProcAddress()` for these
-symbols just like the GLES 2 entry points. The software-surface presenter uses
-GLES 2-compatible shaders, reusing an existing app context on a GL window or
-creating a WebGL 1 context for a software-only window.
+create it. The WebGL 2 entry-point set is a **selected GLES 3.0 subset**, not a
+complete ES 3.0 implementation. It currently covers VAOs, 3D textures and
+immutable texture storage, framebuffer layers/draw buffers/blits/multisample
+storage, integer uniforms and vertex attributes, `glGetIntegeri_v` indexed
+state queries (not query objects), clear-buffer calls, and selected
+uniform-block queries. Known ES 3.0 symbols return `NULL` from
+`SDL_GL_GetProcAddress()` on an ES 2 context; if a call still reaches a WebGL
+context that lacks the method, `glGetError()` reports `GL_INVALID_OPERATION`.
+
+Not yet implemented are instanced drawing and attribute divisors, sampler and
+query objects, mapped buffers and `glCopyBufferSubData`, sync objects,
+non-square matrix uniforms, and these additional ES 3.0 calls:
+`glGetActiveUniformBlockName`, `glGetUniformuiv`, `glGetVertexAttribIiv`,
+`glGetVertexAttribIuiv`, `glGetBooleani_v`, `glGetFragDataLocation`,
+`glGetInternalformativ`, `glInvalidateFramebuffer`,
+`glInvalidateSubFramebuffer`, and `glPrimitiveRestartIndex`.
+`glGetStringi(GL_EXTENSIONS)` and `GL_NUM_EXTENSIONS` are supported on WebGL 2;
+extension strings use GLES-style `GL_` prefixes. The software-surface presenter
+uses GLES 2-compatible shaders, reusing an existing app context on a GL window
+or creating a WebGL 1 context for a software-only window.
 
 #### WebGPU
 

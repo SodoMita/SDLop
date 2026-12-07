@@ -183,8 +183,11 @@ def kind_name(kind):
 def parse(path):
     fns = []
     seen = set()
+    major = 2
     for lineno, raw in enumerate(open(path), 1):
         line = raw.strip()
+        if line.startswith("# --- WebGL 2"):
+            major = 3
         if not line or line.startswith("#"):
             continue
         parts = [p.strip() for p in line.split("|")]
@@ -194,7 +197,7 @@ def parse(path):
         if name in seen:
             raise SystemExit("%s:%d: duplicate entry point %s" % (path, lineno, name))
         seen.add(name)
-        fns.append({"name": name, "ret": ret, "args": args, "kind": kind})
+        fns.append({"name": name, "ret": ret, "args": args, "kind": kind, "major": major})
     return fns
 
 
@@ -251,10 +254,10 @@ def gen_source(fns):
             out.append("%s %s(%s)\n{\n    return %s;\n}\n\n"
                        % (fn["ret"], fn["name"], c_args(fn), call))
 
-    out.append("typedef struct SDLOP_WebGLProc\n{\n    const char *name;\n    void *fn;\n} SDLOP_WebGLProc;\n\n")
+    out.append("typedef struct SDLOP_WebGLProc\n{\n    const char *name;\n    void *fn;\n    int major;\n} SDLOP_WebGLProc;\n\n")
     out.append("static const SDLOP_WebGLProc sdlop_gl_procs[] = {\n")
     for fn in fns:
-        out.append('    { "%s", (void *)&%s },\n' % (fn["name"], fn["name"]))
+        out.append('    { "%s", (void *)&%s, %d },\n' % (fn["name"], fn["name"], fn["major"]))
     out.append("};\n\n")
     out.append(
         "void *SDLOP_WebGLGetProcAddress(const char *name)\n"
@@ -268,6 +271,18 @@ def gen_source(fns):
         "        }\n"
         "    }\n"
         "    return NULL;\n"
+        "}\n\n"
+        "int SDLOP_WebGLProcMajor(const char *name)\n"
+        "{\n"
+        "    if (!name) {\n"
+        "        return 0;\n"
+        "    }\n"
+        "    for (size_t i = 0; i < sizeof(sdlop_gl_procs) / sizeof(sdlop_gl_procs[0]); i++) {\n"
+        "        if (strcmp(sdlop_gl_procs[i].name, name) == 0) {\n"
+        "            return sdlop_gl_procs[i].major;\n"
+        "        }\n"
+        "    }\n"
+        "    return 0;\n"
         "}\n\n"
         "int SDLOP_WebGLProcCount(void)\n"
         "{\n"
