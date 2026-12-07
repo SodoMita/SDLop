@@ -271,6 +271,12 @@ if(SDLOP_WEB_BUILD)
                      ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_webgpu_api.py
                      ${CMAKE_CURRENT_SOURCE_DIR}/include/webgpu/webgpu.h
                      ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/sdlop_webgpu.c)
+    # The browser test's visible-pixel check must itself be checkable: it has
+    # to accept the picture webgpu_triangle.c draws and reject every empty one.
+    # This is a plain Node test, so it runs without a browser.
+    add_test(NAME test_webgpu_pixel_check
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_webgpu_pixel_check_test.mjs)
     add_test(NAME test_web_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .)

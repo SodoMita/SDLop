@@ -208,6 +208,15 @@ async function main() {
         "--enable-unsafe-webgpu",
         "--use-gl=angle",
         "--use-angle=swiftshader",
+        /* --use-gl/--use-angle steer *OpenGL*. WebGPU has its own adapter
+         * selection (Dawn), and without the flag below a GPU-less Linux host
+         * either offers no adapter at all or depends on whatever Dawn happens
+         * to find. Naming SwiftShader's software Vulkan adapter makes the
+         * WebGPU tests deterministic on a machine with no GPU. */
+        "--enable-features=Vulkan",
+        "--use-vulkan=swiftshader",
+        "--use-webgpu-adapter=swiftshader",
+        "--disable-vulkan-surface",
         "--no-first-run",
         "--disable-extensions",
     ];
@@ -243,6 +252,87 @@ async function main() {
             pageErrors.push(error.message);
             console.error(`[browser error] ${error.message}`);
         });
+        if (options.module === "webgpu_triangle.wasm") {
+            /* ---- visible-pixel assertion ----------------------------------
+             * "ready == 1 and frames > 0" only proves the app *submitted*.
+             * It says nothing about what ended up in the canvas, which is how
+             * a blank window could still pass.
+             *
+             * Snapshotting the canvas (drawImage/screenshot) is not usable
+             * here: canvas presentation never reaches the headless
+             * compositor, so that path reads transparent black on a renderer
+             * that works perfectly.
+             *
+             * So read the pixels the only way that is reliable in every mode:
+             * copy the canvas texture back inside the frame. The shim adds
+             * COPY_SRC to the app's own configure() usage, then copies the
+             * texture once, right after the app's own submit and before the
+             * rAF callback returns - after that the browser has destroyed the
+             * texture as part of presenting it.
+             */
+            await page.evaluateOnNewDocument(() => {
+                const probe = { done: false, result: null, error: null };
+                window.__sdlopWebgpuProbe = probe;
+                const addUsage = GPUTextureUsage.COPY_SRC;
+                let current = null;
+                let device = null;
+
+                const origRequestDevice = GPUAdapter.prototype.requestDevice;
+                GPUAdapter.prototype.requestDevice = async function (...args) {
+                    const dev = await origRequestDevice.apply(this, args);
+                    device = dev;
+                    return dev;
+                };
+                const origConfigure = GPUCanvasContext.prototype.configure;
+                GPUCanvasContext.prototype.configure = function (cfg) {
+                    return origConfigure.call(this, { ...cfg, usage: (cfg.usage | addUsage) });
+                };
+                const origGet = GPUCanvasContext.prototype.getCurrentTexture;
+                GPUCanvasContext.prototype.getCurrentTexture = function () {
+                    current = origGet.call(this);
+                    return current;
+                };
+                const origSubmit = GPUQueue.prototype.submit;
+                let submits = 0;
+                GPUQueue.prototype.submit = function (cmds) {
+                    const r = origSubmit.call(this, cmds);
+                    submits++;
+                    /* sample once, after the pipeline has had time to spin up */
+                    if (current && device && submits === 30 && !probe.done) {
+                        probe.done = true;
+                        try {
+                            const W = current.width, H = current.height;
+                            const bytesPerRow = Math.ceil(W * 4 / 256) * 256;
+                            const buf = device.createBuffer({
+                                size: bytesPerRow * H,
+                                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                            });
+                            const enc = device.createCommandEncoder();
+                            enc.copyTextureToBuffer({ texture: current },
+                                { buffer: buf, bytesPerRow }, [W, H]);
+                            origSubmit.call(this, [enc.finish()]);
+                            buf.mapAsync(GPUMapMode.READ).then(() => {
+                                const px = new Uint8Array(buf.getMappedRange());
+                                const at = (x, y) => {
+                                    const o = y * bytesPerRow + x * 4;
+                                    return [px[o], px[o + 1], px[o + 2], px[o + 3]];
+                                };
+                                probe.result = {
+                                    size: [W, H],
+                                    centre: at(W >> 1, H >> 1),
+                                    /* a point well outside the triangle: the clear colour */
+                                    corner: at(4, 4),
+                                };
+                                buf.unmap();
+                            }, (err) => { probe.error = String(err.message || err); });
+                        } catch (error) {
+                            probe.error = String(error.message || error);
+                        }
+                    }
+                    return r;
+                };
+            });
+        }
         await page.goto(url, { waitUntil: "load", timeout: 30000 });
         if (options.scale > 0) {
             /* --scale is only worth anything if the page really runs at that
@@ -286,6 +376,12 @@ async function main() {
                         done: !!(test && test.done),
                         exitCode: test ? test.exitCode : null,
                         webgpuTriangle,
+                        /* the pixels the canvas actually held, read in-frame */
+                        webgpuPixels: window.__sdlopWebgpuProbe
+                            ? { result: window.__sdlopWebgpuProbe.result,
+                                error: window.__sdlopWebgpuProbe.error,
+                                sampled: window.__sdlopWebgpuProbe.done }
+                            : null,
                     };
                 }, options.module),
                 new Promise((resolveWait) => setTimeout(() => resolveWait("timeout"), answerBudget)),
@@ -362,9 +458,31 @@ async function main() {
         const webgpuTriangleOk = options.module !== "webgpu_triangle.wasm" ||
             (alive && alive.webgpuTriangle && alive.webgpuTriangle.ready === 1 &&
              alive.webgpuTriangle.frames > 0);
+
+        /* ---- the visible-pixel check ------------------------------------
+         * examples/webgpu_triangle.c clears to (0.025, 0.035, 0.08), which is
+         * (6, 9, 20) in 8 bits, and draws a solid triangle of
+         * vec4f(0.12, 0.72, 0.94, 1.0) = (31, 184, 240). Each channel is
+         * checked with a tolerance wide enough for a rounding difference and
+         * far too narrow to accept a blank canvas (which reads 0,0,0,0) or the
+         * page background (16,16,20).
+         *
+         * A canvas texture that was never rendered into reads all zeroes, so
+         * "alpha != 0" alone already rules out the blank-canvas failure this
+         * check exists to catch. */
+        const NEAR = (got, want, tol = 3) =>
+            Array.isArray(got) && got.length >= 3 &&
+            Math.abs(got[0] - want[0]) <= tol &&
+            Math.abs(got[1] - want[1]) <= tol &&
+            Math.abs(got[2] - want[2]) <= tol;
+        const pixels = alive && alive.webgpuPixels;
+        const px = pixels && pixels.result;
+        const webgpuPixelsOk = options.module !== "webgpu_triangle.wasm" ||
+            (!!px && NEAR(px.centre, [31, 184, 240]) && NEAR(px.corner, [6, 9, 20]));
+
         const passed = options.alive
-            ? aliveOk && webgpuTriangleOk && !failedLog && !result.error && pageErrors.length === 0 &&
-              (!options.finish || exitedCleanly)
+            ? aliveOk && webgpuTriangleOk && webgpuPixelsOk && !failedLog && !result.error &&
+              pageErrors.length === 0 && (!options.finish || exitedCleanly)
             : exitedCleanly && !failedLog && !result.error && pageErrors.length === 0;
         console.log(`browser: ${result.userAgent}`);
         console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, webgpu: ${result.webgpu ? "yes" : "no"}, ` +
@@ -377,6 +495,18 @@ async function main() {
                 const triangle = alive && alive.webgpuTriangle;
                 console.log(`WebGPU triangle: ready=${triangle ? triangle.ready : 0}, submitted frames=${triangle ? triangle.frames : 0}`);
                 if (!webgpuTriangleOk) console.log("FAIL the WebGPU triangle did not submit a frame");
+                if (pixels && pixels.error) {
+                    console.log(`FAIL could not read the canvas pixels back: ${pixels.error}`);
+                } else if (px) {
+                    console.log(`WebGPU pixels: centre=[${px.centre}] (want 31,184,240), ` +
+                                `corner=[${px.corner}] (want 6,9,20), canvas=${px.size}`);
+                    if (!webgpuPixelsOk) {
+                        console.log("FAIL the canvas did not hold the expected picture " +
+                                    "(a blank canvas reads 0,0,0,0)");
+                    }
+                } else if (webgpuTriangleOk) {
+                    console.log("FAIL the canvas pixels were never sampled");
+                }
             }
         }
         if (pageErrors.length > 0) {
