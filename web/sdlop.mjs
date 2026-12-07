@@ -53,7 +53,10 @@ const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
 const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
 const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
 const GL_HALF_FLOAT = 0x140B;
-const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
+const GL_PACK_ROW_LENGTH = 0x0D02, GL_PACK_SKIP_ROWS = 0x0D03, GL_PACK_SKIP_PIXELS = 0x0D04;
+const GL_PACK_ALIGNMENT = 0x0D05;
+const GL_UNPACK_ROW_LENGTH = 0x0CF2, GL_UNPACK_SKIP_ROWS = 0x0CF3, GL_UNPACK_SKIP_PIXELS = 0x0CF4;
+const GL_UNPACK_ALIGNMENT = 0x0CF5, GL_UNPACK_SKIP_IMAGES = 0x806D, GL_UNPACK_IMAGE_HEIGHT = 0x806E;
 const GL_INVALID_ENUM = 0x0500, GL_INVALID_VALUE = 0x0501, GL_INVALID_OPERATION = 0x0502;
 const GL_NUM_EXTENSIONS = 0x821D;
 
@@ -119,19 +122,24 @@ function pixelSize(format, type) {
     }
 }
 
-/* Bytes a width x height image of `pixelBytes`-sized pixels occupies in memory.
- * GL rows are padded to GL_UNPACK_ALIGNMENT / GL_PACK_ALIGNMENT (4 by default),
- * which is why a 1x2 RGB image is 8 bytes and not 6: sizing the view as
- * width * height * pixelSize under-reads and the upload is rejected with
- * GL_INVALID_OPERATION. */
-function paddedImageSize(width, height, pixelBytes, alignment) {
-    if (width <= 0 || height <= 0 || pixelBytes <= 0) {
+/* Bytes a pixel transfer occupies in wasm memory, including skipped pixels and
+ * rows, row-length padding, and (for 3D uploads) skipped images/image-height
+ * padding. The WebGL pixelStore state is still applied by the context; this
+ * computes how much source/destination memory must be exposed to that call. */
+function pixelTransferSize(width, height, depth, pixelBytes, layout, is3D = false) {
+    if (width <= 0 || height <= 0 || depth <= 0 || pixelBytes <= 0) {
         return 0;
     }
-    const rowBytes = width * pixelBytes;
-    const align = alignment > 0 ? alignment : 1;
-    const stride = Math.ceil(rowBytes / align) * align;
-    return stride * height;
+    const align = layout.alignment > 0 ? layout.alignment : 1;
+    /* Keep the view large enough even when rowLength < width: WebGL will
+     * report the invalid state, but the marshaller must not under-size first. */
+    const rowLength = layout.rowLength > 0 ? Math.max(width, layout.rowLength) : width;
+    const rowStride = Math.ceil(rowLength * pixelBytes / align) * align;
+    const imageHeight = is3D && layout.imageHeight > 0 ? Math.max(height, layout.imageHeight) : height;
+    const imageStride = rowStride * imageHeight;
+    const skipImages = is3D ? layout.skipImages : 0;
+    return skipImages * imageStride + layout.skipRows * rowStride + layout.skipPixels * pixelBytes +
+        imageStride * depth;
 }
 
 /* The view GL wants for a pixel transfer of `type`. WebGL checks the array
@@ -1125,10 +1133,11 @@ export class SDLopHost {
                      * name a live object is GL_INVALID_VALUE, which WebGL
                      * cannot be asked for because it throws instead) */
                     error: 0,
-                    /* glPixelStorei state: rows of uploaded and read-back
-                     * images are padded to these (GL's defaults are 4) */
-                    pack: 4,
-                    unpack: 4,
+                    /* Pixel transfer layouts mirror the ES pixel-store state;
+                     * WebGL applies these values while the marshaller sizes the
+                     * typed-array view that backs each C pointer. */
+                    pack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 },
+                    unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
                 });
                 host.contexts.get(id).lifecycle =
                     new GLLifecycle(host.contexts.get(id).handles);
@@ -1215,13 +1224,23 @@ export class SDLopHost {
                  * app's active unit *and* unit 0 both have to come back */
                 const activeTexture = g.getParameter(g.ACTIVE_TEXTURE);
                 const activeTextureBinding = g.getParameter(g.TEXTURE_BINDING_2D);
+                const unpackPnames = [g.UNPACK_ALIGNMENT];
+                if (entry.webglMajor >= 2) {
+                    unpackPnames.push(
+                        g.UNPACK_ROW_LENGTH, g.UNPACK_SKIP_ROWS, g.UNPACK_SKIP_PIXELS,
+                        g.UNPACK_IMAGE_HEIGHT, g.UNPACK_SKIP_IMAGES);
+                }
+                for (let i = unpackPnames.length - 1; i >= 0; i--) {
+                    if (!Number.isInteger(unpackPnames[i])) unpackPnames.splice(i, 1);
+                }
                 g.activeTexture(g.TEXTURE0);
                 const unit0Texture = g.getParameter(g.TEXTURE_BINDING_2D);
                 const caps = [g.DEPTH_TEST, g.BLEND, g.SCISSOR_TEST, g.CULL_FACE, g.STENCIL_TEST];
                 entry.present = {
                     program: g.getParameter(g.CURRENT_PROGRAM),
                     viewport: g.getParameter(g.VIEWPORT),
-                    unpack: g.getParameter(g.UNPACK_ALIGNMENT),
+                    unpack: unpackPnames.map((pname) => [pname, g.getParameter(pname)]),
+                    unpackLayout: { ...entry.unpack },
                     activeTexture,
                     activeTextureBinding,
                     unit0Texture,
@@ -1236,7 +1255,13 @@ export class SDLopHost {
                     g.disable(cap);
                 }
                 g.colorMask(true, true, true, true);
-                g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+                for (const [pname] of entry.present.unpack) {
+                    g.pixelStorei(pname, pname === g.UNPACK_ALIGNMENT ? 4 : 0);
+                }
+                Object.assign(entry.unpack, {
+                    alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0,
+                    imageHeight: 0, skipImages: 0,
+                });
                 host.currentContext = id;
                 return 1;
             },
@@ -1266,7 +1291,10 @@ export class SDLopHost {
                     g.bindTexture(g.TEXTURE_2D, state.activeTextureBinding);
                 }
                 g.viewport(state.viewport[0], state.viewport[1], state.viewport[2], state.viewport[3]);
-                g.pixelStorei(g.UNPACK_ALIGNMENT, state.unpack);
+                for (const [pname, value] of state.unpack) {
+                    g.pixelStorei(pname, value);
+                }
+                Object.assign(entry.unpack, state.unpackLayout);
                 g.colorMask(state.colorMask[0], state.colorMask[1], state.colorMask[2], state.colorMask[3]);
                 for (const [cap, enabled] of state.caps) {
                     if (enabled) {
@@ -1473,14 +1501,27 @@ export class SDLopHost {
                 return 1;
             }
             if (name === "glPixelStorei") {
-                /* the alignment decides how the pixel transfers below are
-                 * sized: glPixelStorei(GL_UNPACK_ALIGNMENT, 1) means "rows are
-                 * tightly packed", the default 4 means they are not */
-                const value = args[1] > 0 ? args[1] : 1;
-                if (args[0] === GL_UNPACK_ALIGNMENT) {
-                    rendering.unpack = value;
-                } else if (args[0] === GL_PACK_ALIGNMENT) {
-                    rendering.pack = value;
+                const [pname, value] = args;
+                if (pname === GL_UNPACK_ALIGNMENT || pname === GL_PACK_ALIGNMENT) {
+                    /* Invalid alignments are rejected by WebGL; don't let them
+                     * corrupt the marshaller's last valid layout. */
+                    if (value === 1 || value === 2 || value === 4 || value === 8) {
+                        (pname === GL_UNPACK_ALIGNMENT ? rendering.unpack : rendering.pack).alignment = value;
+                    }
+                } else if (rendering.webglMajor >= 2 && value >= 0) {
+                    const packState = rendering.pack;
+                    const unpackState = rendering.unpack;
+                    switch (pname) {
+                    case GL_PACK_ROW_LENGTH: packState.rowLength = value; break;
+                    case GL_PACK_SKIP_ROWS: packState.skipRows = value; break;
+                    case GL_PACK_SKIP_PIXELS: packState.skipPixels = value; break;
+                    case GL_UNPACK_ROW_LENGTH: unpackState.rowLength = value; break;
+                    case GL_UNPACK_SKIP_ROWS: unpackState.skipRows = value; break;
+                    case GL_UNPACK_SKIP_PIXELS: unpackState.skipPixels = value; break;
+                    case GL_UNPACK_IMAGE_HEIGHT: unpackState.imageHeight = value; break;
+                    case GL_UNPACK_SKIP_IMAGES: unpackState.skipImages = value; break;
+                    default: break;
+                    }
                 }
             }
             const result = call(...args);
@@ -1862,7 +1903,7 @@ export class SDLopHost {
             const format = args[last - 2];
             const type = args[last - 1];
             const bytes = pixelsPtr
-                ? paddedImageSize(width, height, pixelSize(format, type), rendering.unpack) * Math.max(0, depth)
+                ? pixelTransferSize(width, height, depth, pixelSize(format, type), rendering.unpack, is3D)
                 : 0;
             copy[last] = pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null;
             return call(...copy);
@@ -1888,7 +1929,7 @@ export class SDLopHost {
         }
         case "readpixels": {
             const [x, y, width, height, format, type, pixelsPtr] = args;
-            const bytes = paddedImageSize(width, height, pixelSize(format, type), rendering.pack);
+            const bytes = pixelTransferSize(width, height, 1, pixelSize(format, type), rendering.pack);
             ctx.readPixels(x, y, width, height, format, type,
                 pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null);
             return 0;

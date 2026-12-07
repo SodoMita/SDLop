@@ -56,7 +56,12 @@ typedef char GLchar;
 #define GL_NEAREST 0x2600
 #define GL_RGBA 0x1908
 #define GL_RGBA4 0x8056 /* the only RGBA renderbuffer format WebGL1 has */
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#define GL_UNPACK_SKIP_ROWS 0x0CF3
+#define GL_UNPACK_SKIP_PIXELS 0x0CF4
 #define GL_UNPACK_ALIGNMENT 0x0CF5
+#define GL_UNPACK_SKIP_IMAGES 0x806D
+#define GL_UNPACK_IMAGE_HEIGHT 0x806E
 #define GL_ARRAY_BUFFER 0x8892
 #define GL_ELEMENT_ARRAY_BUFFER 0x8893
 #define GL_STATIC_DRAW 0x88E4
@@ -79,6 +84,9 @@ typedef char GLchar;
 #define GL_TEXTURE_BINDING_2D 0x8069
 #define GL_DEPTH_WRITEMASK 0x0B72
 #define GL_ALIASED_LINE_WIDTH_RANGE 0x846E
+#define GL_PACK_ROW_LENGTH 0x0D02
+#define GL_PACK_SKIP_ROWS 0x0D03
+#define GL_PACK_SKIP_PIXELS 0x0D04
 #define GL_PACK_ALIGNMENT 0x0D05
 #define GL_RGB 0x1907
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8CD0
@@ -593,6 +601,36 @@ int main(void)
     CHECK(layer_type == 0, "texture layer attachment is detached (object type 0x%04X)", (unsigned)layer_type);
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     gl.DeleteFramebuffers(1, &layer_fbo);
+
+    /* ES 3 unpack row/image strides and skips enlarge the source span passed
+     * to WebGL. Without matching marshalling these otherwise valid uploads are
+     * rejected because the typed-array view ends before the selected pixels. */
+    static const unsigned char unpack_2d[52] = { 0 };
+    GLuint unpack_tex = 0;
+    gl.GenTextures(1, &unpack_tex);
+    gl.BindTexture(GL_TEXTURE_2D, unpack_tex);
+    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 4);
+    gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, unpack_2d);
+    CHECK(gl.GetError() == GL_NO_ERROR, "2D upload honors unpack row length and skips");
+
+    GLint unpack_state = 0;
+    gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &unpack_state);
+    CHECK(unpack_state == 4, "GL_UNPACK_ROW_LENGTH = %d (want 4)", (int)unpack_state);
+    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 3);
+    gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 3);
+    gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 1);
+    static const unsigned char unpack_3d[124] = { 0 };
+    gl.TexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 2, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, unpack_3d);
+    CHECK(gl.GetError() == GL_NO_ERROR, "3D upload honors unpack row/image strides and skips");
+
+    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+    gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
+    gl.DeleteTextures(1, &unpack_tex);
     gl.DeleteTextures(1, &tex3d);
 
     /* --- shaders and program ------------------------------------------ */
@@ -869,6 +907,11 @@ int main(void)
         SDL_Surface *surface = SDL_GetWindowSurface(window);
         CHECK(surface != NULL, "SDL_GetWindowSurface on a GL window: %s", SDL_GetError());
         if (surface) {
+            gl.PixelStorei(GL_UNPACK_ROW_LENGTH, surface->w + 4);
+            gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+            gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+            gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, surface->h + 4);
+            gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 1);
             CHECK(SDL_FillSurfaceRect(surface, NULL, SDL_MapSurfaceRGBA(surface, 255, 0, 255, 255)),
                   "fill the window surface with magenta");
             CHECK(SDL_UpdateWindowSurface(window), "SDL_UpdateWindowSurface: %s", SDL_GetError());
@@ -878,6 +921,8 @@ int main(void)
         }
 
         GLint current_program = -1, bound_texture = -1, bound_buffer = -1, unpack = -1, attrib_enabled = -1;
+        GLint unpack_row_length = -1, unpack_skip_rows = -1, unpack_skip_pixels = -1;
+        GLint unpack_image_height = -1, unpack_skip_images = -1;
         GLint active_texture = -1, unit0_texture = -1;
         GLint viewport[4] = { -1, -1, -1, -1 };
         gl.GetIntegerv(GL_CURRENT_PROGRAM, &current_program);
@@ -888,6 +933,11 @@ int main(void)
         gl.ActiveTexture(GL_TEXTURE1);                         /* the app's again */
         gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound_buffer);
         gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
+        gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &unpack_row_length);
+        gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &unpack_skip_rows);
+        gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &unpack_skip_pixels);
+        gl.GetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &unpack_image_height);
+        gl.GetIntegerv(GL_UNPACK_SKIP_IMAGES, &unpack_skip_images);
         gl.GetIntegerv(GL_VIEWPORT, viewport);
         gl.GetVertexAttribiv((GLuint)pos_loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attrib_enabled);
 
@@ -910,12 +960,25 @@ int main(void)
               "the app's ARRAY_BUFFER binding survives a present (%d, want %u)",
               (int)bound_buffer, (unsigned)vbo);
         CHECK(unpack == 1, "the app's unpack alignment survives a present (%d, want 1)", (int)unpack);
+        if (surface) {
+            CHECK(unpack_row_length == surface->w + 4 && unpack_skip_rows == 1 && unpack_skip_pixels == 1 &&
+                      unpack_image_height == surface->h + 4 && unpack_skip_images == 1,
+                  "the present preserves WebGL2 unpack row/image layout state "
+                  "(row=%d rows=%d pixels=%d image=%d images=%d)",
+                  (int)unpack_row_length, (int)unpack_skip_rows, (int)unpack_skip_pixels,
+                  (int)unpack_image_height, (int)unpack_skip_images);
+        }
         CHECK(attrib_enabled == 1,
               "the app's enabled vertex attrib array is still enabled after a present (%d)",
               (int)attrib_enabled);
         CHECK(gl.GetError() == GL_NO_ERROR,
               "the GL calls after a present reach the app's context and raise nothing");
         gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+        gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
 
         /* The blit is a full-screen quad, so the app's own enables and masks
          * must not cut it: paint the frame black, then present with a one-pixel
@@ -1123,6 +1186,22 @@ int main(void)
         CHECK(gl.GetError() == GL_NO_ERROR, "3x2 RGBA read-back with the default pack alignment");
         CHECK(wide[0] > 200, "read-back row 0 red = %u", (unsigned)wide[0]);
         CHECK(wide[3 * 4] > 200, "read-back row 1 red = %u", (unsigned)wide[3 * 4]);
+
+        unsigned char skipped_readback[52];
+        memset(skipped_readback, 0xAA, sizeof(skipped_readback));
+        gl.PixelStorei(GL_PACK_ROW_LENGTH, 4);
+        gl.PixelStorei(GL_PACK_SKIP_ROWS, 1);
+        gl.PixelStorei(GL_PACK_SKIP_PIXELS, 1);
+        gl.ReadPixels(0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, skipped_readback);
+        CHECK(gl.GetError() == GL_NO_ERROR, "read-back honors pack row length and skips");
+        CHECK(skipped_readback[0] == 0xAA && skipped_readback[19] == 0xAA,
+              "pack skips leave the leading memory untouched");
+        CHECK(skipped_readback[20] > 200 && skipped_readback[36] > 200,
+              "pack layout writes pixels at the requested row offsets (%u, %u)",
+              (unsigned)skipped_readback[20], (unsigned)skipped_readback[36]);
+        gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+        gl.PixelStorei(GL_PACK_SKIP_ROWS, 0);
+        gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0);
     }
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
