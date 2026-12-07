@@ -245,6 +245,18 @@ if(SDLOP_WEB_BUILD)
     add_test(NAME test_web_webgpu
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_webgpu_mock_test.mjs test_web_webgpu.wasm)
+    add_executable(test_web_webgpu_compute tests/test_web_webgpu_compute.c)
+    set_target_properties(test_web_webgpu_compute PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_webgpu_compute PRIVATE sdlop)
+    target_include_directories(test_web_webgpu_compute PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_webgpu_compute PRIVATE -UNDEBUG)
+    target_link_options(test_web_webgpu_compute PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    # Exercise real compute dispatch, storage binding, GPU buffer copy, and
+    # asynchronous map readback in the browser (the Node test uses mocks).
+    add_test(NAME test_web_webgpu_compute_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_webgpu_compute.wasm --timeout 60)
     # test_ring is a pure container test: it never touches the video driver, so
     # the module has no sdlop_web_entry. Export the plain C entry point so the
     # runner can call it directly.
@@ -336,7 +348,7 @@ if(SDLOP_WEB_BUILD)
                      --module test_web_block.wasm --alive 2 --finish --timeout 60)
     set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
                          test_web_rate_browser test_web_dom_sleep_browser
-                         test_web_block_browser PROPERTIES TIMEOUT 180)
+                         test_web_block_browser test_web_webgpu_compute_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)

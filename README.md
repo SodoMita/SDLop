@@ -584,7 +584,9 @@ timeout requires the `TimedWaitAny` instance feature and a JSPI-capable browser;
 without JSPI, use callbacks instead. See `examples/webgpu_triangle.c` for a
 callback-driven render loop; its browser CTest requires successful pipeline setup
 and at least one submitted frame. `tests/test_web_webgpu.c` plus
-`tests/web/run_webgpu_mock_test.mjs` provide a Node mock integration check. The
+`tests/web/run_webgpu_mock_test.mjs` provide a Node mock integration check, while
+`test_web_webgpu_compute_browser` runs an actual compute dispatch, storage binding,
+buffer copy, and asynchronous map readback in Chromium. The
 `test_webgpu_api_coverage` CTest verifies that the bridge still defines every
 upstream API symbol; the wasm integration test resolves every symbol through
 `wgpuGetProcAddress()` as well.
