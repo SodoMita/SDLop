@@ -701,13 +701,23 @@ reactor** and talks to the page through a small, explicit ABI:
 | toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
 | C <-> JS contract | `src/video/web/sdlop_web_host.h` | 27 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
-| GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
+| GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | WebGL 1 / GLES 2 and WebGL 2 / GLES 3 context selection plus the declared GL entry points are wasm imports from module `gl`; the generator emits C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
 | WebGPU C API | `include/webgpu/webgpu.h`, `src/video/web/sdlop_webgpu.c` | thin ownership/descriptor adapter for the vendored upstream API: all 202 exported entry points are present and proc-address tested; of those, 139 are written out and the other 63 are `DEFINE_OBJECT_REFS` / `DEFINE_LABEL` expansions. GPU work stays in the browser |
 | WebGPU host bridge | `web/webgpu.mjs`, `src/video/web/sdlop_webgpu_host.h` | the `wgpu` wasm import module forwards to `navigator.gpu` and translates descriptors through a little-endian binary ABI; it does not implement a GPU backend or pull in a native WebGPU runtime |
 | WebGPU tables | `src/video/web/webgpu.json`, `tools/gen_webgpu.py` | generates numeric enums, proc lookup names and the shared limit-field order from the pinned upstream spec |
 | JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL/WebGPU wiring and DOM input |
 | static keymap | `src/SDL_keyboard_web.c` | US layout table; no xkbcommon on the web |
+
+The browser driver selects WebGL 1 for the GLES 2 baseline and WebGL 2 when an
+ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
+request fails rather than silently becoming WebGL 1 when the browser cannot
+create it. The WebGL 2 entry-point set includes VAOs, 3D textures, indexed
+queries, draw buffers, framebuffer blits/multisampling, integer uniforms, integer vertex-attrib
+pointers, and buffer bindings; use `SDL_GL_GetProcAddress()` for these
+symbols just like the GLES 2 entry points. The software-surface presenter uses
+GLES 2-compatible shaders, reusing an existing app context on a GL window or
+creating a WebGL 1 context for a software-only window.
 
 #### WebGPU
 
@@ -1159,11 +1169,9 @@ Notes:
   object alive: an attached shader and the current program stay valid (and keep
   rendering) until they are detached / no longer current, exactly as in
   Chromium. Buffers, textures, framebuffers and renderbuffers die on the spot;
-* an ES 3 request fails. The generated entry-point table is OpenGL ES 2.0, so
-  a WebGL 2 context would report a version whose API (`glGenVertexArrays`,
-  `glTexImage3D`, ...) the build does not have: the driver says so and never
-  asks the page for a `webgl2` context, rather than advertising a level it
-  cannot serve;
+* ES 3.0 requests select WebGL 2 and the generated entry-point table includes
+  the exposed ES 3.0 APIs; unsupported profiles or versions above ES 3.0 fail
+  explicitly instead of silently creating a lower-level WebGL context;
 * strings the library hands the page - window titles, `SDL_OpenURL` - are
   copied into the runtime's fixed 4096-byte arena with a bound, so a long title
   is truncated instead of running off the end of it;

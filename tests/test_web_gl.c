@@ -49,6 +49,8 @@ typedef char GLchar;
 #define GL_FLOAT 0x1406
 #define GL_TRIANGLE_STRIP 0x0005
 #define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE_3D 0x806F
+#define GL_RGBA8 0x8058
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_NEAREST 0x2600
@@ -242,6 +244,11 @@ typedef void (*PFN_glDepthFunc)(GLenum);
 typedef void (*PFN_glScissor)(GLint, GLint, GLsizei, GLsizei);
 typedef void (*PFN_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
 typedef void (*PFN_glActiveTexture)(GLenum);
+typedef void (*PFN_glGenVertexArrays)(GLsizei, GLuint *);
+typedef void (*PFN_glBindVertexArray)(GLuint);
+typedef GLboolean (*PFN_glIsVertexArray)(GLuint);
+typedef void (*PFN_glDeleteVertexArrays)(GLsizei, const GLuint *);
+typedef void (*PFN_glTexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
 
 /* one struct so a missing entry point is one check, not forty */
 typedef struct
@@ -323,6 +330,11 @@ typedef struct
     PFN_glScissor Scissor;
     PFN_glColorMask ColorMask;
     PFN_glActiveTexture ActiveTexture;
+    PFN_glGenVertexArrays GenVertexArrays;
+    PFN_glBindVertexArray BindVertexArray;
+    PFN_glIsVertexArray IsVertexArray;
+    PFN_glDeleteVertexArrays DeleteVertexArrays;
+    PFN_glTexImage3D TexImage3D;
 } GL;
 
 static bool resolve_gl(GL *gl)
@@ -409,6 +421,11 @@ static bool resolve_gl(GL *gl)
         { "glScissor", (void **)&gl->Scissor },
         { "glColorMask", (void **)&gl->ColorMask },
         { "glActiveTexture", (void **)&gl->ActiveTexture },
+        { "glGenVertexArrays", (void **)&gl->GenVertexArrays },
+        { "glBindVertexArray", (void **)&gl->BindVertexArray },
+        { "glIsVertexArray", (void **)&gl->IsVertexArray },
+        { "glDeleteVertexArrays", (void **)&gl->DeleteVertexArrays },
+        { "glTexImage3D", (void **)&gl->TexImage3D },
     };
     bool ok = true;
     for (size_t i = 0; i < SDL_arraysize(entries); i++) {
@@ -449,27 +466,41 @@ static GLuint compile(GL *gl, GLenum type, const char *source)
 int main(void)
 {
     static const char *vs =
-        "attribute vec2 p; attribute vec2 uv; varying vec2 vuv; uniform mat4 mvp;"
+        "#version 300 es\n"
+        "in vec2 p; in vec2 uv; out vec2 vuv; uniform mat4 mvp;"
         "void main() { vuv = uv; gl_Position = mvp * vec4(p, 0.0, 1.0); }";
     static const char *fs =
-        "precision mediump float; varying vec2 vuv; uniform sampler2D t;"
+        "#version 300 es\n"
+        "precision mediump float; in vec2 vuv; out vec4 fragColor; uniform sampler2D t;"
         "uniform float tint;"
-        "void main() { gl_FragColor = texture2D(t, vuv) * tint; }";
+        "void main() { fragColor = texture(t, vuv) * tint; }";
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         LOGF("FAIL: SDL_Init: %s", SDL_GetError());
         return 1;
     }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_Window *window = SDL_CreateWindow("web gl resources", 128, 96, SDL_WINDOW_OPENGL);
     SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
     if (!window || !context) {
-        /* no GL here (node: the dummy driver has none): the WebGL object model
-         * is what this test is about, and there is nothing to check */
-        LOGF("test_web_gl: skipped (no GL context: %s)", SDL_GetError());
+        /* Node has no DOM and intentionally uses the dummy driver; a browser
+         * with the web video driver must not silently skip a failed WebGL2
+         * request, since that would hide a downgrade to WebGL1. */
+        const char *driver = SDL_GetCurrentVideoDriver();
+        const bool browser_web = driver && SDL_strcmp(driver, "web") == 0;
+        LOGF("test_web_gl: %s (no WebGL2 context: %s)", browser_web ? "FAIL" : "skipped", SDL_GetError());
+        if (browser_web) {
+            failures++;
+        }
         if (window) {
             SDL_DestroyWindow(window);
         }
         SDL_Quit();
+        if (failures) {
+            return 1;
+        }
         LOGF("test_web_gl: PASS");
         return 0;
     }
@@ -484,6 +515,28 @@ int main(void)
         LOGF("test_web_gl: FAIL (%d checks)", failures);
         return 1;
     }
+
+    const char *version = (const char *)gl.GetString(0x1F02 /* GL_VERSION */);
+    CHECK(version && SDL_strncmp(version, "OpenGL ES 3.0", 13) == 0,
+          "WebGL2 context did not expose an OpenGL ES 3.0 version string: %s", version ? version : "(null)");
+
+    /* ES3/WebGL2-only objects and 3D texture allocation prove this was not a
+     * WebGL1 context with only a larger advertised version. */
+    GLuint vao = 0;
+    gl.GenVertexArrays(1, &vao);
+    CHECK(vao != 0, "vertex array name generation failed");
+    gl.BindVertexArray(vao);
+    CHECK(gl.IsVertexArray(vao), "bound vertex array object is not recognized");
+    gl.BindVertexArray(0);
+    gl.DeleteVertexArrays(1, &vao);
+    CHECK(!gl.IsVertexArray(vao), "deleted vertex array is still live");
+
+    GLuint tex3d = 0;
+    gl.GenTextures(1, &tex3d);
+    gl.BindTexture(GL_TEXTURE_3D, tex3d);
+    gl.TexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    CHECK(gl.GetError() == GL_NO_ERROR, "3D texture allocation produced a GL error");
+    gl.DeleteTextures(1, &tex3d);
 
     /* --- shaders and program ------------------------------------------ */
     GLuint vsh = compile(&gl, GL_VERTEX_SHADER, vs);

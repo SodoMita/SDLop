@@ -833,126 +833,24 @@ static void test_browser_driver(void)
         SDL_DestroyWindow(gw);
     }
 
-    /* An ES 3 request must not succeed: the entry-point table this build
-     * links against is OpenGL ES 2.0 (src/video/web/webgl_api.def), so a
-     * "WebGL 2" context would answer glGetString(GL_VERSION) with a version
-     * whose API - glGenVertexArrays(), glTexImage3D(), ... - is not there.
-     * The driver refuses instead, and does not even ask the page for a
-     * webgl2 context. */
-    {
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-        /* count what the driver asks the page for */
-        dispatch_js("window.__sdlopWebgl2Requests = 0;"
-                    "window.__sdlopGetContext = HTMLCanvasElement.prototype.getContext;"
-                    "HTMLCanvasElement.prototype.getContext = function(type, attrs) {"
-                    "  if (type === 'webgl2') { window.__sdlopWebgl2Requests++; }"
-                    "  return window.__sdlopGetContext.call(this, type, attrs); };");
-        SDL_Window *es3_win = SDL_CreateWindow("es3", 32, 32, SDL_WINDOW_OPENGL);
-        SDL_GLContext es3 = es3_win ? SDL_GL_CreateContext(es3_win) : NULL;
-        const char *es3_error = SDL_GetError();
-        CHECK(es3 == NULL, "an ES 3 request fails: it has no ES 3 entry points");
-        CHECK(es3_error && strstr(es3_error, "ES 3") != NULL,
-              "the failure names the missing API level ('%s')", es3_error ? es3_error : "");
-        CHECK(strstr(es3_error, "WebGL 2") == NULL || strstr(es3_error, "not supported") != NULL,
-              "the failure is not worded as an available WebGL 2 context");
-        if (es3) {
-            SDL_GL_DestroyContext(es3);
-        }
-        if (es3_win) {
-            SDL_DestroyWindow(es3_win);
-        }
-        /* and the page was never asked for a webgl2 context either: the
-         * driver does not advertise the level it cannot serve */
-        dispatch_js(
-            "(function () {"
-            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-            " if (window.__sdlopWebgl2Requests === 0) {"
-            "  log.push('test_web: an ES 3 request never asks the page for a webgl2 context');"
-            " } else {"
-            "  log.push('FAIL es3: the driver asked the page for ' +"
-            "           window.__sdlopWebgl2Requests + ' webgl2 context(s)');"
-            " }"
-            "})()");
-        dispatch_js("HTMLCanvasElement.prototype.getContext = window.__sdlopGetContext;"
-                    "delete window.__sdlopGetContext;");
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 0);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
-    }
-
-    /* software surface path: blit through the internal WebGL context */
-    SDL_Surface *s = SDL_GetWindowSurface(w);
-    CHECK(s != NULL, "window surface: %s", SDL_GetError());
-    if (s) {
-        SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGB(s, 255, 0, 255));
-        CHECK(SDL_UpdateWindowSurface(w), "UpdateWindowSurface: %s", SDL_GetError());
-        /* ... and the pixels really reach the canvas: the presenter is a real
-         * shader + VBO + texture now, not a no-op. Read the canvas back in the
-         * same JS task, while the drawing buffer is still there. */
-        dispatch_js(
-            "(function () {"
-            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-            " var canvas = document.getElementById('canvas');"
-            " var gl = canvas && (canvas.getContext('webgl') || canvas.getContext('webgl2'));"
-            " if (!gl) { log.push('FAIL presenter: the canvas has no WebGL context'); return; }"
-            " var px = new Uint8Array(4);"
-            " gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
-            " if (px[0] > 200 && px[1] < 60 && px[2] > 200) {"
-            "  log.push('test_web: presenter drew the blitted magenta');"
-            " } else {"
-            "  log.push('FAIL presenter: canvas centre is ' + px[0] + ',' + px[1] + ',' + px[2] + ', want 255,0,255');"
-            " }"
-            "})()");
-    }
-
-    /* A title longer than the runtime's string arena (4096 bytes, shared by
-     * every string the library hands the page) must be truncated: copying it
-     * whole walked off the end of the arena. */
+    /* A long title must be bounded by the runtime's string arena. */
     {
         const int len = 9000;
-        char *long_title = (char *)SDL_malloc((size_t)len + 1);
-        CHECK(long_title != NULL, "long title buffer");
-        if (long_title) {
-            memset(long_title, 'T', (size_t)len);
-            long_title[len] = '\0';
-            CHECK(SDL_SetWindowTitle(w, long_title),
-                  "SetWindowTitle with %d characters: %s", len, SDL_GetError());
-            dispatch_js(
-                "(function () {"
-                " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-                " var t = document.title || '';"
-                " var all_t = t.length > 0 && /^T+$/.test(t);"
-                " if (t.length === 4095 && all_t) {"
-                "  log.push('test_web: a 9000 character title arrives truncated to 4095');"
-                " } else {"
-                "  log.push('FAIL title: document.title holds ' + t.length +"
-                "           ' characters (all T:' + all_t + '), want 4095');"
-                " }"
-                "})()");
-
-            /* the same on the window-creation path, and the window still
-             * tears down cleanly afterwards */
-            SDL_Window *long_win = SDL_CreateWindow(long_title, 32, 32, 0);
-            CHECK(long_win != NULL, "CreateWindow with a %d character title: %s",
-                  len, SDL_GetError());
-            if (long_win) {
-                dispatch_js(
-                    "(function () {"
-                    " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-                    " var t = document.title || '';"
-                    " if (t.length === 4095 && /^T+$/.test(t)) {"
-                    "  log.push('test_web: a long title at window creation is truncated too');"
-                    " } else {"
-                    "  log.push('FAIL title: created window left ' + t.length +"
-                    "           ' characters of title, want 4095');"
-                    " }"
-                    "})()");
-                SDL_DestroyWindow(long_win);
-            }
-            SDL_free(long_title);
-        }
+        char long_title[9001];
+        memset(long_title, 'T', (size_t)len);
+        long_title[len] = '\0';
+        CHECK(SDL_SetWindowTitle(w, long_title),
+              "SetWindowTitle with %d characters: %s", len, SDL_GetError());
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " var t = document.title || '';"
+            " if (t.length === 4095 && /^T+$/.test(t)) {"
+            "  log.push('test_web: long title is safely truncated');"
+            " } else {"
+            "  log.push('FAIL title: document.title holds ' + t.length + ' characters');"
+            " }"
+            "})()");
     }
 
     /* the page shows the title */

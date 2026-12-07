@@ -212,3 +212,45 @@ glIsFramebuffer|GLboolean|GLuint framebuffer|plain
 glIsRenderbuffer|GLboolean|GLuint renderbuffer|plain
 glReadPixels|void|GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels|readpixels
 glRenderbufferStorage|void|GLenum target, GLenum internalformat, GLsizei width, GLsizei height|plain
+
+# --- WebGL 2 / OpenGL ES 3.0 --------------------------------------------
+# ES 3 contexts are requested with SDL_GL_CONTEXT_MAJOR_VERSION >= 3. These
+# entry points map to WebGL 2 APIs. They are not a substitute for the ES 2 API
+# level check: WebGL 1 methods missing at runtime are reported once by name.
+glBindVertexArray|void|GLuint array|plain
+glDeleteVertexArrays|void|GLsizei n, const GLuint *arrays|deleten
+glGenVertexArrays|void|GLsizei n, GLuint *arrays|gen:n
+glIsVertexArray|GLboolean|GLuint array|plain
+glTexImage3D|void|GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void *pixels|teximage3d
+glTexSubImage3D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void *pixels|texsubimage3d
+glCopyTexSubImage3D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height|plain
+glTexStorage2D|void|GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height|plain
+glTexStorage3D|void|GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth|plain
+glFramebufferTextureLayer|void|GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer|plain
+glDrawBuffers|void|GLsizei n, const GLenum *bufs|enumarray
+glReadBuffer|void|GLenum src|plain
+glBlitFramebuffer|void|GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter|plain
+glRenderbufferStorageMultisample|void|GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height|plain
+glVertexAttribIPointer|void|GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer|plain
+glGetStringi|const GLubyte *|GLenum name, GLuint index|getstringi
+glGetIntegeri_v|void|GLenum target, GLuint index, GLint *data|intparami
+glBindBufferBase|void|GLenum target, GLuint index, GLuint buffer|plain
+glBindBufferRange|void|GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size|plain
+glUniform1ui|void|GLint location, GLuint v0|plain
+glUniform2ui|void|GLint location, GLuint v0, GLuint v1|plain
+glUniform3ui|void|GLint location, GLuint v0, GLuint v1, GLuint v2|plain
+glUniform4ui|void|GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3|plain
+glUniform1uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:1u
+glUniform2uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:2u
+glUniform3uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:3u
+glUniform4uiv|void|GLint location, GLsizei count, const GLuint *value|uniformv:4u
+glClearBufferfv|void|GLenum buffer, GLint drawbuffer, const GLfloat *value|uniformclear:f
+
+glClearBufferiv|void|GLenum buffer, GLint drawbuffer, const GLint *value|uniformclear:i
+glClearBufferuiv|void|GLenum buffer, GLint drawbuffer, const GLuint *value|uniformclear:u
+glClearBufferfi|void|GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil|plain
+glGetUniformBlockIndex|GLuint|GLuint program, const GLchar *uniformBlockName|plainstr
+glUniformBlockBinding|void|GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding|plain
+glGetActiveUniformBlockiv|void|GLuint program, GLuint uniformBlockIndex, GLenum pname, GLint *params|getblockparam
+glGetUniformIndices|void|GLuint program, GLsizei uniformCount, const GLchar *const *uniformNames, GLuint *uniformIndices|getuniformindices
+glGetActiveUniformsiv|void|GLuint program, GLsizei uniformCount, const GLuint *uniformIndices, GLenum pname, GLint *params|getactiveuniforms

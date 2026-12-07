@@ -29,7 +29,9 @@ typedef struct WebWindowData
     int host;          /* canvas handle, >= 0 */
     bool owns_canvas;  /* created by us (extra windows) */
     int gl_context;    /* app's WebGL context, 0 if none */
+    int gl_major;      /* requested GL ES major for selecting compatible blit shaders */
     int sw_context;    /* internal context for software blits */
+    bool sw_context_is_app; /* WebGL2 canvas already has the app's context */
     bool sw_gl_ready;  /* shader/attribs uploaded */
     GLuint sw_tex;
     GLuint sw_prog;
@@ -657,7 +659,7 @@ static void web_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
          * belong to that context and must not outlive it */
         SDLOP_WebGLStringRelease(d->gl_context);
     }
-    if (d->sw_context) {
+    if (d->sw_context && !d->sw_context_is_app) {
         sdlop_host_gl_destroy(d->sw_context);
     }
     const bool was_screen = web_is_screen_window(window);
@@ -823,10 +825,9 @@ static bool web_CreateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *w
 #define SW_ATTRIB_POS 0
 #define SW_ATTRIB_UV 1
 
-/* Create the presenter's context handle - the canvas has exactly one WebGL
- * context, so this is a second name for the one an app may be drawing with -
- * and make it current. Nothing is drawn with it yet: the resources are created
- * inside the app-state save/restore of the blit itself. */
+/* Acquire the presenter's context (or reuse the app's existing one; a canvas
+ * has exactly one WebGL context) and make it current. Nothing is drawn with it
+ * yet: resources are created inside the app-state save/restore of the blit. */
 static bool sw_ensure_gl(SDL_Window *window)
 {
     WebWindowData *d = (WebWindowData *)window->driverdata;
@@ -834,10 +835,19 @@ static bool sw_ensure_gl(SDL_Window *window)
         return SDL_SetError("No window data");
     }
     if (!d->sw_context) {
-        d->sw_context = sdlop_host_gl_create(d->host, 1 /* WebGL1 is enough */, 0, 0, 0, 0);
-        if (d->sw_context <= 0) {
-            d->sw_context = 0;
-            return SDL_SetError("WebGL context creation failed for software rendering");
+        if (d->gl_context) {
+            /* A canvas cannot be both WebGL1 and WebGL2. Reuse the app's
+             * context (and its object-name registry) for the software blitter
+             * instead of trying to acquire a second context type. */
+            d->sw_context = d->gl_context;
+            d->sw_context_is_app = true;
+        } else {
+            d->sw_context = sdlop_host_gl_create(d->host, 1 /* WebGL1 is enough */, 0, 0, 0, 0);
+            if (d->sw_context <= 0) {
+                d->sw_context = 0;
+                return SDL_SetError("WebGL context creation failed for software rendering");
+            }
+            d->sw_context_is_app = false;
         }
         d->sw_gl_ready = false;
     }
@@ -851,10 +861,15 @@ static bool sw_ensure_gl(SDL_Window *window)
  * with the app's GL state saved, so the bindings it makes are not the app's. */
 static bool sw_create_resources(WebWindowData *d)
 {
-    static const char *vs = "attribute vec2 p; attribute vec2 uv; varying vec2 vuv; void main() { vuv = uv; gl_Position = vec4(p, 0.0, 1.0); }";
+    static const char *vs_es2 = "attribute vec2 p; attribute vec2 uv; varying vec2 vuv; void main() { vuv = uv; gl_Position = vec4(p, 0.0, 1.0); }";
+    static const char *fs_es2 = "precision mediump float; varying vec2 vuv; uniform sampler2D t; void main() { vec4 c = texture2D(t, vuv); gl_FragColor = vec4(c.b, c.g, c.r, 1.0); }";
+    static const char *vs_es3 = "#version 300 es\nin vec2 p; in vec2 uv; out vec2 vuv; void main() { vuv = uv; gl_Position = vec4(p, 0.0, 1.0); }";
     /* the window surface is ARGB8888, which little-endian memory stores as
      * B,G,R,A bytes: sample and swap back so red stays red */
-    static const char *fs = "precision mediump float; varying vec2 vuv; uniform sampler2D t; void main() { vec4 c = texture2D(t, vuv); gl_FragColor = vec4(c.b, c.g, c.r, 1.0); }";
+    static const char *fs_es3 = "#version 300 es\nprecision mediump float; in vec2 vuv; out vec4 fragColor; uniform sampler2D t; void main() { vec4 c = texture(t, vuv); fragColor = vec4(c.b, c.g, c.r, 1.0); }";
+    const bool webgl2 = d->gl_major >= 3;
+    const char *vs = webgl2 ? vs_es3 : vs_es2;
+    const char *fs = webgl2 ? fs_es3 : fs_es2;
     GLuint v = glCreateShader(GL_VERTEX_SHADER);
     glShaderSource(v, 1, &vs, NULL);
     glCompileShader(v);
@@ -977,21 +992,23 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         return NULL;
     }
     const int major = sdlop_glattrs.major_version;
-    const bool want_es3 = (sdlop_glattrs.profile_mask == SDL_GL_CONTEXT_PROFILE_ES && major >= 3) ||
-                          (sdlop_glattrs.profile_mask == 0 && major >= 3);
-    /* The entry-point table this build links against is OpenGL ES 2.0
-     * (src/video/web/webgl_api.def generates all of it). A WebGL 2 context
-     * would answer glGetString(GL_VERSION) with "WebGL 2" while
-     * glGenVertexArrays(), glTexImage3D() and the rest of the ES 3 API are
-     * missing: the app would fail to link, or get NULL back from
-     * SDL_GL_GetProcAddress() for the very calls it asked ES 3 for. An ES 3
-     * request therefore fails here, saying why, instead of advertising an API
-     * level the build cannot deliver. */
-    if (want_es3) {
-        SDL_SetError("OpenGL ES 3 is not supported by the web build: it provides the OpenGL ES 2.0 (WebGL 1) entry points only");
+    const int minor = sdlop_glattrs.minor_version;
+    const int profile = sdlop_glattrs.profile_mask;
+    if (profile != 0 && profile != SDL_GL_CONTEXT_PROFILE_ES) {
+        SDL_SetError("The web video driver only supports OpenGL ES profiles");
         return NULL;
     }
-    int gl = sdlop_host_gl_create(d->host, 1,
+    if (major > 3 || (major == 3 && minor > 0)) {
+        SDL_SetError("The web video driver supports OpenGL ES 3.0 at most");
+        return NULL;
+    }
+    const bool want_es3 = major >= 3;
+    /* ES 3 maps to WebGL 2. Requesting it must select WebGL 2 (and fail
+     * honestly if the browser cannot provide it); the runtime never silently
+     * downgrades a requested API. The software presenter uses GLES2-compatible
+     * shaders and reuses the window's WebGL context when one already exists. */
+    const int webgl_major = want_es3 ? 2 : 1;
+    int gl = sdlop_host_gl_create(d->host, webgl_major,
                                   sdlop_glattrs.alpha_size > 0,
                                   sdlop_glattrs.depth_size > 0,
                                   sdlop_glattrs.stencil_size > 0,
@@ -1007,6 +1024,7 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         return NULL;
     }
     d->gl_context = gl;
+    d->gl_major = major;
     return (void *)(intptr_t)gl;
 }
 
@@ -1047,6 +1065,13 @@ static void web_GL_DeleteContext(SDLop_VideoDevice *device, void *context)
         WebWindowData *d = (WebWindowData *)w->driverdata;
         if (d && d->gl_context == gl) {
             d->gl_context = 0;
+            d->gl_major = 0;
+            if (d->sw_context == gl && d->sw_context_is_app) {
+                d->sw_context = 0;
+                d->sw_context_is_app = false;
+                d->sw_gl_ready = false;
+                d->sw_tex = d->sw_vbo = d->sw_prog = 0;
+            }
         }
     }
 }

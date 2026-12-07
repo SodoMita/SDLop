@@ -45,8 +45,10 @@ const WASI_ESPIPE = 70;
 const GL_BYTE = 0x1400, GL_UNSIGNED_BYTE = 0x1401, GL_SHORT = 0x1402;
 const GL_UNSIGNED_SHORT = 0x1403, GL_INT = 0x1404, GL_UNSIGNED_INT = 0x1405;
 const GL_FLOAT = 0x1406;
-const GL_RED = 0x1903, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
+const GL_RED = 0x1903, GL_RG = 0x8227, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
+const GL_RED_INTEGER = 0x8D94, GL_RG_INTEGER = 0x8228, GL_RGB_INTEGER = 0x8D98, GL_RGBA_INTEGER = 0x8D99;
 const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
+const GL_VERSION = 0x1F02, GL_EXTENSIONS = 0x1F03, GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
 const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
@@ -71,10 +73,19 @@ function pixelSize(format, type) {
     let components;
     switch (format) {
     case GL_RGBA:
+    case GL_RGBA_INTEGER:
         components = 4;
         break;
     case GL_RGB:
+    case GL_RGB_INTEGER:
         components = 3;
+        break;
+    case GL_RG:
+    case GL_RG_INTEGER:
+        components = 2;
+        break;
+    case GL_RED_INTEGER:
+        components = 1;
         break;
     case GL_LUMINANCE_ALPHA:
         components = 2;
@@ -1277,6 +1288,11 @@ export class SDLopHost {
                     }
                 }
                 g.useProgram(state.program);
+                /* The presenter changes programs through the C GL wrappers,
+                 * but restoring the saved application state above bypasses
+                 * those wrappers. Keep deferred GL object lifetime tracking in
+                 * sync with the raw context restoration. */
+                entry.lifecycle.useProgram(state.program ? entry.handles.intern(state.program) : 0);
                 entry.present = null;
                 /* the presenter's handle was current during the blit: the app's
                  * context goes back, or its names would stop resolving */
@@ -1450,6 +1466,13 @@ export class SDLopHost {
                     return pending;
                 }
             }
+            if ((name === "glIsProgram" || name === "glIsShader") && rawNames &&
+                lifecycle.pending.has(rawNames[0]) && lifecycle.isAlive(rawNames[0])) {
+                /* WebGL reports false for some delete-pending objects even
+                 * while GL keeps them alive (current programs / attached
+                 * shaders). Preserve GL's deferred-deletion behavior. */
+                return 1;
+            }
             if (name === "glPixelStorei") {
                 /* the alignment decides how the pixel transfers below are
                  * sized: glPixelStorei(GL_UNPACK_ALIGNMENT, 1) means "rows are
@@ -1513,20 +1536,52 @@ export class SDLopHost {
             copy[last] = mem.string(args[last]);
             return call(...copy);
         }
-        case "getstring": {
-            const value = call(...args);
-            const text = value === null || value === undefined ? "" : String(value);
+        case "getstring":
+        case "getstringi": {
+            let value;
+            if (kindName === "getstringi") {
+                const extensions = args[0] === GL_EXTENSIONS && ctx.getSupportedExtensions
+                    ? (ctx.getSupportedExtensions() || []) : [];
+                value = extensions[args[1]] || "";
+            } else if (args[0] === GL_EXTENSIONS && ctx.getSupportedExtensions) {
+                value = (ctx.getSupportedExtensions() || []).join(" ");
+            } else {
+                value = call(...args);
+            }
+            let text = value === null || value === undefined ? "" : String(value);
+            /* Present browser version strings as the corresponding GL ES API
+             * version: many GL clients parse the leading major/minor digits. */
+            if (kindName === "getstring" && args[0] === GL_VERSION && /^WebGL 2/i.test(text)) {
+                text = "OpenGL ES 3.0 (WebGL 2)";
+            } else if (kindName === "getstring" && args[0] === GL_VERSION && /^WebGL 1/i.test(text)) {
+                text = "OpenGL ES 2.0 (WebGL 1)";
+            } else if (kindName === "getstring" && args[0] === GL_SHADING_LANGUAGE_VERSION && /^WebGL GLSL ES 3/i.test(text)) {
+                text = "OpenGL ES GLSL ES 3.00 (WebGL 2)";
+            }
             /* One slot per (context, name): an application keeps the pointer it
              * got from glGetString(GL_VERSION), so a later GL_VENDOR query - in
              * this context or in another one - must not write over it. The slot
              * has room for the string and its terminator, so nothing is
              * truncated and nothing overruns. */
-            const ptr = this.exports.sdlop_web_gl_string(rendering.id, args[0], text.length);
+            /* glGetStringi returns a different stable string for every index;
+             * use a per-index slot rather than overwriting GL_EXTENSIONS. */
+            const slotName = kindName === "getstringi" ? ((args[0] + 0x10000 + args[1]) | 0) : args[0];
+            const ptr = this.exports.sdlop_web_gl_string(rendering.id, slotName, text.length);
             if (!ptr) {
                 return 0;
             }
             mem.writeString(ptr, text, text.length + 1);
             return ptr;
+        }
+        case "intparami": {
+            if (typeof ctx.getIndexedParameter !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no indexed-parameter queries");
+                mem.i32(args[2])[0] = 0;
+                return 0;
+            }
+            const value = ctx.getIndexedParameter(args[0], args[1]);
+            mem.i32(args[2])[0] = numeric(value);
+            return 0;
         }
         case "intparam":
         case "floatparam":
@@ -1565,13 +1620,20 @@ export class SDLopHost {
             const count = args[0];
             const out = args[1];
             const view = mem.u32(out, count);
-            const creator = name.includes("Framebuffer")
-                ? "createFramebuffer"
-                : name.includes("Renderbuffer")
-                    ? "createRenderbuffer"
-                    : name.includes("Buffer")
-                        ? "createBuffer"
-                        : "createTexture";
+            const creator = name.includes("VertexArray")
+                ? "createVertexArray"
+                : name.includes("Framebuffer")
+                    ? "createFramebuffer"
+                    : name.includes("Renderbuffer")
+                        ? "createRenderbuffer"
+                        : name.includes("Buffer")
+                            ? "createBuffer"
+                            : "createTexture";
+            if (typeof ctx[creator] !== "function") {
+                this.warnMissingGL(name, "the WebGL context cannot create this object type");
+                view.fill(0);
+                return 0;
+            }
             for (let i = 0; i < count; i++) {
                 view[i] = registry.intern(ctx[creator]());
             }
@@ -1581,13 +1643,19 @@ export class SDLopHost {
             const count = args[0];
             const view = mem.u32(args[1], count);
             const names = Array.from(view);
-            const deleter = name.includes("Framebuffer")
-                ? "deleteFramebuffer"
-                : name.includes("Renderbuffer")
-                    ? "deleteRenderbuffer"
-                    : name.includes("Buffer")
-                        ? "deleteBuffer"
-                        : "deleteTexture";
+            const deleter = name.includes("VertexArray")
+                ? "deleteVertexArray"
+                : name.includes("Framebuffer")
+                    ? "deleteFramebuffer"
+                    : name.includes("Renderbuffer")
+                        ? "deleteRenderbuffer"
+                        : name.includes("Buffer")
+                            ? "deleteBuffer"
+                            : "deleteTexture";
+            if (typeof ctx[deleter] !== "function") {
+                this.warnMissingGL(name, "the WebGL context cannot delete this object type");
+                return 0;
+            }
             for (const objectName of names) {
                 const object = registry.deref(objectName);
                 if (object) {
@@ -1622,6 +1690,52 @@ export class SDLopHost {
             const written = mem.writeString(logPtr, value, Math.max(0, bufferSize));
             if (lengthPtr) {
                 mem.i32(lengthPtr)[0] = written;
+            }
+            return 0;
+        }
+        case "getuniformindices": {
+            const [program, count, namesPtr, indicesPtr] = args;
+            if (typeof ctx.getUniformIndices !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no uniform-index queries");
+                mem.u32(indicesPtr, Math.max(0, count)).fill(0xFFFFFFFF);
+                return 0;
+            }
+            const pointers = mem.u32(namesPtr, Math.max(0, count));
+            const names = Array.from(pointers, (ptr) => mem.string(ptr));
+            const values = ctx.getUniformIndices(program, names);
+            const out = mem.u32(indicesPtr, Math.max(0, count));
+            for (let i = 0; i < count; i++) {
+                out[i] = values && values[i] !== undefined ? values[i] : 0xFFFFFFFF;
+            }
+            return 0;
+        }
+        case "getactiveuniforms": {
+            const [program, count, indicesPtr, pname, paramsPtr] = args;
+            if (typeof ctx.getActiveUniforms !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no active-uniform queries");
+                mem.i32(paramsPtr, Math.max(0, count)).fill(0);
+                return 0;
+            }
+            const indices = mem.u32(indicesPtr, Math.max(0, count));
+            const values = ctx.getActiveUniforms(program, Array.from(indices), pname) || [];
+            const out = mem.i32(paramsPtr, Math.max(0, count));
+            for (let i = 0; i < count; i++) {
+                out[i] = values[i] === undefined ? 0 : numeric(values[i]);
+            }
+            return 0;
+        }
+        case "getblockparam": {
+            if (typeof ctx.getActiveUniformBlockParameter !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no uniform-block queries");
+                mem.i32(args[3])[0] = 0;
+                return 0;
+            }
+            const value = ctx.getActiveUniformBlockParameter(args[0], args[1], args[2]);
+            if (value && typeof value.length === "number") {
+                const out = mem.i32(args[3], value.length);
+                for (let i = 0; i < value.length; i++) out[i] = numeric(value[i]);
+            } else {
+                mem.i32(args[3])[0] = numeric(value);
             }
             return 0;
         }
@@ -1708,17 +1822,22 @@ export class SDLopHost {
             return 0;
         }
         case "teximage2d":
-        case "texsubimage2d": {
+        case "texsubimage2d":
+        case "teximage3d":
+        case "texsubimage3d": {
             const copy = args.slice();
             const last = copy.length - 1;
             const pixelsPtr = copy[last];
             /* glTexSubImage2D takes xoffset/yoffset after level */
-            const width = args[kindName === "teximage2d" ? 3 : 4];
-            const height = args[kindName === "teximage2d" ? 4 : 5];
+            const is3D = kindName.endsWith("3d");
+            const isImage = kindName.startsWith("teximage");
+            const width = args[isImage ? 3 : (is3D ? 5 : 4)];
+            const height = args[isImage ? 4 : (is3D ? 6 : 5)];
+            const depth = is3D ? args[isImage ? 5 : 7] : 1;
             const format = args[last - 2];
             const type = args[last - 1];
             const bytes = pixelsPtr
-                ? paddedImageSize(width, height, pixelSize(format, type), rendering.unpack)
+                ? paddedImageSize(width, height, pixelSize(format, type), rendering.unpack) * Math.max(0, depth)
                 : 0;
             copy[last] = pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null;
             return call(...copy);
@@ -1731,6 +1850,16 @@ export class SDLopHost {
             const imageSize = args[last - 1];
             copy[last] = dataPtr && imageSize > 0 ? mem.bytes(dataPtr, imageSize) : null;
             return call(...copy);
+        }
+        case "enumarray": {
+            const [count, ptr] = args;
+            return call(mem.u32(ptr, Math.max(0, count)));
+        }
+        case "uniformclear": {
+            const width = args[0] === 0x1800 ? 4 : 1; /* GL_COLOR vs depth/stencil */
+            const values = kindArg === "f" ? mem.f32(args[2], width) :
+                kindArg === "u" ? mem.u32(args[2], width) : mem.i32(args[2], width);
+            return call(args[0], args[1], values);
         }
         case "readpixels": {
             const [x, y, width, height, format, type, pixelsPtr] = args;
@@ -1749,11 +1878,12 @@ export class SDLopHost {
         }
         case "uniformv": {
             const components = parseInt(kindArg, 10); /* "1f" .. "4i" */
-            const isInt = kindArg.endsWith("i");
+            const isUnsigned = kindArg.endsWith("u");
+            const isInt = kindArg.endsWith("i") || isUnsigned;
             const count = args[1];
             const ptr = args[2];
             const n = count * components;
-            const view = isInt ? mem.i32(ptr, n) : mem.f32(ptr, n);
+            const view = isUnsigned ? mem.u32(ptr, n) : isInt ? mem.i32(ptr, n) : mem.f32(ptr, n);
             return call(args[0], view);
         }
         case "uniformm": {
