@@ -1,0 +1,2178 @@
+/*
+  SDLop web runtime - browser WebGPU bridge (no Emscripten).
+
+  Provides the wasm import module "wgpu" declared in
+  src/video/web/sdlop_webgpu_host.h and forwards every call directly to the
+  browser's navigator.gpu objects.
+
+  Hot-path commands (draw, dispatch, bind, copy, writeBuffer, getters) cross
+  the boundary as plain scalars with zero allocation. Complex nested
+  descriptors use a little-endian binary stream so C struct layout and padding
+  never enter the ABI.
+
+  This module does not touch the DOM at import time, so it can also be driven
+  from Node tests with a stub navigator.gpu and canvas.
+
+  This software is provided 'as-is', without any express or implied
+  warranty (zlib license, see LICENSE).
+*/
+
+import {
+    ENUM_VAL,
+    ENUM_TO_STR,
+    STR_TO_ENUM,
+    LIMITS_FIELDS,
+    COMPAT_LIMITS_FIELDS,
+} from "./webgpu_enums.mjs";
+
+const U32_UNDEFINED = 0xFFFFFFFF;
+const U64_UNDEFINED = 0xFFFFFFFFFFFFFFFFn;
+const STR_NULL = 0xFFFFFFFF;
+
+const decoder = new TextDecoder("utf-8");
+const encoder = new TextEncoder();
+
+function asU64(v) {
+    return BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
+}
+
+function u64ToOptNum(v) {
+    const u = asU64(v);
+    return u === U64_UNDEFINED ? undefined : Number(u);
+}
+
+function enumStr(table, value) {
+    const map = ENUM_TO_STR[table];
+    return map ? map[value >>> 0] : undefined;
+}
+
+function strEnum(table, text, fallback = 0) {
+    if (typeof text !== "string") {
+        return fallback;
+    }
+    const map = STR_TO_ENUM[table];
+    if (!map) {
+        return fallback;
+    }
+    const v = map[text];
+    return v === undefined ? fallback : v;
+}
+
+function classifyError(err) {
+    if (!err) {
+        return ENUM_VAL.error_type.no_error;
+    }
+    const g = globalThis;
+    if (typeof g.GPUValidationError === "function" && err instanceof g.GPUValidationError) {
+        return ENUM_VAL.error_type.validation;
+    }
+    if (typeof g.GPUOutOfMemoryError === "function" && err instanceof g.GPUOutOfMemoryError) {
+        return ENUM_VAL.error_type.out_of_memory;
+    }
+    if (typeof g.GPUInternalError === "function" && err instanceof g.GPUInternalError) {
+        return ENUM_VAL.error_type.internal;
+    }
+    const name = err.constructor && err.constructor.name;
+    if (name === "GPUValidationError") {
+        return ENUM_VAL.error_type.validation;
+    }
+    if (name === "GPUOutOfMemoryError") {
+        return ENUM_VAL.error_type.out_of_memory;
+    }
+    if (name === "GPUInternalError") {
+        return ENUM_VAL.error_type.internal;
+    }
+    return ENUM_VAL.error_type.unknown;
+}
+
+function errorMessage(err) {
+    if (!err) {
+        return "";
+    }
+    if (typeof err.message === "string") {
+        return err.message;
+    }
+    return String(err);
+}
+
+function pipelineErrorStatus(err) {
+    const reason = err && typeof err.reason === "string" ? err.reason : "";
+    if (reason === "validation") {
+        return ENUM_VAL.create_pipeline_async_status.validation_error;
+    }
+    if (reason === "internal") {
+        return ENUM_VAL.create_pipeline_async_status.internal_error;
+    }
+    return ENUM_VAL.create_pipeline_async_status.internal_error;
+}
+
+/* ---------- binary reader / writer ---------- */
+
+class BinReader {
+    constructor(u8, offset, length) {
+        this.u8 = u8;
+        this.view = new DataView(u8.buffer, u8.byteOffset + offset, length);
+        this.base = offset;
+        this.pos = 0;
+        this.len = length;
+    }
+
+    u8val() {
+        const v = this.view.getUint8(this.pos);
+        this.pos += 1;
+        return v;
+    }
+
+    u32() {
+        const v = this.view.getUint32(this.pos, true);
+        this.pos += 4;
+        return v;
+    }
+
+    i32() {
+        const v = this.view.getInt32(this.pos, true);
+        this.pos += 4;
+        return v;
+    }
+
+    u64() {
+        const v = this.view.getBigUint64(this.pos, true);
+        this.pos += 8;
+        return v;
+    }
+
+    f32() {
+        const v = this.view.getFloat32(this.pos, true);
+        this.pos += 4;
+        return v;
+    }
+
+    f64() {
+        const v = this.view.getFloat64(this.pos, true);
+        this.pos += 8;
+        return v;
+    }
+
+    /* Returns string, or undefined for a null WGPUStringView sentinel. */
+    str() {
+        const n = this.u32();
+        if (n === STR_NULL) {
+            return undefined;
+        }
+        if (n === 0) {
+            return "";
+        }
+        const start = this.base + this.pos;
+        this.pos += n;
+        return decoder.decode(this.u8.subarray(start, start + n));
+    }
+
+    constants() {
+        const count = this.u32();
+        if (count === 0) {
+            return undefined;
+        }
+        const out = Object.create(null);
+        for (let i = 0; i < count; i++) {
+            const key = this.str() || "";
+            const val = this.f64();
+            out[key] = val;
+        }
+        return out;
+    }
+}
+
+class BinWriter {
+    constructor(initial = 256) {
+        this.buf = new Uint8Array(initial);
+        this.view = new DataView(this.buf.buffer);
+        this.pos = 0;
+    }
+
+    ensure(extra) {
+        const need = this.pos + extra;
+        if (need <= this.buf.length) {
+            return;
+        }
+        let cap = this.buf.length * 2;
+        while (cap < need) {
+            cap *= 2;
+        }
+        const next = new Uint8Array(cap);
+        next.set(this.buf.subarray(0, this.pos));
+        this.buf = next;
+        this.view = new DataView(this.buf.buffer);
+    }
+
+    u32(v) {
+        this.ensure(4);
+        this.view.setUint32(this.pos, v >>> 0, true);
+        this.pos += 4;
+    }
+
+    u64(v) {
+        this.ensure(8);
+        this.view.setBigUint64(this.pos, asU64(v), true);
+        this.pos += 8;
+    }
+
+    str(text) {
+        if (text === null || text === undefined) {
+            this.u32(0);
+            return;
+        }
+        const bytes = encoder.encode(String(text));
+        this.ensure(4 + bytes.length);
+        this.view.setUint32(this.pos, bytes.length >>> 0, true);
+        this.pos += 4;
+        if (bytes.length > 0) {
+            this.buf.set(bytes, this.pos);
+            this.pos += bytes.length;
+        }
+    }
+
+    bytes() {
+        return this.buf.subarray(0, this.pos);
+    }
+}
+
+/* ---------- handle table ---------- */
+
+export class WgpuHandles {
+    constructor() {
+        this.next = 0;
+        this.map = new Map();
+    }
+
+    intern(obj) {
+        if (obj === null || obj === undefined) {
+            return 0;
+        }
+        const id = ++this.next;
+        this.map.set(id, obj);
+        return id;
+    }
+
+    get(id) {
+        if (!id) {
+            return null;
+        }
+        return this.map.get(id >>> 0) || null;
+    }
+
+    release(id) {
+        if (!id) {
+            return;
+        }
+        this.map.delete(id >>> 0);
+    }
+
+    get size() {
+        return this.map.size;
+    }
+}
+
+/* ---------- WebGPU host controller ---------- */
+
+export class SDLopWebGPU {
+    constructor(host) {
+        this.host = host;
+        this.handles = new WgpuHandles();
+        this.external = new WgpuHandles();
+        this.mappedRanges = new WgpuHandles();
+        /* futureId (BigInt) -> Promise that settles AFTER the C callback
+         * handler has been notified, so Promise.race wakes with state updated. */
+        this.pendingFutures = new Map();
+        /* deviceId -> GPUAdapterInfo fallback for browsers without device.adapterInfo */
+        this.deviceAdapterInfo = new Map();
+        /* surfaceId -> { ctx, canvas, canvasHandle } */
+        this.surfaces = new Map();
+    }
+
+    /* Public JS interop helpers */
+    internExternal(obj) {
+        return this.external.intern(obj);
+    }
+
+    releaseExternal(id) {
+        this.external.release(id);
+    }
+
+    getObject(id) {
+        return this.handles.get(id);
+    }
+
+    gpu() {
+        const nav = typeof navigator !== "undefined" ? navigator : null;
+        return nav && nav.gpu ? nav.gpu : null;
+    }
+
+    readStr(ptr, len) {
+        if (!ptr || len === 0 || len === STR_NULL) {
+            return len === STR_NULL ? undefined : "";
+        }
+        return decoder.decode(this.host.memory.bytes(ptr >>> 0, len >>> 0));
+    }
+
+    allocBytes(bytes) {
+        if (!bytes || bytes.length === 0) {
+            return [0, 0];
+        }
+        const alloc = this.host.exports && this.host.exports.sdlop_webgpu_alloc;
+        if (typeof alloc !== "function") {
+            return [0, 0];
+        }
+        const ptr = alloc(bytes.length >>> 0) >>> 0;
+        if (!ptr) {
+            return [0, 0];
+        }
+        /* refresh() inside memory.u8 handles memory.grow inside malloc */
+        this.host.memory.u8.set(bytes, ptr);
+        return [ptr, bytes.length >>> 0];
+    }
+
+    allocStr(text) {
+        if (!text) {
+            return [0, 0];
+        }
+        return this.allocBytes(encoder.encode(String(text)));
+    }
+
+    writeOutBlob(outPtrAddr, outLenAddr, bytes) {
+        const [ptr, len] = this.allocBytes(bytes);
+        if (outPtrAddr) {
+            this.host.memory.u32(outPtrAddr >>> 0)[0] = ptr;
+        }
+        if (outLenAddr) {
+            this.host.memory.u32(outLenAddr >>> 0)[0] = len;
+        }
+    }
+
+    reader(ptr, len) {
+        return new BinReader(this.host.memory.u8, ptr >>> 0, len >>> 0);
+    }
+
+    trackFuture(futureId, promise) {
+        const key = asU64(futureId);
+        const tracked = promise.then(
+            () => { this.pendingFutures.delete(key); },
+            () => { this.pendingFutures.delete(key); },
+        );
+        this.pendingFutures.set(key, tracked);
+        return tracked;
+    }
+
+    /* ---------- encoding helpers (JS -> C) ---------- */
+
+    encodeLimits(limits) {
+        const w = new BinWriter(160);
+        for (const f of LIMITS_FIELDS) {
+            const v = limits ? limits[f.name] : undefined;
+            if (f.type === "u32") {
+                w.u32(typeof v === "number" && Number.isFinite(v) ? v : U32_UNDEFINED);
+            } else {
+                w.u64(typeof v === "number" && Number.isFinite(v) ? BigInt(Math.trunc(v)) : U64_UNDEFINED);
+            }
+        }
+        for (const f of COMPAT_LIMITS_FIELDS) {
+            const v = limits ? limits[f.name] : undefined;
+            w.u32(typeof v === "number" && Number.isFinite(v) ? v : U32_UNDEFINED);
+        }
+        return w.bytes();
+    }
+
+    encodeFeatures(featureSet, tableName) {
+        const list = [];
+        if (featureSet && typeof featureSet[Symbol.iterator] === "function") {
+            for (const name of featureSet) {
+                const code = strEnum(tableName, name, 0);
+                if (code !== 0) {
+                    list.push(code);
+                }
+            }
+        }
+        const w = new BinWriter(4 + list.length * 4);
+        w.u32(list.length);
+        for (const code of list) {
+            w.u32(code);
+        }
+        return w.bytes();
+    }
+
+    encodeAdapterInfo(info) {
+        const w = new BinWriter(128);
+        w.str(info && info.vendor ? info.vendor : "");
+        w.str(info && info.architecture ? info.architecture : "");
+        w.str(info && info.device ? info.device : "");
+        w.str(info && info.description ? info.description : "");
+        const isFallback = !!(info && info.isFallbackAdapter);
+        w.u32(isFallback ? ENUM_VAL.adapter_type.CPU : ENUM_VAL.adapter_type.unknown);
+        w.u32(info && typeof info.subgroupMinSize === "number" ? info.subgroupMinSize : 0);
+        w.u32(info && typeof info.subgroupMaxSize === "number" ? info.subgroupMaxSize : 0);
+        return w.bytes();
+    }
+
+    encodeCompilationInfo(info) {
+        const msgs = info && info.messages ? info.messages : [];
+        const w = new BinWriter(64 + msgs.length * 64);
+        w.u32(msgs.length);
+        for (const m of msgs) {
+            w.str(m && m.message ? m.message : "");
+            w.u32(strEnum("compilation_message_type", m && m.type, ENUM_VAL.compilation_message_type.info));
+            w.u64(m && typeof m.lineNum === "number" ? m.lineNum : 0);
+            w.u64(m && typeof m.linePos === "number" ? m.linePos : 0);
+            w.u64(m && typeof m.offset === "number" ? m.offset : 0);
+            w.u64(m && typeof m.length === "number" ? m.length : 0);
+        }
+        return w.bytes();
+    }
+
+    /* ---------- decoding helpers (C -> JS) ---------- */
+
+    decodeLabel(r, out) {
+        const label = r.str();
+        if (label) {
+            out.label = label;
+        }
+    }
+
+    decodeBlendComponent(r) {
+        const op = enumStr("blend_operation", r.u32());
+        const src = enumStr("blend_factor", r.u32());
+        const dst = enumStr("blend_factor", r.u32());
+        const c = {};
+        if (op !== undefined) c.operation = op;
+        if (src !== undefined) c.srcFactor = src;
+        if (dst !== undefined) c.dstFactor = dst;
+        return c;
+    }
+
+    decodeStencilFace(r) {
+        const compare = enumStr("compare_function", r.u32());
+        const failOp = enumStr("stencil_operation", r.u32());
+        const depthFailOp = enumStr("stencil_operation", r.u32());
+        const passOp = enumStr("stencil_operation", r.u32());
+        const s = {};
+        if (compare !== undefined) s.compare = compare;
+        if (failOp !== undefined) s.failOp = failOp;
+        if (depthFailOp !== undefined) s.depthFailOp = depthFailOp;
+        if (passOp !== undefined) s.passOp = passOp;
+        return s;
+    }
+
+    decodeComputePipelineDesc(ptr, len) {
+        const r = this.reader(ptr, len);
+        const desc = {};
+        this.decodeLabel(r, desc);
+        const layoutId = r.u32();
+        desc.layout = layoutId ? this.handles.get(layoutId) : "auto";
+        const module = this.handles.get(r.u32());
+        const entryPoint = r.str();
+        const constants = r.constants();
+        const compute = { module };
+        if (entryPoint !== undefined) compute.entryPoint = entryPoint;
+        if (constants !== undefined) compute.constants = constants;
+        desc.compute = compute;
+        return desc;
+    }
+
+    decodeRenderPipelineDesc(ptr, len) {
+        const r = this.reader(ptr, len);
+        const desc = {};
+        this.decodeLabel(r, desc);
+        const layoutId = r.u32();
+        desc.layout = layoutId ? this.handles.get(layoutId) : "auto";
+
+        const vMod = this.handles.get(r.u32());
+        const vEntry = r.str();
+        const vConst = r.constants();
+        const vBufCount = r.u32();
+        const buffers = [];
+        for (let i = 0; i < vBufCount; i++) {
+            const isNull = r.u8val();
+            if (isNull) {
+                buffers.push(null);
+                continue;
+            }
+            const stepMode = enumStr("vertex_step_mode", r.u32());
+            const arrayStride = Number(r.u64());
+            const attrCount = r.u32();
+            const attributes = [];
+            for (let j = 0; j < attrCount; j++) {
+                const format = enumStr("vertex_format", r.u32());
+                const offset = Number(r.u64());
+                const shaderLocation = r.u32();
+                attributes.push({ format, offset, shaderLocation });
+            }
+            const vb = { arrayStride, attributes };
+            if (stepMode !== undefined) vb.stepMode = stepMode;
+            buffers.push(vb);
+        }
+        const vertex = { module: vMod };
+        if (vEntry !== undefined) vertex.entryPoint = vEntry;
+        if (vConst !== undefined) vertex.constants = vConst;
+        if (buffers.length > 0) vertex.buffers = buffers;
+        desc.vertex = vertex;
+
+        const topology = enumStr("primitive_topology", r.u32());
+        const stripIndexFormat = enumStr("index_format", r.u32());
+        const frontFace = enumStr("front_face", r.u32());
+        const cullMode = enumStr("cull_mode", r.u32());
+        const unclippedDepth = r.u8val() !== 0;
+        const primitive = {};
+        if (topology !== undefined) primitive.topology = topology;
+        if (stripIndexFormat !== undefined) primitive.stripIndexFormat = stripIndexFormat;
+        if (frontFace !== undefined) primitive.frontFace = frontFace;
+        if (cullMode !== undefined) primitive.cullMode = cullMode;
+        if (unclippedDepth) primitive.unclippedDepth = true;
+        desc.primitive = primitive;
+
+        if (r.u8val()) {
+            const ds = { format: enumStr("texture_format", r.u32()) };
+            const dwe = r.u32();
+            if (dwe === ENUM_VAL.optional_bool.false) ds.depthWriteEnabled = false;
+            else if (dwe === ENUM_VAL.optional_bool.true) ds.depthWriteEnabled = true;
+            const depthCompare = enumStr("compare_function", r.u32());
+            if (depthCompare !== undefined) ds.depthCompare = depthCompare;
+            const front = this.decodeStencilFace(r);
+            if (Object.keys(front).length > 0) ds.stencilFront = front;
+            const back = this.decodeStencilFace(r);
+            if (Object.keys(back).length > 0) ds.stencilBack = back;
+            ds.stencilReadMask = r.u32();
+            ds.stencilWriteMask = r.u32();
+            ds.depthBias = r.i32();
+            ds.depthBiasSlopeScale = r.f32();
+            ds.depthBiasClamp = r.f32();
+            desc.depthStencil = ds;
+        }
+
+        const msCount = r.u32();
+        const msMask = r.u32();
+        const msAlpha = r.u8val() !== 0;
+        const multisample = { mask: msMask };
+        if (msCount > 0) multisample.count = msCount;
+        if (msAlpha) multisample.alphaToCoverageEnabled = true;
+        desc.multisample = multisample;
+
+        if (r.u8val()) {
+            const fMod = this.handles.get(r.u32());
+            const fEntry = r.str();
+            const fConst = r.constants();
+            const targetCount = r.u32();
+            const targets = [];
+            for (let i = 0; i < targetCount; i++) {
+                const fmtCode = r.u32();
+                if (fmtCode === 0) {
+                    targets.push(null);
+                    continue;
+                }
+                const target = { format: enumStr("texture_format", fmtCode) };
+                if (r.u8val()) {
+                    target.blend = {
+                        color: this.decodeBlendComponent(r),
+                        alpha: this.decodeBlendComponent(r),
+                    };
+                }
+                target.writeMask = r.u32();
+                targets.push(target);
+            }
+            const fragment = { module: fMod, targets };
+            if (fEntry !== undefined) fragment.entryPoint = fEntry;
+            if (fConst !== undefined) fragment.constants = fConst;
+            desc.fragment = fragment;
+        }
+
+        return desc;
+    }
+
+    decodeTexelCopyTexture(texId, mip, ox, oy, oz, aspectCode) {
+        const info = {
+            texture: this.handles.get(texId),
+            mipLevel: mip >>> 0,
+            origin: { x: ox >>> 0, y: oy >>> 0, z: oz >>> 0 },
+        };
+        const aspect = enumStr("texture_aspect", aspectCode);
+        if (aspect !== undefined) info.aspect = aspect;
+        return info;
+    }
+
+    decodeTexelCopyLayout(offset, bpr, rpi) {
+        const layout = { offset: Number(asU64(offset)) };
+        if ((bpr >>> 0) !== U32_UNDEFINED) layout.bytesPerRow = bpr >>> 0;
+        if ((rpi >>> 0) !== U32_UNDEFINED) layout.rowsPerImage = rpi >>> 0;
+        return layout;
+    }
+
+    createSurfaceForCanvas(canvas, canvasHandle) {
+        if (!canvas || typeof canvas.getContext !== "function") {
+            return 0;
+        }
+        const entry = canvasHandle >= 0 ? this.host.canvases.get(canvasHandle) : null;
+        if (entry && entry.contextKind && entry.contextKind !== "webgpu") {
+            this.host.emit(`sdlop: cannot create WebGPU surface on canvas already bound to ${entry.contextKind}\n`);
+            return 0;
+        }
+        let ctx = null;
+        try {
+            ctx = canvas.getContext("webgpu");
+        } catch (err) {
+            this.host.emit(`sdlop: canvas.getContext('webgpu') failed: ${errorMessage(err)}\n`);
+            return 0;
+        }
+        if (!ctx) {
+            return 0;
+        }
+        if (entry) {
+            entry.contextKind = "webgpu";
+        }
+        const id = this.handles.intern(ctx);
+        this.surfaces.set(id, { ctx, canvas, canvasHandle });
+        return id;
+    }
+
+    /* ---------- wasm import module "wgpu" ---------- */
+
+    makeImports() {
+        const self = this;
+        const host = this.host;
+
+        return {
+            /* availability / GPU singleton */
+            wgpu_available() {
+                return self.gpu() ? 1 : 0;
+            },
+            wgpu_has_jspi() {
+                return host.jspi ? 1 : 0;
+            },
+            wgpu_get_preferred_canvas_format() {
+                const gpu = self.gpu();
+                if (!gpu || typeof gpu.getPreferredCanvasFormat !== "function") {
+                    return 0;
+                }
+                return strEnum("texture_format", gpu.getPreferredCanvasFormat(), 0);
+            },
+            wgpu_has_wgsl_language_feature(feature) {
+                const gpu = self.gpu();
+                const name = enumStr("WGSL_language_feature_name", feature);
+                if (!gpu || !gpu.wgslLanguageFeatures || !name) {
+                    return 0;
+                }
+                return gpu.wgslLanguageFeatures.has(name) ? 1 : 0;
+            },
+            wgpu_get_wgsl_language_features(outPtr, outLen) {
+                const gpu = self.gpu();
+                const bytes = self.encodeFeatures(
+                    gpu ? gpu.wgslLanguageFeatures : null,
+                    "WGSL_language_feature_name",
+                );
+                self.writeOutBlob(outPtr, outLen, bytes);
+            },
+
+            /* generic handles & labels */
+            wgpu_release(id) {
+                const key = id >>> 0;
+                self.deviceAdapterInfo.delete(key);
+                self.surfaces.delete(key);
+                self.handles.release(key);
+            },
+            wgpu_set_label(id, ptr, len) {
+                const obj = self.handles.get(id);
+                if (!obj) {
+                    return;
+                }
+                try {
+                    obj.label = self.readStr(ptr, len) || "";
+                } catch {
+                    /* GPUCanvasContext has no writable label property */
+                }
+            },
+
+            /* external JS image/video sources */
+            wgpu_ext_from_canvas_handle(canvasHandle) {
+                const canvas = host.canvasFor(canvasHandle);
+                return canvas ? self.external.intern(canvas) : 0;
+            },
+            wgpu_ext_query_selector(ptr, len) {
+                const doc = host.doc();
+                if (!doc || typeof doc.querySelector !== "function") {
+                    return 0;
+                }
+                const sel = self.readStr(ptr, len);
+                if (!sel) {
+                    return 0;
+                }
+                try {
+                    const el = doc.querySelector(sel);
+                    return el ? self.external.intern(el) : 0;
+                } catch {
+                    return 0;
+                }
+            },
+            wgpu_ext_release(extId) {
+                self.external.release(extId);
+            },
+
+            /* futures & JSPI timed wait */
+            wgpu_drop_future(futureId) {
+                self.pendingFutures.delete(asU64(futureId));
+            },
+            wgpu_wait_any_suspend(idsPtr, count, timeoutNs) {
+                const n = count >>> 0;
+                const racers = [];
+                if (n > 0 && idsPtr) {
+                    const view = new BigUint64Array(host.memory.u8.buffer, idsPtr >>> 0, n);
+                    for (let i = 0; i < n; i++) {
+                        const p = self.pendingFutures.get(view[i]);
+                        if (p) {
+                            racers.push(p);
+                        }
+                    }
+                }
+                const tNs = asU64(timeoutNs);
+                if (racers.length === 0) {
+                    return Promise.resolve();
+                }
+                if (tNs === U64_UNDEFINED) {
+                    return Promise.race(racers);
+                }
+                const ms = Number(tNs) / 1e6;
+                if (!(ms > 0)) {
+                    return Promise.resolve();
+                }
+                /* Clamp setTimeout delay to signed 32-bit int max (~24.8 days) */
+                const clamped = Math.min(Math.ceil(ms), 0x7FFFFFFF);
+                let timer = null;
+                const timeoutPromise = new Promise((resolve) => {
+                    timer = setTimeout(resolve, clamped);
+                });
+                return Promise.race([...racers, timeoutPromise]).finally(() => {
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                    }
+                });
+            },
+
+            /* instance / surface */
+            wgpu_request_adapter(futureId, descPtr, descLen) {
+                const fid = asU64(futureId);
+                const gpu = self.gpu();
+                if (!gpu || typeof gpu.requestAdapter !== "function") {
+                    const p = Promise.resolve().then(() => {
+                        const [mp, ml] = self.allocStr("WebGPU (navigator.gpu) is not available");
+                        host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                            ENUM_VAL.request_adapter_status.unavailable, 0, mp, ml);
+                    });
+                    self.trackFuture(fid, p);
+                    return;
+                }
+                let options;
+                let invalidOptions = false;
+                if (descPtr && descLen > 0) {
+                    const r = self.reader(descPtr, descLen);
+                    options = {};
+                    const fl = enumStr("feature_level", r.u32());
+                    if (fl && fl !== "undefined") options.featureLevel = fl;
+                    const pp = enumStr("power_preference", r.u32());
+                    if (pp && pp !== "undefined") options.powerPreference = pp;
+                    if (r.u8val()) options.forceFallbackAdapter = true;
+                    const backend = enumStr("backend_type", r.u32());
+                    const compatibleSurface = r.u32();
+                    const xrCompatible = r.u8val() !== 0;
+                    // This runtime only exposes the browser's WebGPU backend;
+                    // native-only backend constraints cannot be satisfied here.
+                    if (backend && backend !== "undefined" && backend !== "WebGPU") {
+                        invalidOptions = true;
+                    }
+                    // Browser GPU adapters are inherently compatible with
+                    // WebGPU canvas contexts. Still reject stale surface IDs.
+                    if (compatibleSurface && !self.surfaces.has(compatibleSurface)) {
+                        invalidOptions = true;
+                    }
+                    if (xrCompatible) options.xrCompatible = true;
+                }
+                let raw;
+                try {
+                    raw = invalidOptions ? Promise.resolve(null)
+                        : options ? gpu.requestAdapter(options) : gpu.requestAdapter();
+                } catch (err) {
+                    raw = Promise.reject(err);
+                }
+                const p = Promise.resolve(raw).then((adapter) => {
+                    if (!adapter) {
+                        const [mp, ml] = self.allocStr("No compatible WebGPU adapter found");
+                        host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                            ENUM_VAL.request_adapter_status.unavailable, 0, mp, ml);
+                        return;
+                    }
+                    const id = self.handles.intern(adapter);
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.request_adapter_status.success, id, 0, 0);
+                }, (err) => {
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.request_adapter_status.error, 0, mp, ml);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_surface_create_from_canvas_handle(canvasHandle) {
+                const canvas = host.canvasFor(canvasHandle);
+                return self.createSurfaceForCanvas(canvas, canvasHandle);
+            },
+            wgpu_surface_create_from_selector(ptr, len) {
+                const doc = host.doc();
+                if (!doc || typeof doc.querySelector !== "function") {
+                    return 0;
+                }
+                const sel = self.readStr(ptr, len);
+                if (!sel) {
+                    return 0;
+                }
+                let canvas = null;
+                try {
+                    canvas = doc.querySelector(sel);
+                } catch {
+                    return 0;
+                }
+                if (!canvas) {
+                    return 0;
+                }
+                let matchedHandle = -1;
+                for (const [h, entry] of host.canvases) {
+                    if (entry.canvas === canvas) {
+                        matchedHandle = h;
+                        break;
+                    }
+                }
+                return self.createSurfaceForCanvas(canvas, matchedHandle);
+            },
+            wgpu_surface_configure(surfaceId, descPtr, descLen) {
+                const s = self.surfaces.get(surfaceId >>> 0);
+                if (!s || !descPtr || !descLen) {
+                    return;
+                }
+                const r = self.reader(descPtr, descLen);
+                const device = self.handles.get(r.u32());
+                const format = enumStr("texture_format", r.u32());
+                const usage = r.u32();
+                const width = r.u32();
+                const height = r.u32();
+                const vfCount = r.u32();
+                const viewFormats = [];
+                for (let i = 0; i < vfCount; i++) {
+                    const f = enumStr("texture_format", r.u32());
+                    if (f !== undefined) viewFormats.push(f);
+                }
+                const alphaModeCode = r.u32();
+                const alphaMode = alphaModeCode === ENUM_VAL.composite_alpha_mode.premultiplied
+                    ? "premultiplied"
+                    : "opaque";
+                const cfg = {
+                    device,
+                    format,
+                    usage,
+                    viewFormats,
+                    alphaMode,
+                };
+                if (r.u8val()) {
+                    const cs = enumStr("predefined_color_space", r.u32());
+                    if (cs !== undefined) cfg.colorSpace = cs;
+                    const tm = enumStr("tone_mapping_mode", r.u32());
+                    if (tm !== undefined) cfg.toneMapping = { mode: tm };
+                }
+                if (width > 0 && height > 0 && s.canvas) {
+                    if (s.canvas.width !== width) s.canvas.width = width;
+                    if (s.canvas.height !== height) s.canvas.height = height;
+                }
+                s.ctx.configure(cfg);
+            },
+            wgpu_surface_unconfigure(surfaceId) {
+                const s = self.surfaces.get(surfaceId >>> 0);
+                if (s && typeof s.ctx.unconfigure === "function") {
+                    s.ctx.unconfigure();
+                }
+            },
+            wgpu_surface_get_current_texture(surfaceId, outStatusPtr) {
+                const s = self.surfaces.get(surfaceId >>> 0);
+                if (!s) {
+                    if (outStatusPtr) {
+                        host.memory.u32(outStatusPtr >>> 0)[0] =
+                            ENUM_VAL.surface_get_current_texture_status.error;
+                    }
+                    return 0;
+                }
+                try {
+                    const tex = s.ctx.getCurrentTexture();
+                    if (!tex) {
+                        if (outStatusPtr) {
+                            host.memory.u32(outStatusPtr >>> 0)[0] =
+                                ENUM_VAL.surface_get_current_texture_status.error;
+                        }
+                        return 0;
+                    }
+                    if (outStatusPtr) {
+                        host.memory.u32(outStatusPtr >>> 0)[0] =
+                            ENUM_VAL.surface_get_current_texture_status.success_optimal;
+                    }
+                    return self.handles.intern(tex);
+                } catch {
+                    if (outStatusPtr) {
+                        host.memory.u32(outStatusPtr >>> 0)[0] =
+                            ENUM_VAL.surface_get_current_texture_status.error;
+                    }
+                    return 0;
+                }
+            },
+            wgpu_surface_get_configuration(surfaceId, outPtr, outLen) {
+                const s = self.surfaces.get(surfaceId >>> 0);
+                if (!s || typeof s.ctx.getConfiguration !== "function") {
+                    return 0;
+                }
+                const cfg = s.ctx.getConfiguration();
+                if (!cfg) {
+                    return 0;
+                }
+                const vfs = Array.isArray(cfg.viewFormats) ? cfg.viewFormats : [];
+                const w = new BinWriter(32 + vfs.length * 4);
+                w.u32(strEnum("texture_format", cfg.format, 0));
+                w.u32(typeof cfg.usage === "number" ? cfg.usage : 0);
+                w.u32(strEnum("predefined_color_space", cfg.colorSpace, ENUM_VAL.predefined_color_space.SRGB));
+                w.u32(strEnum("tone_mapping_mode",
+                    cfg.toneMapping && cfg.toneMapping.mode,
+                    ENUM_VAL.tone_mapping_mode.standard));
+                w.u32(strEnum("composite_alpha_mode", cfg.alphaMode, ENUM_VAL.composite_alpha_mode.opaque));
+                w.u32(vfs.length);
+                for (const vf of vfs) {
+                    w.u32(strEnum("texture_format", vf, 0));
+                }
+                self.writeOutBlob(outPtr, outLen, w.bytes());
+                return 1;
+            },
+
+            /* adapter */
+            wgpu_adapter_get_limits(adapterId, outPtr, outLen) {
+                const adapter = self.handles.get(adapterId);
+                if (!adapter) return 0;
+                self.writeOutBlob(outPtr, outLen, self.encodeLimits(adapter.limits));
+                return 1;
+            },
+            wgpu_adapter_has_feature(adapterId, feature) {
+                const adapter = self.handles.get(adapterId);
+                const name = enumStr("feature_name", feature);
+                return adapter && adapter.features && name && adapter.features.has(name) ? 1 : 0;
+            },
+            wgpu_adapter_get_features(adapterId, outPtr, outLen) {
+                const adapter = self.handles.get(adapterId);
+                self.writeOutBlob(outPtr, outLen,
+                    self.encodeFeatures(adapter ? adapter.features : null, "feature_name"));
+            },
+            wgpu_adapter_get_info(adapterId, outPtr, outLen) {
+                const adapter = self.handles.get(adapterId);
+                if (!adapter) return 0;
+                self.writeOutBlob(outPtr, outLen, self.encodeAdapterInfo(adapter.info));
+                return 1;
+            },
+            wgpu_adapter_request_device(adapterId, reqFutureId, lostFutureId, hasUncapturedCb, descPtr, descLen) {
+                const rfid = asU64(reqFutureId);
+                const lfid = asU64(lostFutureId);
+                const adapter = self.handles.get(adapterId);
+                if (!adapter) {
+                    const p = Promise.resolve().then(() => {
+                        const [mp, ml] = self.allocStr("Invalid WGPUAdapter handle");
+                        host.callHandler("sdlop_webgpu_on_future_obj", rfid,
+                            ENUM_VAL.request_device_status.error, 0, mp, ml);
+                    });
+                    self.trackFuture(rfid, p);
+                    return;
+                }
+                let desc;
+                if (descPtr && descLen > 0) {
+                    const r = self.reader(descPtr, descLen);
+                    desc = {};
+                    self.decodeLabel(r, desc);
+                    const fCount = r.u32();
+                    if (fCount > 0) {
+                        const requiredFeatures = [];
+                        for (let i = 0; i < fCount; i++) {
+                            const f = enumStr("feature_name", r.u32());
+                            if (f !== undefined) requiredFeatures.push(f);
+                        }
+                        desc.requiredFeatures = requiredFeatures;
+                    }
+                    if (r.u8val()) {
+                        const requiredLimits = Object.create(null);
+                        let any = false;
+                        for (const f of LIMITS_FIELDS) {
+                            if (f.type === "u32") {
+                                const v = r.u32();
+                                if (v !== U32_UNDEFINED) {
+                                    requiredLimits[f.name] = v;
+                                    any = true;
+                                }
+                            } else {
+                                const v = r.u64();
+                                if (v !== U64_UNDEFINED) {
+                                    requiredLimits[f.name] = Number(v);
+                                    any = true;
+                                }
+                            }
+                        }
+                        if (r.u8val()) {
+                            for (const f of COMPAT_LIMITS_FIELDS) {
+                                const v = r.u32();
+                                if (v !== U32_UNDEFINED) {
+                                    requiredLimits[f.name] = v;
+                                    any = true;
+                                }
+                            }
+                        }
+                        if (any) {
+                            desc.requiredLimits = requiredLimits;
+                        }
+                    }
+                    const qLabel = r.str();
+                    if (qLabel) {
+                        desc.defaultQueue = { label: qLabel };
+                    }
+                }
+                let raw;
+                try {
+                    raw = desc ? adapter.requestDevice(desc) : adapter.requestDevice();
+                } catch (err) {
+                    raw = Promise.reject(err);
+                }
+                const adapterInfoSnapshot = adapter.info || null;
+                const p = Promise.resolve(raw).then((device) => {
+                    const devId = self.handles.intern(device);
+                    if (adapterInfoSnapshot) {
+                        self.deviceAdapterInfo.set(devId, adapterInfoSnapshot);
+                    }
+                    if (typeof device.addEventListener === "function") {
+                        device.addEventListener("uncapturederror", (event) => {
+                            if (hasUncapturedCb && event && typeof event.preventDefault === "function") {
+                                event.preventDefault();
+                            }
+                            const err = event ? event.error : null;
+                            const errType = classifyError(err);
+                            const [mp, ml] = self.allocStr(errorMessage(err));
+                            host.callHandler("sdlop_webgpu_on_uncaptured_error",
+                                devId, errType, mp, ml);
+                        });
+                    }
+                    if (device.lost && typeof device.lost.then === "function") {
+                        const lostPromise = device.lost.then((info) => {
+                            const reason = info && info.reason === "destroyed"
+                                ? ENUM_VAL.device_lost_reason.destroyed
+                                : ENUM_VAL.device_lost_reason.unknown;
+                            const [mp, ml] = self.allocStr(info && info.message ? info.message : "");
+                            host.callHandler("sdlop_webgpu_on_future_obj", lfid, reason, 0, mp, ml);
+                        }, (err) => {
+                            const [mp, ml] = self.allocStr(errorMessage(err));
+                            host.callHandler("sdlop_webgpu_on_future_obj", lfid,
+                                ENUM_VAL.device_lost_reason.unknown, 0, mp, ml);
+                        });
+                        self.trackFuture(lfid, lostPromise);
+                    }
+                    host.callHandler("sdlop_webgpu_on_future_obj", rfid,
+                        ENUM_VAL.request_device_status.success, devId, 0, 0);
+                }, (err) => {
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_future_obj", rfid,
+                        ENUM_VAL.request_device_status.error, 0, mp, ml);
+                });
+                self.trackFuture(rfid, p);
+            },
+
+            /* device */
+            wgpu_device_get_limits(deviceId, outPtr, outLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                self.writeOutBlob(outPtr, outLen, self.encodeLimits(dev.limits));
+                return 1;
+            },
+            wgpu_device_has_feature(deviceId, feature) {
+                const dev = self.handles.get(deviceId);
+                const name = enumStr("feature_name", feature);
+                return dev && dev.features && name && dev.features.has(name) ? 1 : 0;
+            },
+            wgpu_device_get_features(deviceId, outPtr, outLen) {
+                const dev = self.handles.get(deviceId);
+                self.writeOutBlob(outPtr, outLen,
+                    self.encodeFeatures(dev ? dev.features : null, "feature_name"));
+            },
+            wgpu_device_get_adapter_info(deviceId, outPtr, outLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const info = dev.adapterInfo || self.deviceAdapterInfo.get(deviceId >>> 0) || null;
+                self.writeOutBlob(outPtr, outLen, self.encodeAdapterInfo(info));
+                return 1;
+            },
+            wgpu_device_get_queue(deviceId) {
+                const dev = self.handles.get(deviceId);
+                return dev && dev.queue ? self.handles.intern(dev.queue) : 0;
+            },
+            wgpu_device_destroy(deviceId) {
+                const dev = self.handles.get(deviceId);
+                if (dev && typeof dev.destroy === "function") {
+                    dev.destroy();
+                }
+            },
+            wgpu_device_push_error_scope(deviceId, filter) {
+                const dev = self.handles.get(deviceId);
+                const name = enumStr("error_filter", filter);
+                if (dev && name) {
+                    dev.pushErrorScope(name);
+                }
+            },
+            wgpu_device_pop_error_scope(deviceId, futureId) {
+                const fid = asU64(futureId);
+                const dev = self.handles.get(deviceId);
+                if (!dev) {
+                    const p = Promise.resolve().then(() => {
+                        const [mp, ml] = self.allocStr("Invalid WGPUDevice handle");
+                        host.callHandler("sdlop_webgpu_on_pop_error_scope", fid,
+                            ENUM_VAL.pop_error_scope_status.error,
+                            ENUM_VAL.error_type.unknown, mp, ml);
+                    });
+                    self.trackFuture(fid, p);
+                    return;
+                }
+                let raw;
+                try {
+                    raw = dev.popErrorScope();
+                } catch (err) {
+                    raw = Promise.reject(err);
+                }
+                const p = Promise.resolve(raw).then((err) => {
+                    const errType = classifyError(err);
+                    const [mp, ml] = err ? self.allocStr(errorMessage(err)) : [0, 0];
+                    host.callHandler("sdlop_webgpu_on_pop_error_scope", fid,
+                        ENUM_VAL.pop_error_scope_status.success, errType, mp, ml);
+                }, (err) => {
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_pop_error_scope", fid,
+                        ENUM_VAL.pop_error_scope_status.error,
+                        ENUM_VAL.error_type.unknown, mp, ml);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_device_create_buffer(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                desc.usage = r.u32();
+                desc.size = Number(r.u64());
+                desc.mappedAtCreation = r.u8val() !== 0;
+                try {
+                    return self.handles.intern(dev.createBuffer(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createBuffer failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_texture(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                desc.usage = r.u32();
+                const dim = enumStr("texture_dimension", r.u32());
+                if (dim !== undefined) desc.dimension = dim;
+                desc.size = {
+                    width: r.u32(),
+                    height: r.u32(),
+                    depthOrArrayLayers: r.u32(),
+                };
+                desc.format = enumStr("texture_format", r.u32());
+                const mipLevelCount = r.u32();
+                if (mipLevelCount > 0) desc.mipLevelCount = mipLevelCount;
+                const sampleCount = r.u32();
+                if (sampleCount > 0) desc.sampleCount = sampleCount;
+                const vfCount = r.u32();
+                if (vfCount > 0) {
+                    const viewFormats = [];
+                    for (let i = 0; i < vfCount; i++) {
+                        const f = enumStr("texture_format", r.u32());
+                        if (f !== undefined) viewFormats.push(f);
+                    }
+                    desc.viewFormats = viewFormats;
+                }
+                const tbvd = enumStr("texture_view_dimension", r.u32());
+                if (tbvd !== undefined) desc.textureBindingViewDimension = tbvd;
+                try {
+                    return self.handles.intern(dev.createTexture(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createTexture failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_sampler(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                let desc;
+                if (descPtr && descLen > 0) {
+                    const r = self.reader(descPtr, descLen);
+                    desc = {};
+                    self.decodeLabel(r, desc);
+                    const amU = enumStr("address_mode", r.u32());
+                    const amV = enumStr("address_mode", r.u32());
+                    const amW = enumStr("address_mode", r.u32());
+                    const mag = enumStr("filter_mode", r.u32());
+                    const min = enumStr("filter_mode", r.u32());
+                    const mip = enumStr("mipmap_filter_mode", r.u32());
+                    const lodMin = r.f32();
+                    const lodMax = r.f32();
+                    const cmp = enumStr("compare_function", r.u32());
+                    const maxAniso = r.u32();
+                    if (amU !== undefined) desc.addressModeU = amU;
+                    if (amV !== undefined) desc.addressModeV = amV;
+                    if (amW !== undefined) desc.addressModeW = amW;
+                    if (mag !== undefined) desc.magFilter = mag;
+                    if (min !== undefined) desc.minFilter = min;
+                    if (mip !== undefined) desc.mipmapFilter = mip;
+                    if (!Number.isNaN(lodMin)) desc.lodMinClamp = lodMin;
+                    if (!Number.isNaN(lodMax)) desc.lodMaxClamp = lodMax;
+                    if (cmp !== undefined) desc.compare = cmp;
+                    if (maxAniso > 0) desc.maxAnisotropy = maxAniso;
+                }
+                try {
+                    return self.handles.intern(desc ? dev.createSampler(desc) : dev.createSampler());
+                } catch (err) {
+                    host.emit(`sdlop: device.createSampler failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_bind_group_layout(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                const count = r.u32();
+                const entries = [];
+                for (let i = 0; i < count; i++) {
+                    const binding = r.u32();
+                    const visibility = r.u32();
+                    const bindingArraySize = r.u32();
+                    const kind = r.u8val();
+                    const entry = { binding, visibility };
+                    if (bindingArraySize > 0) {
+                        entry.bindingArraySize = bindingArraySize;
+                    }
+                    if (kind === 1) {
+                        const type = enumStr("buffer_binding_type", r.u32());
+                        const hasDynamicOffset = r.u8val() !== 0;
+                        const minBindingSize = Number(r.u64());
+                        const b = { hasDynamicOffset, minBindingSize };
+                        if (type !== undefined) b.type = type;
+                        entry.buffer = b;
+                    } else if (kind === 2) {
+                        const type = enumStr("sampler_binding_type", r.u32());
+                        const s = {};
+                        if (type !== undefined) s.type = type;
+                        entry.sampler = s;
+                    } else if (kind === 3) {
+                        const sampleType = enumStr("texture_sample_type", r.u32());
+                        const viewDimension = enumStr("texture_view_dimension", r.u32());
+                        const multisampled = r.u8val() !== 0;
+                        const t = { multisampled };
+                        if (sampleType !== undefined) t.sampleType = sampleType;
+                        if (viewDimension !== undefined) t.viewDimension = viewDimension;
+                        entry.texture = t;
+                    } else if (kind === 4) {
+                        const access = enumStr("storage_texture_access", r.u32());
+                        const format = enumStr("texture_format", r.u32());
+                        const viewDimension = enumStr("texture_view_dimension", r.u32());
+                        const st = { format };
+                        if (access !== undefined) st.access = access;
+                        if (viewDimension !== undefined) st.viewDimension = viewDimension;
+                        entry.storageTexture = st;
+                    } else if (kind === 5) {
+                        entry.externalTexture = {};
+                    }
+                    entries.push(entry);
+                }
+                desc.entries = entries;
+                try {
+                    return self.handles.intern(dev.createBindGroupLayout(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createBindGroupLayout failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_bind_group(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                desc.layout = self.handles.get(r.u32());
+                const count = r.u32();
+                const entries = [];
+                for (let i = 0; i < count; i++) {
+                    const binding = r.u32();
+                    const kind = r.u8val();
+                    let resource = null;
+                    if (kind === 1) {
+                        const buffer = self.handles.get(r.u32());
+                        const offset = Number(r.u64());
+                        const size = u64ToOptNum(r.u64());
+                        resource = size === undefined ? { buffer, offset } : { buffer, offset, size };
+                    } else if (kind === 2 || kind === 3 || kind === 4) {
+                        resource = self.handles.get(r.u32());
+                    }
+                    entries.push({ binding, resource });
+                }
+                desc.entries = entries;
+                try {
+                    return self.handles.intern(dev.createBindGroup(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createBindGroup failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_pipeline_layout(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                const count = r.u32();
+                const bindGroupLayouts = [];
+                for (let i = 0; i < count; i++) {
+                    const id = r.u32();
+                    bindGroupLayouts.push(id ? self.handles.get(id) : null);
+                }
+                desc.bindGroupLayouts = bindGroupLayouts;
+                const immediateSize = r.u32();
+                if (immediateSize > 0) {
+                    desc.immediateSize = immediateSize;
+                }
+                try {
+                    return self.handles.intern(dev.createPipelineLayout(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createPipelineLayout failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_shader_module(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                const srcKind = r.u8val();
+                if (srcKind === 1) {
+                    desc.code = r.str() || "";
+                } else if (srcKind === 2) {
+                    host.emit("sdlop: browser WebGPU does not support SPIR-V shader sources (use WGSL)\n");
+                    return 0;
+                } else {
+                    desc.code = "";
+                }
+                try {
+                    return self.handles.intern(dev.createShaderModule(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createShaderModule failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_compute_pipeline(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                try {
+                    const desc = self.decodeComputePipelineDesc(descPtr, descLen);
+                    return self.handles.intern(dev.createComputePipeline(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createComputePipeline failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_compute_pipeline_async(deviceId, futureId, descPtr, descLen) {
+                const fid = asU64(futureId);
+                const dev = self.handles.get(deviceId);
+                let raw;
+                if (!dev) {
+                    raw = Promise.reject(new Error("Invalid WGPUDevice handle"));
+                } else {
+                    try {
+                        const desc = self.decodeComputePipelineDesc(descPtr, descLen);
+                        raw = dev.createComputePipelineAsync(desc);
+                    } catch (err) {
+                        raw = Promise.reject(err);
+                    }
+                }
+                const p = Promise.resolve(raw).then((pipeline) => {
+                    const id = self.handles.intern(pipeline);
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.create_pipeline_async_status.success, id, 0, 0);
+                }, (err) => {
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        pipelineErrorStatus(err), 0, mp, ml);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_device_create_render_pipeline(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                try {
+                    const desc = self.decodeRenderPipelineDesc(descPtr, descLen);
+                    return self.handles.intern(dev.createRenderPipeline(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createRenderPipeline failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_render_pipeline_async(deviceId, futureId, descPtr, descLen) {
+                const fid = asU64(futureId);
+                const dev = self.handles.get(deviceId);
+                let raw;
+                if (!dev) {
+                    raw = Promise.reject(new Error("Invalid WGPUDevice handle"));
+                } else {
+                    try {
+                        const desc = self.decodeRenderPipelineDesc(descPtr, descLen);
+                        raw = dev.createRenderPipelineAsync(desc);
+                    } catch (err) {
+                        raw = Promise.reject(err);
+                    }
+                }
+                const p = Promise.resolve(raw).then((pipeline) => {
+                    const id = self.handles.intern(pipeline);
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.create_pipeline_async_status.success, id, 0, 0);
+                }, (err) => {
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        pipelineErrorStatus(err), 0, mp, ml);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_device_create_command_encoder(deviceId, labelPtr, labelLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const label = self.readStr(labelPtr, labelLen);
+                const enc = label ? dev.createCommandEncoder({ label }) : dev.createCommandEncoder();
+                return self.handles.intern(enc);
+            },
+            wgpu_device_create_render_bundle_encoder(deviceId, descPtr, descLen) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                const count = r.u32();
+                const colorFormats = [];
+                for (let i = 0; i < count; i++) {
+                    const f = r.u32();
+                    colorFormats.push(f ? enumStr("texture_format", f) : null);
+                }
+                desc.colorFormats = colorFormats;
+                const dsFmt = enumStr("texture_format", r.u32());
+                if (dsFmt !== undefined) desc.depthStencilFormat = dsFmt;
+                const sampleCount = r.u32();
+                if (sampleCount > 0) desc.sampleCount = sampleCount;
+                if (r.u8val()) desc.depthReadOnly = true;
+                if (r.u8val()) desc.stencilReadOnly = true;
+                try {
+                    return self.handles.intern(dev.createRenderBundleEncoder(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createRenderBundleEncoder failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_create_query_set(deviceId, labelPtr, labelLen, type, count) {
+                const dev = self.handles.get(deviceId);
+                if (!dev) return 0;
+                const desc = {
+                    type: enumStr("query_type", type),
+                    count: count >>> 0,
+                };
+                const label = self.readStr(labelPtr, labelLen);
+                if (label) desc.label = label;
+                try {
+                    return self.handles.intern(dev.createQuerySet(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.createQuerySet failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_device_import_external_texture(deviceId, labelPtr, labelLen, sourceExtId, colorSpace) {
+                const dev = self.handles.get(deviceId);
+                const source = self.external.get(sourceExtId);
+                if (!dev || !source || typeof dev.importExternalTexture !== "function") {
+                    return 0;
+                }
+                const desc = { source };
+                const label = self.readStr(labelPtr, labelLen);
+                if (label) desc.label = label;
+                const cs = enumStr("predefined_color_space", colorSpace);
+                if (cs !== undefined) desc.colorSpace = cs;
+                try {
+                    return self.handles.intern(dev.importExternalTexture(desc));
+                } catch (err) {
+                    host.emit(`sdlop: device.importExternalTexture failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+
+            /* buffer */
+            wgpu_buffer_map_async(bufferId, futureId, mode, offset, size) {
+                const fid = asU64(futureId);
+                const buf = self.handles.get(bufferId);
+                let raw;
+                if (!buf) {
+                    raw = Promise.reject(new Error("Invalid WGPUBuffer handle"));
+                } else {
+                    const offNum = Number(asU64(offset));
+                    const sizeNum = u64ToOptNum(size);
+                    try {
+                        raw = sizeNum === undefined
+                            ? buf.mapAsync(mode >>> 0, offNum)
+                            : buf.mapAsync(mode >>> 0, offNum, sizeNum);
+                    } catch (err) {
+                        raw = Promise.reject(err);
+                    }
+                }
+                const p = Promise.resolve(raw).then(() => {
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.map_async_status.success, 0, 0, 0);
+                }, (err) => {
+                    const status = err && err.name === "AbortError"
+                        ? ENUM_VAL.map_async_status.aborted
+                        : ENUM_VAL.map_async_status.error;
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid, status, 0, mp, ml);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_buffer_get_mapped_range(bufferId, offset, size, dstPtr) {
+                const buf = self.handles.get(bufferId);
+                if (!buf) return 0;
+                const offNum = Number(asU64(offset));
+                const sizeNum = Number(asU64(size));
+                let ab;
+                try {
+                    ab = buf.getMappedRange(offNum, sizeNum);
+                } catch {
+                    return 0;
+                }
+                if (sizeNum > 0 && dstPtr) {
+                    host.memory.u8.set(new Uint8Array(ab, 0, sizeNum), dstPtr >>> 0);
+                }
+                return self.mappedRanges.intern(ab);
+            },
+            wgpu_buffer_flush_mapped_range(rangeId, srcPtr, size) {
+                const ab = self.mappedRanges.get(rangeId);
+                const n = size >>> 0;
+                if (ab && n > 0 && srcPtr) {
+                    try {
+                        new Uint8Array(ab, 0, n).set(host.memory.bytes(srcPtr >>> 0, n));
+                    } catch {
+                        /* ArrayBuffer already detached (e.g. device lost) */
+                    }
+                }
+                self.mappedRanges.release(rangeId);
+            },
+            wgpu_buffer_drop_mapped_range(rangeId) {
+                self.mappedRanges.release(rangeId);
+            },
+            wgpu_buffer_read_mapped_range(bufferId, offset, dstPtr, size) {
+                const buf = self.handles.get(bufferId);
+                if (!buf) return 0;
+                const offNum = Number(asU64(offset));
+                const n = size >>> 0;
+                try {
+                    const ab = buf.getMappedRange(offNum, n);
+                    if (n > 0 && dstPtr) {
+                        host.memory.u8.set(new Uint8Array(ab, 0, n), dstPtr >>> 0);
+                    }
+                    return 1;
+                } catch {
+                    return 0;
+                }
+            },
+            wgpu_buffer_write_mapped_range(bufferId, offset, srcPtr, size) {
+                const buf = self.handles.get(bufferId);
+                if (!buf) return 0;
+                const offNum = Number(asU64(offset));
+                const n = size >>> 0;
+                try {
+                    const ab = buf.getMappedRange(offNum, n);
+                    if (n > 0 && srcPtr) {
+                        new Uint8Array(ab, 0, n).set(host.memory.bytes(srcPtr >>> 0, n));
+                    }
+                    return 1;
+                } catch {
+                    return 0;
+                }
+            },
+            wgpu_buffer_unmap(bufferId) {
+                const buf = self.handles.get(bufferId);
+                if (buf) buf.unmap();
+            },
+            wgpu_buffer_destroy(bufferId) {
+                const buf = self.handles.get(bufferId);
+                if (buf) buf.destroy();
+            },
+            wgpu_buffer_get_size(bufferId) {
+                const buf = self.handles.get(bufferId);
+                return buf ? BigInt(buf.size) : 0n;
+            },
+            wgpu_buffer_get_usage(bufferId) {
+                const buf = self.handles.get(bufferId);
+                return buf ? (buf.usage >>> 0) : 0;
+            },
+            wgpu_buffer_get_map_state(bufferId) {
+                const buf = self.handles.get(bufferId);
+                return buf
+                    ? strEnum("buffer_map_state", buf.mapState, ENUM_VAL.buffer_map_state.unmapped)
+                    : ENUM_VAL.buffer_map_state.unmapped;
+            },
+
+            /* texture */
+            wgpu_texture_create_view(textureId, descPtr, descLen) {
+                const tex = self.handles.get(textureId);
+                if (!tex) return 0;
+                let desc;
+                if (descPtr && descLen > 0) {
+                    const r = self.reader(descPtr, descLen);
+                    desc = {};
+                    self.decodeLabel(r, desc);
+                    const fmt = enumStr("texture_format", r.u32());
+                    if (fmt !== undefined) desc.format = fmt;
+                    const dim = enumStr("texture_view_dimension", r.u32());
+                    if (dim !== undefined) desc.dimension = dim;
+                    desc.baseMipLevel = r.u32();
+                    const mipCount = r.u32();
+                    if (mipCount !== U32_UNDEFINED) desc.mipLevelCount = mipCount;
+                    desc.baseArrayLayer = r.u32();
+                    const layerCount = r.u32();
+                    if (layerCount !== U32_UNDEFINED) desc.arrayLayerCount = layerCount;
+                    const aspect = enumStr("texture_aspect", r.u32());
+                    if (aspect !== undefined) desc.aspect = aspect;
+                    const usage = r.u32();
+                    if (usage !== 0) desc.usage = usage;
+                    if (r.u8val()) {
+                        const sr = enumStr("component_swizzle", r.u32()) || "r";
+                        const sg = enumStr("component_swizzle", r.u32()) || "g";
+                        const sb = enumStr("component_swizzle", r.u32()) || "b";
+                        const sa = enumStr("component_swizzle", r.u32()) || "a";
+                        desc.swizzle = sr + sg + sb + sa;
+                    }
+                }
+                try {
+                    return self.handles.intern(desc ? tex.createView(desc) : tex.createView());
+                } catch (err) {
+                    host.emit(`sdlop: texture.createView failed: ${errorMessage(err)}\n`);
+                    return 0;
+                }
+            },
+            wgpu_texture_destroy(textureId) {
+                const tex = self.handles.get(textureId);
+                if (tex) tex.destroy();
+            },
+            wgpu_texture_get_width(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? (tex.width >>> 0) : 0;
+            },
+            wgpu_texture_get_height(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? (tex.height >>> 0) : 0;
+            },
+            wgpu_texture_get_depth_or_array_layers(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? (tex.depthOrArrayLayers >>> 0) : 0;
+            },
+            wgpu_texture_get_mip_level_count(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? (tex.mipLevelCount >>> 0) : 0;
+            },
+            wgpu_texture_get_sample_count(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? (tex.sampleCount >>> 0) : 0;
+            },
+            wgpu_texture_get_dimension(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? strEnum("texture_dimension", tex.dimension, 0) : 0;
+            },
+            wgpu_texture_get_texture_binding_view_dimension(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? strEnum("texture_view_dimension", tex.textureBindingViewDimension, 0) : 0;
+            },
+            wgpu_texture_get_format(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? strEnum("texture_format", tex.format, 0) : 0;
+            },
+            wgpu_texture_get_usage(textureId) {
+                const tex = self.handles.get(textureId);
+                return tex ? (tex.usage >>> 0) : 0;
+            },
+
+            /* shader module / pipeline / query set */
+            wgpu_shader_module_get_compilation_info(shaderId, futureId) {
+                const fid = asU64(futureId);
+                const mod = self.handles.get(shaderId);
+                let raw;
+                if (!mod || typeof mod.getCompilationInfo !== "function") {
+                    raw = Promise.resolve({ messages: [] });
+                } else {
+                    try {
+                        raw = mod.getCompilationInfo();
+                    } catch (err) {
+                        raw = Promise.reject(err);
+                    }
+                }
+                const p = Promise.resolve(raw).then((info) => {
+                    const [dp, dl] = self.allocBytes(self.encodeCompilationInfo(info));
+                    host.callHandler("sdlop_webgpu_on_compilation_info", fid,
+                        ENUM_VAL.compilation_info_request_status.success, dp, dl);
+                }, () => {
+                    const [dp, dl] = self.allocBytes(self.encodeCompilationInfo(null));
+                    host.callHandler("sdlop_webgpu_on_compilation_info", fid,
+                        ENUM_VAL.compilation_info_request_status.success, dp, dl);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_pipeline_get_bind_group_layout(pipelineId, groupIndex) {
+                const pipe = self.handles.get(pipelineId);
+                if (!pipe) return 0;
+                try {
+                    return self.handles.intern(pipe.getBindGroupLayout(groupIndex >>> 0));
+                } catch {
+                    return 0;
+                }
+            },
+            wgpu_query_set_destroy(qsId) {
+                const qs = self.handles.get(qsId);
+                if (qs) qs.destroy();
+            },
+            wgpu_query_set_get_type(qsId) {
+                const qs = self.handles.get(qsId);
+                return qs ? strEnum("query_type", qs.type, 0) : 0;
+            },
+            wgpu_query_set_get_count(qsId) {
+                const qs = self.handles.get(qsId);
+                return qs ? (qs.count >>> 0) : 0;
+            },
+
+            /* queue */
+            wgpu_queue_submit(queueId, cmdIdsPtr, count) {
+                const queue = self.handles.get(queueId);
+                if (!queue) return;
+                const n = count >>> 0;
+                const cmds = new Array(n);
+                if (n > 0 && cmdIdsPtr) {
+                    const ids = host.memory.u32(cmdIdsPtr >>> 0, n);
+                    for (let i = 0; i < n; i++) {
+                        cmds[i] = self.handles.get(ids[i]);
+                    }
+                }
+                queue.submit(cmds);
+            },
+            wgpu_queue_on_submitted_work_done(queueId, futureId) {
+                const fid = asU64(futureId);
+                const queue = self.handles.get(queueId);
+                let raw;
+                if (!queue) {
+                    raw = Promise.reject(new Error("Invalid WGPUQueue handle"));
+                } else {
+                    try {
+                        raw = queue.onSubmittedWorkDone();
+                    } catch (err) {
+                        raw = Promise.reject(err);
+                    }
+                }
+                const p = Promise.resolve(raw).then(() => {
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.queue_work_done_status.success, 0, 0, 0);
+                }, (err) => {
+                    const [mp, ml] = self.allocStr(errorMessage(err));
+                    host.callHandler("sdlop_webgpu_on_future_obj", fid,
+                        ENUM_VAL.queue_work_done_status.error, 0, mp, ml);
+                });
+                self.trackFuture(fid, p);
+            },
+            wgpu_queue_write_buffer(queueId, bufferId, bufferOffset, dataPtr, size) {
+                const queue = self.handles.get(queueId);
+                const buf = self.handles.get(bufferId);
+                if (!queue || !buf) return;
+                const n = size >>> 0;
+                const data = n > 0 && dataPtr
+                    ? host.memory.bytes(dataPtr >>> 0, n)
+                    : new Uint8Array(0);
+                queue.writeBuffer(buf, Number(asU64(bufferOffset)), data, 0, n);
+            },
+            wgpu_queue_write_texture(queueId, texId, mip, ox, oy, oz, aspect,
+                                     dataPtr, dataSize, dataOffset, bpr, rpi, w, h, d) {
+                const queue = self.handles.get(queueId);
+                if (!queue) return;
+                const dst = self.decodeTexelCopyTexture(texId, mip, ox, oy, oz, aspect);
+                const n = dataSize >>> 0;
+                const data = n > 0 && dataPtr
+                    ? host.memory.bytes(dataPtr >>> 0, n)
+                    : new Uint8Array(0);
+                const layout = self.decodeTexelCopyLayout(dataOffset, bpr, rpi);
+                queue.writeTexture(dst, data, layout, {
+                    width: w >>> 0,
+                    height: h >>> 0,
+                    depthOrArrayLayers: d >>> 0,
+                });
+            },
+            wgpu_queue_copy_external_image_to_texture(queueId, srcExtId, sx, sy, flipY,
+                                                      dstTexId, mip, dx, dy, dz, aspect,
+                                                      colorSpace, premulAlpha, w, h, d) {
+                const queue = self.handles.get(queueId);
+                const source = self.external.get(srcExtId);
+                if (!queue || !source || typeof queue.copyExternalImageToTexture !== "function") {
+                    return;
+                }
+                const srcInfo = {
+                    source,
+                    origin: { x: sx >>> 0, y: sy >>> 0 },
+                    flipY: flipY !== 0,
+                };
+                const dstInfo = self.decodeTexelCopyTexture(dstTexId, mip, dx, dy, dz, aspect);
+                const cs = enumStr("predefined_color_space", colorSpace);
+                if (cs !== undefined) dstInfo.colorSpace = cs;
+                dstInfo.premultipliedAlpha = premulAlpha !== 0;
+                queue.copyExternalImageToTexture(srcInfo, dstInfo, {
+                    width: w >>> 0,
+                    height: h >>> 0,
+                    depthOrArrayLayers: d >>> 0,
+                });
+            },
+
+            /* command encoder */
+            wgpu_cmd_enc_finish(encId, labelPtr, labelLen) {
+                const enc = self.handles.get(encId);
+                if (!enc) return 0;
+                const label = self.readStr(labelPtr, labelLen);
+                const cb = label ? enc.finish({ label }) : enc.finish();
+                return self.handles.intern(cb);
+            },
+            wgpu_cmd_enc_begin_compute_pass(encId, labelPtr, labelLen, tsQsId, tsBegin, tsEnd) {
+                const enc = self.handles.get(encId);
+                if (!enc) return 0;
+                const label = self.readStr(labelPtr, labelLen);
+                let desc;
+                if (label || tsQsId) {
+                    desc = {};
+                    if (label) desc.label = label;
+                    if (tsQsId) {
+                        const tw = { querySet: self.handles.get(tsQsId) };
+                        if ((tsBegin >>> 0) !== U32_UNDEFINED) {
+                            tw.beginningOfPassWriteIndex = tsBegin >>> 0;
+                        }
+                        if ((tsEnd >>> 0) !== U32_UNDEFINED) {
+                            tw.endOfPassWriteIndex = tsEnd >>> 0;
+                        }
+                        desc.timestampWrites = tw;
+                    }
+                }
+                return self.handles.intern(desc ? enc.beginComputePass(desc) : enc.beginComputePass());
+            },
+            wgpu_cmd_enc_begin_render_pass(encId, descPtr, descLen) {
+                const enc = self.handles.get(encId);
+                if (!enc) return 0;
+                const r = self.reader(descPtr, descLen);
+                const desc = {};
+                self.decodeLabel(r, desc);
+                const colorCount = r.u32();
+                const colorAttachments = [];
+                for (let i = 0; i < colorCount; i++) {
+                    const viewId = r.u32();
+                    if (!viewId) {
+                        colorAttachments.push(null);
+                        continue;
+                    }
+                    const att = { view: self.handles.get(viewId) };
+                    const depthSlice = r.u32();
+                    if (depthSlice !== U32_UNDEFINED) att.depthSlice = depthSlice;
+                    const resolveId = r.u32();
+                    if (resolveId) att.resolveTarget = self.handles.get(resolveId);
+                    const loadOpCode = r.u32();
+                    const storeOpCode = r.u32();
+                    const cr = r.f64();
+                    const cg = r.f64();
+                    const cb = r.f64();
+                    const ca = r.f64();
+                    const loadOp = enumStr("load_op", loadOpCode);
+                    const storeOp = enumStr("store_op", storeOpCode);
+                    if (loadOp !== undefined) att.loadOp = loadOp;
+                    if (storeOp !== undefined) att.storeOp = storeOp;
+                    if (loadOpCode === ENUM_VAL.load_op.clear) {
+                        att.clearValue = { r: cr, g: cg, b: cb, a: ca };
+                    }
+                    colorAttachments.push(att);
+                }
+                desc.colorAttachments = colorAttachments;
+
+                if (r.u8val()) {
+                    const ds = { view: self.handles.get(r.u32()) };
+                    const dLoad = enumStr("load_op", r.u32());
+                    const dStore = enumStr("store_op", r.u32());
+                    const dClear = r.f32();
+                    const dRO = r.u8val() !== 0;
+                    const sLoad = enumStr("load_op", r.u32());
+                    const sStore = enumStr("store_op", r.u32());
+                    const sClear = r.u32();
+                    const sRO = r.u8val() !== 0;
+                    if (dLoad !== undefined) ds.depthLoadOp = dLoad;
+                    if (dStore !== undefined) ds.depthStoreOp = dStore;
+                    if (!Number.isNaN(dClear)) ds.depthClearValue = dClear;
+                    if (dRO) ds.depthReadOnly = true;
+                    if (sLoad !== undefined) ds.stencilLoadOp = sLoad;
+                    if (sStore !== undefined) ds.stencilStoreOp = sStore;
+                    ds.stencilClearValue = sClear;
+                    if (sRO) ds.stencilReadOnly = true;
+                    desc.depthStencilAttachment = ds;
+                }
+
+                const occId = r.u32();
+                if (occId) desc.occlusionQuerySet = self.handles.get(occId);
+                if (r.u8val()) {
+                    const tw = { querySet: self.handles.get(r.u32()) };
+                    const bIdx = r.u32();
+                    const eIdx = r.u32();
+                    if (bIdx !== U32_UNDEFINED) tw.beginningOfPassWriteIndex = bIdx;
+                    if (eIdx !== U32_UNDEFINED) tw.endOfPassWriteIndex = eIdx;
+                    desc.timestampWrites = tw;
+                }
+                if (r.u8val()) {
+                    desc.maxDrawCount = Number(r.u64());
+                }
+                return self.handles.intern(enc.beginRenderPass(desc));
+            },
+            wgpu_cmd_enc_copy_buffer_to_buffer(encId, srcId, srcOff, dstId, dstOff, size) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const src = self.handles.get(srcId);
+                const dst = self.handles.get(dstId);
+                const sizeNum = u64ToOptNum(size);
+                if (sizeNum === undefined) {
+                    enc.copyBufferToBuffer(src, Number(asU64(srcOff)), dst, Number(asU64(dstOff)));
+                } else {
+                    enc.copyBufferToBuffer(src, Number(asU64(srcOff)), dst, Number(asU64(dstOff)), sizeNum);
+                }
+            },
+            wgpu_cmd_enc_copy_buffer_to_texture(encId, srcBufId, offset, bpr, rpi,
+                                                 dstTexId, mip, ox, oy, oz, aspect, w, h, d) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const src = self.decodeTexelCopyLayout(offset, bpr, rpi);
+                src.buffer = self.handles.get(srcBufId);
+                const dst = self.decodeTexelCopyTexture(dstTexId, mip, ox, oy, oz, aspect);
+                enc.copyBufferToTexture(src, dst, {
+                    width: w >>> 0,
+                    height: h >>> 0,
+                    depthOrArrayLayers: d >>> 0,
+                });
+            },
+            wgpu_cmd_enc_copy_texture_to_buffer(encId, srcTexId, mip, ox, oy, oz, aspect,
+                                                 dstBufId, offset, bpr, rpi, w, h, d) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const src = self.decodeTexelCopyTexture(srcTexId, mip, ox, oy, oz, aspect);
+                const dst = self.decodeTexelCopyLayout(offset, bpr, rpi);
+                dst.buffer = self.handles.get(dstBufId);
+                enc.copyTextureToBuffer(src, dst, {
+                    width: w >>> 0,
+                    height: h >>> 0,
+                    depthOrArrayLayers: d >>> 0,
+                });
+            },
+            wgpu_cmd_enc_copy_texture_to_texture(encId, srcTexId, smip, sox, soy, soz, saspect,
+                                                  dstTexId, dmip, dox, doy, doz, daspect, w, h, d) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const src = self.decodeTexelCopyTexture(srcTexId, smip, sox, soy, soz, saspect);
+                const dst = self.decodeTexelCopyTexture(dstTexId, dmip, dox, doy, doz, daspect);
+                enc.copyTextureToTexture(src, dst, {
+                    width: w >>> 0,
+                    height: h >>> 0,
+                    depthOrArrayLayers: d >>> 0,
+                });
+            },
+            wgpu_cmd_enc_clear_buffer(encId, bufId, offset, size) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const buf = self.handles.get(bufId);
+                const sizeNum = u64ToOptNum(size);
+                if (sizeNum === undefined) {
+                    enc.clearBuffer(buf, Number(asU64(offset)));
+                } else {
+                    enc.clearBuffer(buf, Number(asU64(offset)), sizeNum);
+                }
+            },
+            wgpu_cmd_enc_resolve_query_set(encId, qsId, first, count, dstId, dstOff) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                enc.resolveQuerySet(
+                    self.handles.get(qsId),
+                    first >>> 0,
+                    count >>> 0,
+                    self.handles.get(dstId),
+                    Number(asU64(dstOff)),
+                );
+            },
+            wgpu_cmd_enc_write_timestamp(encId, qsId, queryIndex) {
+                const enc = self.handles.get(encId);
+                if (enc && typeof enc.writeTimestamp === "function") {
+                    enc.writeTimestamp(self.handles.get(qsId), queryIndex >>> 0);
+                }
+            },
+
+            /* shared debug / binding / pass mixins */
+            wgpu_push_debug_group(id, ptr, len) {
+                const obj = self.handles.get(id);
+                if (obj) obj.pushDebugGroup(self.readStr(ptr, len) || "");
+            },
+            wgpu_pop_debug_group(id) {
+                const obj = self.handles.get(id);
+                if (obj) obj.popDebugGroup();
+            },
+            wgpu_insert_debug_marker(id, ptr, len) {
+                const obj = self.handles.get(id);
+                if (obj) obj.insertDebugMarker(self.readStr(ptr, len) || "");
+            },
+            wgpu_pass_set_pipeline(passId, pipeId) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.setPipeline(self.handles.get(pipeId));
+            },
+            wgpu_pass_set_bind_group(passId, groupIndex, groupId, dynPtr, dynCount) {
+                const pass = self.handles.get(passId);
+                if (!pass) return;
+                const group = groupId ? self.handles.get(groupId) : null;
+                const n = dynCount >>> 0;
+                if (n > 0 && dynPtr) {
+                    const offsets = host.memory.u32(dynPtr >>> 0, n);
+                    pass.setBindGroup(groupIndex >>> 0, group, offsets, 0, n);
+                } else {
+                    pass.setBindGroup(groupIndex >>> 0, group);
+                }
+            },
+            wgpu_pass_set_immediates(passId, offset, dataPtr, size) {
+                const pass = self.handles.get(passId);
+                if (!pass || typeof pass.setImmediates !== "function") return;
+                const n = size >>> 0;
+                const data = n > 0 && dataPtr
+                    ? host.memory.bytes(dataPtr >>> 0, n)
+                    : new Uint8Array(0);
+                pass.setImmediates(offset >>> 0, data, 0, n);
+            },
+            wgpu_pass_end(passId) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.end();
+            },
+
+            /* compute pass */
+            wgpu_compute_dispatch(passId, x, y, z) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.dispatchWorkgroups(x >>> 0, y >>> 0, z >>> 0);
+            },
+            wgpu_compute_dispatch_indirect(passId, bufId, offset) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.dispatchWorkgroupsIndirect(self.handles.get(bufId), Number(asU64(offset)));
+            },
+
+            /* render pass & render bundle mixins */
+            wgpu_render_set_vertex_buffer(encId, slot, bufId, offset, size) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const buf = bufId ? self.handles.get(bufId) : null;
+                if (!buf) {
+                    enc.setVertexBuffer(slot >>> 0, null);
+                    return;
+                }
+                const sizeNum = u64ToOptNum(size);
+                if (sizeNum === undefined) {
+                    enc.setVertexBuffer(slot >>> 0, buf, Number(asU64(offset)));
+                } else {
+                    enc.setVertexBuffer(slot >>> 0, buf, Number(asU64(offset)), sizeNum);
+                }
+            },
+            wgpu_render_set_index_buffer(encId, bufId, format, offset, size) {
+                const enc = self.handles.get(encId);
+                if (!enc) return;
+                const buf = self.handles.get(bufId);
+                const fmt = enumStr("index_format", format);
+                const sizeNum = u64ToOptNum(size);
+                if (sizeNum === undefined) {
+                    enc.setIndexBuffer(buf, fmt, Number(asU64(offset)));
+                } else {
+                    enc.setIndexBuffer(buf, fmt, Number(asU64(offset)), sizeNum);
+                }
+            },
+            wgpu_render_draw(encId, vtxCount, instCount, firstVtx, firstInst) {
+                const enc = self.handles.get(encId);
+                if (enc) enc.draw(vtxCount >>> 0, instCount >>> 0, firstVtx >>> 0, firstInst >>> 0);
+            },
+            wgpu_render_draw_indexed(encId, idxCount, instCount, firstIdx, baseVtx, firstInst) {
+                const enc = self.handles.get(encId);
+                if (enc) {
+                    enc.drawIndexed(idxCount >>> 0, instCount >>> 0, firstIdx >>> 0, baseVtx | 0, firstInst >>> 0);
+                }
+            },
+            wgpu_render_draw_indirect(encId, bufId, offset) {
+                const enc = self.handles.get(encId);
+                if (enc) enc.drawIndirect(self.handles.get(bufId), Number(asU64(offset)));
+            },
+            wgpu_render_draw_indexed_indirect(encId, bufId, offset) {
+                const enc = self.handles.get(encId);
+                if (enc) enc.drawIndexedIndirect(self.handles.get(bufId), Number(asU64(offset)));
+            },
+
+            /* render pass */
+            wgpu_render_pass_execute_bundles(passId, bundleIdsPtr, count) {
+                const pass = self.handles.get(passId);
+                if (!pass) return;
+                const n = count >>> 0;
+                const bundles = new Array(n);
+                if (n > 0 && bundleIdsPtr) {
+                    const ids = host.memory.u32(bundleIdsPtr >>> 0, n);
+                    for (let i = 0; i < n; i++) {
+                        bundles[i] = self.handles.get(ids[i]);
+                    }
+                }
+                pass.executeBundles(bundles);
+            },
+            wgpu_render_pass_set_stencil_reference(passId, ref) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.setStencilReference(ref >>> 0);
+            },
+            wgpu_render_pass_set_blend_constant(passId, r, g, b, a) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.setBlendConstant({ r, g, b, a });
+            },
+            wgpu_render_pass_set_viewport(passId, x, y, w, h, minD, maxD) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.setViewport(x, y, w, h, minD, maxD);
+            },
+            wgpu_render_pass_set_scissor_rect(passId, x, y, w, h) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.setScissorRect(x >>> 0, y >>> 0, w >>> 0, h >>> 0);
+            },
+            wgpu_render_pass_begin_occlusion_query(passId, queryIndex) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.beginOcclusionQuery(queryIndex >>> 0);
+            },
+            wgpu_render_pass_end_occlusion_query(passId) {
+                const pass = self.handles.get(passId);
+                if (pass) pass.endOcclusionQuery();
+            },
+
+            /* render bundle encoder */
+            wgpu_render_bundle_enc_finish(encId, labelPtr, labelLen) {
+                const enc = self.handles.get(encId);
+                if (!enc) return 0;
+                const label = self.readStr(labelPtr, labelLen);
+                const rb = label ? enc.finish({ label }) : enc.finish();
+                return self.handles.intern(rb);
+            },
+        };
+    }
+}

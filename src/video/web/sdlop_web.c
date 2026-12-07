@@ -601,6 +601,26 @@ static bool web_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
     }
     d->host = host;
     d->owns_canvas = (host != 0); /* handle 0 is the page's #canvas */
+    {
+        char selector[64];
+        sdlop_host_win_get_id(host, selector, sizeof(selector));
+        if (!selector[0]) {
+            sdlop_host_win_destroy(host);
+            free(d);
+            return SDL_SetError("Could not identify the WebGPU canvas");
+        }
+        if (!window->props) {
+            window->props = SDL_CreateProperties();
+        }
+        if (!window->props ||
+            !SDL_SetStringProperty(window->props,
+                                   SDL_PROP_WINDOW_EMSCRIPTEN_CANVAS_ID_STRING,
+                                   selector)) {
+            sdlop_host_win_destroy(host);
+            free(d);
+            return false;
+        }
+    }
     /* SDL3: only a window that asked for it gets a high-density buffer; the
      * others stay 1:1 and the compositor may upscale them. */
     d->pixel_ratio = (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) ? web_device_pixel_ratio : 1.0f;

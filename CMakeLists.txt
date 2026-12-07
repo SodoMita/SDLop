@@ -97,6 +97,23 @@ if(SDLOP_WEB_BUILD)
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.mjs)
 
+  add_custom_command(
+    OUTPUT ${SDLOP_WEB_GENERATED}/webgpu_enums.mjs
+           ${SDLOP_WEB_GENERATED}/webgpu_procs.inc
+           ${SDLOP_WEB_GENERATED}/webgpu_limits.inc
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_webgpu.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/webgpu.json
+            ${SDLOP_WEB_GENERATED}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_webgpu.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/webgpu.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/include/webgpu/webgpu.h
+    COMMENT "Generating the WebGPU ABI tables"
+    VERBATIM)
+  add_custom_target(sdlop_webgpu_codegen DEPENDS
+    ${SDLOP_WEB_GENERATED}/webgpu_enums.mjs
+    ${SDLOP_WEB_GENERATED}/webgpu_procs.inc
+    ${SDLOP_WEB_GENERATED}/webgpu_limits.inc)
+
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
@@ -139,6 +156,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_gl.c
     src/SDL_vulkan.c
     src/video/web/sdlop_web.c
+    src/video/web/sdlop_webgpu.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
     src/video/dummy/sdlop_dummy.c
     src/video/offscreen/sdlop_offscreen.c
@@ -146,7 +164,7 @@ if(SDLOP_WEB_BUILD)
 
   add_library(sdlop STATIC ${SDLop_WEB_SOURCES})
   add_library(SDLop::SDLop ALIAS sdlop)
-  add_dependencies(sdlop sdlop_webgl_glue)
+  add_dependencies(sdlop sdlop_webgl_glue sdlop_webgpu_codegen)
   target_include_directories(sdlop PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_include_directories(sdlop PRIVATE src ${SDLOP_WEB_GENERATED})
@@ -218,10 +236,61 @@ if(SDLOP_WEB_BUILD)
                COMMAND ${SDLOP_NODE_EXECUTABLE}
                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_node_test.mjs ${t}.wasm)
     endforeach()
+    add_executable(test_web_webgpu tests/test_web_webgpu.c)
+    set_target_properties(test_web_webgpu PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_webgpu PRIVATE sdlop)
+    target_include_directories(test_web_webgpu PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_webgpu PRIVATE -UNDEBUG)
+    target_link_options(test_web_webgpu PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    add_test(NAME test_web_webgpu
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_webgpu_mock_test.mjs test_web_webgpu.wasm)
+    # A buffer mapped, unmapped and mapped again: WebGPU allows this, and a
+    # buffer left mapped rejects the second map. Covers the MapWrite +
+    # WriteMappedRange + Unmap path the readback test never touches.
+    add_executable(test_web_webgpu_remap tests/test_web_webgpu_remap.c)
+    set_target_properties(test_web_webgpu_remap PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_webgpu_remap PRIVATE sdlop)
+    target_include_directories(test_web_webgpu_remap PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_webgpu_remap PRIVATE -UNDEBUG)
+    target_link_options(test_web_webgpu_remap PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    add_test(NAME test_web_webgpu_remap_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_webgpu_remap.wasm --timeout 60)
+
+    add_executable(test_web_webgpu_compute tests/test_web_webgpu_compute.c)
+    set_target_properties(test_web_webgpu_compute PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_webgpu_compute PRIVATE sdlop)
+    target_include_directories(test_web_webgpu_compute PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_webgpu_compute PRIVATE -UNDEBUG)
+    target_link_options(test_web_webgpu_compute PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    # Exercise real compute dispatch, storage binding, GPU buffer copy, and
+    # asynchronous map readback in the browser (the Node test uses mocks).
+    add_test(NAME test_web_webgpu_compute_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_webgpu_compute.wasm --timeout 60)
     # test_ring is a pure container test: it never touches the video driver, so
     # the module has no sdlop_web_entry. Export the plain C entry point so the
     # runner can call it directly.
     target_link_options(test_ring PRIVATE -Wl,--export=__main_void)
+    add_test(NAME test_webgpu_codegen
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_webgpu.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/webgpu.json
+                     ${CMAKE_CURRENT_SOURCE_DIR}/web --check)
+    add_test(NAME test_webgpu_api_coverage
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_webgpu_api.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/include/webgpu/webgpu.h
+                     ${CMAKE_CURRENT_SOURCE_DIR}/src/video/web/sdlop_webgpu.c)
+    # The browser test's visible-pixel check must itself be checkable: it has
+    # to accept the picture webgpu_triangle.c draws and reject every empty one.
+    # This is a plain Node test, so it runs without a browser.
+    add_test(NAME test_webgpu_pixel_check
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_webgpu_pixel_check_test.mjs)
     add_test(NAME test_web_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .)
@@ -299,13 +368,13 @@ if(SDLOP_WEB_BUILD)
                      --module test_web_block.wasm --alive 2 --finish --timeout 60)
     set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
                          test_web_rate_browser test_web_dom_sleep_browser
-                         test_web_block_browser PROPERTIES TIMEOUT 180)
+                         test_web_block_browser test_web_webgpu_compute_browser test_web_webgpu_remap_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)
     # The examples are what someone opens first on the web target, so they use
     # SDL_MAIN_USE_CALLBACKS there: a blocking main() loop freezes the tab.
-    foreach(ex window surface_plasma snake)
+    foreach(ex window surface_plasma snake webgpu_triangle)
       add_executable(${ex} examples/${ex}.c)
       set_target_properties(${ex} PROPERTIES SUFFIX ".wasm")
       target_link_libraries(${ex} PRIVATE sdlop m)
@@ -313,14 +382,14 @@ if(SDLOP_WEB_BUILD)
     endforeach()
     # ... and that is tested, not assumed: load each example in a browser, wait
     # a few seconds and ask the page a question. A blocked module never answers.
-    foreach(ex window surface_plasma snake)
+    foreach(ex window surface_plasma snake webgpu_triangle)
       add_test(NAME example_${ex}_browser
                COMMAND ${SDLOP_NODE_EXECUTABLE}
                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                        --module ${ex}.wasm --alive 3)
     endforeach()
     set_tests_properties(example_window_browser example_surface_plasma_browser
-                         example_snake_browser PROPERTIES TIMEOUT 180)
+                         example_snake_browser example_webgpu_triangle_browser PROPERTIES TIMEOUT 180)
   endif()
 
   return()
