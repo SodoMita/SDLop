@@ -47,6 +47,9 @@ TYPES = [
     ("GLchar", "char"),
     ("GLintptr", "int"),
     ("GLsizeiptr", "int"),
+    ("GLint64", "int64_t"),
+    ("GLuint64", "uint64_t"),
+    ("GLsync", "void *"),
 ]
 
 # GL constants the library itself (and the web driver's software-blit shader)
@@ -137,12 +140,15 @@ HANDLE_ARG_NAMES = {
     "array",
     "sync",
     "transformfeedback",
+    "query",
+    "sampler",
+    "id",
 }
 
 # Entry points whose *return value* is an object name. `glCreateX()` returns a
 # fresh WebGL object (0 on failure) and glGetUniformLocation() returns a
 # WebGLUniformLocation object (-1 when the name is not a uniform).
-HANDLE_RETURNING_KINDS = ("create", "location")
+HANDLE_RETURNING_KINDS = ("create", "location", "fencesync")
 
 
 def arg_types(fn):
@@ -171,7 +177,7 @@ def handle_args(fn):
     for i, (name, type_) in enumerate(zip(arg_names(fn), arg_types(fn))):
         if name not in HANDLE_ARG_NAMES:
             continue
-        if type_ == "GLuint" or (type_ == "GLint" and name == "location"):
+        if type_ in ("GLuint", "GLsync") or (type_ == "GLint" and name == "location"):
             args.append(i)
     return args
 

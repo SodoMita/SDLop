@@ -183,6 +183,11 @@ SDLOP_WEB_EXPORT(sdlop_web_gl_string)
 char *SDLOP_WebGLString(int context, int name, int len);
 /* Drop the slots of one (destroyed) context. */
 void SDLOP_WebGLStringRelease(int context);
+/* Temporary wasm-memory blocks for emulated GLES buffer mappings. */
+SDLOP_WEB_EXPORT(sdlop_web_gl_map_alloc)
+void *SDLOP_WebGLMapAlloc(int size);
+SDLOP_WEB_EXPORT(sdlop_web_gl_map_free)
+void SDLOP_WebGLMapFree(void *ptr);
 
 /* ------------------------------------------------------------------ */
 /* helpers shared with the rest of the library                         */

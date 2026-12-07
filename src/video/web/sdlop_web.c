@@ -280,6 +280,19 @@ void SDLOP_WebGLStringRelease(int context)
     }
 }
 
+void *SDLOP_WebGLMapAlloc(int size)
+{
+    if (size <= 0) {
+        return NULL;
+    }
+    return SDL_malloc((size_t)size);
+}
+
+void SDLOP_WebGLMapFree(void *ptr)
+{
+    SDL_free(ptr);
+}
+
 /* ------------------------------------------------------------------ */
 /* entry points (called by web/sdlop.mjs)                              */
 /*                                                                     */
