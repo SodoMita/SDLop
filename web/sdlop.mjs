@@ -1792,9 +1792,29 @@ export class SDLopHost {
                 this.frameAgain = true;
                 return;
             }
+            const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+            const measure = () => {
+                /* A frame that overruns the 16 ms budget does not crash - it
+                 * turns into slow motion, and nothing in the app says why. Say
+                 * it once, with the number, and only after a few frames so a
+                 * slow first frame (JIT warm-up, shader compile) is not
+                 * reported as the app's fault. */
+                const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+                const took = now - startedAt;
+                this.frameCount = (this.frameCount || 0) + 1;
+                if (took > 16 && this.frameCount > 3) {
+                    this.slowFrames = (this.slowFrames || 0) + 1;
+                    if (this.slowFrames === 1 || this.slowFrames % 60 === 0) {
+                        this.emit(`SDLop web runtime: sdlop_web_frame took ` +
+                                  `${took.toFixed(1)} ms (over the 16 ms frame budget); ` +
+                                  `${this.slowFrames} slow frame(s) so far\n`);
+                    }
+                }
+            };
             try {
                 if (!this.jspi) {
                     this.instance.exports.sdlop_web_frame();
+                    measure();
                     return;
                 }
                 const call = this.promisingExport("sdlop_web_frame");
@@ -1803,6 +1823,7 @@ export class SDLopHost {
                 }
                 this.framePending = true;
                 this.invokePromising(call).then(() => {
+                    measure();
                     this.framePending = false;
                     if (this.frameAgain && this.exitCode === null) {
                         this.frameAgain = false;
@@ -1813,6 +1834,7 @@ export class SDLopHost {
                     this.fail(error);
                 });
             } catch (error) {
+                measure();
                 this.fail(error);
             }
         };
@@ -1887,8 +1909,21 @@ export class SDLopHost {
             importObject.wgpu.wgpu_wait_any_suspend =
                 new WebAssembly.Suspending(importObject.wgpu.wgpu_wait_any_suspend);
         } else if (this.jspiRequested) {
-            this.emit("SDLop web runtime: this browser has no WebAssembly.Suspending " +
-                      "(JSPI), so SDL_Delay() spins and blocks the page\n");
+            /* JSPI was asked for and is not there. Losing it is not cosmetic:
+             * without it SDL_Delay() spins, a blocking main() freezes the tab,
+             * and nothing that waits on a WebGPU future can block. Name the
+             * browser, because "which browser do you have" is the first
+             * question and a bare "no JSPI" line does not answer it. */
+            const ua = typeof navigator === "object" && navigator && navigator.userAgent
+                ? navigator.userAgent
+                : "(no user agent)";
+            this.emit("SDLop web runtime: WebAssembly.Suspending (JSPI) is missing, so " +
+                      "SDL_Delay() spins and blocks the page; this build asked for it.\n" +
+                      `SDLop web runtime: browser: ${ua}\n`);
+            if (typeof console === "object" && console && typeof console.warn === "function") {
+                console.warn("SDLop: JSPI (WebAssembly.Suspending) is unavailable in this " +
+                             "browser; blocking waits become busy-waits. " + ua);
+            }
         }
 
         this.instance = await WebAssembly.instantiate(module, importObject);
@@ -1921,6 +1956,21 @@ export class SDLopHost {
         const entry = exported.sdlop_web_entry || exported.__main_void || exported.main || exported._start;
         if (typeof entry !== "function") {
             throw new Error("web runtime: the module exports no entry point (sdlop_web_entry, __main_void, main or _start)");
+        }
+        /* The frame callback is what keeps the page alive: the runtime calls it
+         * from requestAnimationFrame with no guard. A module that lacks it
+         * used to fail later, from inside a rAF callback, as a bare "TypeError:
+         * this.instance.exports.sdlop_web_frame is not a function" with no
+         * clue which build was wrong. Check it here, where the three required
+         * exports can be named together. A module driven by SDL_main.c always
+         * has it; a test that never touches the video driver may not, and is
+         * allowed to be run for its entry point alone. */
+        if (typeof exported.sdlop_web_entry === "function" &&
+            typeof exported.sdlop_web_frame !== "function") {
+            throw new Error("web runtime: the module was built with the web video driver " +
+                            "(it exports sdlop_web_entry) but does not export sdlop_web_frame. " +
+                            "Required exports: _initialize, sdlop_web_entry, sdlop_web_frame. " +
+                            "Check that the link used the same SDLop video backend as the runtime.");
         }
         /* battery state, when the browser exposes it (SDL_GetPowerInfo) */
         const navigatorObj = typeof navigator !== "undefined" ? navigator : null;

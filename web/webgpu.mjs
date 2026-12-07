@@ -603,6 +603,15 @@ export class SDLopWebGPU {
         return layout;
     }
 
+    /* Bridge problems are reported through the host's log so they reach the
+     * app (SDL_Log) and the page console. They are warnings rather than
+     * exceptions because one bad call must not take the whole runtime down -
+     * but they must never be silent: the visible symptom is usually a black
+     * canvas or a null pointer, and "error" with no reason is not actionable. */
+    warn(message) {
+        this.host.emit(`sdlop: WebGPU: ${message}\n`);
+    }
+
     createSurfaceForCanvas(canvas, canvasHandle) {
         if (!canvas || typeof canvas.getContext !== "function") {
             return 0;
@@ -852,8 +861,32 @@ export class SDLopWebGPU {
                 }
                 const r = self.reader(descPtr, descLen);
                 const device = self.handles.get(r.u32());
-                const format = enumStr("texture_format", r.u32());
+                const requestedFormat = enumStr("texture_format", r.u32());
                 const usage = r.u32();
+                /* A canvas only presents in the format the browser prefers.
+                 * Configure with anything else and the failure is either a
+                 * validation error at configure time or - worse - a silently
+                 * channel-swapped image, which looks exactly like a shader bug.
+                 * Neither is acceptable, so resolve it here and say so. */
+                const gpu = self.gpu();
+                const preferred = gpu && typeof gpu.getPreferredCanvasFormat === "function"
+                    ? gpu.getPreferredCanvasFormat()
+                    : undefined;
+                let format = requestedFormat;
+                if (preferred && requestedFormat !== preferred) {
+                    if (requestedFormat === undefined) {
+                        /* WGPUTextureFormat_Undefined is 0 and has no canvas
+                         * meaning; the only useful reading is "use the one the
+                         * browser prefers". */
+                        self.warn(`surface configure left the format undefined; using the ` +
+                            `preferred '${preferred}'. Ask wgpu_get_preferred_canvas_format().`);
+                    } else {
+                        self.warn(`canvas format '${requestedFormat}' is not the preferred ` +
+                            `'${preferred}'; configuring with '${preferred}' instead. Draw into ` +
+                            `it with that format, or ask wgpu_get_preferred_canvas_format().`);
+                    }
+                    format = preferred;
+                }
                 const width = r.u32();
                 const height = r.u32();
                 const vfCount = r.u32();
@@ -863,9 +896,30 @@ export class SDLopWebGPU {
                     if (f !== undefined) viewFormats.push(f);
                 }
                 const alphaModeCode = r.u32();
-                const alphaMode = alphaModeCode === ENUM_VAL.composite_alpha_mode.premultiplied
-                    ? "premultiplied"
-                    : "opaque";
+                /* Only "opaque" and "premultiplied" exist in
+                 * GPUCanvasConfiguration; passing "auto", "unpremultiplied" or
+                 * "inherit" straight through throws a TypeError on the
+                 * configure() call. WGPUCompositeAlphaMode has five values, so
+                 * four of them have to be resolved here. Resolving them is
+                 * fine - doing it silently is not, because the caller's
+                 * compositing choice is what gets changed. */
+                const requestedAlpha = enumStr("composite_alpha_mode", alphaModeCode);
+                let alphaMode = "opaque";
+                if (requestedAlpha === "premultiplied") {
+                    alphaMode = "premultiplied";
+                } else if (requestedAlpha === "unpremultiplied" || requestedAlpha === "inherit") {
+                    /* These two have no GPUCanvasConfiguration equivalent, and
+                     * "unpremultiplied" in particular is a real change in how
+                     * the page composites the canvas - so say so rather than
+                     * quietly making it opaque. */
+                    self.warn(`composite alpha mode '${requestedAlpha}' has no canvas ` +
+                        `equivalent; using 'opaque'. The canvas compositor supports only ` +
+                        `'opaque' and 'premultiplied'.`);
+                }
+                /* Everything else - including "auto", the value a caller gets
+                 * from WGPU_SURFACE_CONFIGURATION_INIT - becomes "opaque",
+                 * which is what the bridge has always done and what an
+                 * undefined alphaMode resolves to in the browser. */
                 const cfg = {
                     device,
                     format,
@@ -879,9 +933,21 @@ export class SDLopWebGPU {
                     const tm = enumStr("tone_mapping_mode", r.u32());
                     if (tm !== undefined) cfg.toneMapping = { mode: tm };
                 }
+                /* The backing store has one owner: the window layer, which
+                 * sizes it from the logical size and devicePixelRatio
+                 * (sdlop.mjs). A surface configure is relative to the window,
+                 * so it must not resize the canvas behind that layer's back -
+                 * two writers disagree the moment the DPR changes mid-run. If
+                 * the requested size disagrees, say so and let the window win;
+                 * the app draws into whatever the canvas actually is. */
                 if (width > 0 && height > 0 && s.canvas) {
-                    if (s.canvas.width !== width) s.canvas.width = width;
-                    if (s.canvas.height !== height) s.canvas.height = height;
+                    const cw = s.canvas.width;
+                    const ch = s.canvas.height;
+                    if (cw !== width || ch !== height) {
+                        self.warn(`surface configure asked for ${width}x${height} but ` +
+                            `the canvas is ${cw}x${ch}; keeping the canvas size. Size the ` +
+                            `window instead - the window layer owns the backing store.`);
+                    }
                 }
                 s.ctx.configure(cfg);
             },
@@ -903,6 +969,8 @@ export class SDLopWebGPU {
                 try {
                     const tex = s.ctx.getCurrentTexture();
                     if (!tex) {
+                        self.warn("getCurrentTexture returned no texture " +
+                            "(the surface is not configured, or the canvas has zero size)");
                         if (outStatusPtr) {
                             host.memory.u32(outStatusPtr >>> 0)[0] =
                                 ENUM_VAL.surface_get_current_texture_status.error;
@@ -914,7 +982,13 @@ export class SDLopWebGPU {
                             ENUM_VAL.surface_get_current_texture_status.success_optimal;
                     }
                     return self.handles.intern(tex);
-                } catch {
+                } catch (err) {
+                    /* The engine's whole failure mode is a black canvas, so
+                     * "error" on its own is not actionable. getCurrentTexture
+                     * throws with a reason when the device is lost, the
+                     * surface was never configured, or the texture is stale -
+                     * carry that reason out. */
+                    self.warn(`getCurrentTexture failed: ${errorMessage(err)}`);
                     if (outStatusPtr) {
                         host.memory.u32(outStatusPtr >>> 0)[0] =
                             ENUM_VAL.surface_get_current_texture_status.error;
@@ -1557,7 +1631,13 @@ export class SDLopWebGPU {
                 let ab;
                 try {
                     ab = buf.getMappedRange(offNum, sizeNum);
-                } catch {
+                } catch (err) {
+                    /* getMappedRange throws for an unmapped buffer, a range
+                     * outside the mapped area, or a detach. Returning 0 and
+                     * saying nothing leaves the caller with a null pointer and
+                     * no way to tell which of those it was. */
+                    self.warn(`getMappedRange(${offNum}, ${sizeNum}) failed: ` +
+                        `${errorMessage(err)}`);
                     return 0;
                 }
                 if (sizeNum > 0 && dstPtr) {
@@ -1913,22 +1993,57 @@ export class SDLopWebGPU {
 
                 if (r.u8val()) {
                     const ds = { view: self.handles.get(r.u32()) };
-                    const dLoad = enumStr("load_op", r.u32());
-                    const dStore = enumStr("store_op", r.u32());
+                    const dLoadCode = r.u32();
+                    const dStoreCode = r.u32();
                     const dClear = r.f32();
                     const dRO = r.u8val() !== 0;
-                    const sLoad = enumStr("load_op", r.u32());
-                    const sStore = enumStr("store_op", r.u32());
+                    const sLoadCode = r.u32();
+                    const sStoreCode = r.u32();
                     const sClear = r.u32();
                     const sRO = r.u8val() !== 0;
-                    if (dLoad !== undefined) ds.depthLoadOp = dLoad;
-                    if (dStore !== undefined) ds.depthStoreOp = dStore;
-                    if (!Number.isNaN(dClear)) ds.depthClearValue = dClear;
-                    if (dRO) ds.depthReadOnly = true;
-                    if (sLoad !== undefined) ds.stencilLoadOp = sLoad;
-                    if (sStore !== undefined) ds.stencilStoreOp = sStore;
-                    ds.stencilClearValue = sClear;
-                    if (sRO) ds.stencilReadOnly = true;
+                    /* WGPULoadOp_Undefined is 0, and ENUM_TO_STR deliberately
+                     * omits zero-valued names, so enumStr() returns undefined
+                     * for it. Dropping the key is not the same as sending
+                     * "undefined": WebGPU rejects a depth attachment that has
+                     * neither a load op nor readOnly set, and an engine that
+                     * fills in WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT
+                     * and sets a clear value is doing exactly that.
+                     *
+                     * A depth/stencil attachment also takes its load and
+                     * store ops as a pair for each aspect: setting one without
+                     * the other is rejected, and so is setting either on a
+                     * read-only aspect. So decide per aspect, in the caller's
+                     * terms, and only emit a complete pair. */
+                    const aspectOps = (loadCode, storeCode, readOnly, defaultValue) => {
+                        if (readOnly) {
+                            return null; /* read-only: no ops may be set at all */
+                        }
+                        const loadOp = enumStr("load_op", loadCode);
+                        const storeOp = enumStr("store_op", storeCode);
+                        if (loadOp !== undefined && storeOp !== undefined) {
+                            return { loadOp, storeOp };
+                        }
+                        /* Both must be present. If the caller set a store op but
+                         * left the load op at Undefined, the only reading that
+                         * cannot silently discard their data is "clear to the
+                         * value they supplied, then store it". */
+                        if (storeOp !== undefined) {
+                            return { loadOp: defaultValue, storeOp };
+                        }
+                        return null;
+                    };
+                    const depthAspect = aspectOps(dLoadCode, dStoreCode, dRO, "clear");
+                    const stencilAspect = aspectOps(sLoadCode, sStoreCode, sRO, "clear");
+                    if (depthAspect) {
+                        ds.depthLoadOp = depthAspect.loadOp;
+                        ds.depthStoreOp = depthAspect.storeOp;
+                        ds.depthClearValue = Number.isNaN(dClear) ? 1.0 : dClear;
+                    }
+                    if (stencilAspect) {
+                        ds.stencilLoadOp = stencilAspect.loadOp;
+                        ds.stencilStoreOp = stencilAspect.storeOp;
+                        ds.stencilClearValue = sClear >>> 0;
+                    }
                     desc.depthStencilAttachment = ds;
                 }
 

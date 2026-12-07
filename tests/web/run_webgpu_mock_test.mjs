@@ -6,11 +6,16 @@ import { resolve } from "node:path";
 class MockTexture {
     constructor(width = 80, height = 60, format = "bgra8unorm") {
         this.width = width; this.height = height; this.format = format;
+        /* A canvas texture that no pass ever wrote into reads as zeroes, and
+         * that is exactly the blank-canvas failure. Modelling the pixels -
+         * rather than only counting draws - lets this test tell "a pass ran"
+         * from "a pass put the expected picture in the target". */
+        this.pixels = new Uint8Array(width * height * 4);
         this.usage = 0x10; this.mipLevelCount = 1; this.sampleCount = 1;
         this.depthOrArrayLayers = 1; this.dimension = "2d";
         this.textureBindingViewDimension = "2d";
     }
-    createView() { return {}; }
+    createView() { return { __texture: this }; }
     destroy() {}
     set label(value) { this._label = value; }
 }
@@ -71,9 +76,44 @@ class MockDevice {
             beginRenderPass(desc) {
                 if (!desc.colorAttachments || desc.colorAttachments.length !== 1 || !desc.colorAttachments[0].view)
                     throw new Error("invalid render pass descriptor");
+                const attachment = desc.colorAttachments[0];
+                const target = attachment.view && attachment.view.__texture;
+                let pipeline = null;
+                let drew = false;
+                /* The clear lands when the pass begins, like a real backend.
+                 * A pass with no clear and no draw leaves the target as it
+                 * was - which is how a blank canvas reaches the compositor. */
+                if (target && attachment.loadOp === "clear" && attachment.clearValue) {
+                    const { r = 0, g = 0, b = 0, a = 0 } = attachment.clearValue;
+                    for (let i = 0; i < target.pixels.length; i += 4) {
+                        target.pixels[i] = Math.round(r * 255);
+                        target.pixels[i + 1] = Math.round(g * 255);
+                        target.pixels[i + 2] = Math.round(b * 255);
+                        target.pixels[i + 3] = Math.round(a * 255);
+                    }
+                }
                 return {
-                    end() {}, setPipeline(p) { if (!p) throw new Error("missing pipeline"); },
-                    draw(vertexCount) { if (vertexCount !== 3) throw new Error("unexpected draw count"); globalThis.__webgpuDraws = (globalThis.__webgpuDraws || 0) + 1; },
+                    setPipeline(p) { if (!p) throw new Error("missing pipeline"); pipeline = p; },
+                    draw(vertexCount) {
+                        if (vertexCount !== 3) throw new Error("unexpected draw count");
+                        if (!pipeline) throw new Error("draw without a pipeline");
+                        drew = true;
+                        globalThis.__webgpuDraws = (globalThis.__webgpuDraws || 0) + 1;
+                        /* Paint the fragment colour the pipeline was built with
+                         * over the middle of the target, so a later readback has
+                         * something to verify. */
+                        if (target && pipeline.fragmentColor) {
+                            const [r, g, b, a] = pipeline.fragmentColor;
+                            const cx = (target.width / 2) | 0;
+                            const cy = (target.height / 2) | 0;
+                            const o = (cy * target.width + cx) * 4;
+                            target.pixels[o] = Math.round(r * 255);
+                            target.pixels[o + 1] = Math.round(g * 255);
+                            target.pixels[o + 2] = Math.round(b * 255);
+                            target.pixels[o + 3] = Math.round(a * 255);
+                        }
+                    },
+                    end() { globalThis.__webgpuLastPassDrew = drew; },
                 };
             },
             beginComputePass() {
@@ -120,7 +160,9 @@ class MockDevice {
             !desc.fragment?.module || desc.fragment.entryPoint !== "fs_main" ||
             desc.fragment.targets?.[0]?.format !== "bgra8unorm")
             throw new Error("invalid render pipeline descriptor");
-        return { label: "mock-pipeline" };
+        /* the colour this pipeline's fragment stage paints; the pass uses it
+         * so the target ends up holding a picture a test can assert on */
+        return { label: "mock-pipeline", fragmentColor: [0.12, 0.72, 0.94, 1.0] };
     }
     async createRenderPipelineAsync() { return {}; }
     createRenderBundleEncoder() { return { finish: () => ({}) }; }
@@ -156,7 +198,11 @@ const context = {
             colorSpace: c.colorSpace || "srgb", toneMapping: c.toneMapping || { mode: "standard" },
             alphaMode: c.alphaMode || "opaque" };
     },
-    getCurrentTexture() { return new MockTexture(); },
+    getCurrentTexture() {
+        const texture = new MockTexture();
+        globalThis.__webgpuCanvasTexture = texture;
+        return texture;
+    },
 };
 const canvas = {
     id: "webgpu-test-canvas", width: 80, height: 60,
@@ -190,6 +236,20 @@ async function main() {
     const asyncMapStatus = app.instance.exports.wgpu_test_async_map_status();
     const result = app.instance.exports.wgpu_test_result();
     const adapterOptions = globalThis.__webgpuAdapterOptions;
+    /* The blank-canvas check, applied to the mock: "a pass ran" is not "the
+     * target holds a picture". The centre of the canvas texture must carry the
+     * colour the pipeline's fragment stage paints - if the pass cleared but
+     * never drew, or drew into nothing, this is where it shows. */
+    const mockCanvasHasPicture = () => {
+        const texture = globalThis.__webgpuCanvasTexture;
+        if (!texture || !texture.pixels) return false;
+        const cx = (texture.width / 2) | 0;
+        const cy = (texture.height / 2) | 0;
+        const o = (cy * texture.width + cx) * 4;
+        const [r, g, b, a] = [texture.pixels[o], texture.pixels[o + 1], texture.pixels[o + 2], texture.pixels[o + 3]];
+        return Math.abs(r - 31) <= 3 && Math.abs(g - 184) <= 3 && Math.abs(b - 240) <= 3 && a === 255;
+    };
+
     const compatibilityLimits = globalThis.__webgpuDeviceDescriptor?.requiredLimits;
     if (exitCode !== 0 || callbackBeforePump !== 0 || waitAnyBeforePump !== 0 ||
         callbackAfterPump !== 1 || waitAnyAfterPump !== 1 || result !== 1 ||
@@ -200,13 +260,14 @@ async function main() {
         globalThis.__webgpuMappedValue !== 0x53444c57 ||
         asyncMapStatus !== 1 || asyncMapValue !== 0x57475055 || globalThis.__webgpuCopyValue !== 0x57475055 ||
         globalThis.__webgpuDraws !== 1 || globalThis.__webgpuDispatches !== 1 ||
+        !mockCanvasHasPicture() ||
         globalThis.__webgpuSubmits !== 3 ||
         app.webgpu.handles.size !== 0) {
-        console.error(`FAIL WebGPU mock: exit=${exitCode}, result=${result}, mapped=${globalThis.__webgpuMappedValue}, asyncMapStatus=${asyncMapStatus}, asyncMap=${asyncMapValue}, copy=${globalThis.__webgpuCopyValue}, draws=${globalThis.__webgpuDraws}, dispatches=${globalThis.__webgpuDispatches}, submits=${globalThis.__webgpuSubmits}, mapArgs=${JSON.stringify(globalThis.__webgpuMapAsyncArgs)}, liveHandles=${app.webgpu.handles.size}`);
+        console.error(`FAIL WebGPU mock: exit=${exitCode}, result=${result}, mapped=${globalThis.__webgpuMappedValue}, asyncMapStatus=${asyncMapStatus}, asyncMap=${asyncMapValue}, copy=${globalThis.__webgpuCopyValue}, draws=${globalThis.__webgpuDraws}, dispatches=${globalThis.__webgpuDispatches}, submits=${globalThis.__webgpuSubmits}, canvasPixels=${JSON.stringify(globalThis.__webgpuCanvasTexture ? Array.from(globalThis.__webgpuCanvasTexture.pixels.slice(0, 4)) : null)}, mapArgs=${JSON.stringify(globalThis.__webgpuMapAsyncArgs)}, liveHandles=${app.webgpu.handles.size}`);
         if (app.error) console.error(app.error);
         return 1;
     }
-    console.log("PASS WebGPU mock: proc addresses, callbacks, render/compute, buffer copy and async map readback, surface");
+    console.log("PASS WebGPU mock: proc addresses, callbacks, render/compute with a real canvas picture, buffer copy and async map readback, surface");
     return 0;
 }
 

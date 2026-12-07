@@ -551,7 +551,7 @@ reactor** and talks to the page through a small, explicit ABI:
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
-| WebGPU C API | `include/webgpu/webgpu.h`, `src/video/web/sdlop_webgpu.c` | thin ownership/descriptor adapter for the vendored upstream API: all 202 exported entry points are present and proc-address tested; GPU work stays in the browser |
+| WebGPU C API | `include/webgpu/webgpu.h`, `src/video/web/sdlop_webgpu.c` | thin ownership/descriptor adapter for the vendored upstream API: all 202 exported entry points are present and proc-address tested; of those, 139 are written out and the other 63 are `DEFINE_OBJECT_REFS` / `DEFINE_LABEL` expansions. GPU work stays in the browser |
 | WebGPU host bridge | `web/webgpu.mjs`, `src/video/web/sdlop_webgpu_host.h` | the `wgpu` wasm import module forwards to `navigator.gpu` and translates descriptors through a little-endian binary ABI; it does not implement a GPU backend or pull in a native WebGPU runtime |
 | WebGPU tables | `src/video/web/webgpu.json`, `tools/gen_webgpu.py` | generates numeric enums, proc lookup names and the shared limit-field order from the pinned upstream spec |
 | JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL/WebGPU wiring and DOM input |
@@ -571,7 +571,25 @@ both WebGL and WebGPU. Create a surface from an SDL window with
 with `SDLop_WebGPUCreateSurfaceForSelector(instance, "#canvas")`. Then use the
 usual upstream `wgpuSurfaceConfigure`, `wgpuSurfaceGetCurrentTexture`, and
 `wgpuSurfacePresent` calls. The canvas format should normally come from
-`SDLop_WebGPUGetPreferredCanvasFormat()`.
+`SDLop_WebGPUGetPreferredCanvasFormat()`; if a configure asks for any other
+format the bridge configures with the preferred one instead and logs a warning
+naming both, rather than present a channel-swapped image. Only the `opaque` and
+`premultiplied` composite alpha modes exist on a canvas: `auto`, and the
+`unpremultiplied`/`inherit` modes, are resolved to `opaque` with a warning.
+
+The window layer owns the canvas backing store: it is sized from the logical
+window size times the device pixel ratio, and a surface configure does not
+resize it. A configure whose width/height disagrees with the canvas logs a
+warning and leaves the size alone - size the window, not the surface.
+
+`wgpuSurfaceGetCurrentTexture` returns `Error` when the surface is not
+configured, the canvas has no size, or the device is lost, and logs the reason
+the browser gave. A bare error status with no reason is the least useful thing
+a rendering stack can report, because the visible symptom is just a black
+canvas.
+
+Browser promise completions and frame pacing are described under
+[Async, frames and JSPI](#async-frames-and-jspi).
 
 Adapter/device requests, compilation/error-scope queries, queue completion and
 buffer mapping use the upstream callback-info and `WGPUFuture` API. Browser
@@ -590,6 +608,61 @@ buffer copy, and asynchronous map readback in Chromium. The
 `test_webgpu_api_coverage` CTest verifies that the bridge still defines every
 upstream API symbol; the wasm integration test resolves every symbol through
 `wgpuGetProcAddress()` as well.
+
+"202/202 entry points" and "202/202 doing GPU work" are different claims, and the
+README should not let them blur: of the 202, 139 are written out and 63 are the
+`AddRef`/`Release` and `SetLabel` macros, which are object bookkeeping rather
+than GPU calls. The GPU work is the 112 `wgpu_*` imports declared in
+`src/video/web/sdlop_webgpu_host.h` and implemented in `web/webgpu.mjs` -
+112 declared, 112 implemented, none missing on either side.
+
+The mock is deliberately kept on the "does it draw a picture" side: it models
+the canvas texture's pixels, applies a pass's clear, paints the fragment colour
+its render pipeline declares, and fails unless the centre of the canvas holds
+that colour. That catches the blank-canvas class of bug - a pass that ran but
+put nothing on the target - which counting `draw()` calls does not. It is still
+a mock: descriptor *validity* is the browser's business, and
+`test_web_webgpu_depth_browser` is the check that answers to a real device (see
+below).
+
+##### Depth and stencil
+
+`test_web_webgpu_depth_browser` is the depth-tested pass test. It renders two
+triangles that cover exactly the same pixels, the red one at z = 0.25 and the
+green one at z = 0.75, reads the colour target back with
+`copyTextureToBuffer`, and requires the centre pixel to be red. If the depth
+attachment is not doing its job the green triangle wins and the test fails; if
+the pass is invalid the pixel comes back transparent and it fails differently.
+Both messages name what happened.
+
+The test exists because the bridge used to drop a depth/stencil load or store
+op that was left at its `WGPU*_INIT` value. `WGPULoadOp_Undefined` is `0`, and
+the enum-to-string table omits zero-valued names, so decoding produced
+`undefined` and the key was silently omitted - producing an attachment that the
+browser rejects, and a pass that draws nothing at all. Any attachment that sets
+only a store op (or only a clear value) was affected. The bridge now reads the
+raw op codes and resolves them per aspect: a read-only aspect emits no ops, both
+ops emit as a pair, a store-only aspect gets a `clear` load op, and stencil
+fields are emitted only when the format has a stencil aspect.
+
+##### Async, frames and JSPI
+
+The runtime calls the module's `sdlop_web_frame` once per animation frame and
+measures how long it took. A frame over the 16 ms budget is logged with its
+duration (the first one, then every sixtieth) because a missed frame budget does
+not crash - it turns into slow motion with no explanation. A module built with
+the web video driver must export `_initialize`, `sdlop_web_entry` and
+`sdlop_web_frame`; a mismatch is reported at load time rather than as a
+`TypeError` thrown from inside a `requestAnimationFrame` callback.
+
+`SDL_Delay()` suspends properly when the browser has JSPI
+(`WebAssembly.Suspending`); without it, it busy-waits and blocks the page. The
+runtime logs both the fact and the browser's user agent when a build asked for
+JSPI and did not get it, since which browser is in use is the first question
+that answer raises. Rendering a frame and waiting for a GPU future are separate
+concerns: the synchronous `wgpu*Create*` calls do not spin waiting for the
+browser - they return immediately, and completion arrives through the
+`WGPUFuture` a caller already has.
 
 The public helper surface also covers `GPUCanvasContext.getConfiguration()`,
 `GPUDevice.importExternalTexture()`, and
