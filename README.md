@@ -714,8 +714,9 @@ ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
 request fails rather than silently becoming WebGL 1 when the browser cannot
 create it. The WebGL 2 entry-point set is a **selected GLES 3.0 subset**, not a
 complete ES 3.0 implementation. It currently covers VAOs, 3D textures and
-immutable texture storage, framebuffer layers/draw buffers/blits/multisample
-storage, integer uniforms and vertex attributes, `glGetIntegeri_v` indexed
+immutable texture storage, pixel-transfer row/image strides and skips,
+framebuffer layers/draw buffers/blits/multisample storage, integer uniforms and
+vertex attributes, `glGetIntegeri_v` indexed
 state queries (not query objects), clear-buffer calls, and selected
 uniform-block queries. Known ES 3.0 symbols return `NULL` from
 `SDL_GL_GetProcAddress()` on an ES 2 context; if a call still reaches a WebGL
