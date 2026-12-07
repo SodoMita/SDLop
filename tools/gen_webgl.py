@@ -122,7 +122,7 @@ HEADER_COMMENT = """\
 # API passes GLuints around. The JS dispatcher keeps a registry that maps one
 # to the other (web/gl_handles.mjs); these parameter *names* are the ones that
 # carry such a name, so the generated table can tell it which arguments to
-# translate. Names are unambiguous in the GLES2/WebGL1 API: `target`, `index`,
+# translate. Names are unambiguous in the GLES2/WebGL API: `target`, `index`,
 # `pname`, `count`, ... are never object names, and `texture`/`buffer`/... are
 # never anything else.
 HANDLE_ARG_NAMES = {
@@ -134,6 +134,7 @@ HANDLE_ARG_NAMES = {
     "renderbuffer",
     "location",
     "vertexarray",
+    "array",
     "sync",
     "transformfeedback",
 }
@@ -217,7 +218,7 @@ def gen_header(fns):
     out = [HEADER_COMMENT]
     out.append("#ifndef webgl_glue_h_\n#define webgl_glue_h_\n\n")
     out.append("#include <stdint.h>\n\n")
-    out.append("/* GL types (subset of the GLES2/WebGL1 API) */\n")
+    out.append("/* GL types (subset of the GLES2 / GLES3 API) */\n")
     for name, base in TYPES:
         out.append("typedef %s %s;\n" % (base, name))
     out.append("\n/* GL constants the library uses */\n")
