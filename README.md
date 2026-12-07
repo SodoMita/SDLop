@@ -574,13 +574,24 @@ usual upstream `wgpuSurfaceConfigure`, `wgpuSurfaceGetCurrentTexture`, and
 `SDLop_WebGPUGetPreferredCanvasFormat()`; if a configure asks for any other
 format the bridge configures with the preferred one instead and logs a warning
 naming both, rather than present a channel-swapped image. Only the `opaque` and
-`premultiplied` composite alpha modes exist on a canvas: `auto`, and the
-`unpremultiplied`/`inherit` modes, are resolved to `opaque` with a warning.
+`premultiplied` composite alpha modes exist on a canvas. `auto` (the value a
+caller gets from `WGPU_SURFACE_CONFIGURATION_INIT`) is resolved to `opaque`
+silently, because that is what the browser does with an absent alpha mode;
+`unpremultiplied` and `inherit` are resolved to `opaque` with a warning, since
+they ask for different compositing than they get.
 
 The window layer owns the canvas backing store: it is sized from the logical
 window size times the device pixel ratio, and a surface configure does not
 resize it. A configure whose width/height disagrees with the canvas logs a
 warning and leaves the size alone - size the window, not the surface.
+
+`test_web_webgpu_surface_browser` configures a surface with each of these and
+reads the *configured* state back, so the coercion is asserted rather than
+logged: a request for `bgra8unorm` when the browser prefers `rgba8unorm` must
+land on `rgba8unorm`, `premultiplied` must survive as `premultiplied`, and the
+modes without a canvas equivalent must land on `opaque`. Reading the state back
+is the only version of this check that cannot pass by accident - a rejected
+configure keeps the previous, also-legal, configuration.
 
 `wgpuSurfaceGetCurrentTexture` returns `Error` when the surface is not
 configured, the canvas has no size, or the device is lost, and logs the reason
@@ -659,6 +670,15 @@ stencil-only one, or ops on an aspect marked read-only - it resolves the
 descriptor to something valid and logs what it dropped, rather than either
 forwarding an invalid pass or discarding the request silently.
 
+A view may also select a single aspect - the usual attempt at a shadow pass -
+and WebGPU refuses such a view as a depth/stencil attachment outright, with
+"must encompass all aspects of its texture's format", whatever ops are supplied.
+The sibling formats are not exchangeable view formats either. The bridge
+recognises the case and explains it, because the alternative is a validation
+error that says nothing about which of the two mistakes was made: restricting a
+view's aspect is not how a depth-only pass is built. A depth-only pass wants a
+depth-only *format*.
+
 `test_web_webgpu_aspects_browser` covers those shapes by running each one as a
 real pass under a validation error scope and requiring no error. It ends with a
 control case - a buffer with an illegal usage, which the bridge forwards
@@ -673,7 +693,9 @@ test, not by review.
 ##### Async, frames and JSPI
 
 The runtime calls the module's `sdlop_web_frame` once per animation frame and
-measures how long it took. A frame over the 16 ms budget is logged with its
+measures how long **that call** took - the clock starts immediately before the
+call, not at the top of the tick, because the tick also does its own work and
+charging that to the app reports 4 ms frames as 18 ms ones. A frame over the 16 ms budget is logged with its
 duration (the first one, then every sixtieth) because a missed frame budget does
 not crash - it turns into slow motion with no explanation. A module built with
 the web video driver must export `_initialize`, `sdlop_web_entry` and

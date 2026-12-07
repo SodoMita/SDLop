@@ -1792,15 +1792,20 @@ export class SDLopHost {
                 this.frameAgain = true;
                 return;
             }
-            const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-            const measure = () => {
+            const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+            const measure = (startedAt) => {
                 /* A frame that overruns the 16 ms budget does not crash - it
                  * turns into slow motion, and nothing in the app says why. Say
                  * it once, with the number, and only after a few frames so a
                  * slow first frame (JIT warm-up, shader compile) is not
-                 * reported as the app's fault. */
-                const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-                const took = now - startedAt;
+                 * reported as the app's fault.
+                 *
+                 * startedAt is taken immediately before the call, not at the
+                 * top of the tick: the tick runs other work (the pending-frame
+                 * check, and in the JSPI path a promise resume), and charging
+                 * that to the module reports frames that took 4 ms as 18 ms -
+                 * blaming the app for the scheduler's time. */
+                const took = clock() - startedAt;
                 this.frameCount = (this.frameCount || 0) + 1;
                 if (took > 16 && this.frameCount > 3) {
                     this.slowFrames = (this.slowFrames || 0) + 1;
@@ -1813,8 +1818,9 @@ export class SDLopHost {
             };
             try {
                 if (!this.jspi) {
+                    const startedAt = clock();
                     this.instance.exports.sdlop_web_frame();
-                    measure();
+                    measure(startedAt);
                     return;
                 }
                 const call = this.promisingExport("sdlop_web_frame");
@@ -1822,8 +1828,9 @@ export class SDLopHost {
                     return;
                 }
                 this.framePending = true;
+                const startedAt = clock();
                 this.invokePromising(call).then(() => {
-                    measure();
+                    measure(startedAt);
                     this.framePending = false;
                     if (this.frameAgain && this.exitCode === null) {
                         this.frameAgain = false;
@@ -1834,7 +1841,8 @@ export class SDLopHost {
                     this.fail(error);
                 });
             } catch (error) {
-                measure();
+                /* the call itself threw; charge the time it got to spend */
+                measure(typeof startedAt === "number" ? startedAt : clock());
                 this.fail(error);
             }
         };

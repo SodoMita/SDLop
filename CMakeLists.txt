@@ -260,6 +260,20 @@ if(SDLOP_WEB_BUILD)
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                      --module test_web_webgpu_depth.wasm --timeout 60)
 
+    # Canvas surface configuration on a real device: the format the browser
+    # will actually present, and the composite alpha modes that have no canvas
+    # equivalent, checked by configuring a surface and using it afterwards.
+    add_executable(test_web_webgpu_surface tests/test_web_webgpu_surface.c)
+    set_target_properties(test_web_webgpu_surface PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_webgpu_surface PRIVATE sdlop)
+    target_include_directories(test_web_webgpu_surface PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_webgpu_surface PRIVATE -UNDEBUG)
+    target_link_options(test_web_webgpu_surface PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    add_test(NAME test_web_webgpu_surface_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_webgpu_surface.wasm --timeout 60)
+
     # Depth/stencil attachment translation for read-only aspects, lone load or
     # store ops, and depth-only vs stencil-bearing formats - checked by
     # validation error scopes on a real device, with a deliberately invalid
@@ -399,7 +413,7 @@ if(SDLOP_WEB_BUILD)
     set_tests_properties(test_web_browser test_web_frames_browser test_web_gl_browser
                          test_web_rate_browser test_web_dom_sleep_browser
                          test_web_block_browser test_web_webgpu_compute_browser test_web_webgpu_remap_browser test_web_webgpu_depth_browser
-                         test_web_webgpu_aspects_browser PROPERTIES TIMEOUT 180)
+                         test_web_webgpu_aspects_browser test_web_webgpu_surface_browser PROPERTIES TIMEOUT 180)
   endif()
 
   if(SDLop_BUILD_EXAMPLES)

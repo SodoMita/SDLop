@@ -1,5 +1,23 @@
 #!/usr/bin/env node
-/* End-to-end WebGPU bridge test using a deliberately small browser mock. */
+/* End-to-end WebGPU bridge test using a deliberately small browser mock.
+ *
+ * SCOPE - what this test can and cannot catch:
+ *
+ * It walks the C<->JS boundary end to end: proc addresses, callbacks, future
+ * dispatch, descriptor marshalling, buffer copies, async map, and a canvas
+ * target that must end up holding the pipeline's colour rather than zeroes.
+ * That catches the blank-canvas class of bug, which counting draw() calls
+ * does not.
+ *
+ * It does NOT model depth: beginRenderPass paints the pipeline's fragment
+ * colour whenever draw() is called, in call order, ignoring
+ * depthStencilAttachment entirely. So the mock's "depth" test always passes
+ * and can never regress on a depth bug. That is deliberate - descriptor
+ * VALIDITY is the browser's business, not a mock's, and a hand-written mock
+ * that guessed at validation rules would encode the same mistakes as the code
+ * under test. tests/test_web_webgpu_depth.c and test_web_webgpu_aspects.c
+ * cover depth on a real device, and they are the ones to trust for it.
+ */
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 

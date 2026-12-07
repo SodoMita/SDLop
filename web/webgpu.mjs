@@ -899,11 +899,19 @@ export class SDLopWebGPU {
                 /* Only "opaque" and "premultiplied" exist in
                  * GPUCanvasConfiguration; passing "auto", "unpremultiplied" or
                  * "inherit" straight through throws a TypeError on the
-                 * configure() call. WGPUCompositeAlphaMode has five values, so
-                 * four of them have to be resolved here. Resolving them is
-                 * fine - doing it silently is not, because the caller's
-                 * compositing choice is what gets changed. */
-                const requestedAlpha = enumStr("composite_alpha_mode", alphaModeCode);
+                 * configure() call, so they have to be resolved here.
+                 * Resolving them is fine - doing it silently is not, because
+                 * the caller's compositing choice is what gets changed.
+                 *
+                 * Decode the raw code, not the name: ENUM_TO_STR for this enum
+                 * carries only {1: opaque, 2: premultiplied}, so auto (0),
+                 * unpremultiplied (3) and inherit (4) all come back undefined
+                 * and are indistinguishable through enumStr(). Using the name
+                 * would make "unpremultiplied" look exactly like "auto" and
+                 * make the warning below unreachable. */
+                const ALPHA_MODES = { 0: "auto", 1: "opaque", 2: "premultiplied",
+                                      3: "unpremultiplied", 4: "inherit" };
+                const requestedAlpha = ALPHA_MODES[alphaModeCode];
                 let alphaMode = "opaque";
                 if (requestedAlpha === "premultiplied") {
                     alphaMode = "premultiplied";
@@ -918,8 +926,9 @@ export class SDLopWebGPU {
                 }
                 /* Everything else - including "auto", the value a caller gets
                  * from WGPU_SURFACE_CONFIGURATION_INIT - becomes "opaque",
-                 * which is what the bridge has always done and what an
-                 * undefined alphaMode resolves to in the browser. */
+                 * which is what an omitted alphaMode resolves to in the
+                 * browser. Passing "auto" through would throw: it is not a
+                 * GPUCanvasAlphaMode at all. */
                 const cfg = {
                     device,
                     format,
@@ -949,7 +958,18 @@ export class SDLopWebGPU {
                             `window instead - the window layer owns the backing store.`);
                     }
                 }
-                s.ctx.configure(cfg);
+                try {
+                    s.ctx.configure(cfg);
+                } catch (err) {
+                    /* configure() throws on a configuration the canvas cannot
+                     * take - and the surface silently keeps its PREVIOUS
+                     * configuration, so the only visible symptom is that the
+                     * app's rendering goes somewhere it did not expect. Report
+                     * it, naming what was attempted. */
+                    self.warn(`surface configure failed: ${errorMessage(err)} ` +
+                        `(attempted format '${cfg.format}', alphaMode '${cfg.alphaMode}'); ` +
+                        `the surface keeps its previous configuration.`);
+                }
             },
             wgpu_surface_unconfigure(surfaceId) {
                 const s = self.surfaces.get(surfaceId >>> 0);
@@ -1758,7 +1778,16 @@ export class SDLopWebGPU {
                 }
                 try {
                     const view = desc ? tex.createView(desc) : tex.createView();
-                    if (view && tex.__sdlopFormat) view.__sdlopFormat = tex.__sdlopFormat;
+                    /* The view carries its OWN effective format and aspect, not
+                     * the texture's. A view may override the format (through a
+                     * viewFormats entry on the texture) and may select a subset
+                     * of the aspects, and a render pass has to describe the
+                     * aspects the view it is given actually exposes - so the
+                     * base format is the wrong thing to consult. */
+                    if (view) {
+                        view.__sdlopFormat = (desc && desc.format) || tex.__sdlopFormat;
+                        view.__sdlopAspect = (desc && desc.aspect) || "all";
+                    }
                     return self.handles.intern(view);
                 } catch (err) {
                     host.emit(`sdlop: texture.createView failed: ${errorMessage(err)}\n`);
@@ -2045,10 +2074,48 @@ export class SDLopWebGPU {
                     const fmt = view && typeof view.__sdlopFormat === "string"
                         ? view.__sdlopFormat
                         : undefined;
-                    const hasDepthAspect = fmt === undefined ? true : fmt.indexOf("depth") === 0;
-                    const hasStencilAspect = fmt === undefined
-                        ? (sLoadCode !== 0 || sStoreCode !== 0 || sRO)
+                    /* The aspects the VIEW exposes, which is what the pass has
+                     * to describe - not necessarily every aspect the format
+                     * has. A view that names a single aspect exposes only that
+                     * one. */
+                    const viewAspect = view && typeof view.__sdlopAspect === "string"
+                        ? view.__sdlopAspect
+                        : "all";
+                    const formatHasDepth = fmt === undefined ? undefined : fmt.indexOf("depth") === 0;
+                    const formatHasStencil = fmt === undefined
+                        ? undefined
                         : fmt.indexOf("stencil") !== -1;
+                    let hasDepthAspect;
+                    let hasStencilAspect;
+                    if (viewAspect === "depth-only") {
+                        hasDepthAspect = true;
+                        hasStencilAspect = false;
+                    } else if (viewAspect === "stencil-only") {
+                        hasDepthAspect = false;
+                        hasStencilAspect = true;
+                    } else {
+                        hasDepthAspect = formatHasDepth === undefined ? true : formatHasDepth;
+                        hasStencilAspect = formatHasStencil === undefined
+                            ? (sLoadCode !== 0 || sStoreCode !== 0 || sRO)
+                            : formatHasStencil;
+                    }
+                    if (viewAspect !== "all") {
+                        /* Measured on Chromium 156: a depth/stencil attachment
+                         * whose view names a single aspect is rejected outright
+                         * - "must encompass all aspects of its texture's
+                         * format" - whatever ops are supplied, and the sibling
+                         * formats are not exchangeable view formats either. So
+                         * this descriptor cannot be made valid here; say exactly
+                         * that instead of emitting a pass that fails with the
+                         * same message minus the explanation. */
+                        self.warn(`depth/stencil attachment view selects only the ` +
+                            `'${viewAspect}' aspect of '${fmt || "its texture"}'. WebGPU ` +
+                            `requires a depth/stencil attachment view to encompass every ` +
+                            `aspect of its format, so the pass will be rejected. Create the ` +
+                            `view with aspect 'all'. (A shadow pass wants a depth-only ` +
+                            `FORMAT such as depth24plus; restricting the view's aspect is ` +
+                            `not the same thing and is not allowed.)`);
+                    }
                     if (fmt === undefined) {
                         /* Without the format the safe fallback is the caller's
                          * own intent: emit an aspect only if they mentioned it.

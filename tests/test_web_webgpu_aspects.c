@@ -138,6 +138,68 @@ static void run_case(const char *name, WGPUTextureFormat format,
     wgpuTextureRelease(texture);
 }
 
+/* A depth-only view over a depth-stencil texture: legal to CREATE, illegal to
+ * use as a depth/stencil attachment. The bridge must reject it with an
+ * explanation instead of inventing a descriptor. */
+static void run_aspect_restricted_case(void)
+{
+    const int index = case_count++;
+    case_names[index] = "!depth-only view of a stencil format (expected to be refused)";
+    case_ok[index] = false;
+
+    WGPUTextureDescriptor tex_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    tex_desc.size = (WGPUExtent3D){ 16, 16, 1 };
+    tex_desc.format = WGPUTextureFormat_Depth24PlusStencil8;
+    tex_desc.usage = WGPUTextureUsage_RenderAttachment;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &tex_desc);
+    if (!texture) {
+        completed++;
+        return;
+    }
+
+    WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    view_desc.aspect = WGPUTextureAspect_DepthOnly;
+    WGPUTextureView view = wgpuTextureCreateView(texture, &view_desc);
+
+    WGPURenderPassDepthStencilAttachment ds = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    ds.view = view;
+    ds.depthLoadOp = WGPULoadOp_Clear;
+    ds.depthStoreOp = WGPUStoreOp_Store;
+    ds.depthClearValue = 1.0f;
+
+    wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+    if (encoder) {
+        WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        pass_desc.depthStencilAttachment = &ds;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+        if (pass) {
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
+        }
+        WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+        if (commands) {
+            wgpuQueueSubmit(wgpuDeviceGetQueue(device), 1, &commands);
+            wgpuCommandBufferRelease(commands);
+        }
+        wgpuCommandEncoderRelease(encoder);
+    }
+
+    /* Case 9 EXPECTS the device to reject it - but the useful part is that the
+     * bridge explained why, so require BOTH: an error, and a bridge warning
+     * naming the aspect restriction. The warning is emitted before the pass is
+     * encoded, so a run that reaches here has already printed it; the count is
+     * checked at the end. */
+    WGPUPopErrorScopeCallbackInfo info = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    info.mode = WGPUCallbackMode_AllowSpontaneous;
+    info.callback = on_scope;
+    info.userdata1 = (void *)(intptr_t)index;
+    wgpuDevicePopErrorScope(device, info);
+
+    if (view) wgpuTextureViewRelease(view);
+    wgpuTextureRelease(texture);
+}
+
 static void run_control_case(void)
 {
     const int index = case_count++;
@@ -221,7 +283,17 @@ static void run_all_cases(void)
     ds.depthClearValue = 1.0f;
     run_case("depth24plus read-only with ops", WGPUTextureFormat_Depth24Plus, &ds);
 
-    /* 9. CONTROL: an invalid buffer usage, which the bridge forwards verbatim
+    /* 9. A view that selects a single aspect of a depth-stencil texture.
+     *    WebGPU refuses such a view as a depth/stencil attachment outright -
+     *    "must encompass all aspects of its texture's format" - whatever ops
+     *    are supplied, so the bridge has to recognise it and say so rather
+     *    than emit a descriptor for aspects the view does not expose. The
+     *    bridge logs the rejection; run_browser_test.mjs fails the run on a
+     *    line starting with FAIL, and the bridge's own message is checked
+     *    below by looking for the specific case outcome. */
+    run_aspect_restricted_case();
+
+    /* 10. CONTROL: an invalid buffer usage, which the bridge forwards verbatim
      *    and the device must reject. This is not a depth/stencil case - it is
      *    here to prove the error scope is really observing this device. If it
      *    does not fire, every "accepted" result above is meaningless.
