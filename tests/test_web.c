@@ -703,6 +703,20 @@ static void test_browser_driver(void)
         CHECK(SDL_FillSurfaceRect(resized, NULL, SDL_MapSurfaceRGB(resized, 255, 0, 255)),
               "fill the shrunken window surface: %s", SDL_GetError());
         CHECK(SDL_UpdateWindowSurface(w), "present the shrunken window surface: %s", SDL_GetError());
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " var canvas = document.getElementById('canvas');"
+            " var gl = canvas && canvas.getContext('webgl');"
+            " if (!gl) { log.push('FAIL presenter: the software canvas has no WebGL1 context'); return; }"
+            " var px = new Uint8Array(4);"
+            " gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+            " if (px[0] > 200 && px[1] < 60 && px[2] > 200) {"
+            "  log.push('test_web: WebGL1 software presenter drew the blitted magenta');"
+            " } else {"
+            "  log.push('FAIL presenter: WebGL1 canvas centre is ' + px[0] + ',' + px[1] + ',' + px[2]);"
+            " }"
+            "})()");
     }
 
     /* The page's canvas is the screen: there is no monitor behind it, so the
@@ -812,6 +826,14 @@ static void test_browser_driver(void)
             const char *ver = (const char *)gls(0x1F02 /*GL_VERSION*/);
             LOGF("WebGL version: %s", ver ? ver : "(null)");
             CHECK(ver && strstr(ver, "WebGL") != NULL, "version mentions WebGL");
+            const char *extensions = (const char *)gls(0x1F03 /* GL_EXTENSIONS */);
+            CHECK(extensions != NULL, "WebGL1 glGetString(GL_EXTENSIONS) answers");
+            CHECK(!extensions || !*extensions || SDL_strncmp(extensions, "GL_", 3) == 0,
+                  "WebGL1 extension names use GLES GL_ prefixes");
+            CHECK(SDL_GL_GetProcAddress("glGenVertexArrays") == NULL &&
+                      SDL_GL_GetProcAddress("glGetStringi") == NULL &&
+                      SDL_GL_GetProcAddress("glTexImage3D") == NULL,
+                  "ES3-only proc addresses are unavailable on the WebGL1 context");
         }
         /* one draw through the generated glue: clear + read back a pixel */
         typedef void (*PFN_glClearColor)(float, float, float, float);
@@ -863,6 +885,23 @@ static void test_browser_driver(void)
             "  log.push('FAIL title: document.title holds ' + t.length + ' characters');"
             " }"
             "})()");
+
+        /* Window creation uses the same bounded title-copy path. */
+        SDL_Window *long_win = SDL_CreateWindow(long_title, 32, 32, 0);
+        CHECK(long_win != NULL, "CreateWindow with a %d character title: %s", len, SDL_GetError());
+        if (long_win) {
+            dispatch_js(
+                "(function () {"
+                " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+                " var t = document.title || '';"
+                " if (t.length === 4095 && /^T+$/.test(t)) {"
+                "  log.push('test_web: long creation title is safely truncated');"
+                " } else {"
+                "  log.push('FAIL title: created window title holds ' + t.length + ' characters');"
+                " }"
+                "})()");
+            SDL_DestroyWindow(long_win);
+        }
     }
 
     /* the page shows the title */

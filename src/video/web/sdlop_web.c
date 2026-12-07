@@ -1064,6 +1064,20 @@ static void web_GL_DeleteContext(SDLop_VideoDevice *device, void *context)
 static SDL_FunctionPointer web_GL_GetProcAddress(SDLop_VideoDevice *device, const char *proc)
 {
     (void)device;
+    if (SDLOP_WebGLProcMajor(proc) >= 3) {
+        const int current = sdlop_host_gl_get_current();
+        if (current) {
+            for (SDL_Window *window = sdlop.windows; window; window = window->next) {
+                WebWindowData *d = (WebWindowData *)window->driverdata;
+                if (d && d->gl_context == current) {
+                    if (d->gl_major < 3) {
+                        return NULL;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     return (SDL_FunctionPointer)SDLOP_WebGLGetProcAddress(proc);
 }
 

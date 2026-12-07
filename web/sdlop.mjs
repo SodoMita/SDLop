@@ -54,7 +54,8 @@ const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
 const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
 const GL_HALF_FLOAT = 0x140B;
 const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
-const GL_INVALID_VALUE = 0x0501;
+const GL_INVALID_ENUM = 0x0500, GL_INVALID_VALUE = 0x0501, GL_INVALID_OPERATION = 0x0502;
+const GL_NUM_EXTENSIONS = 0x821D;
 
 /* GLES entry points whose WebGL method is named differently. Deriving the
  * method from the C name (drop "gl", lowercase the next letter) gets these
@@ -1118,6 +1119,7 @@ export class SDLopHost {
                     id,
                     ctx,
                     canvas,
+                    webglMajor: major,
                     handles: new GLHandles(),
                     /* GL error this runtime owes the app (a name that does not
                      * name a live object is GL_INVALID_VALUE, which WebGL
@@ -1319,6 +1321,12 @@ export class SDLopHost {
      * silent no-op (returning 0), which is very hard to debug from the app: say
      * it once per name. */
     warnMissingGL(name, why) {
+        const rendering = this.glEntry();
+        if (rendering && !rendering.error) {
+            /* WebGL does not expose GLES entry points which its context lacks.
+             * Make the unsupported call observable through the GL error API. */
+            rendering.error = GL_INVALID_OPERATION;
+        }
         if (!this.missingGL) {
             this.missingGL = new Set();
         }
@@ -1433,10 +1441,15 @@ export class SDLopHost {
          * setters take a missing object (the scalar glUniform1f/2f/3f/4f and
          * 1i/2i/3i/4i are plain calls, the vector and matrix ones their own
          * kinds). */
-        const acceptsMissingObject = kindName === "deleten" || name.startsWith("glUniform") ||
-            name.startsWith("glIs") || name.startsWith("glDelete") ||
-            name.startsWith("glBind") || name === "glUseProgram" ||
-            name === "glFramebufferTexture2D" || name === "glFramebufferRenderbuffer";
+        const nullObjectUnbinds = name === "glBindBuffer" || name === "glBindTexture" ||
+            name === "glBindFramebuffer" || name === "glBindRenderbuffer" ||
+            name === "glBindVertexArray" || name === "glBindBufferBase" ||
+            name === "glBindBufferRange";
+        const uniformLocationSetter = name.startsWith("glUniform") && name !== "glUniformBlockBinding";
+        const acceptsMissingObject = kindName === "deleten" || uniformLocationSetter ||
+            name.startsWith("glIs") || name.startsWith("glDelete") || nullObjectUnbinds ||
+            name === "glUseProgram" || name === "glFramebufferTexture2D" ||
+            name === "glFramebufferRenderbuffer" || name === "glFramebufferTextureLayer";
         if (missingObject && !acceptsMissingObject) {
             rendering.error = GL_INVALID_VALUE;
             return kindName.startsWith("location") ? -1 : 0;
@@ -1524,13 +1537,34 @@ export class SDLopHost {
         }
         case "getstring":
         case "getstringi": {
+            const supportedExtensions = () => (ctx.getSupportedExtensions ? ctx.getSupportedExtensions() || [] : [])
+                .map((extension) => extension.startsWith("GL_") ? extension : "GL_" + extension);
             let value;
+            let extensionIndex = -1;
             if (kindName === "getstringi") {
-                const extensions = args[0] === GL_EXTENSIONS && ctx.getSupportedExtensions
-                    ? (ctx.getSupportedExtensions() || []) : [];
-                value = extensions[args[1]] || "";
-            } else if (args[0] === GL_EXTENSIONS && ctx.getSupportedExtensions) {
-                value = (ctx.getSupportedExtensions() || []).join(" ");
+                if (rendering.webglMajor < 2) {
+                    this.warnMissingGL(name, "glGetStringi requires a WebGL 2 context");
+                    return 0;
+                }
+                if (args[0] !== GL_EXTENSIONS) {
+                    rendering.error ||= GL_INVALID_ENUM;
+                    return 0;
+                }
+                const extensions = supportedExtensions();
+                extensionIndex = args[1] >>> 0;
+                if (extensionIndex >= extensions.length) {
+                    rendering.error ||= GL_INVALID_VALUE;
+                    return 0;
+                }
+                value = extensions[extensionIndex];
+            } else if (args[0] === GL_EXTENSIONS) {
+                if (rendering.webglMajor >= 2) {
+                    /* GLES 3 removed glGetString(GL_EXTENSIONS); use
+                     * glGetStringi and GL_NUM_EXTENSIONS instead. */
+                    rendering.error ||= GL_INVALID_ENUM;
+                    return 0;
+                }
+                value = supportedExtensions().join(" ");
             } else {
                 value = call(...args);
             }
@@ -1544,14 +1578,9 @@ export class SDLopHost {
             } else if (kindName === "getstring" && args[0] === GL_SHADING_LANGUAGE_VERSION && /^WebGL GLSL ES 3/i.test(text)) {
                 text = "OpenGL ES GLSL ES 3.00 (WebGL 2)";
             }
-            /* One slot per (context, name): an application keeps the pointer it
-             * got from glGetString(GL_VERSION), so a later GL_VENDOR query - in
-             * this context or in another one - must not write over it. The slot
-             * has room for the string and its terminator, so nothing is
-             * truncated and nothing overruns. */
-            /* glGetStringi returns a different stable string for every index;
-             * use a per-index slot rather than overwriting GL_EXTENSIONS. */
-            const slotName = kindName === "getstringi" ? ((args[0] + 0x10000 + args[1]) | 0) : args[0];
+            /* One slot per (context, name): string pointers stay stable for the
+             * life of a context. glGetStringi has one slot per extension index. */
+            const slotName = kindName === "getstringi" ? ((GL_EXTENSIONS + 0x10000 + extensionIndex) | 0) : args[0];
             const ptr = this.exports.sdlop_web_gl_string(rendering.id, slotName, text.length);
             if (!ptr) {
                 return 0;
@@ -1578,7 +1607,17 @@ export class SDLopHost {
              * as GL_ARRAY_BUFFER_BINDING or GL_TEXTURE_BINDING_2D - a WebGL
              * object, which has to come back as its GL name. */
             const out = args[1];
-            let value = ctx.getParameter(args[0]);
+            let value;
+            if (args[0] === GL_NUM_EXTENSIONS) {
+                if (rendering.webglMajor < 2) {
+                    rendering.error ||= GL_INVALID_ENUM;
+                    value = 0;
+                } else {
+                    value = ctx.getSupportedExtensions ? (ctx.getSupportedExtensions() || []).length : 0;
+                }
+            } else {
+                value = ctx.getParameter(args[0]);
+            }
             if (value && typeof value === "object" && typeof value.length !== "number") {
                 value = registry.intern(value);
             }

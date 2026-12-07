@@ -81,6 +81,7 @@ typedef char GLchar;
 #define GL_ALIASED_LINE_WIDTH_RANGE 0x846E
 #define GL_PACK_ALIGNMENT 0x0D05
 #define GL_RGB 0x1907
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8CD0
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
 #define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
 #define GL_DEPTH_CLEAR_VALUE 0x0B73
@@ -90,6 +91,9 @@ typedef char GLchar;
 #define GL_VENDOR 0x1F00
 #define GL_RENDERER 0x1F01
 #define GL_VERSION 0x1F02
+#define GL_EXTENSIONS 0x1F03
+#define GL_NUM_EXTENSIONS 0x821D
+#define GL_INVALID_ENUM 0x0500
 #define GL_INVALID_VALUE 0x0501
 #define GL_CURRENT_PROGRAM 0x8B8D
 #define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
@@ -185,6 +189,7 @@ typedef void (*PFN_glUniform3i)(GLint, GLint, GLint, GLint);
 typedef void (*PFN_glUniform4i)(GLint, GLint, GLint, GLint, GLint);
 typedef void (*PFN_glUniform1fv)(GLint, GLsizei, const GLfloat *);
 typedef void (*PFN_glUniform4fv)(GLint, GLsizei, const GLfloat *);
+typedef void (*PFN_glUniformBlockBinding)(GLuint, GLuint, GLuint);
 typedef void (*PFN_glBindAttribLocation)(GLuint, GLuint, const GLchar *);
 typedef GLboolean (*PFN_glIsShader)(GLuint);
 typedef GLboolean (*PFN_glIsProgram)(GLuint);
@@ -212,6 +217,7 @@ typedef void (*PFN_glGenRenderbuffers)(GLsizei, GLuint *);
 typedef void (*PFN_glBindRenderbuffer)(GLenum, GLuint);
 typedef void (*PFN_glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
 typedef void (*PFN_glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+typedef void (*PFN_glFramebufferTextureLayer)(GLenum, GLenum, GLuint, GLint, GLint);
 typedef void (*PFN_glDeleteRenderbuffers)(GLsizei, const GLuint *);
 typedef GLboolean (*PFN_glIsFramebuffer)(GLuint);
 typedef GLboolean (*PFN_glIsRenderbuffer)(GLuint);
@@ -237,6 +243,7 @@ typedef void (*PFN_glEnableVertexAttribArray)(GLuint);
 typedef void (*PFN_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
 typedef void (*PFN_glDrawArrays)(GLenum, GLint, GLsizei);
 typedef const unsigned char *(*PFN_glGetString)(GLenum);
+typedef const unsigned char *(*PFN_glGetStringi)(GLenum, GLuint);
 typedef void (*PFN_glGetVertexAttribfv)(GLuint, GLenum, GLfloat *);
 typedef void (*PFN_glEnable)(GLenum);
 typedef void (*PFN_glDisable)(GLenum);
@@ -269,6 +276,7 @@ typedef struct
     PFN_glDeleteProgram DeleteProgram;
     PFN_glGetUniformLocation GetUniformLocation;
     PFN_glGetAttribLocation GetAttribLocation;
+    PFN_glBindAttribLocation BindAttribLocation;
     PFN_glUniform1f Uniform1f;
     PFN_glUniform2f Uniform2f;
     PFN_glUniform3f Uniform3f;
@@ -279,6 +287,7 @@ typedef struct
     PFN_glUniform4i Uniform4i;
     PFN_glUniform1fv Uniform1fv;
     PFN_glUniform4fv Uniform4fv;
+    PFN_glUniformBlockBinding UniformBlockBinding;
     PFN_glIsShader IsShader;
     PFN_glIsProgram IsProgram;
     PFN_glGenBuffers GenBuffers;
@@ -302,6 +311,7 @@ typedef struct
     PFN_glBindRenderbuffer BindRenderbuffer;
     PFN_glRenderbufferStorage RenderbufferStorage;
     PFN_glFramebufferRenderbuffer FramebufferRenderbuffer;
+    PFN_glFramebufferTextureLayer FramebufferTextureLayer;
     PFN_glDeleteRenderbuffers DeleteRenderbuffers;
     PFN_glIsFramebuffer IsFramebuffer;
     PFN_glIsRenderbuffer IsRenderbuffer;
@@ -323,6 +333,7 @@ typedef struct
     PFN_glVertexAttribPointer VertexAttribPointer;
     PFN_glDrawArrays DrawArrays;
     PFN_glGetString GetString;
+    PFN_glGetStringi GetStringi;
     PFN_glGetVertexAttribfv GetVertexAttribfv;
     PFN_glEnable Enable;
     PFN_glDisable Disable;
@@ -360,6 +371,7 @@ static bool resolve_gl(GL *gl)
         { "glDeleteProgram", (void **)&gl->DeleteProgram },
         { "glGetUniformLocation", (void **)&gl->GetUniformLocation },
         { "glGetAttribLocation", (void **)&gl->GetAttribLocation },
+        { "glBindAttribLocation", (void **)&gl->BindAttribLocation },
         { "glUniform1f", (void **)&gl->Uniform1f },
         { "glUniform2f", (void **)&gl->Uniform2f },
         { "glUniform3f", (void **)&gl->Uniform3f },
@@ -370,6 +382,7 @@ static bool resolve_gl(GL *gl)
         { "glUniform4i", (void **)&gl->Uniform4i },
         { "glUniform1fv", (void **)&gl->Uniform1fv },
         { "glUniform4fv", (void **)&gl->Uniform4fv },
+        { "glUniformBlockBinding", (void **)&gl->UniformBlockBinding },
         { "glIsShader", (void **)&gl->IsShader },
         { "glIsProgram", (void **)&gl->IsProgram },
         { "glGenBuffers", (void **)&gl->GenBuffers },
@@ -393,6 +406,7 @@ static bool resolve_gl(GL *gl)
         { "glBindRenderbuffer", (void **)&gl->BindRenderbuffer },
         { "glRenderbufferStorage", (void **)&gl->RenderbufferStorage },
         { "glFramebufferRenderbuffer", (void **)&gl->FramebufferRenderbuffer },
+        { "glFramebufferTextureLayer", (void **)&gl->FramebufferTextureLayer },
         { "glDeleteRenderbuffers", (void **)&gl->DeleteRenderbuffers },
         { "glIsFramebuffer", (void **)&gl->IsFramebuffer },
         { "glIsRenderbuffer", (void **)&gl->IsRenderbuffer },
@@ -414,6 +428,7 @@ static bool resolve_gl(GL *gl)
         { "glVertexAttribPointer", (void **)&gl->VertexAttribPointer },
         { "glDrawArrays", (void **)&gl->DrawArrays },
         { "glGetString", (void **)&gl->GetString },
+        { "glGetStringi", (void **)&gl->GetStringi },
         { "glGetVertexAttribfv", (void **)&gl->GetVertexAttribfv },
         { "glEnable", (void **)&gl->Enable },
         { "glDisable", (void **)&gl->Disable },
@@ -520,6 +535,30 @@ int main(void)
     CHECK(version && SDL_strncmp(version, "OpenGL ES 3.0", 13) == 0,
           "WebGL2 context did not expose an OpenGL ES 3.0 version string: %s", version ? version : "(null)");
 
+    GLint extension_count = -1;
+    gl.GetIntegerv(GL_NUM_EXTENSIONS, &extension_count);
+    CHECK(extension_count >= 0, "GL_NUM_EXTENSIONS is nonnegative (%d)", (int)extension_count);
+    if (extension_count > 0) {
+        const char *extension = (const char *)gl.GetStringi(GL_EXTENSIONS, 0);
+        CHECK(extension && SDL_strncmp(extension, "GL_", 3) == 0,
+              "glGetStringi returns a GLES-style extension name ('%s')", extension ? extension : "(null)");
+    }
+    CHECK(gl.GetError() == GL_NO_ERROR, "valid extension enumeration leaves no GL error");
+    CHECK(gl.GetStringi(GL_EXTENSIONS, (GLuint)extension_count) == NULL,
+          "glGetStringi rejects an index equal to GL_NUM_EXTENSIONS");
+    CHECK(gl.GetError() == GL_INVALID_VALUE, "out-of-range glGetStringi sets GL_INVALID_VALUE");
+    CHECK(gl.GetString(GL_EXTENSIONS) == NULL,
+          "GLES 3 glGetString(GL_EXTENSIONS) is not supported");
+    CHECK(gl.GetError() == GL_INVALID_ENUM, "glGetString(GL_EXTENSIONS) sets GL_INVALID_ENUM on GLES3");
+
+    /* Object names used by non-unbind operations must not be treated like a
+     * null binding: WebGL throws on a null program object, while GL requires
+     * an error and continued execution. */
+    gl.BindAttribLocation(0, 0, "p");
+    CHECK(gl.GetError() == GL_INVALID_VALUE, "glBindAttribLocation rejects program 0");
+    gl.UniformBlockBinding(0, 0, 0);
+    CHECK(gl.GetError() == GL_INVALID_VALUE, "glUniformBlockBinding rejects program 0");
+
     /* ES3/WebGL2-only objects and 3D texture allocation prove this was not a
      * WebGL1 context with only a larger advertised version. */
     GLuint vao = 0;
@@ -536,6 +575,24 @@ int main(void)
     gl.BindTexture(GL_TEXTURE_3D, tex3d);
     gl.TexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     CHECK(gl.GetError() == GL_NO_ERROR, "3D texture allocation produced a GL error");
+    GLuint layer_fbo = 0;
+    gl.GenFramebuffers(1, &layer_fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, layer_fbo);
+    gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex3d, 0, 0);
+    GLint layer_type = 0;
+    gl.GetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                           GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &layer_type);
+    CHECK(layer_type == 0x1702 /* GL_TEXTURE */,
+          "FramebufferTextureLayer attaches the 3D texture (object type 0x%04X)", (unsigned)layer_type);
+    gl.FramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 0, 0, 0);
+    CHECK(gl.GetError() == GL_NO_ERROR,
+          "FramebufferTextureLayer with texture 0 detaches without a GL error");
+    layer_type = -1;
+    gl.GetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                           GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &layer_type);
+    CHECK(layer_type == 0, "texture layer attachment is detached (object type 0x%04X)", (unsigned)layer_type);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.DeleteFramebuffers(1, &layer_fbo);
     gl.DeleteTextures(1, &tex3d);
 
     /* --- shaders and program ------------------------------------------ */

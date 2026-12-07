@@ -194,6 +194,7 @@ SDL_Window *SDLOP_WebWindowFromHost(int host);
 
 /* webgl_glue.c (generated) */
 void *SDLOP_WebGLGetProcAddress(const char *name);
+int SDLOP_WebGLProcMajor(const char *name);
 int SDLOP_WebGLProcCount(void);
 const char *SDLOP_WebGLProcName(int index);
 
