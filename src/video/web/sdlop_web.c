@@ -450,6 +450,7 @@ static bool web_set_surface_size(SDL_Window *window, int width, int height)
         window->surface->w = 0;
         window->surface->h = 0;
         window->surface->pitch = 0;
+        SDL_SetSurfaceClipRect(window->surface, NULL);
         return true;
     }
     void *pixels = realloc(window->surface->pixels, (size_t)width * 4u * (size_t)height);
@@ -460,6 +461,10 @@ static bool web_set_surface_size(SDL_Window *window, int width, int height)
     window->surface->w = width;
     window->surface->h = height;
     window->surface->pitch = width * 4;
+    /* A resized surface's old clip rect may extend past the new dimensions.
+     * Full-surface fills use it directly, so leaving it stale can write beyond
+     * the reallocated pixel buffer when the canvas shrinks. */
+    SDL_SetSurfaceClipRect(window->surface, NULL);
     return true;
 }
 
