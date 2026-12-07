@@ -557,27 +557,28 @@ reactor** and talks to the page through a small, explicit ABI:
 The browser driver selects WebGL 1 for the GLES 2 baseline and WebGL 2 when an
 ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
 request fails rather than silently becoming WebGL 1 when the browser cannot
-create it. The WebGL 2 entry-point set is a **selected GLES 3.0 subset**, not a
-complete ES 3.0 implementation. It currently covers VAOs, 3D textures and
-immutable texture storage, pixel-transfer row/image strides and skips,
-framebuffer layers/draw buffers/blits/multisample storage, integer uniforms and
-vertex attributes, `glGetIntegeri_v` indexed
-state queries (not query objects), clear-buffer calls, and selected
-uniform-block queries. Known ES 3.0 symbols return `NULL` from
-`SDL_GL_GetProcAddress()` on an ES 2 context; if a call still reaches a WebGL
-context that lacks the method, `glGetError()` reports `GL_INVALID_OPERATION`.
+create it. The generated WebGL bridge now covers every function operation in
+the Khronos WebGL 1 and WebGL 2 IDL inventories that has a C/GL-style entry
+point, plus WebGL-only operations such as `glGetBufferSubData`,
+`glDrawingBufferStorage`, and `glIsContextLost`. WebGL context services are
+represented by their SDL equivalents: `SDL_GL_ExtensionSupported()` and
+`glGetStringi()` enumerate/activate extensions, while `SDL_GL_GetAttribute()`
+reports context attributes. The entry-point table is audited against the
+WebGL IDLs and the dispatcher has a handler for every generated marshalling
+kind; the current generated table contains 246 entries.
 
-Not yet implemented are instanced drawing and attribute divisors, sampler and
-query objects, mapped buffers and `glCopyBufferSubData`, sync objects,
-non-square matrix uniforms, and these additional ES 3.0 calls:
-`glGetActiveUniformBlockName`, `glGetUniformuiv`, `glGetVertexAttribIiv`,
-`glGetVertexAttribIuiv`, `glGetBooleani_v`, `glGetFragDataLocation`,
-`glGetInternalformativ`, `glInvalidateFramebuffer`,
-`glInvalidateSubFramebuffer`, and `glPrimitiveRestartIndex`.
-`glGetStringi(GL_EXTENSIONS)` and `GL_NUM_EXTENSIONS` are supported on WebGL 2;
-extension strings use GLES-style `GL_` prefixes. The software-surface presenter
-uses GLES 2-compatible shaders, reusing an existing app context on a GL window
-or creating a WebGL 1 context for a software-only window.
+This is a WebGL 1/2 implementation, not an implementation of every GLES 3
+symbol: WebGL deliberately omits program-binary operations (`glGetProgramBinary`,
+`glProgramBinary`, `glProgramParameteri`, and `glShaderBinary`). Extension-only
+features remain conditional on the browser supporting them; probing an
+extension through `SDL_GL_ExtensionSupported()` activates it in the WebGL
+context. The bridge handles pixel-transfer packing/unpacking, PBO offsets,
+integer and non-square uniforms/attributes, object/query/sampler/sync lifetimes,
+transform feedback, emulated buffer mapping/readback, compressed texture data,
+instanced/range drawing, uniform-block queries, invalidation, and 64-bit state.
+The software-surface presenter uses GLES 2-compatible shaders, reusing an
+existing app context on a GL window or creating a WebGL 1 context for a
+software-only window.
 
 Notes:
 
@@ -774,11 +775,14 @@ Notes:
 * WebGL has no client-side vertex/index arrays: bind a buffer with
   `glBufferData` and pass byte offsets to `glVertexAttribPointer` /
   `glDrawElements` (the software-framebuffer presenter does exactly that);
-* pixel transfers honour `GL_UNPACK_ALIGNMENT` / `GL_PACK_ALIGNMENT` like GL:
-  rows are padded to 4 bytes by default, so a 1x2 RGB image is 8 bytes of
-  memory, and `glPixelStorei(..., 1)` means tightly packed rows. The transfer
-  view is the one the type asks for, because WebGL checks the array class and
-  not the bytes: `GL_UNSIGNED_SHORT_5_6_5` goes in as a `Uint16Array`,
+* pixel transfers honour GLES pixel-store layout: alignment, row length and
+  row/pixel skips for pack and unpack, plus image height/image skips for WebGL 2
+  unpack. Rows are padded to 4 bytes by default, so a 1x2 RGB image spans 8
+  bytes; `glPixelStorei(..., 1)` means tightly packed rows. The marshalled span
+  ends at the last transferred pixel (not padding after the final row), and is
+  bounded to available wasm memory so malformed sizes become GL validation
+  errors rather than JavaScript typed-array exceptions. Transfer views use the
+  type WebGL requires: `GL_UNSIGNED_SHORT_5_6_5` goes in as a `Uint16Array`,
   `GL_FLOAT` as a `Float32Array`, `GL_UNSIGNED_INT_24_8` as a `Uint32Array` -
   a `Uint8Array` of the same memory is rejected with `GL_INVALID_OPERATION`;
 * the state queries (`glGetIntegerv`/`glGetFloatv`/`glGetBooleanv`) go through

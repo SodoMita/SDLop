@@ -374,6 +374,22 @@ static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 static int close_requests;
 static int terminations;
 
+static void expect_gl_context_rejected(SDL_Window *window, int profile, int major, int minor,
+                                       const char *description)
+{
+    CHECK(SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, profile),
+          "set GL profile for %s: %s", description, SDL_GetError());
+    CHECK(SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major),
+          "set GL major version for %s: %s", description, SDL_GetError());
+    CHECK(SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor),
+          "set GL minor version for %s: %s", description, SDL_GetError());
+    SDL_GLContext rejected = SDL_GL_CreateContext(window);
+    CHECK(rejected == NULL, "%s context request must be rejected", description);
+    if (rejected) {
+        SDL_GL_DestroyContext(rejected);
+    }
+}
+
 static bool SDLCALL close_watch(void *userdata, SDL_Event *e)
 {
     (void)userdata;
@@ -689,6 +705,13 @@ static void test_browser_driver(void)
         /* no feedback loop: SDL's own resize must not come back as an event */
         SDL_FlushEvents(SDL_EVENT_WINDOW_RESIZED, SDL_EVENT_WINDOW_RESIZED);
         SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        /* Deliberately make the clip extend to the enlarged bounds. Shrinking
+         * back to the original size would otherwise leave this stale clip
+         * larger than the new pixel allocation if the resize path forgot to
+         * reset it. */
+        SDL_Rect enlarged_clip = { 0, 0, w0 + 32, h0 + 16 };
+        CHECK(SDL_SetSurfaceClipRect(resized, &enlarged_clip),
+              "set enlarged surface clip rect before shrinking");
         CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
         while (SDL_PollEvent(&e)) { }
 
@@ -864,6 +887,15 @@ static void test_browser_driver(void)
         SDL_GL_DestroyContext(ctx);
     }
     if (gw) {
+        /* The web backend only implements ES 2.0/WebGL 1 and ES 3.0/WebGL 2;
+         * unsupported profile/version requests must fail instead of silently
+         * creating a lower-version context. */
+        expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_ES, 3, 1, "ES 3.1");
+        expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_ES, 4, 0, "ES 4.0");
+        expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_CORE, 2, 0, "desktop core");
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         SDL_DestroyWindow(gw);
     }
 

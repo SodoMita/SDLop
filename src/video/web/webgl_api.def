@@ -253,3 +253,88 @@ glUniformBlockBinding|void|GLuint program, GLuint uniformBlockIndex, GLuint unif
 glGetActiveUniformBlockiv|void|GLuint program, GLuint uniformBlockIndex, GLenum pname, GLint *params|getblockparam
 glGetUniformIndices|void|GLuint program, GLsizei uniformCount, const GLchar *const *uniformNames, GLuint *uniformIndices|getuniformindices
 glGetActiveUniformsiv|void|GLuint program, GLsizei uniformCount, const GLuint *uniformIndices, GLenum pname, GLint *params|getactiveuniforms
+
+# --- Additional WebGL 2 / GLES 3 entry points ---------------------------
+# WebGL2-only helpers with no GLES3 C entry point are labelled separately.
+glGetActiveAttrib|void|GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name|getactiveinfo
+glGetActiveUniform|void|GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name|getactiveinfo
+glGetTexParameterfv|void|GLenum target, GLenum pname, GLfloat *params|gettexparam:f
+glGetTexParameteriv|void|GLenum target, GLenum pname, GLint *params|gettexparam:i
+glGetUniformfv|void|GLuint program, GLint location, GLfloat *params|getuniform:f
+glGetUniformiv|void|GLuint program, GLint location, GLint *params|getuniform:i
+glGetUniformuiv|void|GLuint program, GLint location, GLuint *params|getuniform:u
+glTexParameterfv|void|GLenum target, GLenum pname, const GLfloat *params|texparam:f
+glTexParameteriv|void|GLenum target, GLenum pname, const GLint *params|texparam:i
+glDrawRangeElements|void|GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices|drawrangeelements
+glCompressedTexImage3D|void|GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const void *data|cteximage3d
+glCompressedTexSubImage3D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void *data|ctexsubimage3d
+glGenQueries|void|GLsizei n, GLuint *ids|gen:n
+glDeleteQueries|void|GLsizei n, const GLuint *ids|deleten
+glIsQuery|GLboolean|GLuint id|plain
+glBeginQuery|void|GLenum target, GLuint id|plain
+glEndQuery|void|GLenum target|plain
+glGetQueryiv|void|GLenum target, GLenum pname, GLint *params|getqueryiv
+glGetQueryObjectuiv|void|GLuint id, GLenum pname, GLuint *params|getqueryobject:u
+glUnmapBuffer|GLboolean|GLenum target|unmapbuffer
+glGetBufferPointerv|void|GLenum target, GLenum pname, void **params|getbufferptr
+glUniformMatrix2x3fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:2x3
+glUniformMatrix3x2fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:3x2
+glUniformMatrix2x4fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:2x4
+glUniformMatrix4x2fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:4x2
+glUniformMatrix3x4fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:3x4
+glUniformMatrix4x3fv|void|GLint location, GLsizei count, GLboolean transpose, const GLfloat *value|uniformm:4x3
+glMapBufferRange|void *|GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access|mapbuffer
+glFlushMappedBufferRange|void|GLenum target, GLintptr offset, GLsizeiptr length|flushmapped
+glBeginTransformFeedback|void|GLenum primitiveMode|plain
+glEndTransformFeedback|void||plain
+glTransformFeedbackVaryings|void|GLuint program, GLsizei count, const GLchar *const *varyings, GLenum bufferMode|transformfeedbackvaryings
+glGetTransformFeedbackVarying|void|GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLsizei *size, GLenum *type, GLchar *name|getactiveinfo
+glGetVertexAttribIiv|void|GLuint index, GLenum pname, GLint *params|getattribi:i
+glGetVertexAttribIuiv|void|GLuint index, GLenum pname, GLuint *params|getattribi:u
+glVertexAttribI4i|void|GLuint index, GLint x, GLint y, GLint z, GLint w|plain
+glVertexAttribI4ui|void|GLuint index, GLuint x, GLuint y, GLuint z, GLuint w|plain
+glVertexAttribI4iv|void|GLuint index, const GLint *v|attribv:i
+glVertexAttribI4uiv|void|GLuint index, const GLuint *v|attribv:u
+glGetFragDataLocation|GLint|GLuint program, const GLchar *name|plainstr
+glCopyBufferSubData|void|GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size|copybuffersubdata
+glGetActiveUniformBlockName|void|GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei *length, GLchar *uniformBlockName|getblockname
+glDrawArraysInstanced|void|GLenum mode, GLint first, GLsizei count, GLsizei instancecount|plain
+glDrawElementsInstanced|void|GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount|drawelementsinstanced
+glFenceSync|GLsync|GLenum condition, GLbitfield flags|fencesync
+glIsSync|GLboolean|GLsync sync|plain
+glDeleteSync|void|GLsync sync|plain
+glClientWaitSync|GLenum|GLsync sync, GLbitfield flags, GLuint64 timeout|clientwaitsync
+glWaitSync|void|GLsync sync, GLbitfield flags, GLuint64 timeout|waitsync
+glGetInteger64v|void|GLenum pname, GLint64 *data|getint64
+glGetInteger64i_v|void|GLenum target, GLuint index, GLint64 *data|getint64i
+glGetBooleani_v|void|GLenum target, GLuint index, GLboolean *data|boolparami
+glGetSynciv|void|GLsync sync, GLenum pname, GLsizei count, GLsizei *length, GLint *values|getsynciv
+glGetBufferParameteri64v|void|GLenum target, GLenum pname, GLint64 *params|getbufferparam64
+glGenSamplers|void|GLsizei count, GLuint *samplers|gen:n
+glDeleteSamplers|void|GLsizei count, const GLuint *samplers|deleten
+glIsSampler|GLboolean|GLuint sampler|plain
+glBindSampler|void|GLuint unit, GLuint sampler|plain
+glSamplerParameteri|void|GLuint sampler, GLenum pname, GLint param|plain
+glSamplerParameteriv|void|GLuint sampler, GLenum pname, const GLint *param|samplerparam:i
+glSamplerParameterf|void|GLuint sampler, GLenum pname, GLfloat param|plain
+glSamplerParameterfv|void|GLuint sampler, GLenum pname, const GLfloat *param|samplerparam:f
+glGetSamplerParameteriv|void|GLuint sampler, GLenum pname, GLint *params|getsamplerparam:i
+glGetSamplerParameterfv|void|GLuint sampler, GLenum pname, GLfloat *params|getsamplerparam:f
+glVertexAttribDivisor|void|GLuint index, GLuint divisor|plain
+glBindTransformFeedback|void|GLenum target, GLuint id|plain
+glDeleteTransformFeedbacks|void|GLsizei n, const GLuint *ids|deleten
+glGenTransformFeedbacks|void|GLsizei n, GLuint *ids|gen:n
+glIsTransformFeedback|GLboolean|GLuint id|plain
+glPauseTransformFeedback|void||plain
+glResumeTransformFeedback|void||plain
+glInvalidateFramebuffer|void|GLenum target, GLsizei numAttachments, const GLenum *attachments|enumarray
+glInvalidateSubFramebuffer|void|GLenum target, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height|enumarrayrect
+glGetInternalformativ|void|GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint *params|getinternalformat
+
+# WebGL2-specific helper (not an OpenGL ES 3.0 core entry point).
+glGetBufferSubData|void|GLenum target, GLintptr offset, GLsizeiptr size, void *data|getbuffersubdata
+
+# WebGL-specific context operation without a GLES entry point.
+glDrawingBufferStorage|void|GLenum sizedFormat, GLsizei width, GLsizei height|plain
+# WebGL-specific state query without a GLES entry point.
+glIsContextLost|GLboolean||plain

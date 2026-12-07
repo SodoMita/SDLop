@@ -47,11 +47,13 @@ const GL_FLOAT = 0x1406;
 const GL_RED = 0x1903, GL_RG = 0x8227, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_ALPHA = 0x1906;
 const GL_RED_INTEGER = 0x8D94, GL_RG_INTEGER = 0x8228, GL_RGB_INTEGER = 0x8D98, GL_RGBA_INTEGER = 0x8D99;
 const GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A;
+const GL_DEPTH_COMPONENT = 0x1902, GL_DEPTH_STENCIL = 0x84F9;
 const GL_VERSION = 0x1F02, GL_EXTENSIONS = 0x1F03, GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 const GL_UNSIGNED_SHORT_5_6_5 = 0x8363, GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
 const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
-const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
+const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_UNSIGNED_INT_5_9_9_9_REV = 0x8C3E;
+const GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
 const GL_HALF_FLOAT = 0x140B;
 const GL_PACK_ROW_LENGTH = 0x0D02, GL_PACK_SKIP_ROWS = 0x0D03, GL_PACK_SKIP_PIXELS = 0x0D04;
 const GL_PACK_ALIGNMENT = 0x0D05;
@@ -73,6 +75,23 @@ const GL_METHOD_ALIASES = {
 
 /* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
 function pixelSize(format, type) {
+    /* Packed pixel types have a fixed transfer width independent of the
+     * component count in the format. */
+    switch (type) {
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+        return 2;
+    case GL_UNSIGNED_INT_2_10_10_10_REV:
+    case GL_UNSIGNED_INT_10F_11F_11F_REV:
+    case GL_UNSIGNED_INT_5_9_9_9_REV:
+    case GL_UNSIGNED_INT_24_8:
+        return 4;
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
+        return 8;
+    default:
+        break;
+    }
     let components;
     switch (format) {
     case GL_RGBA:
@@ -85,40 +104,33 @@ function pixelSize(format, type) {
         break;
     case GL_RG:
     case GL_RG_INTEGER:
-        components = 2;
-        break;
-    case GL_RED_INTEGER:
-        components = 1;
-        break;
     case GL_LUMINANCE_ALPHA:
         components = 2;
         break;
     case GL_RED:
+    case GL_RED_INTEGER:
     case GL_ALPHA:
     case GL_LUMINANCE:
+    case GL_DEPTH_COMPONENT:
         components = 1;
         break;
     default:
-        components = 4;
-        break;
+        return 0;
     }
     switch (type) {
+    case GL_BYTE:
     case GL_UNSIGNED_BYTE:
         return components;
-    case GL_FLOAT:
-        return components * 4;
-    case GL_UNSIGNED_SHORT_5_6_5:
-    case GL_UNSIGNED_SHORT_4_4_4_4:
-    case GL_UNSIGNED_SHORT_5_5_5_1:
-        return 2;
-    case GL_UNSIGNED_SHORT:
     case GL_SHORT:
+    case GL_UNSIGNED_SHORT:
+    case GL_HALF_FLOAT:
         return components * 2;
     case GL_INT:
     case GL_UNSIGNED_INT:
+    case GL_FLOAT:
         return components * 4;
     default:
-        return components;
+        return 0;
     }
 }
 
@@ -126,6 +138,12 @@ function pixelSize(format, type) {
  * rows, row-length padding, and (for 3D uploads) skipped images/image-height
  * padding. The WebGL pixelStore state is still applied by the context; this
  * computes how much source/destination memory must be exposed to that call. */
+function asBigInt(value) {
+    if (typeof value === "bigint") return value;
+    const number = Number(value);
+    return Number.isFinite(number) ? BigInt(Math.trunc(number)) : 0n;
+}
+
 function pixelTransferSize(width, height, depth, pixelBytes, layout, is3D = false) {
     if (width <= 0 || height <= 0 || depth <= 0 || pixelBytes <= 0) {
         return 0;
@@ -138,8 +156,12 @@ function pixelTransferSize(width, height, depth, pixelBytes, layout, is3D = fals
     const imageHeight = is3D && layout.imageHeight > 0 ? Math.max(height, layout.imageHeight) : height;
     const imageStride = rowStride * imageHeight;
     const skipImages = is3D ? layout.skipImages : 0;
+    /* Only expose bytes through the final pixel, not padding after the last
+     * row/image. Over-allocating is observable for typed-array views near the
+     * end of wasm memory and can throw instead of letting WebGL report the
+     * undersized transfer as a GL error. */
     return skipImages * imageStride + layout.skipRows * rowStride + layout.skipPixels * pixelBytes +
-        imageStride * depth;
+        (depth - 1) * imageStride + (height - 1) * rowStride + width * pixelBytes;
 }
 
 /* The view GL wants for a pixel transfer of `type`. WebGL checks the array
@@ -148,6 +170,12 @@ function pixelTransferSize(width, height, depth, pixelBytes, layout, is3D = fals
  * rejected with GL_INVALID_OPERATION even though the bytes are right. */
 function pixelViewClass(type) {
     switch (type) {
+    case GL_BYTE:
+        return "i8";
+    case GL_SHORT:
+        return "i16";
+    case GL_INT:
+        return "i32";
     case GL_UNSIGNED_SHORT:
     case GL_UNSIGNED_SHORT_5_6_5:
     case GL_UNSIGNED_SHORT_4_4_4_4:
@@ -158,6 +186,7 @@ function pixelViewClass(type) {
     case GL_UNSIGNED_INT_24_8:
     case GL_UNSIGNED_INT_2_10_10_10_REV:
     case GL_UNSIGNED_INT_10F_11F_11F_REV:
+    case GL_UNSIGNED_INT_5_9_9_9_REV:
     case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
         return "u32";
     case GL_FLOAT:
@@ -170,7 +199,7 @@ function pixelViewClass(type) {
 /* Byte length -> element count for that view, or an error the dispatcher
  * turns into a named failure when the pointer cannot be viewed that way. */
 function pixelViewCount(kind, bytes) {
-    const unit = kind === "u8" ? 1 : kind === "u16" ? 2 : 4;
+    const unit = kind.endsWith("8") ? 1 : kind.endsWith("16") ? 2 : 4;
     if (bytes % unit !== 0) {
         throw new Error(`pixel transfer of ${bytes} bytes is not a whole number of ${kind} elements`);
     }
@@ -217,19 +246,39 @@ class Memory {
     /* The view a pixel transfer of `bytes` bytes needs for a GL type: GL
      * rejects a Uint8Array where it expects a Uint16Array (RGB565) and so on. */
     pixels(ptr, bytes, type) {
+        this.refresh();
+        ptr >>>= 0;
         const kind = pixelViewClass(type);
+        const size = kind.endsWith("8") ? 1 : kind.endsWith("16") ? 2 : 4;
+        const available = Math.max(0, this._buffer.byteLength - Math.min(ptr, this._buffer.byteLength));
+        const requested = Number.isFinite(bytes) ? Math.max(0, Math.trunc(bytes)) : available;
+        bytes = Math.min(requested, available);
+        bytes -= bytes % size;
+        /* A pointer beyond the current wasm memory is represented as an empty
+         * view at the memory boundary; WebGL can then report the GL transfer
+         * error without a JS RangeError terminating the module. */
+        ptr = Math.min(ptr, this._buffer.byteLength);
         const count = pixelViewCount(kind, bytes);
-        if (kind === "u8") {
-            return this.u8.subarray(ptr, ptr + bytes);
-        }
-        const size = kind === "u16" ? 2 : 4;
+        if (kind === "u8") return this.u8.subarray(ptr, ptr + bytes);
         if (ptr % size !== 0) {
-            throw new Error(`pixel data at ${ptr} is not ${size}-byte aligned for its GL type`);
+            /* WebGL should reject an invalid/unaligned client pointer as a GL
+             * error, not let the JS typed-array constructor throw out of the
+             * import and abort the application. An empty view is safe and is
+             * necessarily rejected by the transfer validation. */
+            return kind === "i16" ? new Int16Array(0) :
+                kind === "u16" ? new Uint16Array(0) :
+                kind === "i32" ? new Int32Array(0) :
+                kind === "u32" ? new Uint32Array(0) :
+                kind === "f32" ? new Float32Array(0) : new Int8Array(0);
         }
-        if (kind === "u16") {
-            return this.u16(ptr, count);
+        switch (kind) {
+        case "i8": return new Int8Array(this._buffer, ptr, count);
+        case "i16": return new Int16Array(this._buffer, ptr, count);
+        case "u16": return this.u16(ptr, count);
+        case "i32": return this.i32(ptr, count);
+        case "u32": return this.u32(ptr, count);
+        default: return this.f32(ptr, count);
         }
-        return kind === "u32" ? this.u32(ptr, count) : this.f32(ptr, count);
     }
 
     u32(ptr, count = 1) {
@@ -250,6 +299,16 @@ class Memory {
     u16(ptr, count = 1) {
         this.refresh();
         return new Uint16Array(this._buffer, ptr, count);
+    }
+
+    i64view(ptr, count = 1) {
+        this.refresh();
+        return new BigInt64Array(this._buffer, ptr, count);
+    }
+
+    u64view(ptr, count = 1) {
+        this.refresh();
+        return new BigUint64Array(this._buffer, ptr, count);
     }
 
     string(ptr) {
@@ -1138,6 +1197,8 @@ export class SDLopHost {
                      * typed-array view that backs each C pointer. */
                     pack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 },
                     unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
+                    mappedBuffers: new Map(),
+                    boundBuffers: new Map(),
                 });
                 host.contexts.get(id).lifecycle =
                     new GLLifecycle(host.contexts.get(id).handles);
@@ -1150,6 +1211,10 @@ export class SDLopHost {
                 if (!entry) {
                     return;
                 }
+                for (const mapping of entry.mappedBuffers.values()) {
+                    host.exports.sdlop_web_gl_map_free(mapping.ptr);
+                }
+                entry.mappedBuffers.clear();
                 const lose = entry.ctx.getExtension && entry.ctx.getExtension("WEBGL_lose_context");
                 if (lose && lose.loseContext) {
                     lose.loseContext();
@@ -1454,6 +1519,37 @@ export class SDLopHost {
             }
             return typeof value === "number" ? value : 0;
         };
+        const boundBuffer = (target) => {
+            if (typeof ctx.getParameter !== "function") return null;
+            let binding;
+            switch (target) {
+            case 0x8892: binding = 0x8894; break; /* ARRAY_BUFFER */
+            case 0x8893: binding = 0x8895; break; /* ELEMENT_ARRAY_BUFFER */
+            case 0x88EB: binding = 0x88ED; break; /* PIXEL_PACK_BUFFER */
+            case 0x88EC: binding = 0x88EF; break; /* PIXEL_UNPACK_BUFFER */
+            case 0x8F36: binding = 0x8F36; break; /* COPY_READ_BUFFER */
+            case 0x8F37: binding = 0x8F37; break; /* COPY_WRITE_BUFFER */
+            case 0x8A11: binding = 0x8A28; break; /* UNIFORM_BUFFER */
+            case 0x8C8E: binding = 0x8C8F; break; /* TRANSFORM_FEEDBACK_BUFFER */
+            default: return null;
+            }
+            return ctx.getParameter(binding);
+        };
+        const pixelSource = (target, pointer, byteLength, type) => {
+            if (boundBuffer(target)) return pointer >>> 0;
+            return pointer && byteLength > 0 ? mem.pixels(pointer, byteLength, type) : null;
+        };
+        const hasMappedVertexBuffer = () => {
+            if (!rendering.mappedBuffers.size) return false;
+            const maxAttribs = Number(ctx.getParameter(0x8869 /* GL_MAX_VERTEX_ATTRIBS */)) || 0;
+            for (let index = 0; index < maxAttribs; ++index) {
+                if (ctx.getVertexAttrib(index, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */)) {
+                    const buffer = ctx.getVertexAttrib(index, 0x889F /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */);
+                    if (buffer && rendering.mappedBuffers.has(buffer)) return true;
+                }
+            }
+            return false;
+        };
         const [kindName, kindArg] = kind.split(":");
         /* A zero or stale object name is GL_INVALID_VALUE and the call does
          * nothing (GL 2.0 / ES 2.0 "Errors"). Handing the null to WebGL instead
@@ -1471,11 +1567,12 @@ export class SDLopHost {
          * kinds). */
         const nullObjectUnbinds = name === "glBindBuffer" || name === "glBindTexture" ||
             name === "glBindFramebuffer" || name === "glBindRenderbuffer" ||
-            name === "glBindVertexArray" || name === "glBindBufferBase" ||
+            name === "glBindVertexArray" || name === "glBindSampler" ||
+            name === "glBindTransformFeedback" || name === "glBindBufferBase" ||
             name === "glBindBufferRange";
         const uniformLocationSetter = name.startsWith("glUniform") && name !== "glUniformBlockBinding";
         const acceptsMissingObject = kindName === "deleten" || uniformLocationSetter ||
-            name.startsWith("glIs") || name.startsWith("glDelete") || nullObjectUnbinds ||
+            name.startsWith("glIs") || (name.startsWith("glDelete") && name !== "glDeleteSync") || nullObjectUnbinds ||
             name === "glUseProgram" || name === "glFramebufferTexture2D" ||
             name === "glFramebufferRenderbuffer" || name === "glFramebufferTextureLayer";
         if (missingObject && !acceptsMissingObject) {
@@ -1499,6 +1596,10 @@ export class SDLopHost {
                  * while GL keeps them alive (current programs / attached
                  * shaders). Preserve GL's deferred-deletion behavior. */
                 return 1;
+            }
+            if ((name === "glDrawArrays" || name === "glDrawArraysInstanced") && hasMappedVertexBuffer()) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
             }
             if (name === "glPixelStorei") {
                 const [pname, value] = args;
@@ -1541,6 +1642,9 @@ export class SDLopHost {
             case "glUseProgram":
                 lifecycle.useProgram(rawNames[0]);
                 break;
+            case "glBindBuffer":
+                rendering.boundBuffers.set(args[0], args[1]);
+                break;
             case "glDeleteShader":
                 lifecycle.deleteShader(rawNames[0]);
                 break;
@@ -1576,6 +1680,53 @@ export class SDLopHost {
             copy[last] = mem.string(args[last]);
             return call(...copy);
         }
+        case "fencesync": {
+            if (typeof ctx.fenceSync !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no sync objects");
+                return 0;
+            }
+            return registry.intern(ctx.fenceSync(args[0], args[1]));
+        }
+        case "clientwaitsync":
+            return ctx.clientWaitSync(args[0], args[1], Number(args[2]));
+        case "waitsync": {
+            /* WebGL exposes GLint64 as a Number and uses -1 for
+             * GL_TIMEOUT_IGNORED. The C GL signature is GLuint64, so convert
+             * the all-ones unsigned sentinel explicitly instead of rounding
+             * it to 2^64 as a JavaScript Number. */
+            const timeout = typeof args[2] === "bigint" && args[2] === 0xFFFFFFFFFFFFFFFFn
+                ? -1 : Number(args[2]);
+            return ctx.waitSync(args[0], args[1], timeout);
+        }
+        case "getactiveinfo": {
+            let info;
+            if (name === "glGetActiveAttrib") {
+                info = ctx.getActiveAttrib(args[0], args[1]);
+            } else if (name === "glGetActiveUniform") {
+                info = ctx.getActiveUniform(args[0], args[1]);
+            } else {
+                info = ctx.getTransformFeedbackVarying(args[0], args[1]);
+            }
+            const bufSize = Math.max(0, args[2]);
+            const written = info && args[6] ? mem.writeString(args[6], info.name || "", bufSize) : 0;
+            if (args[3]) mem.i32(args[3])[0] = written;
+            if (args[4]) mem.i32(args[4])[0] = info ? numeric(info.size) : 0;
+            if (args[5]) mem.u32(args[5])[0] = info ? numeric(info.type) : 0;
+            return 0;
+        }
+        case "getblockname": {
+            const text = ctx.getActiveUniformBlockName(args[0], args[1]) || "";
+            const written = args[4] ? mem.writeString(args[4], text, Math.max(0, args[2])) : 0;
+            if (args[3]) mem.i32(args[3])[0] = written;
+            return 0;
+        }
+        case "transformfeedbackvaryings": {
+            const varyings = [];
+            const count = Math.max(0, args[1]);
+            const pointers = mem.u32(args[2], count);
+            for (let i = 0; i < count; ++i) varyings.push(mem.string(pointers[i]));
+            return ctx.transformFeedbackVaryings(args[0], varyings, args[3]);
+        }
         case "getstring":
         case "getstringi": {
             const supportedExtensions = () => (ctx.getSupportedExtensions ? ctx.getSupportedExtensions() || [] : [])
@@ -1598,6 +1749,13 @@ export class SDLopHost {
                     return 0;
                 }
                 value = extensions[extensionIndex];
+                /* WebGL extensions are opt-in, while GL extension strings
+                 * describe functionality available to the current context.
+                 * SDL_GL_ExtensionSupported() probes the GL string, so enable
+                 * that WebGL extension as part of the probe. */
+                if (ctx.getExtension && value.startsWith("GL_")) {
+                    ctx.getExtension(value.slice(3));
+                }
             } else if (args[0] === GL_EXTENSIONS) {
                 if (rendering.webglMajor >= 2) {
                     /* GLES 3 removed glGetString(GL_EXTENSIONS); use
@@ -1605,7 +1763,11 @@ export class SDLopHost {
                     rendering.error ||= GL_INVALID_ENUM;
                     return 0;
                 }
-                value = supportedExtensions().join(" ");
+                const extensions = supportedExtensions();
+                if (ctx.getExtension) {
+                    for (const extension of extensions) ctx.getExtension(extension.slice(3));
+                }
+                value = extensions.join(" ");
             } else {
                 value = call(...args);
             }
@@ -1637,6 +1799,59 @@ export class SDLopHost {
             }
             const value = ctx.getIndexedParameter(args[0], args[1]);
             mem.i32(args[2])[0] = numeric(value);
+            return 0;
+        }
+        case "boolparami": {
+            if (typeof ctx.getIndexedParameter !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no indexed-parameter queries");
+                mem.bytes(args[2], 1)[0] = 0;
+                return 0;
+            }
+            mem.bytes(args[2], 1)[0] = ctx.getIndexedParameter(args[0], args[1]) ? 1 : 0;
+            return 0;
+        }
+        case "getqueryiv": {
+            const value = ctx.getQuery(args[0], args[1]);
+            mem.i32(args[2])[0] = numeric(value);
+            return 0;
+        }
+        case "getqueryobject": {
+            const value = ctx.getQueryParameter(args[0], args[1]);
+            mem[kindArg === "u" ? "u32" : "i32"](args[2])[0] = numeric(value);
+            return 0;
+        }
+        case "getsynciv": {
+            const value = ctx.getSyncParameter(args[0], args[1]);
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const n = Math.min(Math.max(0, args[2]), values.length);
+            const out = mem.i32(args[4], n);
+            for (let i = 0; i < n; i++) out[i] = numeric(values[i]);
+            if (args[3]) mem.i32(args[3])[0] = n;
+            return 0;
+        }
+        case "gettexparam":
+        case "getsamplerparam": {
+            const value = kindName === "gettexparam"
+                ? ctx.getTexParameter(args[0], args[1])
+                : ctx.getSamplerParameter(args[0], args[1]);
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const view = mem[kindArg === "f" ? "f32" : "i32"](args[2], values.length);
+            for (let i = 0; i < values.length; i++) view[i] = Number(values[i]) || 0;
+            return 0;
+        }
+        case "texparam":
+        case "samplerparam": {
+            const value = kindArg === "f" ? mem.f32(args[2])[0] : mem.i32(args[2])[0];
+            return kindName === "texparam"
+                ? (kindArg === "f" ? ctx.texParameterf(args[0], args[1], value) : ctx.texParameteri(args[0], args[1], value))
+                : (kindArg === "f" ? ctx.samplerParameterf(args[0], args[1], value) : ctx.samplerParameteri(args[0], args[1], value));
+        }
+        case "getuniform": {
+            const value = ctx.getUniform(args[0], args[1]);
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const viewName = kindArg === "f" ? "f32" : kindArg === "u" ? "u32" : "i32";
+            const view = mem[viewName](args[2], values.length);
+            for (let i = 0; i < values.length; i++) view[i] = numeric(values[i]);
             return 0;
         }
         case "intparam":
@@ -1688,7 +1903,13 @@ export class SDLopHost {
             const view = mem.u32(out, count);
             const creator = name.includes("VertexArray")
                 ? "createVertexArray"
-                : name.includes("Framebuffer")
+                : (name.includes("Query") || name.includes("Queries"))
+                    ? "createQuery"
+                    : name.includes("Sampler")
+                        ? "createSampler"
+                        : name.includes("TransformFeedback")
+                            ? "createTransformFeedback"
+                            : name.includes("Framebuffer")
                     ? "createFramebuffer"
                     : name.includes("Renderbuffer")
                         ? "createRenderbuffer"
@@ -1711,7 +1932,13 @@ export class SDLopHost {
             const names = Array.from(view);
             const deleter = name.includes("VertexArray")
                 ? "deleteVertexArray"
-                : name.includes("Framebuffer")
+                : (name.includes("Query") || name.includes("Queries"))
+                    ? "deleteQuery"
+                    : name.includes("Sampler")
+                        ? "deleteSampler"
+                        : name.includes("TransformFeedback")
+                            ? "deleteTransformFeedback"
+                            : name.includes("Framebuffer")
                     ? "deleteFramebuffer"
                     : name.includes("Renderbuffer")
                         ? "deleteRenderbuffer"
@@ -1724,8 +1951,17 @@ export class SDLopHost {
             }
             for (const objectName of names) {
                 const object = registry.deref(objectName);
+                if (object && name.includes("Buffer") && rendering.mappedBuffers.has(object)) {
+                    rendering.error ||= GL_INVALID_OPERATION;
+                    continue;
+                }
                 if (object) {
                     ctx[deleter](object);
+                    if (name.includes("Buffer")) {
+                        for (const [target, bound] of rendering.boundBuffers) {
+                            if (bound === object) rendering.boundBuffers.set(target, null);
+                        }
+                    }
                 }
                 registry.release(objectName);
             }
@@ -1826,9 +2062,64 @@ export class SDLopHost {
             mem.i32(out)[0] = typeof value === "number" ? value : (value ? 1 : 0);
             return 0;
         }
-        case "getbufferiv": {
-            const value = ctx.getBufferParameter(args[0], args[1]);
-            mem.i32(args[2])[0] = typeof value === "number" ? value : 0;
+        case "getbufferiv":
+        case "getbufferparam64": {
+            const target = args[0], pname = args[1];
+            const buffer = boundBuffer(target);
+            const mapping = buffer && rendering.mappedBuffers.get(buffer);
+            let value;
+            if ((pname === 0x88BC || pname === 0x911F || pname === 0x9120 || pname === 0x9121) && !buffer) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                value = 0;
+            } else if (pname === 0x88BC /* GL_BUFFER_MAPPED */) {
+                value = !!mapping;
+            } else if (pname === 0x911F /* GL_BUFFER_ACCESS_FLAGS */) {
+                value = mapping ? mapping.access : 0;
+            } else if (pname === 0x9120 /* GL_BUFFER_MAP_LENGTH */) {
+                value = mapping ? mapping.length : 0;
+            } else if (pname === 0x9121 /* GL_BUFFER_MAP_OFFSET */) {
+                value = mapping ? mapping.offset : 0;
+            } else {
+                value = ctx.getBufferParameter(target, pname);
+            }
+            if (kindName === "getbufferparam64") mem.i64view(args[2])[0] = asBigInt(value);
+            else mem.i32(args[2])[0] = typeof value === "boolean" ? (value ? 1 : 0) :
+                (typeof value === "number" ? value : 0);
+            return 0;
+        }
+        case "getint64":
+        case "getint64i": {
+            const value = kindName === "getint64i"
+                ? ctx.getIndexedParameter(args[0], args[1])
+                : ctx.getParameter(args[0]);
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const out = mem.i64view(args[kindName === "getint64i" ? 2 : 1], values.length);
+            for (let i = 0; i < values.length; i++) out[i] = asBigInt(values[i]);
+            return 0;
+        }
+        case "getbufferptr": {
+            if (args[1] !== 0x88BD /* GL_BUFFER_MAP_POINTER */) {
+                rendering.error ||= 0x0500 /* GL_INVALID_ENUM */;
+                mem.u32(args[2])[0] = 0;
+                return 0;
+            }
+            const buffer = boundBuffer(args[0]);
+            if (!buffer) rendering.error ||= GL_INVALID_OPERATION;
+            const mapping = buffer && rendering.mappedBuffers.get(buffer);
+            mem.u32(args[2])[0] = mapping ? mapping.ptr : 0;
+            return 0;
+        }
+        case "getinternalformat": {
+            if (typeof ctx.getInternalformatParameter !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no internal-format queries");
+                mem.i32(args[4], Math.max(0, args[3])).fill(0);
+                return 0;
+            }
+            const value = ctx.getInternalformatParameter(args[0], args[1], args[2]);
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const n = Math.min(Math.max(0, args[3]), values.length);
+            const out = mem.i32(args[4], n);
+            for (let i = 0; i < n; i++) out[i] = numeric(values[i]);
             return 0;
         }
         case "getrenderbufiv": {
@@ -1872,20 +2163,120 @@ export class SDLopHost {
             }
             return 0;
         }
+        case "getattribi": {
+            const value = ctx.getVertexAttrib(args[0], args[1]);
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const out = mem[kindArg === "u" ? "u32" : "i32"](args[2], values.length);
+            for (let i = 0; i < values.length; i++) out[i] = numeric(values[i]);
+            return 0;
+        }
         case "getattribptr": {
             mem.u32(args[2])[0] = ctx.getVertexAttribOffset(args[0], args[1]) >>> 0;
             return 0;
         }
+        case "mapbuffer": {
+            const [target, offset, length, access] = args;
+            const buffer = boundBuffer(target);
+            if (!buffer || rendering.mappedBuffers.has(buffer)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            const bufferSize = Number(ctx.getBufferParameter(target, 0x8764 /* GL_BUFFER_SIZE */));
+            const read = (access & 0x1) !== 0;
+            const write = (access & 0x2) !== 0;
+            const invalidReadCombination = read && (access & (0x04 | 0x08 | 0x10 | 0x20));
+            const invalidFlushCombination = (access & 0x10) && !write;
+            if (offset < 0 || length <= 0 || offset + length > bufferSize ||
+                !(read || write) || (access & ~0x3F)) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
+            if (invalidReadCombination || invalidFlushCombination) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            const ptr = this.exports.sdlop_web_gl_map_alloc(length);
+            if (!ptr) {
+                rendering.error ||= 0x0505 /* GL_OUT_OF_MEMORY */;
+                return 0;
+            }
+            const record = { ptr, offset, length, access, target, buffer };
+            try {
+                if (!(access & 0x0C /* INVALIDATE_RANGE/BUFFER */)) {
+                    ctx.getBufferSubData(target, offset, mem.bytes(ptr, length));
+                }
+            } catch (error) {
+                this.exports.sdlop_web_gl_map_free(ptr);
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            rendering.mappedBuffers.set(buffer, record);
+            return ptr;
+        }
+        case "flushmapped": {
+            const [target, relativeOffset, length] = args;
+            const buffer = boundBuffer(target);
+            const mapping = buffer && rendering.mappedBuffers.get(buffer);
+            if (!mapping || !(mapping.access & 2) || !(mapping.access & 0x10)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            if (relativeOffset < 0 || length < 0 || relativeOffset + length > mapping.length) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
+            if (length > 0) {
+                ctx.bufferSubData(target, mapping.offset + relativeOffset,
+                    mem.bytes(mapping.ptr + relativeOffset, length));
+            }
+            return 0;
+        }
+        case "unmapbuffer": {
+            const target = args[0];
+            const buffer = boundBuffer(target);
+            const mapping = buffer && rendering.mappedBuffers.get(buffer);
+            if (!mapping) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            if ((mapping.access & 2) && !(mapping.access & 0x10)) {
+                ctx.bufferSubData(mapping.target, mapping.offset, mem.bytes(mapping.ptr, mapping.length));
+            }
+            rendering.mappedBuffers.delete(buffer);
+            this.exports.sdlop_web_gl_map_free(mapping.ptr);
+            return 1;
+        }
         case "bufferdata": {
             const [target, size, dataPtr, usage] = args;
+            const buffer = boundBuffer(target);
+            if (buffer && rendering.mappedBuffers.has(buffer)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
             const data = dataPtr && size > 0 ? mem.bytes(dataPtr, size) : size;
             ctx.bufferData(target, data, usage);
             return 0;
         }
         case "buffersubdata": {
             const [target, offset, size, dataPtr] = args;
+            const buffer = boundBuffer(target);
+            if (buffer && rendering.mappedBuffers.has(buffer)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
             ctx.bufferSubData(target, offset, mem.bytes(dataPtr, size));
             return 0;
+        }
+        case "copybuffersubdata": {
+            const [readTarget, writeTarget] = args;
+            const readBuffer = boundBuffer(readTarget);
+            const writeBuffer = boundBuffer(writeTarget);
+            if ((readBuffer && rendering.mappedBuffers.has(readBuffer)) ||
+                (writeBuffer && rendering.mappedBuffers.has(writeBuffer))) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            return call(...args);
         }
         case "teximage2d":
         case "texsubimage2d":
@@ -1905,21 +2296,54 @@ export class SDLopHost {
             const bytes = pixelsPtr
                 ? pixelTransferSize(width, height, depth, pixelSize(format, type), rendering.unpack, is3D)
                 : 0;
-            copy[last] = pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null;
+            const pixelBufferTarget = rendering.webglMajor >= 2 ? 0x88EC /* GL_PIXEL_UNPACK_BUFFER */ : 0;
+            copy[last] = pixelBufferTarget
+                ? pixelSource(pixelBufferTarget, pixelsPtr, bytes, type)
+                : (pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null);
             return call(...copy);
         }
         case "cteximage2d":
-        case "ctexsubimage2d": {
+        case "ctexsubimage2d":
+        case "cteximage3d":
+        case "ctexsubimage3d": {
             const copy = args.slice();
             const last = copy.length - 1;
             const dataPtr = copy[last];
             const imageSize = args[last - 1];
-            copy[last] = dataPtr && imageSize > 0 ? mem.bytes(dataPtr, imageSize) : null;
+            if (rendering.webglMajor >= 2 && boundBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */)) {
+                copy[last] = dataPtr >>> 0;
+                return call(...copy); /* WebGL's imageSize + byte-offset overload */
+            }
+            copy.splice(last - 1, 1); /* WebGL's view overload has no imageSize argument */
+            copy[copy.length - 1] = dataPtr && imageSize > 0 ? mem.bytes(dataPtr, imageSize) : null;
+            copy.push(0, Math.max(0, imageSize)); /* srcOffset, srcLengthOverride */
             return call(...copy);
         }
+        case "getbuffersubdata": {
+            const [target, offset, size, dataPtr] = args;
+            const buffer = boundBuffer(target);
+            if (buffer && rendering.mappedBuffers.has(buffer)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            if (typeof ctx.getBufferSubData !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no buffer readback");
+                return 0;
+            }
+            ctx.getBufferSubData(target, offset, mem.bytes(dataPtr, Math.max(0, size)));
+            return 0;
+        }
         case "enumarray": {
+            if (name === "glInvalidateFramebuffer") {
+                const [target, count, ptr] = args;
+                return call(target, mem.u32(ptr, Math.max(0, count)));
+            }
             const [count, ptr] = args;
             return call(mem.u32(ptr, Math.max(0, count)));
+        }
+        case "enumarrayrect": {
+            const [target, count, ptr, x, y, width, height] = args;
+            return call(target, mem.u32(ptr, Math.max(0, count)), x, y, width, height);
         }
         case "uniformclear": {
             const width = args[0] === 0x1800 ? 4 : 1; /* GL_COLOR vs depth/stencil */
@@ -1931,16 +2355,33 @@ export class SDLopHost {
             const [x, y, width, height, format, type, pixelsPtr] = args;
             const bytes = pixelTransferSize(width, height, 1, pixelSize(format, type), rendering.pack);
             ctx.readPixels(x, y, width, height, format, type,
-                pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null);
+                rendering.webglMajor >= 2
+                    ? pixelSource(0x88EB /* GL_PIXEL_PACK_BUFFER */, pixelsPtr, bytes, type)
+                    : (pixelsPtr && bytes > 0 ? mem.pixels(pixelsPtr, bytes, type) : null));
             return 0;
         }
         case "drawelements": {
             const [mode, count, type, indicesPtr] = args;
             /* WebGL has no client-side arrays: the pointer is a byte offset
-             * into the bound GL_ELEMENT_ARRAY_BUFFER (upload the indices with
-             * glBufferData first, like any WebGL app). */
+             * into the current VAO's ELEMENT_ARRAY_BUFFER. */
+            const elementBuffer = boundBuffer(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */);
+            if (!elementBuffer || rendering.mappedBuffers.has(elementBuffer) || hasMappedVertexBuffer()) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
             ctx.drawElements(mode, count, type, indicesPtr >>> 0);
             return 0;
+        }
+        case "drawrangeelements":
+        case "drawelementsinstanced": {
+            const elementBuffer = boundBuffer(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */);
+            if (!elementBuffer || rendering.mappedBuffers.has(elementBuffer) || hasMappedVertexBuffer()) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            const copy = args.slice();
+            copy[name === "glDrawRangeElements" ? 5 : 3] >>>= 0;
+            return call(...copy);
         }
         case "uniformv": {
             const components = parseInt(kindArg, 10); /* "1f" .. "4i" */
@@ -1955,13 +2396,17 @@ export class SDLopHost {
         case "uniformm": {
             /* C: (location, count, transpose, value)
              * WebGL: uniformMatrixNfv(location, transpose, value) */
-            const size = parseInt(kindArg, 10); /* 2..4 */
+            const dimensions = kindArg.split("x").map(Number);
             const count = args[1];
-            const view = mem.f32(args[3], count * size * size);
+            const view = mem.f32(args[3], count * dimensions[0] * (dimensions[1] || dimensions[0]));
             args[3] = view;
             return call(args[0], !!args[2], args[3]);
         }
         case "attribv": {
+            if (kindArg === "i" || kindArg === "u") {
+                const view = mem[kindArg === "u" ? "u32" : "i32"](args[1], 4);
+                return call(args[0], view);
+            }
             const components = parseInt(kindArg, 10);
             return call(args[0], mem.f32(args[1], components));
         }
