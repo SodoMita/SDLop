@@ -29,6 +29,7 @@
 
 import { glEntryPoints } from "./webgl_glue.mjs";
 import { GLHandles, GLLifecycle } from "./gl_handles.mjs";
+import { SDLopWebGPU } from "./webgpu.mjs";
 
 /* SDL_SENSOR_ACCEL reports m/s^2 with the gravity part at exactly this
  * magnitude (SDL3's SDL_STANDARD_GRAVITY), whatever the device's idea of 1 g is
@@ -297,6 +298,7 @@ export class SDLopHost {
         this.contexts = new Map(); /* handle -> { ctx, canvas, handles } */
         this.nextContext = 0;
         this.currentContext = 0;
+        this.webgpu = new SDLopWebGPU(this);
 
         /* JSPI: WebAssembly.Suspending/promising let an import suspend the wasm
          * stack, so SDL_Delay() can yield to the browser instead of spinning
@@ -841,6 +843,10 @@ export class SDLopHost {
                 });
                 return handle;
             },
+            sdlop_host_win_get_id(handle, ptr, maxLen) {
+                const entry = host.canvases.get(handle >>> 0);
+                host.memory.writeString(ptr >>> 0, entry ? `#${entry.id}` : "", maxLen >>> 0);
+            },
             sdlop_host_win_destroy(handle) {
                 const entry = host.canvases.get(handle);
                 if (!entry) {
@@ -1072,6 +1078,11 @@ export class SDLopHost {
             },
             sdlop_host_gl_create(handle, major, alpha, depth, stencil, antialias) {
                 const canvas = host.canvasFor(handle);
+                const canvasEntry = host.canvases.get(handle >>> 0);
+                if (canvasEntry && canvasEntry.contextKind && canvasEntry.contextKind !== "webgl") {
+                    host.emit(`sdlop: cannot create WebGL context on canvas already bound to ${canvasEntry.contextKind}\n`);
+                    return 0;
+                }
                 if (!canvas || !canvas.getContext) {
                     return 0;
                 }
@@ -1099,6 +1110,9 @@ export class SDLopHost {
                         console.warn("sdlop: this page cannot create a WebGL 2 context");
                     }
                     return 0;
+                }
+                if (canvasEntry) {
+                    canvasEntry.contextKind = "webgl";
                 }
                 const id = ++host.nextContext;
                 /* each context owns its object names: WebGL objects cannot be
@@ -1842,6 +1856,7 @@ export class SDLopHost {
             wasi_snapshot_preview1: this.makeWasi(),
             sdlop_web: this.makeHostModule(),
             gl: this.makeGLModule(),
+            wgpu: this.webgpu.makeImports(),
         };
 
         const needed = WebAssembly.Module.imports(module);
@@ -1869,6 +1884,8 @@ export class SDLopHost {
             const hostModule = importObject.sdlop_web;
             hostModule.sdlop_host_sleep_ns =
                 new WebAssembly.Suspending(hostModule.sdlop_host_sleep_ns);
+            importObject.wgpu.wgpu_wait_any_suspend =
+                new WebAssembly.Suspending(importObject.wgpu.wgpu_wait_any_suspend);
         } else if (this.jspiRequested) {
             this.emit("SDLop web runtime: this browser has no WebAssembly.Suspending " +
                       "(JSPI), so SDL_Delay() spins and blocks the page\n");

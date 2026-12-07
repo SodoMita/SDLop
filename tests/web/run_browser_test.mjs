@@ -205,6 +205,7 @@ async function main() {
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         "--enable-unsafe-swiftshader",
+        "--enable-unsafe-webgpu",
         "--use-gl=angle",
         "--use-angle=swiftshader",
         "--no-first-run",
@@ -270,13 +271,23 @@ async function main() {
             alive = await Promise.race([
                 /* "still there" is not enough: an app that died during startup
                  * answers just as well as one that is running */
-                page.evaluate(() => {
+                page.evaluate((moduleName) => {
                     const test = window.sdlopTest;
+                    const exports = window.__sdlop && window.__sdlop.instance && window.__sdlop.instance.exports;
+                    const webgpuTriangle = moduleName === "webgpu_triangle.wasm" && exports
+                        ? {
+                            ready: typeof exports.webgpu_triangle_ready === "function"
+                                ? exports.webgpu_triangle_ready() : 0,
+                            frames: typeof exports.webgpu_triangle_submitted_frames === "function"
+                                ? exports.webgpu_triangle_submitted_frames() : 0,
+                        }
+                        : null;
                     return {
                         done: !!(test && test.done),
                         exitCode: test ? test.exitCode : null,
+                        webgpuTriangle,
                     };
-                }),
+                }, options.module),
                 new Promise((resolveWait) => setTimeout(() => resolveWait("timeout"), answerBudget)),
             ]);
             if (alive !== "timeout" && alive && (alive.done || alive.exitCode !== null)) {
@@ -333,6 +344,7 @@ async function main() {
                     return false;
                 }
             })(),
+            webgpu: !!(navigator.gpu && typeof navigator.gpu.requestAdapter === "function"),
             userAgent: navigator.userAgent,
         }));
         for (const line of result.log) {
@@ -347,17 +359,25 @@ async function main() {
          * did (an app that died at startup answers just as well) */
         const aliveOk = typeof alive === "object" && alive !== null &&
             !alive.done && alive.exitCode === null;
+        const webgpuTriangleOk = options.module !== "webgpu_triangle.wasm" ||
+            (alive && alive.webgpuTriangle && alive.webgpuTriangle.ready === 1 &&
+             alive.webgpuTriangle.frames > 0);
         const passed = options.alive
-            ? aliveOk && !failedLog && !result.error && pageErrors.length === 0 &&
+            ? aliveOk && webgpuTriangleOk && !failedLog && !result.error && pageErrors.length === 0 &&
               (!options.finish || exitedCleanly)
             : exitedCleanly && !failedLog && !result.error && pageErrors.length === 0;
         console.log(`browser: ${result.userAgent}`);
-        console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, exit code: ${result.exitCode}, ` +
-                    `jspi: ${result.jspi ? "on" : "off"}`);
+        console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, webgpu: ${result.webgpu ? "yes" : "no"}, ` +
+                    `exit code: ${result.exitCode}, jspi: ${result.jspi ? "on" : "off"}`);
         if (options.alive) {
             console.log(aliveOk
                 ? `the page is still responsive after ${options.alive}s and the app is still running`
                 : `FAIL the module was not running after ${options.alive}s`);
+            if (options.module === "webgpu_triangle.wasm") {
+                const triangle = alive && alive.webgpuTriangle;
+                console.log(`WebGPU triangle: ready=${triangle ? triangle.ready : 0}, submitted frames=${triangle ? triangle.frames : 0}`);
+                if (!webgpuTriangleOk) console.log("FAIL the WebGPU triangle did not submit a frame");
+            }
         }
         if (pageErrors.length > 0) {
             console.log(`FAIL ${pageErrors.length} uncaught error(s) in the page, first: ${pageErrors[0]}`);

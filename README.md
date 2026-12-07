@@ -537,7 +537,7 @@ cmake -S . -B build-web -G Ninja \
 cmake --build build-web -j
 ctest --test-dir build-web -E _browser       # the .wasm modules under node
 CHROME_PATH=/usr/bin/chromium \
-  ctest --test-dir build-web -R _browser     # real DOM + WebGL runs
+  ctest --test-dir build-web -R _browser     # real DOM + WebGL/WebGPU runs
 ```
 
 There is no Emscripten anywhere: no `emcc`, no `emscripten.h`, no JS glue
@@ -551,8 +551,51 @@ reactor** and talks to the page through a small, explicit ABI:
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
-| JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL wiring and DOM input |
+| WebGPU C API | `include/webgpu/webgpu.h`, `src/video/web/sdlop_webgpu.c` | thin ownership/descriptor adapter for the vendored upstream API: all 202 exported entry points are present and proc-address tested; GPU work stays in the browser |
+| WebGPU host bridge | `web/webgpu.mjs`, `src/video/web/sdlop_webgpu_host.h` | the `wgpu` wasm import module forwards to `navigator.gpu` and translates descriptors through a little-endian binary ABI; it does not implement a GPU backend or pull in a native WebGPU runtime |
+| WebGPU tables | `src/video/web/webgpu.json`, `tools/gen_webgpu.py` | generates numeric enums, proc lookup names and the shared limit-field order from the pinned upstream spec |
+| JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL/WebGPU wiring and DOM input |
 | static keymap | `src/SDL_keyboard_web.c` | US layout table; no xkbcommon on the web |
+
+#### WebGPU
+
+Include `<SDL3/SDLop_webgpu.h>` for the browser integration helpers and
+`<webgpu/webgpu.h>` for the complete C API. `SDLop_webgpu.h` is intentionally
+separate from `<SDL3/SDLop.h>`: WebGPU is browser-only, the desktop SDLop
+library does not export the `wgpu*` API, and no Emscripten headers or loader
+are involved. The wasm runtime supplies the WebGPU imports automatically.
+
+A canvas is an exclusive graphics context: the same canvas cannot be used for
+both WebGL and WebGPU. Create a surface from an SDL window with
+`SDLop_WebGPUCreateSurface(window, instance)`, or from a page canvas selector
+with `SDLop_WebGPUCreateSurfaceForSelector(instance, "#canvas")`. Then use the
+usual upstream `wgpuSurfaceConfigure`, `wgpuSurfaceGetCurrentTexture`, and
+`wgpuSurfacePresent` calls. The canvas format should normally come from
+`SDLop_WebGPUGetPreferredCanvasFormat()`.
+
+Adapter/device requests, compilation/error-scope queries, queue completion and
+buffer mapping use the upstream callback-info and `WGPUFuture` API. Browser
+promise completions honor the callback modes: spontaneous callbacks dispatch
+immediately, process-events callbacks are drained by
+`wgpuInstanceProcessEvents()`, and wait-any callbacks are drained from
+`wgpuInstanceWaitAny()`. Applications using `SDL_MAIN_USE_CALLBACKS` can
+continue from these callbacks without blocking the page. `wgpuInstanceWaitAny()` with a nonzero
+timeout requires the `TimedWaitAny` instance feature and a JSPI-capable browser;
+without JSPI, use callbacks instead. See `examples/webgpu_triangle.c` for a
+callback-driven render loop; its browser CTest requires successful pipeline setup
+and at least one submitted frame. `tests/test_web_webgpu.c` plus
+`tests/web/run_webgpu_mock_test.mjs` provide a Node mock integration check. The
+`test_webgpu_api_coverage` CTest verifies that the bridge still defines every
+upstream API symbol; the wasm integration test resolves every symbol through
+`wgpuGetProcAddress()` as well.
+
+The public helper surface also covers `GPUCanvasContext.getConfiguration()`,
+`GPUDevice.importExternalTexture()`, and
+`GPUQueue.copyExternalImageToTexture()` (methods that are browser-WebGPU-specific
+rather than part of the portable C header). External DOM objects are held by
+opaque IDs; release handles obtained through
+`SDLop_WebGPUQuerySelectorExternal()` or `SDLop_WebGPUGetWindowCanvasHandle()`
+with `SDLop_WebGPUReleaseExternal()`.
 
 Notes:
 

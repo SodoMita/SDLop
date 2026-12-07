@@ -46,6 +46,7 @@ extern double sdlop_host_device_pixel_ratio(void) SDLOP_WEB_IMPORT(sdlop_host_de
 /* canvases: the first handle is the page's #canvas, later ones are created */
 extern int sdlop_host_win_create(void) SDLOP_WEB_IMPORT(sdlop_host_win_create);
 extern void sdlop_host_win_destroy(int win) SDLOP_WEB_IMPORT(sdlop_host_win_destroy);
+extern void sdlop_host_win_get_id(int win, char *buffer, uint32_t max_len) SDLOP_WEB_IMPORT(sdlop_host_win_get_id);
 extern int sdlop_host_win_width(int win) SDLOP_WEB_IMPORT(sdlop_host_win_width);
 extern int sdlop_host_win_height(int win) SDLOP_WEB_IMPORT(sdlop_host_win_height);
 /* Size a canvas: the backing store becomes w*pixel_ratio x h*pixel_ratio (the
