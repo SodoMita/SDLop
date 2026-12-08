@@ -228,8 +228,14 @@ jobs:
           # a tests/ subdirectory, which is why the first run of this job failed
           # every single test with a loader error rather than a test failure.
           cp -v build/libSDLop.dll build/ 2>/dev/null || true
-          for dll in $(x86_64-w64-mingw32-gcc -print-file-name=libgcc_s_seh-1.dll) \
-                     $(find /usr -name 'libwinpthread-1.dll' 2>/dev/null | head -1); do
+          # Exact paths, not `find /usr`: a full filesystem walk took 64 s of
+          # the Test step on the runner (4.8 s even on a small local tree) and
+          # found a file whose location is fixed by the Debian/Ubuntu package
+          # layout anyway. The gcc query stays because it is instant and does
+          # follow the toolchain if the path ever moves.
+          for dll in "$(x86_64-w64-mingw32-gcc -print-file-name=libgcc_s_seh-1.dll)" \
+                     /usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll \
+                     /usr/lib/gcc/x86_64-w64-mingw32/*/libwinpthread-1.dll; do
             [ -f "$dll" ] && cp -v "$dll" build/ || true
           done
           export PATH="$PWD/build:$PATH"
@@ -565,8 +571,9 @@ jobs:
               # SDLop.dll and the MinGW runtime have to sit next to the tests.
               # Without this every *_shared test fails with a loader error.
               cp -v build/libSDLop.dll build/ 2>/dev/null || true
-              for dll in $(x86_64-w64-mingw32-gcc -print-file-name=libgcc_s_seh-1.dll) \
-                         $(find /usr -name 'libwinpthread-1.dll' 2>/dev/null | head -1); do
+              for dll in "$(x86_64-w64-mingw32-gcc -print-file-name=libgcc_s_seh-1.dll)" \
+                         /usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll \
+                         /usr/lib/gcc/x86_64-w64-mingw32/*/libwinpthread-1.dll; do
                 [ -f "$dll" ] && cp -v "$dll" build/ || true
               done
               export PATH="$PWD/build:$PATH"
