@@ -1190,6 +1190,14 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("The web video driver supports OpenGL ES 3.0 at most");
         return NULL;
     }
+    if (d->gl_context) {
+        /* One canvas holds one WebGL context. A second CreateContext on this
+         * window would mint a new host id over the same canvas object - its
+         * own registry and error state over shared GL state - and destroying
+         * either context would loseContext() the canvas for both. Refuse. */
+        SDL_SetError("This window already has a WebGL context");
+        return NULL;
+    }
     const bool want_es3 = major >= 3;
     /* ES 3 maps to WebGL 2. Requesting it must select WebGL 2 (and fail
      * honestly if the browser cannot provide it); the runtime never silently
@@ -1250,9 +1258,8 @@ static bool web_GL_GetAttribute(SDLop_VideoDevice *device, SDL_GLAttr attr, int 
 {
     (void)device;
     int major, minor;
-    if (!value) {
-        return SDL_SetError("NULL value pointer");
-    }
+    /* no NULL check here: the only caller, SDL_GL_GetAttribute(), rejects a
+     * NULL value pointer before it ever reaches this hook */
     switch (attr) {
     case SDL_GL_CONTEXT_MAJOR_VERSION:
     case SDL_GL_CONTEXT_MINOR_VERSION:

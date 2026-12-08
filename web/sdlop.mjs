@@ -1790,24 +1790,58 @@ export class SDLopHost {
          * per generated name - never on the ordinary glBind*() path. */
         const bindTargetValid = () => {
             const target = rawNames ? rawNames[0] : 0;
+            const index = rawNames ? rawNames[1] : -1;
+            /* WebGL 1 is ES 2.0: the ES 3 targets below are INVALID_ENUM on
+             * it, so a name bound with one stays reserved. The browser-tier
+             * tests probe this against a real WebGL 1 context rather than
+             * trusting this list. */
+            const major = rendering.webglMajor;
+            /* An out-of-range binding index is INVALID_VALUE: the call binds
+             * nothing, so the name must stay reserved. A limit the context
+             * cannot report (0/NaN) is "no information", not "nothing is
+             * valid" - the same rule the sampler unit below uses. */
+            const indexInBounds = (limitPname) => {
+                const limit = Number(ctx.getParameter(limitPname));
+                if (!Number.isFinite(limit) || limit <= 0) return true;
+                return Number.isInteger(index) && index >= 0 && index < limit;
+            };
             switch (name) {
             case "glBindBuffer":
-            case "glBindBufferBase":
-            case "glBindBufferRange":
                 /* GL_ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, and the ES 3 targets
                  * (COPY_*, PIXEL_PACK/UNPACK, TRANSFORM_FEEDBACK, UNIFORM) */
-                return [0x8892, 0x8893, 0x8F36, 0x8F37, 0x88EB, 0x88EC,
-                        0x8C8E, 0x8A11].includes(target);
+                return major >= 2
+                    ? [0x8892, 0x8893, 0x8F36, 0x8F37, 0x88EB, 0x88EC,
+                       0x8C8E, 0x8A11].includes(target)
+                    : [0x8892, 0x8893].includes(target);
+            case "glBindBufferBase":
+            case "glBindBufferRange":
+                /* base/range exist only on ES 3, and only uniform-buffer and
+                 * transform-feedback bindings are legal targets for them -
+                 * never the general glBindBuffer set - with the index in
+                 * range too (an out-of-range index binds nothing either) */
+                if (major < 2) return false;
+                if (target === 0x8A11 /* UNIFORM_BUFFER */) {
+                    return indexInBounds(0x8A2F /* MAX_UNIFORM_BUFFER_BINDINGS */);
+                }
+                if (target === 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
+                    return indexInBounds(0x8C8B /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */);
+                }
+                return false;
             case "glBindTexture":
-                /* TEXTURE_2D, TEXTURE_CUBE_MAP, and the ES 3 3D/array targets */
-                return [0x0DE1, 0x8513, 0x8C1A, 0x806F, 0x851C].includes(target);
+                /* TEXTURE_2D, TEXTURE_CUBE_MAP, and the ES 3 3D/array targets.
+                 * (0x851C is TEXTURE_BINDING_CUBE_MAP - a pname, not a target.) */
+                return major >= 2
+                    ? [0x0DE1, 0x8513, 0x8C1A, 0x806F].includes(target)
+                    : [0x0DE1, 0x8513].includes(target);
             case "glBindFramebuffer":
-                return target === 0x8D40 /* FRAMEBUFFER */ ||
-                       target === 0x8CA9 /* DRAW_FRAMEBUFFER */ ||
-                       target === 0x8CA8 /* READ_FRAMEBUFFER */;
+                if (target === 0x8D40) return true; /* FRAMEBUFFER */
+                /* DRAW/READ_FRAMEBUFFER are ES 3 */
+                return major >= 2 &&
+                       (target === 0x8CA9 || target === 0x8CA8);
             case "glBindRenderbuffer":
                 return target === 0x8D41; /* RENDERBUFFER */
             case "glBindSampler": {
+                if (major < 2) return false; /* WebGL 1 has no sampler objects */
                 /* (unit, sampler): the first argument is a texture unit, whose
                  * valid range only the context knows. A limit the context cannot
                  * report (0/NaN) is treated as "no information" rather than as
@@ -1818,13 +1852,21 @@ export class SDLopHost {
                 return Number.isInteger(target) && target >= 0 && (!usable || target < limit);
             }
             case "glBindTransformFeedback":
+                if (major < 2) return false; /* WebGL 1 has no transform feedback */
                 return target === 0x8E22; /* TRANSFORM_FEEDBACK */
             case "glBeginQuery":
-                /* the ES 3 query targets */
-                return [0x8914 /* ANY_SAMPLES_PASSED */,
-                        0x8C2F /* ANY_SAMPLES_PASSED_CONSERVATIVE */,
-                        0x8C87 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */,
-                        0x88BF /* TIME_ELAPSED */].includes(target);
+                /* WebGL 1 has no query objects at all; on WebGL 2 the targets
+                 * are the ES 3 occlusion/TF queries, and TIME_ELAPSED exists
+                 * only behind its extension - without it the call is
+                 * INVALID_ENUM and must not realize the name. */
+                if (major < 2) return false;
+                if (target === 0x88BF /* TIME_ELAPSED */) {
+                    return !!ctx.getExtension("EXT_disjoint_timer_query_webgl2");
+                }
+                return [0x8914 /* SAMPLES_PASSED */,
+                        0x8C2F /* ANY_SAMPLES_PASSED */,
+                        0x8D6A /* ANY_SAMPLES_PASSED_CONSERVATIVE */,
+                        0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */].includes(target);
             default:
                 /* glBindVertexArray / glBindAttribLocation name no target */
                 return true;
@@ -1897,9 +1939,10 @@ export class SDLopHost {
         case "norm": {
             /* GLboolean arguments that go to a WebGL call whose IDL says
              * boolean (glVertexAttribPointer's normalized, glColorMask,
-             * glDepthMask, glSampleCoverage's invert). A C GLboolean is "any
-             * non-zero", so it is converted to a real boolean here instead of
-             * forwarded as a number WebGL would reject. */
+             * glDepthMask, glSampleCoverage's invert). The C side treats a
+             * GLboolean as "any non-zero"; the IDL boolean conversion would
+             * turn a raw 2 into true rather than reject it, so normalizing
+             * here is defense in depth - every path carries a real boolean. */
             const copy = args.slice();
             for (const index of kindArg.split(",").map(Number)) {
                 if (index >= 1 && index <= copy.length) {

@@ -879,6 +879,27 @@ static void test_browser_driver(void)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     CHECK(ctx != NULL, "WebGL context: %s", SDL_GetError());
     if (ctx) {
+        /* One canvas, one context: a second CreateContext on the same window
+         * would share the canvas' WebGL object while getting its own host
+         * registry and error state - and destroying either context would
+         * loseContext() the canvas for both. It must be refused, and the
+         * first context must survive the refusal intact. */
+        SDL_GLContext duplicate = SDL_GL_CreateContext(gw);
+        CHECK(duplicate == NULL,
+              "a second context on the same window is refused (%s)",
+              duplicate ? "it was created" : SDL_GetError());
+        if (duplicate) {
+            SDL_GL_DestroyContext(duplicate);
+        } else {
+            SDL_GL_MakeCurrent(gw, ctx);
+            typedef const unsigned char *(*PFN_glGetString_dup)(unsigned int);
+            PFN_glGetString_dup dup_probe =
+                (PFN_glGetString_dup)SDL_GL_GetProcAddress("glGetString");
+            CHECK(dup_probe && strstr((const char *)dup_probe(0x1F02 /* GL_VERSION */), "WebGL") != NULL,
+                  "the first context still works after the refusal");
+        }
+    }
+    if (ctx) {
         SDL_GL_MakeCurrent(gw, ctx);
         /* SDL_GL_GetAttribute() reports the context that is current, not the
          * attributes the application last set: those stay behind after the
@@ -940,6 +961,50 @@ static void test_browser_driver(void)
             CHECK(px[0] < 40 && px[1] < 40 && px[2] > 200,
                   "glClearColor(0,0,1,1) + glClear left (%u,%u,%u)",
                   (unsigned)px[0], (unsigned)px[1], (unsigned)px[2]);
+        }
+        /* The ES 3 bind-target sets must be version-gated: on this WebGL 1
+         * context an ES 3-only target is INVALID_ENUM and must not realize a
+         * reserved name (the browser probe of the runtime's version gate). */
+        typedef void (*PFN_w1GenBuffers)(int, unsigned int *);
+        typedef void (*PFN_w1BindBuffer)(unsigned int, unsigned int);
+        typedef unsigned char (*PFN_w1IsBuffer)(unsigned int);
+        typedef void (*PFN_w1GenTextures)(int, unsigned int *);
+        typedef void (*PFN_w1BindTexture)(unsigned int, unsigned int);
+        typedef unsigned char (*PFN_w1IsTexture)(unsigned int);
+        typedef unsigned int (*PFN_w1GetError)(void); /* GLenum, not GLubyte */
+        PFN_w1GenBuffers w1_gen_buffers = (PFN_w1GenBuffers)SDL_GL_GetProcAddress("glGenBuffers");
+        PFN_w1BindBuffer w1_bind_buffer = (PFN_w1BindBuffer)SDL_GL_GetProcAddress("glBindBuffer");
+        PFN_w1IsBuffer w1_is_buffer = (PFN_w1IsBuffer)SDL_GL_GetProcAddress("glIsBuffer");
+        PFN_w1GenTextures w1_gen_textures = (PFN_w1GenTextures)SDL_GL_GetProcAddress("glGenTextures");
+        PFN_w1BindTexture w1_bind_texture = (PFN_w1BindTexture)SDL_GL_GetProcAddress("glBindTexture");
+        PFN_w1IsTexture w1_is_texture = (PFN_w1IsTexture)SDL_GL_GetProcAddress("glIsTexture");
+        PFN_w1GetError w1_get_error = (PFN_w1GetError)SDL_GL_GetProcAddress("glGetError");
+        if (w1_gen_buffers && w1_bind_buffer && w1_is_buffer &&
+            w1_gen_textures && w1_bind_texture && w1_is_texture && w1_get_error) {
+            unsigned int w1_buf = 0;
+            w1_gen_buffers(1, &w1_buf);
+            int w1_drain = 0;
+            while (w1_get_error() != 0) {
+                if (++w1_drain > 64) break;
+            }
+            w1_bind_buffer(0x8F36 /* GL_COPY_READ_BUFFER (ES 3) */, w1_buf);
+            CHECK(w1_get_error() == 0x0500 /* GL_INVALID_ENUM */,
+                  "WebGL1 bindBuffer(COPY_READ_BUFFER) is INVALID_ENUM");
+            CHECK(!w1_is_buffer(w1_buf),
+                  "and the reserved name stays unbound");
+            w1_bind_buffer(0x8892 /* GL_ARRAY_BUFFER */, w1_buf);
+            CHECK(w1_get_error() == 0 && w1_is_buffer(w1_buf),
+                  "the valid bind still realizes it on WebGL 1");
+            unsigned int w1_tex = 0;
+            w1_gen_textures(1, &w1_tex);
+            w1_bind_texture(0x806F /* GL_TEXTURE_3D (ES 3) */, w1_tex);
+            CHECK(w1_get_error() == 0x0500 /* GL_INVALID_ENUM */,
+                  "WebGL1 bindTexture(TEXTURE_3D) is INVALID_ENUM");
+            CHECK(!w1_is_texture(w1_tex),
+                  "and the reserved texture name stays unbound");
+            w1_bind_texture(0x0DE1 /* GL_TEXTURE_2D */, w1_tex);
+            CHECK(w1_get_error() == 0 && w1_is_texture(w1_tex),
+                  "TEXTURE_2D realizes on WebGL 1 too");
         }
         SDL_GL_DestroyContext(ctx);
     }

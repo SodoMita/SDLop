@@ -2914,6 +2914,60 @@ async function main() {
         check(bindContext.handles.kindOf(texture) === "texture",
               "the valid glBindTexture realizes it");
 
+        /* wrong-but-real enums: a value that exists in GL but is not this
+         * entry point's target must not realize the name either */
+        glCall("glGenBuffers", [1, 3008]);
+        const wrongBase = new Uint32Array(bindMemory.buffer, 3008, 1)[0];
+        glCall("glBindBufferBase", [GL.ARRAY_BUFFER, 0, wrongBase]);
+        check(bindContext.handles.isReserved(wrongBase) &&
+              glCall("glIsBuffer", [wrongBase]) === 0,
+              "glBindBufferBase(GL_ARRAY_BUFFER) does not realize the name",
+              String(bindContext.handles.kindOf(wrongBase)));
+
+        glCall("glGenBuffers", [1, 3028]);
+        const rangeBuf = new Uint32Array(bindMemory.buffer, 3028, 1)[0];
+        bindMock.params.set(0x8A2F, 4); /* MAX_UNIFORM_BUFFER_BINDINGS = 4 */
+        glCall("glBindBufferRange", [GL.UNIFORM_BUFFER, 4, rangeBuf, 0, 16]);
+        check(bindContext.handles.isReserved(rangeBuf) &&
+              glCall("glIsBuffer", [rangeBuf]) === 0,
+              "glBindBufferRange with index == limit does not realize the name",
+              String(bindContext.handles.kindOf(rangeBuf)));
+        glCall("glBindBufferRange", [GL.UNIFORM_BUFFER, 3, rangeBuf, 0, 16]);
+        check(bindContext.handles.kindOf(rangeBuf) === "buffer",
+              "glBindBufferRange with an in-range index realizes it",
+              String(bindContext.handles.kindOf(rangeBuf)));
+        bindMock.params.delete(0x8A2F);
+
+        glCall("glGenTextures", [1, 3032]);
+        const pnameTex = new Uint32Array(bindMemory.buffer, 3032, 1)[0];
+        glCall("glBindTexture", [0x851C /* TEXTURE_BINDING_CUBE_MAP, a pname */, pnameTex]);
+        check(bindContext.handles.isReserved(pnameTex) &&
+              glCall("glIsTexture", [pnameTex]) === 0,
+              "glBindTexture(TEXTURE_BINDING_CUBE_MAP) does not realize the name",
+              String(bindContext.handles.kindOf(pnameTex)));
+
+        glCall("glGenQueries", [1, 3036]);
+        const timerQuery = new Uint32Array(bindMemory.buffer, 3036, 1)[0];
+        bindMock.getExtension = () => null; /* the context lacks the extension */
+        glCall("glBeginQuery", [0x88BF /* TIME_ELAPSED */, timerQuery]);
+        check(bindContext.handles.isReserved(timerQuery) &&
+              glCall("glIsQuery", [timerQuery]) === 0,
+              "glBeginQuery(TIME_ELAPSED) without the extension does not realize the name",
+              String(bindContext.handles.kindOf(timerQuery)));
+        delete bindMock.getExtension; /* back to the default (answers truthy) */
+        glCall("glGenQueries", [1, 3040]);
+        const timerQueryExt = new Uint32Array(bindMemory.buffer, 3040, 1)[0];
+        glCall("glBeginQuery", [0x88BF, timerQueryExt]);
+        check(bindContext.handles.kindOf(timerQueryExt) === "query",
+              "with the extension TIME_ELAPSED realizes the name",
+              String(bindContext.handles.kindOf(timerQueryExt)));
+        glCall("glGenQueries", [1, 3044]);
+        const tfQuery = new Uint32Array(bindMemory.buffer, 3044, 1)[0];
+        glCall("glBeginQuery", [0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */, tfQuery]);
+        check(bindContext.handles.kindOf(tfQuery) === "query",
+              "TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN realizes the name",
+              String(bindContext.handles.kindOf(tfQuery)));
+
         /* every target-taking bind follows the same rule */
         const bindCases = [
             ["glGenFramebuffers", 3012, "glBindFramebuffer", 0x8D40, "framebuffer"],
@@ -2937,6 +2991,68 @@ async function main() {
                   "and a valid " + binder + " realizes it as a " + kind,
                   String(bindContext.handles.kindOf(generated)));
         }
+    }
+
+    /* ---------- 4r. WebGL 1 rejects the ES 3 bind targets --------------- */
+    /* The target sets are version-specific: on a WebGL 1 context an ES 3
+     * target is INVALID_ENUM, so the name must stay reserved even though the
+     * value is a perfectly real GL enum. The browser tier probes the same
+     * gate against a real WebGL 1 context. */
+    {
+        const w1BindMock = new MockContext();
+        const w1BindMemory = new WebAssembly.Memory({ initial: 2 });
+        const w1BindContext = {
+            id: 1, ctx: w1BindMock, canvas: {}, webglMajor: 1,
+            handles: new handlesModule.GLHandles(),
+            unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
+            pack: { alignment: 4, rowLength: 0, skipPixels: 0 },
+            mappedBuffers: new Map(), boundBuffers: new Map(), error: 0,
+        };
+        w1BindContext.lifecycle = new handlesModule.GLLifecycle(w1BindContext.handles);
+        const w1BindHost = new runtime.SDLopHost({});
+        w1BindHost.memory = new runtime.Memory(() => w1BindMemory);
+        w1BindHost.contexts.set(1, w1BindContext);
+        w1BindHost.currentContext = 1;
+        w1BindHost.exports = { sdlop_web_gl_string: () => 0 };
+        const w1Call = (n, a) => w1BindHost.dispatchGL(
+            glEntryPoints.find((entry) => entry.name === n), a);
+
+        w1Call("glGenBuffers", [1, 4100]);
+        const w1Buf = new Uint32Array(w1BindMemory.buffer, 4100, 1)[0];
+        w1Call("glBindBuffer", [0x8F36 /* COPY_READ_BUFFER, ES 3 */, w1Buf]);
+        check(w1BindContext.handles.isReserved(w1Buf),
+              "WebGL1 bindBuffer(COPY_READ_BUFFER) keeps the name reserved",
+              String(w1BindContext.handles.kindOf(w1Buf)));
+        w1Call("glBindBuffer", [GL.ARRAY_BUFFER, w1Buf]);
+        check(w1BindContext.handles.kindOf(w1Buf) === "buffer",
+              "WebGL1 bindBuffer(ARRAY_BUFFER) realizes it",
+              String(w1BindContext.handles.kindOf(w1Buf)));
+
+        w1Call("glGenTextures", [1, 4104]);
+        const w1Tex = new Uint32Array(w1BindMemory.buffer, 4104, 1)[0];
+        w1Call("glBindTexture", [0x806F /* TEXTURE_3D, ES 3 */, w1Tex]);
+        check(w1BindContext.handles.isReserved(w1Tex),
+              "WebGL1 bindTexture(TEXTURE_3D) keeps the name reserved",
+              String(w1BindContext.handles.kindOf(w1Tex)));
+        w1Call("glBindTexture", [GL.TEXTURE_2D, w1Tex]);
+        check(w1BindContext.handles.kindOf(w1Tex) === "texture",
+              "WebGL1 bindTexture(TEXTURE_2D) realizes it",
+              String(w1BindContext.handles.kindOf(w1Tex)));
+
+        /* base/range, samplers, transform feedback and queries do not exist
+         * on WebGL 1 at all: nothing may be realized with them */
+        w1Call("glGenBuffers", [1, 4108]);
+        const w1Base = new Uint32Array(w1BindMemory.buffer, 4108, 1)[0];
+        w1Call("glBindBufferBase", [GL.UNIFORM_BUFFER, 0, w1Base]);
+        check(w1BindContext.handles.isReserved(w1Base),
+              "WebGL1 has no glBindBufferBase: the name stays reserved",
+              String(w1BindContext.handles.kindOf(w1Base)));
+        w1Call("glGenQueries", [1, 4112]);
+        const w1Query = new Uint32Array(w1BindMemory.buffer, 4112, 1)[0];
+        w1Call("glBeginQuery", [0x8C2F /* ANY_SAMPLES_PASSED */, w1Query]);
+        check(w1BindContext.handles.isReserved(w1Query),
+              "WebGL1 has no glBeginQuery: the name stays reserved",
+              String(w1BindContext.handles.kindOf(w1Query)));
     }
 
     /* ---------- 4s. a live object is never re-labelled ------------------- */

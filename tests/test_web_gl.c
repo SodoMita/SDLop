@@ -1403,8 +1403,16 @@ int main(void)
             unsigned char *doomed = (unsigned char *)map_range(
                 GL_ARRAY_BUFFER, 0, sizeof(initial), GL_MAP_WRITE_BIT);
             CHECK(doomed != NULL, "a second buffer maps for the delete test");
-            /* drain any error the earlier checks may have left behind */
-            while (gl.GetError() != GL_NO_ERROR) { /* clear */ }
+            /* drain any error the earlier checks may have left behind -
+             * bounded so a stuck error source fails loudly instead of
+             * hanging the suite */
+            int drain_guard = 0;
+            while (gl.GetError() != GL_NO_ERROR) {
+                if (++drain_guard > 64) {
+                    CHECK(0, "error drain did not terminate after 64 iterations");
+                    break;
+                }
+            }
             gl.DeleteBuffers(1, &mapped_deleted);
             CHECK(gl.GetError() == GL_NO_ERROR,
                   "deleting a mapped buffer is legal (implicit unmap), not GL_INVALID_OPERATION");
@@ -1429,6 +1437,65 @@ int main(void)
         gl.GetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
         CHECK(size == (GLint)sizeof(quad), "buffer size %d (want %d)", (int)size, (int)sizeof(quad));
     }
+    /* Wrong-but-real targets: a value that is a GL enum but not this entry
+     * point's target is INVALID_ENUM in the context and must not realize a
+     * reserved name - glIs* keeps answering false. This is the browser-tier
+     * probe of the runtime's per-entry bindTargetValid() sets. */
+    {
+        typedef void (*PFNBindBufferBaseLocal)(GLenum, GLuint, GLuint);
+        PFNBindBufferBaseLocal bind_base =
+            (PFNBindBufferBaseLocal)SDL_GL_GetProcAddress("glBindBufferBase");
+        CHECK(bind_base != NULL, "glBindBufferBase proc for the target probe");
+        /* the probe rebinds ARRAY_BUFFER and TEXTURE_2D; the rest of the suite
+         * expects the bindings it set up, so save and restore them */
+        GLint prev_array_buffer = 0, prev_texture_2d = 0;
+        gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_array_buffer);
+        gl.GetIntegerv(0x8069 /* TEXTURE_BINDING_2D */, &prev_texture_2d);
+        GLuint probe_buf = 0;
+        gl.GenBuffers(1, &probe_buf);
+        gl.BindBuffer(GL_ARRAY_BUFFER, probe_buf);
+        CHECK(gl.IsBuffer(probe_buf), "the probe buffer realizes on a valid bind");
+        gl.DeleteBuffers(1, &probe_buf);
+        gl.GenBuffers(1, &probe_buf); /* a fresh reserved name */
+        int probe_drain = 0;
+        while (gl.GetError() != GL_NO_ERROR) {
+            if (++probe_drain > 64) break; /* bounded: clear leftover errors */
+        }
+        if (bind_base) {
+            /* GL_ARRAY_BUFFER is a real target, just not for BindBufferBase */
+            bind_base(GL_ARRAY_BUFFER, 0, probe_buf);
+            CHECK(gl.GetError() == 0x0500 /* GL_INVALID_ENUM */,
+                  "glBindBufferBase(GL_ARRAY_BUFFER) is INVALID_ENUM");
+            CHECK(!gl.IsBuffer(probe_buf),
+                  "glBindBufferBase(GL_ARRAY_BUFFER) leaves the name reserved");
+            /* an out-of-range index is INVALID_VALUE and binds nothing */
+            bind_base(GL_UNIFORM_BUFFER, 0xFFFFFFFFu, probe_buf);
+            CHECK(gl.GetError() == 0x0501 /* GL_INVALID_VALUE */,
+                  "glBindBufferBase(UNIFORM_BUFFER, out-of-range index) is INVALID_VALUE");
+            CHECK(!gl.IsBuffer(probe_buf),
+                  "the out-of-range index binds nothing");
+        }
+        /* 0x851C is TEXTURE_BINDING_CUBE_MAP - a pname, not a texture target */
+        GLuint probe_tex = 0;
+        gl.GenTextures(1, &probe_tex);
+        gl.BindTexture(0x851C, probe_tex);
+        CHECK(gl.GetError() == 0x0500 /* GL_INVALID_ENUM */,
+              "glBindTexture(TEXTURE_BINDING_CUBE_MAP) is INVALID_ENUM");
+        CHECK(!gl.IsTexture(probe_tex),
+              "glBindTexture(pname) leaves the texture name reserved");
+        gl.BindTexture(GL_TEXTURE_2D, probe_tex);
+        CHECK(gl.GetError() == GL_NO_ERROR && gl.IsTexture(probe_tex),
+              "the valid glBindTexture realizes the probe texture");
+        gl.DeleteTextures(1, &probe_tex);
+        gl.DeleteBuffers(1, &probe_buf);
+        /* put back what the probe borrowed (deleting the bound probe buffer
+         * left ARRAY_BUFFER at 0) */
+        gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_array_buffer);
+        gl.BindTexture(GL_TEXTURE_2D, (GLuint)prev_texture_2d);
+        CHECK(gl.GetError() == GL_NO_ERROR,
+              "the probe's binding restore leaves no error behind");
+    }
+
     /* state queries: there is no getIntegerv()/getBooleanv()/getFloatv() on a
      * WebGL context, all three are getParameter(), and the binding queries
      * return objects that have to come back as GL names */
