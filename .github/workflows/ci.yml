@@ -9,7 +9,7 @@ jobs:
   linux:
     name: Linux (${{ matrix.wm }}${{ matrix.sanitizers == 'ON' && ', ASan+UBSan' || '' }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +119,7 @@ jobs:
     # how three filesystem bugs and a clipboard bug survived a full audit.
     name: Windows (MinGW-w64 + Wine)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -235,7 +235,7 @@ jobs:
     # place the DOM/WebGL ABI is.
     name: Web (wasm32-wasi + headless Chromium)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -292,7 +292,7 @@ jobs:
   msvc:
     name: MSVC ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -396,10 +396,11 @@ jobs:
     runs-on: ubuntu-24.04
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
     # not hypothetical: `windows Release` hung in the apt step on three separate
-    # runs, blocking the whole run's conclusion and telling us nothing. A real
-    # build of any row here is a few minutes, so an hour is generous, and a
-    # timeout at least reports as a failure instead of hanging.
-    timeout-minutes: 60
+    # runs, blocking the whole run's conclusion and telling us nothing. The
+    # slowest row on a green run is 8:49 (linux Release +LTO), so five minutes
+    # would clip it - the whole matrix gets 15, and the per-job numbers live in
+    # the README table rather than a comment that goes stale.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
