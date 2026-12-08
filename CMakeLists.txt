@@ -1,5 +1,82 @@
 cmake_minimum_required(VERSION 3.13)
 option(SDLOP_SANITIZERS "Build with ASan+UBSan and tune leak checks for GPU tests" OFF)
+option(SDLOP_LTO "Link-time optimisation (thin LTO where the toolchain offers it)" OFF)
+# Which library the tests link against. Both are built either way; this only
+# decides what the suite exercises. Static is the default because it needs no
+# rpath and cannot accidentally test a stale copy in the loader path. "shared"
+# is what catches the failures static-only testing cannot: a symbol that is
+# compiled but not exported, a version-script that hides something the API
+# promises, an initialiser that runs in the wrong order, and anything that only
+# shows up when the code is relocated at load time.
+set(SDLOP_TEST_LINK "static" CACHE STRING "Library the tests link against: static|shared|both")
+set_property(CACHE SDLOP_TEST_LINK PROPERTY STRINGS static shared both)
+
+# ---------------------------------------------------------------------------
+# Link-time optimisation
+#
+# A macro rather than a plain block, because the web and Android branches both
+# end with return(): code placed after them never runs for those targets, which
+# is exactly the sort of silent no-op this would otherwise be (SDLOP_LTO=ON
+# would produce a non-LTO wasm build and say nothing).
+#
+# The objects come from sdlop_objects, so the compile side of LTO has to be set
+# there. Setting INTERPROCEDURAL_OPTIMIZATION on sdlop/sdlop_shared alone would
+# at best enable the link side of a link that receives bytecode nobody produced.
+# Both are set, because the libraries and their consumers have to agree.
+macro(sdlop_enable_lto target)
+  # NB: no return() here. A macro is expanded inline, and `return()` inside one
+  # returns from the *enclosing file*, not from the macro - it silently ended
+  # cmake configure at the first call site, so everything after it (all the
+  # test targets) vanished while configure still reported success.
+  if(SDLOP_LTO)
+  if(NOT SDLOP_LTO_CHECKED)
+    set(SDLOP_LTO_CHECKED TRUE)
+    # check_ipo_supported() links a probe executable, which the zig/wasm
+    # toolchain cannot do here even though zig does support LTO for wasm: it
+    # emits LLVM bitcode (magic 42 43 c0 de) with -flto and links it fine. Ask
+    # the compiler directly in that case rather than trusting a probe that fails
+    # for an unrelated reason.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_NAME STREQUAL "Generic")
+      include(CheckCCompilerFlag)
+      check_c_compiler_flag("-flto=thin" _sdlop_flto_ok)
+      if(NOT _sdlop_flto_ok)
+        message(FATAL_ERROR "SDLOP_LTO=ON but this compiler rejects -flto=thin")
+      endif()
+    else()
+      include(CheckIPOSupported)
+      check_ipo_supported(RESULT _sdlop_ipo_ok OUTPUT _sdlop_ipo_msg LANGUAGES C)
+      if(NOT _sdlop_ipo_ok)
+        message(FATAL_ERROR
+          "SDLOP_LTO=ON but this toolchain has no usable IPO support: ${_sdlop_ipo_msg}")
+      endif()
+    endif()
+    # Thin LTO where the compiler actually has it. GCC does not: -flto=thin is a
+    # Clang argument and gcc rejects it outright ("unrecognized argument to
+    # '-flto=' option"). GCC's nearest equivalent is -flto=auto plus fat objects,
+    # which is not the same thing - fat objects carry machine code alongside the
+    # bytecode, so the archive stays linkable by a non-LTO toolchain.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+      add_compile_options(-flto=thin)
+      add_link_options(-flto=thin)
+      message(STATUS "SDLop: LTO enabled (thin)")
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+      # Plain -flto=auto, no -ffat-lto-objects. Fat objects were the instinct -
+      # they keep machine code beside the bytecode so a non-LTO toolchain can
+      # still link the archive - but CMake's own IPO support adds
+      # -fno-fat-lto-objects on top, so asking for fat objects only produces a
+      # flag that fights the one CMake already emitted. Verified in the generated
+      # build.ninja: "-flto=auto -fno-fat-lto-objects".
+      add_compile_options(-flto=auto)
+      add_link_options(-flto=auto)
+      message(STATUS "SDLop: LTO enabled (gcc, -flto=auto)")
+    else()
+      message(STATUS "SDLop: LTO enabled (toolchain default)")
+    endif()
+  endif()
+  set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+  endif()
+endmacro()
+
 
 project(SDLop VERSION 0.2.0 LANGUAGES C)
 
@@ -206,6 +283,18 @@ if(SDLOP_WEB_BUILD)
   target_include_directories(sdlop PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
   target_include_directories(sdlop PRIVATE src ${SDLOP_WEB_GENERATED})
+  # Only a static library exists on the web target, whatever SDLOP_TEST_LINK
+  # says. Set here, before the test loops below use it: leaving it to the end
+  # of the branch left ${SDLOP_TEST_LIB} empty in those loops, which silently
+  # linked the tests against *no* library and only failed later on a missing
+  # header.
+  #
+  # LTO has to be turned on HERE, not at the end of the branch: add_link_options
+  # is directory-scoped and only reaches targets created after it, so switching
+  # it on after the test targets existed gave them LTO'd bitcode inputs with no
+  # -flto link flag - and zig's linker then aborts with no message at all.
+  sdlop_enable_lto(sdlop)
+  set(SDLOP_TEST_LIB sdlop)
   target_compile_definitions(sdlop PUBLIC SDLOP_WEB=1 SDLop_VIDEO_WEB=1)
   target_link_libraries(sdlop PUBLIC m)
 
@@ -351,7 +440,7 @@ exec env CTEST_PARALLEL_LEVEL=${SDLOP_TEST_JOBS} \"${SDLOP_REAL_CTEST}\" \"\$@\"
               test_web_rate test_web_dom_sleep test_web_sensor test_web_hidpi)
       add_executable(${t} tests/${t}.c)
       set_target_properties(${t} PROPERTIES SUFFIX ".wasm")
-      target_link_libraries(${t} PRIVATE sdlop)
+      target_link_libraries(${t} PRIVATE ${SDLOP_TEST_LIB})
       target_include_directories(${t} PRIVATE src ${SDLOP_WEB_GENERATED})
       target_compile_options(${t} PRIVATE -UNDEBUG)
       target_link_options(${t} PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
@@ -696,6 +785,9 @@ if(ANDROID)
     add_subdirectory(examples/android_vulkan_window)
   endif()
 
+  # This branch returns too - see the web branch above.
+  sdlop_enable_lto(sdlop)
+  set(SDLOP_TEST_LIB sdlop)
   return()
 endif()
 
@@ -1311,6 +1403,82 @@ if(SDLop_INPUT_BACKEND STREQUAL "threads" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   target_compile_definitions(sdlop_objects PRIVATE SDLOP_THREADS_BACKEND)
 endif()
 
+sdlop_enable_lto(sdlop_objects)
+sdlop_enable_lto(sdlop)
+sdlop_enable_lto(sdlop_shared)
+
+# Tests link this target. See SDLOP_TEST_LINK above for why shared is worth
+# building at all: it is the only configuration where a missing export is a
+# link error rather than a silently-inlined call.
+# 95 of the 127 test sources call nothing but public SDL_* API, so they can be
+# built against the shared library as-is. The other 32 reach into internals
+# (SDLOP_SendKeyboardKey, the D-Bus parser, the event queue...) that the
+# version script deliberately hides, so they can only ever link statically -
+# that is not a limitation to work around, it is what "internal" means.
+if(SDLOP_TEST_LINK STREQUAL "static")
+  set(SDLOP_TEST_LIB sdlop)
+elseif(SDLOP_TEST_LINK STREQUAL "shared")
+  set(SDLOP_TEST_LIB sdlop_shared)
+  # Tests linked against the shared library have to find it at run time. Set
+  # RPATH on the build tree rather than installing anything: without this every
+  # test fails at exec with "error while loading shared libraries: libSDLop.so.0",
+  # which looks like a broken suite rather than a missing search path.
+  set(CMAKE_BUILD_RPATH "${CMAKE_BINARY_DIR}" CACHE STRING "" FORCE)
+  set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON CACHE BOOL "" FORCE)
+elseif(SDLOP_TEST_LINK STREQUAL "both")
+  set(SDLOP_TEST_LIB sdlop)
+  option(SDLOP_TEST_SHARED_VARIANT
+    "Also build a _shared variant of every test that uses only public API" ON)
+  set(CMAKE_BUILD_RPATH "${CMAKE_BINARY_DIR}" CACHE STRING "" FORCE)
+  set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON CACHE BOOL "" FORCE)
+else()
+  message(FATAL_ERROR "SDLOP_TEST_LINK='${SDLOP_TEST_LINK}' is not static, shared or both")
+endif()
+message(STATUS "SDLop: tests link the ${SDLOP_TEST_LINK} library (${SDLOP_TEST_LIB})")
+# A Debug library and a Release test (or the reverse) is a configuration that
+# builds happily and then asserts on its own build flags - src/internal grows
+# SDLOP_ASSERT_LEVEL differences that the tests read back. Say which one is in
+# play so a CI matrix that got the pairing wrong is obvious in the log.
+if(NOT CMAKE_BUILD_TYPE)
+  message(WARNING "SDLop: CMAKE_BUILD_TYPE is empty - neither a debug nor an "
+                  "optimised build; set it explicitly in CI")
+endif()
+
+# Build <name>_shared alongside <name>, linked against libSDLop.so. Only used by
+# SDLOP_TEST_LINK=both, and only for sources that touch no internals: linking a
+# test that calls SDLOP_* against a library that hides them fails with 200
+# undefined references, so "just build everything twice" does not work and the
+# choice has to be made per test.
+function(sdlop_add_shared_variant name)
+  if(NOT SDLOP_TEST_SHARED_VARIANT)
+    return()
+  endif()
+  if(NOT SDLOP_TEST_LIB STREQUAL "sdlop")
+    return()
+  endif()
+  set(_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}.c")
+  if(NOT EXISTS "${_src}")
+    set(_src "${CMAKE_CURRENT_SOURCE_DIR}/examples/${name}.c")
+  endif()
+  # Internals in the source means this one cannot be a shared-library test.
+  file(READ "${_src}" _body)
+  if(_body MATCHES "SDLOP_[A-Za-z0-9_]+[ \t]*\\(")
+    return()
+  endif()
+  # So does the linker --wrap trick: __real_ioctl only exists when the wrapped
+  # call is statically resolvable, so a -shared test cannot define it. Tests
+  # that interpose libc this way are inherently static builds.
+  if(_body MATCHES "__real_")
+    return()
+  endif()
+  add_executable(${name}_shared "${_src}")
+  target_link_libraries(${name}_shared PRIVATE sdlop_shared)
+  target_include_directories(${name}_shared PRIVATE src)
+  target_compile_options(${name}_shared PRIVATE -UNDEBUG)
+  add_test(NAME ${name}_shared COMMAND ${name}_shared)
+  set_property(TEST ${name}_shared PROPERTY SKIP_RETURN_CODE 77)
+endfunction()
+
 # Drop-in packaging for applications built against stock SDL3.
 #  - SDLOP_SYMBOL_VERSIONING (default ON): export only SDL_*, tagged with
 #    stock SDL3's version node SDL3_0.0.0 (tools/sdlop.sym). With it, a
@@ -1424,10 +1592,11 @@ if(SDLop_BUILD_TESTS)
   endif()
   foreach(t ${SDLOP_PORTABLE_TESTS})
     add_executable(${t} tests/${t}.c)
-    target_link_libraries(${t} PRIVATE sdlop)
+    target_link_libraries(${t} PRIVATE ${SDLOP_TEST_LIB})
     target_include_directories(${t} PRIVATE src)
     target_compile_options(${t} PRIVATE -UNDEBUG)
     add_test(NAME ${t} COMMAND ${t})
+    sdlop_add_shared_variant(${t})
   endforeach()
   set_tests_properties(test_core PROPERTIES RUN_SERIAL TRUE)
 
@@ -1451,7 +1620,7 @@ if(SDLop_BUILD_TESTS)
               test_win32_raw_input_events test_win32_raw_coexist
               test_win32_raw_keyboard_once)
       add_executable(${t} tests/${t}.c)
-      target_link_libraries(${t} PRIVATE sdlop)
+      target_link_libraries(${t} PRIVATE ${SDLOP_TEST_LIB})
       target_include_directories(${t} PRIVATE src)
       target_compile_options(${t} PRIVATE -UNDEBUG)
       add_test(NAME ${t} COMMAND ${t})
@@ -1474,11 +1643,15 @@ if(SDLop_BUILD_TESTS)
               test_win32_gl test_win32_vulkan test_win32_clipboard
               test_win32_ime test_win32_attention test_win32_dnd_exposed)
       add_executable(${t} tests/${t}.c)
-      target_link_libraries(${t} PRIVATE sdlop)
+      target_link_libraries(${t} PRIVATE ${SDLOP_TEST_LIB})
       target_include_directories(${t} PRIVATE src)
       target_compile_options(${t} PRIVATE -UNDEBUG)
       add_test(NAME ${t} COMMAND ${t})
       set_tests_properties(${t} PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+      sdlop_add_shared_variant(${t})
+      if(TEST ${t}_shared)
+        set_tests_properties(${t}_shared PROPERTIES RUN_SERIAL TRUE)
+      endif()
     endforeach()
     target_link_libraries(test_win32_shape PRIVATE gdi32)
     target_link_libraries(test_win32_gl PRIVATE opengl32)

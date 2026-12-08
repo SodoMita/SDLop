@@ -405,6 +405,29 @@ but the branch switch, the reconfigure and the "touched a core header" rebuild.
 Measured here after touching `src/internal/sdlop_internal.h`: **9.0 s**, which a
 warm cache turns into copies.
 
+**The tests can be built against either library.** `SDLOP_TEST_LINK`
+(`static` default, `shared`, `both`) decides which one the suite links. `both`
+additionally builds a `_shared` twin of every test that uses only public API and
+runs it - 95 of the 127 test sources qualify; the other 32 call internals like
+`SDLOP_SendKeyboardKey` that the version script hides, and those can only ever
+link statically. Before this, 0 of 43 test targets linked the shared library, so
+a symbol that compiled but was not exported was caught only by the export-list
+diff, never by running anything.
+
+**LTO is one switch and it is checked, not assumed.** `-DSDLOP_LTO=ON`:
+
+| | gcc | clang / zig |
+|---|---|---|
+| flag | `-flto=auto` | `-flto=thin` |
+
+Three things had to be right before it worked, and each one failed silently
+first: `INTERPROCEDURAL_OPTIMIZATION` has to be set on the object library (the
+shared and static libraries compile nothing now), the LTO switch has to be
+enabled *before* the test targets are created because `add_link_options` only
+reaches targets made after it, and the zig toolchain has to name an archiver or
+`CMAKE_C_COMPILER_AR` stays `NOTFOUND`. Sizes on wasm, `snake.wasm`:
+Debug+LTO 2.78 MB vs 3.44 MB, Release+LTO 172 KB vs 178 KB.
+
 **The browser test suite sizes itself to the machine's memory, not just its
 cores.** Each test launches a headless Chromium holding a WebGPU device on
 SwiftShader. On 2 cores / 1982 MB the WebGPU batch at `-j4` peaks at 1880 MB -

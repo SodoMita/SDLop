@@ -272,3 +272,131 @@ jobs:
           export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome -perm -u+x | head -1)"
           echo "browser: $CHROME_PATH ($("$CHROME_PATH" --version))"
           ctest --test-dir build-web --output-on-failure -R _browser --timeout 300
+
+  # ---------------------------------------------------------------------------
+  # Library matrix: every platform, Debug and Release, static and shared, with
+  # and without LTO.
+  #
+  # The other jobs already test one configuration each, so what this adds is
+  # the *pairs*: nothing above ever links the shared library from a test (0 of
+  # 43 test targets did), so a symbol that compiles but is not exported used to
+  # be caught only by the export-list diff. SDLOP_TEST_LINK=both builds every
+  # public-API test a second time against libSDLop.so and runs it, which is the
+  # configuration where a missing export is a link or load failure rather than
+  # a silently inlined call.
+  #
+  # LTO is checked here rather than in the main jobs because it is the pairing
+  # that breaks: -flto=thin is a Clang argument GCC rejects outright, and the
+  # zig toolchain never named an archiver, so CMAKE_C_COMPILER_AR stayed
+  # NOTFOUND and only an LTO build noticed.
+  # ---------------------------------------------------------------------------
+  library-matrix:
+    name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows, web]
+        build_type: [Debug, Release]
+        lto: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkgconf
+
+      - name: Install the platform toolchain
+        run: |
+          case "${{ matrix.platform }}" in
+            windows)
+              sudo apt-get install -y --no-install-recommends \
+                gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 xvfb xauth xkb-data
+              ;;
+            web)
+              python3 -m pip install --user ziglang
+              mkdir -p "$HOME/.local/bin"
+              printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/.local/bin/zig"
+              chmod +x "$HOME/.local/bin/zig"
+              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+              ;;
+            linux)
+              # Xvfb so the video paths are exercised, not just the dummy driver
+              sudo apt-get install -y --no-install-recommends xvfb xauth
+              ;;
+          esac
+
+      - name: Configure (${{ matrix.platform }}, ${{ matrix.build_type }}, LTO=${{ matrix.lto }})
+        run: |
+          common="-DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DSDLOP_LTO=${{ matrix.lto }}"
+          case "${{ matrix.platform }}" in
+            windows)
+              # The shared library here is a real DLL: this is the only place
+              # DLL_EXPORT's move onto the object library is load-tested.
+              cmake -S . -B build -G Ninja $common \
+                -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake \
+                -DSDLOP_TEST_LINK=both
+              ;;
+            web)
+              # wasm builds a static library only; SDLOP_TEST_LINK=both would
+              # silently mean "static" there, so say the honest thing.
+              cmake -S . -B build -G Ninja $common \
+                -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+                -DSDLOP_WASM_COMPILER=zig
+              ;;
+            linux)
+              cmake -S . -B build -G Ninja $common -DSDLOP_TEST_LINK=both
+              ;;
+          esac
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: |
+          case "${{ matrix.platform }}" in
+            windows)
+              export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+              # A DLL test needs the DLL beside it or in the Wine path; the
+              # build tree already has it, and Wine maps the cwd into the
+              # Windows drive, so run from there.
+              cd build && xvfb-run -a ctest --output-on-failure --timeout 180
+              ;;
+            web)
+              ctest --test-dir build --output-on-failure -E _browser --timeout 180
+              ;;
+            *)
+              xvfb-run -a ctest --test-dir build --output-on-failure --timeout 180
+              ;;
+          esac
+
+      - name: The build type actually reached the compiler
+        if: matrix.platform == 'linux'
+        run: |
+          # A matrix that sets CMAKE_BUILD_TYPE and quietly loses it would make
+          # the Debug and Release rows test the same thing. Read the compile
+          # line the generator really emitted for one object (Ninja has no
+          # flags.make), and check the invariant CMake guarantees:
+          # Debug keeps the frame pointer/debug info (-g) and no -O;
+          # Release is optimised, -O2 or -O3.
+          flags=$(grep -A8 '^build CMakeFiles/sdlop_objects.dir/src/SDL_video.c.o:' \
+                    build/build.ninja | sed -n 's/^ *FLAGS = //p' | head -1)
+          if [ -z "$flags" ]; then echo "could not read the compile flags"; exit 1; fi
+          echo "build type ${{ matrix.build_type }} -> $flags"
+          case "${{ matrix.build_type }}" in
+            Debug)
+              # CMake omits -O0 entirely for Debug, so absence of a real -O
+              # *level* is the test. Match -O<digit> and not a bare "-O":
+              # -fno-fat-lto-objects contains "-O" and made this assertion fire
+              # on a perfectly good Debug build.
+              echo "$flags" | grep -qE -- '(^| )-g( |$)' || { echo "Debug has no -g"; exit 1; }
+              if echo "$flags" | grep -qE -- '(^| )-O[0-9s]'; then
+                echo "Debug has an optimisation flag"; exit 1
+              fi
+              ;;
+            Release)
+              echo "$flags" | grep -qE -- '-O[23s]' || { echo "Release is not optimised"; exit 1; }
+              if echo "$flags" | grep -qE -- '(^| )-g( |$)'; then echo "Release carries -g"; exit 1; fi
+              ;;
+          esac

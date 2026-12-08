@@ -66,6 +66,31 @@ if(SDLOP_WASM_COMPILER STREQUAL "zig")
   set(CMAKE_C_COMPILER "${SDLOP_WASM_ZIG}")
   set(CMAKE_C_COMPILER_ARG1 "cc")
   set(CMAKE_C_FLAGS_INIT "--target=${SDLOP_WASM_TARGET}")
+
+  # An archiver has to be named explicitly, or CMake leaves CMAKE_C_COMPILER_AR
+  # as NOTFOUND and the LTO build dies on "CMAKE_C_COMPILER_AR-NOTFOUND: not
+  # found". It only shows up with LTO on, because that is when CMake starts
+  # asking for the compiler's own archiver instead of plain `ar`. zig ships
+  # LLVM's archiver as `zig ar`, which handles LTO bitcode; wrap it because the
+  # two-word command cannot be put in one cache variable.
+  if(NOT CMAKE_AR)
+    # CMAKE_CURRENT_BINARY_DIR is empty this early in a toolchain file.
+    set(_sdlop_ar "${CMAKE_BINARY_DIR}/sdlop-zig-ar")
+    file(WRITE "${_sdlop_ar}"
+      "#!/bin/sh\nexec \"${SDLOP_WASM_ZIG}\" ar \"\$@\"\n")
+    file(CHMOD "${_sdlop_ar}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                                          GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+    set(CMAKE_AR "${_sdlop_ar}" CACHE FILEPATH "LLVM archiver via zig")
+    set(CMAKE_C_COMPILER_AR "${_sdlop_ar}" CACHE FILEPATH "LLVM archiver via zig")
+    # Same one-word restriction for ranlib.
+    set(_sdlop_ranlib "${CMAKE_BINARY_DIR}/sdlop-zig-ranlib")
+    file(WRITE "${_sdlop_ranlib}"
+      "#!/bin/sh\nexec \"${SDLOP_WASM_ZIG}\" ranlib \"\$@\"\n")
+    file(CHMOD "${_sdlop_ranlib}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                                             GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+    set(CMAKE_RANLIB "${_sdlop_ranlib}" CACHE FILEPATH "ranlib via zig")
+    set(CMAKE_C_COMPILER_RANLIB "${_sdlop_ranlib}" CACHE FILEPATH "ranlib via zig")
+  endif()
 elseif(SDLOP_WASM_CC)
   # a compiler given by path/name that takes --target= like clang (SDLOP_WASM_CC
   # is accepted as an alias kept for symmetry with the runtime flags)

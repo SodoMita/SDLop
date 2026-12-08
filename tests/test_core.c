@@ -24,6 +24,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
+/* Base name of the running executable, extension kept on Windows like the
+   metadata does. Used to check the default app name without hard-coding it. */
+static const char *self_exe_name(void)
+{
+#if defined(__linux__)
+    static char buf[256];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        const char *slash = strrchr(buf, '/');
+        return slash ? slash + 1 : buf;
+    }
+    return NULL;
+#else
+    return NULL;
+#endif
+}
 
 static int failures = 0;
 
@@ -601,13 +622,16 @@ static void test_misc(void)
     CHECK(!set_error_v("err %d", 5) && strcmp(SDL_GetError(), "err 5") == 0, "SetErrorV");
 
     CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING), "application") == 0, "type default");
-#ifdef _WIN32
-    /* Windows reports the full executable file name, extension included */
-    CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "test_core.exe") == 0,
-          "exe name default: '%s'", SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING));
-#else
-    CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "test_core") == 0, "exe name default");
-#endif
+    /* The default name is the executable's own file name, so it cannot be a
+       hard-coded literal: the shared-library variant of this test runs as
+       test_core_shared and would fail on a string that has nothing to do with
+       the library. Compare against what the OS actually launched. */
+    {
+        const char *exe = SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING);
+        const char *base = self_exe_name();
+        CHECK(exe && base && SDL_strcasecmp(exe, base) == 0,
+              "exe name default: '%s' vs argv[0] '%s'", exe ? exe : "(null)", base ? base : "(null)");
+    }
     CHECK(SDL_SetAppMetadata("Core", "1.0", "org.sdlop.core"), "set metadata");
     CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "Core") == 0, "name");
     SDL_SetHint(SDL_HINT_APP_NAME, "Hinted");
