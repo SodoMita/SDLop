@@ -869,10 +869,14 @@ static void test_browser_driver(void)
         LOGF("test_web: the display follows the page canvas, not the newest window");
     }
 
-    /* GL context creation (WebGL) */
+    /* GL context creation (WebGL). A nonzero ES 2 minor request still maps
+     * to WebGL 1 / ES 2.0, so read back the realized version rather than the
+     * request. */
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_Window *gw = SDL_CreateWindow("webgl", 64, 64, SDL_WINDOW_OPENGL);
     SDL_GLContext ctx = gw ? SDL_GL_CreateContext(gw) : NULL;
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     CHECK(ctx != NULL, "WebGL context: %s", SDL_GetError());
     if (ctx) {
         SDL_GL_MakeCurrent(gw, ctx);

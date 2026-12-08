@@ -149,9 +149,10 @@ stays legal: it is the "nothing to do" form GL defines.
 
 Object names get one more GL-compatibility rule: `glIsBuffer()` and friends
 answer from the name registry, with the object class the name was created as.
-WebGL only realizes an object when it is first used, so it answers `false` for
-a name `glGenBuffers()` has just handed out - GL says that name *is* a buffer,
-and code that checks before binding it would take the wrong branch.
+As in GLES, a name `glGenBuffers()` has just handed out is reserved but is not
+yet a buffer object: `glIsBuffer()` is false until a successful first bind.
+After that bind the registry reports the realized object class, without relying
+on WebGL's backend-specific lazy realization behavior.
 
 ## Software-framebuffer windows
 

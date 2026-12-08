@@ -1672,9 +1672,9 @@ async function main() {
             "glUnmapBuffer", "glGetString", "glGetStringi",
         ]);
         /* glIs*(name) answers from the name registry without asking the
-         * context - that is the point: WebGL says false for a name whose
-         * backend has not been realized yet - so the check is "a call
-         * happened OR the answer was a GLboolean", not "the mock was called". */
+         * context: freshly generated GLES names are reserved until a successful
+         * first bind, so these paths may correctly return false without a mock
+         * is* call. Check "a call happened OR the answer was a GLboolean". */
         const answersIsQuery = (entryName) => entryName.startsWith("glIs");
         const kindFor = (entryName) => {
             if (/textures/i.test(entryName)) return "texture";
@@ -1802,10 +1802,8 @@ async function main() {
 
     /* ---------- 4f. identity queries are answered by the registry ---------- */
     /* glIsBuffer/glIsTexture/... ask "is this name an object of that type".
-     * WebGL realizes an object lazily, so it answers false for a name that was
-     * only just created and not bound or filled yet - while GL says the name
-     * exists from the moment glGen* returns it. The registry closes that gap;
-     * this is the browser test's `glIsFramebuffer(fresh name)` in node. */
+     * A glGen* name is reserved, not an object, until the first successful
+     * bind, matching GLES. This exercises the same rule as the browser test. */
     {
         const isMock = new MockContext();
         const isContext = {
@@ -2107,6 +2105,24 @@ async function main() {
         check(texture !== 0 && w1Context.handles.kindOf(texture) === null,
               "a texture name (gen reserves without kind)", String(texture) + "/" + w1Context.handles.kindOf(texture));
 
+        /* Invalid targets are rejected by GL and must not realize a reserved
+         * name merely because the dispatcher saw a glBind* call. */
+        glCall("glBindTexture", [0xDEAD, texture]);
+        check(w1Context.handles.kindOf(texture) === null &&
+              glCall("glIsTexture", [texture]) === 0,
+              "invalid-target bind leaves a generated texture name reserved");
+
+        glCall("glGenBuffers", [1, 4012]);
+        const buffer = new Uint32Array(w1Memory.buffer, 4012, 1)[0];
+        glCall("glBindBuffer", [0xDEAD, buffer]);
+        check(w1Context.handles.kindOf(buffer) === null &&
+              glCall("glIsBuffer", [buffer]) === 0,
+              "invalid-target glBindBuffer leaves the generated name reserved");
+        glCall("glBindBuffer", [0x8892 /* ARRAY_BUFFER */, buffer]);
+        check(w1Context.handles.kindOf(buffer) === "buffer" &&
+              glCall("glIsBuffer", [buffer]) === 1,
+              "a valid first bind realizes the generated buffer name");
+
         w1Mock.calls.length = 0;
         w1Context.error = 0;
         new Uint32Array(w1Memory.buffer, 4004, 1)[0] = texture;
@@ -2230,6 +2246,44 @@ async function main() {
         check(delContext.error === 0,
               "glDeleteProgram(queried program name) reports no error",
               String(delContext.error));
+
+        /* Object-valued binding queries are classified from the WebGL object,
+         * not just from GL_CURRENT_PROGRAM's pname. */
+        glCall("glGenBuffers", [1, 6020]);
+        const bindingBuffer = new Uint32Array(delMemory.buffer, 6020, 1)[0];
+        glCall("glBindBuffer", [GL.ARRAY_BUFFER, bindingBuffer]);
+        glCall("glGetIntegerv", [0x8894 /* ARRAY_BUFFER_BINDING */, 6024]);
+        const queriedBuffer = new Int32Array(delMemory.buffer, 6024, 1)[0];
+        check(queriedBuffer === bindingBuffer && delContext.handles.kindOf(queriedBuffer) === "buffer",
+              "ARRAY_BUFFER_BINDING returns a typed buffer name",
+              String(queriedBuffer) + "/" + String(delContext.handles.kindOf(queriedBuffer)));
+        delMock.calls.length = 0;
+        delContext.error = 0;
+        glCall("glDeleteProgram", [queriedBuffer]);
+        check(delMock.last("deleteProgram") === null && delContext.error === 0x0501,
+              "glDeleteProgram(binding-query buffer) rejects wrong class without WebGL call");
+
+        /* The browser constructor has the longer WebGLVertexArrayObject name,
+         * while this bridge's GL class is simply "vertexarray". */
+        class WebGLVertexArrayObject {}
+        delMock.params.set(0x85B5 /* VERTEX_ARRAY_BINDING */, new WebGLVertexArrayObject());
+        glCall("glGetIntegerv", [0x85B5, 6028]);
+        const queriedVertexArray = new Int32Array(delMemory.buffer, 6028, 1)[0];
+        check(delContext.handles.kindOf(queriedVertexArray) === "vertexarray",
+              "WebGLVertexArrayObject query result maps to the GL vertexarray class",
+              String(delContext.handles.kindOf(queriedVertexArray)));
+
+        /* Uniform locations are another WebGL object handle and must never be
+         * forwarded to shader/program deleters. */
+        new Uint8Array(delMemory.buffer, 6040, 5).set([116, 105, 110, 116, 0]); /* tint */
+        const location = glCall("glGetUniformLocation", [queryProgram, 6040]);
+        check(location > 0 && delContext.handles.kindOf(location) === "location",
+              "uniform location has its own handle class", String(location));
+        delMock.calls.length = 0;
+        delContext.error = 0;
+        glCall("glDeleteShader", [location]);
+        check(delMock.last("deleteShader") === null && delContext.error === 0x0501,
+              "glDeleteShader(uniform location) rejects wrong class without WebGL call");
     }
 
     /* ---------- 4m. stale/unknown names to single-handle deleters ---------- */

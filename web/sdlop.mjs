@@ -1673,7 +1673,12 @@ export class SDLopHost {
                 const ctor = value.constructor && value.constructor.name;
                 if (ctor) {
                     const m = /^WebGL(\w+)$/.exec(ctor);
-                    if (m) return m[1].toLowerCase();
+                    if (m) {
+                        const kind = m[1].toLowerCase();
+                        /* WebGL calls its VAO wrapper WebGLVertexArrayObject;
+                         * the GL handle registry/API def calls it vertexarray. */
+                        return kind === "vertexarrayobject" ? "vertexarray" : kind;
+                    }
                 }
             }
             return null;
@@ -1699,21 +1704,66 @@ export class SDLopHost {
             const stripped = creator.replace(/^(create|delete|is)/, "");
             return stripped === creator ? null : stripped.toLowerCase();
         };
-        const boundBuffer = (target) => {
-            if (typeof ctx.getParameter !== "function") return null;
-            let binding;
+        const bufferBindingEnum = (target) => {
             switch (target) {
-            case 0x8892: binding = 0x8894; break; /* ARRAY_BUFFER */
-            case 0x8893: binding = 0x8895; break; /* ELEMENT_ARRAY_BUFFER */
-            case 0x88EB: binding = 0x88ED; break; /* PIXEL_PACK_BUFFER */
-            case 0x88EC: binding = 0x88EF; break; /* PIXEL_UNPACK_BUFFER */
-            case 0x8F36: binding = 0x8F36; break; /* COPY_READ_BUFFER */
-            case 0x8F37: binding = 0x8F37; break; /* COPY_WRITE_BUFFER */
-            case 0x8A11: binding = 0x8A28; break; /* UNIFORM_BUFFER */
-            case 0x8C8E: binding = 0x8C8F; break; /* TRANSFORM_FEEDBACK_BUFFER */
+            case 0x8892: return 0x8894; /* ARRAY_BUFFER */
+            case 0x8893: return 0x8895; /* ELEMENT_ARRAY_BUFFER */
+            case 0x88EB: return 0x88ED; /* PIXEL_PACK_BUFFER */
+            case 0x88EC: return 0x88EF; /* PIXEL_UNPACK_BUFFER */
+            case 0x8F36: return 0x8F36; /* COPY_READ_BUFFER */
+            case 0x8F37: return 0x8F37; /* COPY_WRITE_BUFFER */
+            case 0x8A11: return 0x8A28; /* UNIFORM_BUFFER */
+            case 0x8C8E: return 0x8C8F; /* TRANSFORM_FEEDBACK_BUFFER */
             default: return null;
             }
-            return ctx.getParameter(binding);
+        };
+        const boundBuffer = (target) => {
+            if (typeof ctx.getParameter !== "function") return null;
+            const binding = bufferBindingEnum(target);
+            return binding === null ? null : ctx.getParameter(binding);
+        };
+        /* A generated name is only realized by a successful bind. WebGL
+         * rejects invalid targets (and invalid indexed-binding arguments)
+         * without changing GL state, but this dispatcher otherwise cannot
+         * infer success from the void return value. Keep the target checks
+         * explicit so a rejected bind cannot turn a reserved name into an
+         * object that glIs* reports as present. */
+        const bindCanRealizeName = () => {
+            const target = args[0];
+            switch (name) {
+            case "glBindBuffer":
+                return bufferBindingEnum(target) !== null &&
+                    (rendering.webglMajor >= 2 || target === 0x8892 || target === 0x8893);
+            case "glBindBufferBase":
+            case "glBindBufferRange": {
+                if (rendering.webglMajor < 2 || (target !== 0x8A11 && target !== 0x8C8E)) return false;
+                const limitEnum = target === 0x8A11 ? 0x8A2F : 0x8C8B;
+                const limit = Number(ctx.getParameter(limitEnum)) || 0;
+                if (args[1] < 0 || args[1] >= limit) return false;
+                return name !== "glBindBufferRange" || (args[3] >= 0 && args[4] > 0);
+            }
+            case "glBindTexture":
+                return target === 0x0DE1 || target === 0x8513 ||
+                    (rendering.webglMajor >= 2 && (target === 0x806F || target === 0x8C1A));
+            case "glBindFramebuffer":
+                return target === 0x8D40 || (rendering.webglMajor >= 2 &&
+                    (target === 0x8CA8 || target === 0x8CA9));
+            case "glBindRenderbuffer":
+                return target === 0x8D41;
+            case "glBindVertexArray":
+                return rendering.webglMajor >= 2;
+            case "glBindSampler": {
+                const maxUnits = Number(ctx.getParameter(0x8B4D /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */)) || 0;
+                return rendering.webglMajor >= 2 && args[0] >= 0 && args[0] < maxUnits;
+            }
+            case "glBindTransformFeedback":
+                return rendering.webglMajor >= 2 && target === 0x8E22;
+            case "glBeginQuery":
+                return rendering.webglMajor >= 2 &&
+                    (target === 0x8914 || target === 0x8C2F || target === 0x8C88);
+            default:
+                return false;
+            }
         };
         /* A pointer and a length the C side handed over: is that many bytes
          * really in wasm memory? GL says a pointer that does not address the
@@ -1995,7 +2045,7 @@ export class SDLopHost {
              * bind anything - glAttachShader, glUseProgram, ... - so stamping
              * a class on every mention would fabricate kinds for names the
              * sweep handed out without a creator.) */
-            if (entry.classes && (name.startsWith("glBind") || name === "glBeginQuery")) {
+            if (entry.classes && bindCanRealizeName()) {
                 for (const key of Object.keys(entry.classes)) {
                     const index = Number(key);
                     const boundName = rawNames[index];
@@ -2341,14 +2391,12 @@ export class SDLopHost {
                 value = ctx.getParameter(args[0]);
             }
             if (value && typeof value === "object" && typeof value.length !== "number") {
-                /* Tag query results with their class so that glDeleteProgram/
-                 * glDeleteShader can reject wrong-class names instead of
-                 * forwarding a WebGL object of the wrong type to a typed
-                 * deleter (which would throw a WebIDL TypeError through the
-                 * wasm import). GL_CURRENT_PROGRAM is the only getParameter
-                 * pname that returns a WebGL object. */
-                const queryKind = args[0] === 0x8B8D /* GL_CURRENT_PROGRAM */ ? "program" : null;
-                value = registry.intern(value, queryKind);
+                /* Tag every object-valued query result from its WebGL object,
+                 * not from a pname table: bindings and framebuffer attachment
+                 * queries can return different object classes, and this also
+                 * keeps typed delete/bind calls from passing a foreign WebGL
+                 * object to a method that would throw a WebIDL TypeError. */
+                value = registry.intern(value, objectKindOf(value));
             }
             const values = value && typeof value.length === "number" ? Array.from(value) : [value];
             if (kindName === "boolparam") {

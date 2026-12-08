@@ -852,10 +852,10 @@ Notes:
   `normalized`, `glColorMask`, `glDepthMask`, `glSampleCoverage`'s `invert`)
   are explicitly coerced (`!!value`) before they cross the import. WebIDL
   would coerce a number via `ToBoolean` anyway, so this is defense in depth,
-  not something WebGL itself rejects. `glIsBuffer()` and the
-  other identity queries answer from the object-name registry with the class
-  the name was created as, because WebGL answers `false` for a name that has
-  not been used yet and GL does not;
+  not something WebGL itself rejects. `glIsBuffer()` and the other identity
+  queries answer from the object-name registry with the class the name was
+  created as: like GLES, a name returned by `glGen*` is reserved but is not
+  an object (`glIs*` is false) until its first successful bind;
 * `glActiveTexture` selects the unit it is given. The generated table used to
   translate its parameter as an object name (the parameter is *called*
   `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing
