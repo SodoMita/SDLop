@@ -20,8 +20,13 @@
 #include "internal/sdlop_internal.h"
 
 #include <errno.h>
+#ifndef _WIN32
+/* portal/zenity implementation only; the parts that need these are already
+   inside #ifndef _WIN32 below, but the includes were not, which is what broke
+   the MSVC build (no libgen.h, no pthread.h). */
 #include <libgen.h>
 #include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
