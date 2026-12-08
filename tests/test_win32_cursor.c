@@ -121,20 +121,26 @@ int main(void)
     /* Hiding must take the cursor off the screen. Win32's ShowCursor() is a
      * process-global counter, so the driver installs NULL instead; GetCursor()
      * is what the window manager would put up, so it is the honest probe. */
-    SDL_PumpEvents();
-    SDL_HideCursor();
-    CHECK(GetCursor() == NULL, "SDL_HideCursor left a cursor installed");
-    SDL_ShowCursor();
-    CHECK(GetCursor() != NULL, "SDL_ShowCursor did not restore the cursor");
-    /* repeated calls must not drift (the driver used to move a counter) */
-    for (i = 0; i < 10; i++) {
+    /* GetCursor() is the desktop's cursor: on a runner with no mouse attached
+     * (GitHub's windows-latest is Session 0 with no pointer device) hiding it
+     * is a no-op and the probe proves nothing either way. The rest of this test
+     * - handles, hot spots, image cursors - still runs there. */
+    if (GetSystemMetrics(SM_MOUSEPRESENT)) {
+        SDL_PumpEvents();
         SDL_HideCursor();
-    }
-    CHECK(GetCursor() == NULL, "10x SDL_HideCursor left a cursor installed");
-    for (i = 0; i < 10; i++) {
+        CHECK(GetCursor() == NULL, "SDL_HideCursor left a cursor installed");
         SDL_ShowCursor();
+        CHECK(GetCursor() != NULL, "SDL_ShowCursor did not restore the cursor");
+        /* repeated calls must not drift (the driver used to move a counter) */
+        for (i = 0; i < 10; i++) {
+            SDL_HideCursor();
+        }
+        CHECK(GetCursor() == NULL, "10x SDL_HideCursor left a cursor installed");
+        for (i = 0; i < 10; i++) {
+            SDL_ShowCursor();
+        }
+        CHECK(GetCursor() != NULL, "10x SDL_ShowCursor left no cursor");
     }
-    CHECK(GetCursor() != NULL, "10x SDL_ShowCursor left no cursor");
 
     /* warping: the OS cursor must land on the requested client point. This is
      * the one place SDL_WarpMouseInWindow can be verified, because the rest of
@@ -175,14 +181,19 @@ int main(void)
             }
         }
     }
-    CHECK(SDL_CaptureMouse(true), "SDL_CaptureMouse(true): %s", SDL_GetError());
-    CHECK((window->flags & SDL_WINDOW_MOUSE_CAPTURE) != 0,
-          "SDL_WINDOW_MOUSE_CAPTURE not set after SDL_CaptureMouse(true)");
-    CHECK(GetCapture() != NULL, "Win32 capture was not set");
-    CHECK(SDL_CaptureMouse(false), "SDL_CaptureMouse(false): %s", SDL_GetError());
-    CHECK(GetCapture() == NULL, "Win32 capture was not released");
-    CHECK((window->flags & SDL_WINDOW_MOUSE_CAPTURE) == 0,
-          "SDL_WINDOW_MOUSE_CAPTURE still set after SDL_CaptureMouse(false)");
+    /* Same reason: SetCapture on a window that the desktop never considers
+     * active is dropped, so GetCapture() stays NULL and this would report a
+     * library failure for a missing input device. */
+    if (GetSystemMetrics(SM_MOUSEPRESENT)) {
+        CHECK(SDL_CaptureMouse(true), "SDL_CaptureMouse(true): %s", SDL_GetError());
+        CHECK((window->flags & SDL_WINDOW_MOUSE_CAPTURE) != 0,
+              "SDL_WINDOW_MOUSE_CAPTURE not set after SDL_CaptureMouse(true)");
+        CHECK(GetCapture() != NULL, "Win32 capture was not set");
+        CHECK(SDL_CaptureMouse(false), "SDL_CaptureMouse(false): %s", SDL_GetError());
+        CHECK(GetCapture() == NULL, "Win32 capture was not released");
+        CHECK((window->flags & SDL_WINDOW_MOUSE_CAPTURE) == 0,
+              "SDL_WINDOW_MOUSE_CAPTURE still set after SDL_CaptureMouse(false)");
+    }
 
     /* SDL_SetWindowAspectRatio() has no Win32 call behind it: the driver
      * applies it in WM_SIZING. Post the same message the window manager sends
