@@ -647,6 +647,21 @@ int main(void)
          (const char *)SDL_GL_GetProcAddress("glGetString") ? "GL entry points resolved" : "no GL",
          SDL_GetCurrentVideoDriver());
 
+    /* The ES 3.0 request has to be what the driver reports back: an example
+     * that decides its shader version from SDL_GL_GetAttribute() must see ES 3,
+     * and a context that silently came back as ES 2 would make the whole test
+     * below meaningless. */
+    {
+        int major = -1, minor = -1, profile = -1;
+        CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &major) &&
+                  SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &minor),
+              "GL_CONTEXT version is reported for an ES3 context");
+        CHECK(major == 3 && minor == 0, "the context really is ES 3.0 (%d.%d)", major, minor);
+        CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &profile) &&
+                  profile == SDL_GL_CONTEXT_PROFILE_ES,
+              "its profile is ES (%d)", profile);
+    }
+
     GL gl;
     SDL_zero(gl);
     if (!resolve_gl(&gl)) {
@@ -815,6 +830,13 @@ int main(void)
         pGetSynciv(sync, GL_SYNC_STATUS, 1, &sync_length, sync_values);
         CHECK(sync_length == 1 && (sync_values[0] == GL_SIGNALED || sync_values[0] == GL_UNSIGNALED),
               "glGetSynciv returns a valid fence status (0x%04X)", (unsigned)sync_values[0]);
+        /* glDeleteSync(NULL) and glIsSync(NULL) are legal no-ops, as on GL:
+         * there is no object, so there is nothing to delete and the handle is
+         * not one (a throwing call here would abort the module, because the
+         * dispatcher would hand the null to WebGL). */
+        pDeleteSync(NULL);
+        CHECK(!pIsSync(NULL), "glIsSync(NULL) is false and glDeleteSync(NULL) does nothing");
+        CHECK(gl.GetError() == GL_NO_ERROR, "a NULL sync is not a GL error");
         pDeleteSync(sync);
         CHECK(!pIsSync(sync), "deleted sync is no longer live");
         CHECK(gl.GetError() == GL_NO_ERROR, "query/sampler/transform-feedback/sync tests leave no GL error");
@@ -1096,10 +1118,35 @@ int main(void)
             get_active_attrib(program, 0, sizeof(name), &length, &size, &type, name);
             CHECK(length > 0 && size > 0 && name[0] != '\0',
                   "glGetActiveAttrib writes name, length and size");
+            /* the length GL writes back excludes the terminator, and the type
+             * is a 32-bit GLenum written through the right width */
+            CHECK(length == (GLsizei)SDL_strlen(name),
+                  "glGetActiveAttrib length %d matches '%s' (%d)",
+                  (int)length, name, (int)SDL_strlen(name));
+            CHECK(type != 0, "glGetActiveAttrib writes a real type enum (0x%04X)", (unsigned)type);
             memset(name, 0, sizeof(name));
             get_active_uniform(program, 0, sizeof(name), &length, &size, &type, name);
             CHECK(length > 0 && size > 0 && name[0] != '\0',
                   "glGetActiveUniform writes name, length and size");
+            CHECK(length == (GLsizei)SDL_strlen(name),
+                  "glGetActiveUniform length %d matches '%s' (%d)",
+                  (int)length, name, (int)SDL_strlen(name));
+            CHECK(type != 0, "glGetActiveUniform writes a real type enum (0x%04X)", (unsigned)type);
+            {
+                /* a caller's buffer that is too small gets a truncated name and
+                 * a length that does not run past it. The buffer has to be
+                 * shorter than the name for this to test anything: 'mvp' fits
+                 * whole into 5 bytes, terminator included. */
+                char small[3] = { 'x', 'x', 'x' };
+                GLsizei small_length = -1;
+                get_active_uniform(program, 0, (GLsizei)sizeof(small), &small_length, &size, &type, small);
+                CHECK(small[sizeof(small) - 1] == '\0' && SDL_strlen(small) == sizeof(small) - 1,
+                      "glGetActiveUniform truncates a short name buffer ('%s')", small);
+                CHECK(small_length == (GLsizei)SDL_strlen(small) && small_length < (GLsizei)sizeof(small),
+                      "and reports a length that fits the buffer (%d)", (int)small_length);
+                CHECK(SDL_strcmp(small, "mv") == 0,
+                      "the truncated name is the head of the real one ('%s')", small);
+            }
         }
     }
 
@@ -1873,6 +1920,17 @@ int main(void)
         }
     }
 
+    /* A GLES client reads GL_SHADING_LANGUAGE_VERSION to decide whether its
+     * "#version 300 es" shaders are allowed: the string has to start with the
+     * GL ES GLSL version, as on a real GLES 3 driver - the browser's own
+     * "WebGL GLSL ES 3.00 (...)" is not that, and a client that parses the
+     * leading digits of GL_VERSION would read "WebGL" as version 0. */
+    {
+        const char *glsl = (const char *)gl.GetString(0x8B8C /* GL_SHADING_LANGUAGE_VERSION */);
+        CHECK(glsl && SDL_strncmp(glsl, "OpenGL ES GLSL ES 3.00", 22) == 0,
+              "GL_SHADING_LANGUAGE_VERSION reads as GLSL ES 3.00 ('%s')", glsl ? glsl : "(null)");
+    }
+
     /* GL strings belong to the context that returned them: creating (or
      * destroying) a second context must not move or change them. One shared
      * slot per name was reused across contexts, so the pointer an app kept
@@ -1982,6 +2040,13 @@ int main(void)
     gl.GenFramebuffers(1, &fbo);
     gl.GenRenderbuffers(1, &rbo);
     CHECK(fbo != 0 && rbo != 0, "framebuffer/renderbuffer names %u/%u", (unsigned)fbo, (unsigned)rbo);
+    /* A name glGen* just handed out IS that object, before it is bound or used
+     * (GL 3.0 "Object Management": the name exists the moment it is returned,
+     * and a WebGL context only realizes its backend on first use). */
+    CHECK(gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
+          "a fresh glGenFramebuffers name is a framebuffer and nothing else");
+    CHECK(gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
+          "a fresh glGenRenderbuffers name is a renderbuffer and nothing else");
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
     gl.BindRenderbuffer(GL_RENDERBUFFER, rbo);

@@ -777,6 +777,7 @@ SDLop_VideoDevice SDLop_android_device = {
     NULL, /* UpdateWindowFramebuffer */
     NULL, /* DestroyWindowFramebuffer */
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, /* GL_* : ANGLE/EGL can be added the same way as Vulkan later */
+    NULL, /* GL_GetAttribute */
     SDLOP_Android_Vulkan_CreateSurface,
     SDLOP_Android_Vulkan_GetInstanceExtensions,
     .Vulkan_GetPresentationSupport = NULL, /* NULL = always supported, correct for Android */

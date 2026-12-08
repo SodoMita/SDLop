@@ -56,6 +56,9 @@ const GL_UNSIGNED_INT_24_8 = 0x84FA, GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
 const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_UNSIGNED_INT_5_9_9_9_REV = 0x8C3E;
 const GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD;
 const GL_HALF_FLOAT = 0x140B;
+/* 4-byte *signed* packed type: a Uint32Array is the wrong view class for it
+ * (WebGL checks the array class, not only the element width) */
+const GL_INT_2_10_10_10_REV = 0x8D9F;
 const GL_PACK_ROW_LENGTH = 0x0D02, GL_PACK_SKIP_ROWS = 0x0D03, GL_PACK_SKIP_PIXELS = 0x0D04;
 const GL_PACK_ALIGNMENT = 0x0D05;
 const GL_UNPACK_ROW_LENGTH = 0x0CF2, GL_UNPACK_SKIP_ROWS = 0x0CF3, GL_UNPACK_SKIP_PIXELS = 0x0CF4;
@@ -73,6 +76,50 @@ const GL_METHOD_ALIASES = {
     glClearDepthf: "clearDepth",
     glDepthRangef: "depthRange",
 };
+/* Every marshalling kind the generated glue can name (tools/gen_webgl.py reads
+ * the same list; webgl_api.def documents each one). A kind that is missing
+ * here, or one the dispatcher forgot a case for, used to reach the `default:`
+ * arm and become a silent no-op - a GL call that reports success and does
+ * nothing. Both are hard errors at load time instead. */
+export const GL_DISPATCH_KINDS = Object.freeze([
+    /* scalar calls, strings, object creation and naming */
+    "plain", "plainstr", "norm", "create", "location", "gen", "deleten",
+    "shadersource", "getstring", "getstringi", "transformfeedbackvaryings",
+    /* state and parameter queries */
+    "intparam", "floatparam", "boolparam", "intparami", "getobjiv",
+    "getbufferiv", "getbufferparam64", "getrenderbufiv", "getfbattachiv",
+    "getprecision", "getattribfv", "getattribiv", "getattribi", "getattribptr",
+    "getqueryiv", "getqueryobject", "getsynciv", "getint64", "getint64i",
+    "gettexparam", "getsamplerparam", "getuniform", "getinternalformat",
+    "getblockparam", "getblockname", "getuniformindices", "getactiveuniforms",
+    "getactiveinfo", "getlog", "getsource", "getattached", "getbufferptr",
+    /* buffers and transfers */
+    "bufferdata", "buffersubdata", "copybuffersubdata", "getbuffersubdata",
+    "mapbuffer", "flushmapped", "unmapbuffer", "enumarray", "enumarrayrect",
+    "readpixels", "teximage2d", "texsubimage2d", "teximage3d", "texsubimage3d",
+    "cteximage2d", "ctexsubimage2d", "cteximage3d", "ctexsubimage3d",
+    /* draws, uniforms, sync */
+    "drawelements", "drawrangeelements", "drawelementsinstanced",
+    "uniformclear", "uniformv", "uniformm", "attribv",
+    "texparam", "samplerparam",
+    "fencesync", "clientwaitsync", "waitsync",
+]);
+
+/* The glue is generated code checked in at build time; a stale glue file next
+ * to a newer dispatcher (or the other way round) is the kind of mismatch that
+ * shows up as one API call silently doing nothing. Refuse to load instead. */
+{
+    const known = new Set(GL_DISPATCH_KINDS);
+    const unknown = glEntryPoints
+        .filter((entry) => !known.has(String(entry.kind).split(":", 1)[0]))
+        .map((entry) => entry.name + " (" + entry.kind + ")");
+    if (unknown.length) {
+        throw new Error("sdlop: webgl_glue.mjs names marshalling kinds this " +
+            "runtime does not implement: " + unknown.join(", ") +
+            " - regenerate it with tools/gen_webgl.py");
+    }
+}
+
 
 /* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
 function pixelSize(format, type) {
@@ -87,6 +134,7 @@ function pixelSize(format, type) {
     case GL_UNSIGNED_INT_10F_11F_11F_REV:
     case GL_UNSIGNED_INT_5_9_9_9_REV:
     case GL_UNSIGNED_INT_24_8:
+    case GL_INT_2_10_10_10_REV:
         return 4;
     case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
         return 8;
@@ -189,7 +237,8 @@ function pixelViewClass(type) {
     case GL_UNSIGNED_INT_10F_11F_11F_REV:
     case GL_UNSIGNED_INT_5_9_9_9_REV:
     case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
-        return "u32";
+    case GL_INT_2_10_10_10_REV:
+        return "i32";
     case GL_FLOAT:
         return "f32";
     default:
@@ -218,6 +267,18 @@ export class SDLopExit extends Error {
 /* memory helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Views over the module's linear memory.
+ *
+ * Every function here is total: a pointer or a length the C side made up (a
+ * buffer it never allocated, a count that overflowed, a string that is not
+ * there) has to come back as an empty or clamped view, never as a JavaScript
+ * RangeError. A GL call that throws out of the wasm import kills the module -
+ * the page - and GL's own contract for a bad pointer is a GL error, which
+ * WebGL can only report if it is handed something it can look at. So an
+ * out-of-range request is clamped to what the memory really has, and the call
+ * that made it reports the size mismatch itself (a transfer into a zero-length
+ * view is a GL_INVALID_OPERATION), or is a no-op where GL says so.
+ */
 class Memory {
     constructor(getMemory) {
         this.getMemory = getMemory;
@@ -225,6 +286,9 @@ class Memory {
         this._u8 = null;
         this.decoder = new TextDecoder("utf-8");
         this.encoder = new TextEncoder();
+        /* how far string() will look for a terminator: a GL string is short, a
+         * missing terminator must not cost a full scan of the heap */
+        this.maxStringLength = 64 * 1024;
     }
 
     refresh() {
@@ -240,104 +304,155 @@ class Memory {
         return this._u8;
     }
 
+    /* A typed-array view of `count` elements at `ptr`, clamped to the memory
+     * and aligned down so the constructor cannot throw. */
+    view(Kind, ptr, count) {
+        this.refresh();
+        const length = this._buffer.byteLength;
+        const unit = Kind.BYTES_PER_ELEMENT;
+        let start = Number(ptr);
+        start = Number.isFinite(start) ? Math.trunc(start) : 0;
+        let elements = Number(count);
+        elements = Number.isFinite(elements) ? Math.trunc(elements) : 0;
+        start = Math.min(Math.max(0, start), length);
+        const room = Math.floor((length - start) / unit);
+        elements = Math.min(Math.max(0, elements), room);
+        if (start % unit !== 0) {
+            /* an unaligned pointer: the caller gets the elements that do fit
+             * from the aligned address below it */
+            start -= start % unit;
+        }
+        try {
+            return new Kind(this._buffer, start, elements);
+        } catch (error) {
+            return new Kind(0);
+        }
+    }
+
     bytes(ptr, len) {
-        return this.u8.subarray(ptr, ptr + len);
+        return this.view(Uint8Array, ptr, len);
     }
 
     /* The view a pixel transfer of `bytes` bytes needs for a GL type: GL
      * rejects a Uint8Array where it expects a Uint16Array (RGB565) and so on. */
     pixels(ptr, bytes, type) {
         this.refresh();
-        ptr >>>= 0;
         const kind = pixelViewClass(type);
-        const size = kind.endsWith("8") ? 1 : kind.endsWith("16") ? 2 : 4;
-        const available = Math.max(0, this._buffer.byteLength - Math.min(ptr, this._buffer.byteLength));
-        const requested = Number.isFinite(bytes) ? Math.max(0, Math.trunc(bytes)) : available;
-        bytes = Math.min(requested, available);
-        bytes -= bytes % size;
-        /* A pointer beyond the current wasm memory is represented as an empty
-         * view at the memory boundary; WebGL can then report the GL transfer
-         * error without a JS RangeError terminating the module. */
-        ptr = Math.min(ptr, this._buffer.byteLength);
-        const count = pixelViewCount(kind, bytes);
-        if (kind === "u8") return this.u8.subarray(ptr, ptr + bytes);
-        if (ptr % size !== 0) {
-            /* WebGL should reject an invalid/unaligned client pointer as a GL
-             * error, not let the JS typed-array constructor throw out of the
-             * import and abort the application. An empty view is safe and is
-             * necessarily rejected by the transfer validation. */
-            return kind === "i16" ? new Int16Array(0) :
-                kind === "u16" ? new Uint16Array(0) :
-                kind === "i32" ? new Int32Array(0) :
-                kind === "u32" ? new Uint32Array(0) :
-                kind === "f32" ? new Float32Array(0) : new Int8Array(0);
+        const Kind = kind === "i8" ? Int8Array : kind === "i16" ? Int16Array :
+            kind === "u16" ? Uint16Array : kind === "i32" ? Int32Array :
+                kind === "u32" ? Uint32Array : kind === "f32" ? Float32Array : Uint8Array;
+        const size = Kind.BYTES_PER_ELEMENT;
+        const length = this._buffer.byteLength;
+        let start = Number(ptr);
+        start = Number.isFinite(start) ? Math.trunc(start) : 0;
+        let requested = Number(bytes);
+        requested = Number.isFinite(requested) ? Math.max(0, Math.trunc(requested)) : 0;
+        /* A pointer that is not in wasm memory (negative, or past the end)
+         * must not become a view of *some* memory: the empty view lets WebGL
+         * report the undersized transfer as a GL error, while clamping a
+         * negative pointer to 0 would upload whatever happens to be at the
+         * bottom of the heap and report success. */
+        if (start < 0 || start >= length) {
+            return new Kind(0);
         }
-        switch (kind) {
-        case "i8": return new Int8Array(this._buffer, ptr, count);
-        case "i16": return new Int16Array(this._buffer, ptr, count);
-        case "u16": return this.u16(ptr, count);
-        case "i32": return this.i32(ptr, count);
-        case "u32": return this.u32(ptr, count);
-        default: return this.f32(ptr, count);
+        /* Only whole elements can be viewed; the transfer is rejected by WebGL
+         * if the size mismatch matters. */
+        start = Math.min(start, length);
+        const available = length - start;
+        let count = Math.min(Math.floor(requested / size), Math.floor(available / size));
+        if (start % size !== 0) {
+            /* WebGL rejects an unaligned client pointer as a GL error itself;
+             * handing it an empty view is safe and cannot throw here. */
+            return new Kind(0);
+        }
+        try {
+            return new Kind(this._buffer, start, Math.max(0, count));
+        } catch (error) {
+            return new Kind(0);
         }
     }
 
     u32(ptr, count = 1) {
-        this.refresh();
-        return new Uint32Array(this._buffer, ptr, count);
+        return this.view(Uint32Array, ptr, count);
     }
 
     i32(ptr, count = 1) {
-        this.refresh();
-        return new Int32Array(this._buffer, ptr, count);
+        return this.view(Int32Array, ptr, count);
     }
 
     f32(ptr, count = 1) {
-        this.refresh();
-        return new Float32Array(this._buffer, ptr, count);
+        return this.view(Float32Array, ptr, count);
     }
 
     u16(ptr, count = 1) {
-        this.refresh();
-        return new Uint16Array(this._buffer, ptr, count);
+        return this.view(Uint16Array, ptr, count);
+    }
+
+    i16(ptr, count = 1) {
+        return this.view(Int16Array, ptr, count);
     }
 
     i64view(ptr, count = 1) {
-        this.refresh();
-        return new BigInt64Array(this._buffer, ptr, count);
+        return this.view(BigInt64Array, ptr, count);
     }
 
     u64view(ptr, count = 1) {
-        this.refresh();
-        return new BigUint64Array(this._buffer, ptr, count);
+        return this.view(BigUint64Array, ptr, count);
     }
 
+    /* A C string, or "" when the pointer does not address one. The scan is
+     * bounded (maxStringLength) so a missing terminator cannot lock the page. */
     string(ptr) {
         if (!ptr) {
             return "";
         }
         const mem = this.u8;
-        let end = ptr;
-        while (end < mem.length && mem[end] !== 0) {
+        let start = Number(ptr);
+        start = Number.isFinite(start) ? Math.trunc(start) : 0;
+        if (start < 0 || start >= mem.length) {
+            return "";
+        }
+        let end = start;
+        const limit = Math.min(mem.length, start + this.maxStringLength);
+        while (end < limit && mem[end] !== 0) {
             end++;
         }
-        return this.decoder.decode(mem.subarray(ptr, end));
+        return this.decoder.decode(mem.subarray(start, end));
     }
 
     u64(ptr, value) {
         this.refresh();
-        new BigUint64Array(this._buffer, ptr, 1)[0] = BigInt(value);
+        const view = this.view(BigUint64Array, ptr, 1);
+        if (view.length) {
+            view[0] = BigInt(value);
+        }
     }
 
+    /* Copy `text` into wasm memory at `ptr`, at most `max` bytes including the
+     * terminator, and never past the end of memory. Returns the byte count
+     * written (without the terminator). */
     writeString(ptr, text, max) {
         const mem = this.u8;
+        let start = Number(ptr);
+        start = Number.isFinite(start) ? Math.trunc(start) : 0;
+        if (start < 0 || start >= mem.length) {
+            return 0;
+        }
         const encoded = this.encoder.encode(text);
-        const n = Math.min(encoded.length, Math.max(0, max - 1));
-        mem.set(encoded.subarray(0, n), ptr);
-        mem[ptr + n] = 0;
+        let room = Number(max);
+        room = Number.isFinite(room) ? Math.max(0, Math.trunc(room)) : 0;
+        room = Math.min(room, mem.length - start);
+        if (room === 0) {
+            return 0;
+        }
+        const n = Math.min(encoded.length, room - 1);
+        mem.set(encoded.subarray(0, n), start);
+        mem[start + n] = 0;
         return n;
     }
 }
+
+export { Memory };
 
 /* ------------------------------------------------------------------ */
 /* the host runtime                                                    */
@@ -1229,6 +1344,14 @@ export class SDLopHost {
                     host.exports.sdlop_web_gl_map_free(mapping.ptr);
                 }
                 entry.mappedBuffers.clear();
+                /* A mapping whose glUnmapBuffer() never came still holds a
+                 * block; the C side tracks them per context. It must be *this*
+                 * context's release: another live context's mapping shares the
+                 * same heap, and freeing it would make that context's
+                 * glUnmapBuffer() copy freed memory into its buffer. */
+                if (typeof host.exports.sdlop_web_gl_map_release === "function") {
+                    host.exports.sdlop_web_gl_map_release(id);
+                }
                 const lose = entry.ctx.getExtension && entry.ctx.getExtension("WEBGL_lose_context");
                 if (lose && lose.loseContext) {
                     lose.loseContext();
@@ -1495,6 +1618,15 @@ export class SDLopHost {
          * numbers for glDelete* (the registry entry has to go as well). */
         let rawNames = null;
         let missingObject = false;
+        /* a name that is not 0 but names nothing: "0" is the one value GL
+         * defines as an ordinary no-object argument (the unbind, the detach),
+         * everything else is a mistake the app has to hear about */
+        let missingName = false;
+        /* a live name of the wrong class: glBindBuffer(GL_ARRAY_BUFFER, program)
+         * is GL_INVALID_OPERATION ("not a buffer object"), and WebGL cannot be
+         * asked - it throws a WebIDL TypeError, which escapes the wasm import
+         * and aborts the module */
+        let wrongObjectClass = false;
         if (handles) {
             rawNames = args.slice();
             for (const index of handles) {
@@ -1503,6 +1635,22 @@ export class SDLopHost {
                     /* 0 ("no object"), a name that never was, or one whose
                      * object is gone */
                     missingObject = true;
+                    if (rawNames[index]) {
+                        missingName = true;
+                    }
+                }
+            }
+        }
+        const classes = entry.classes;
+        if (classes) {
+            for (const key of Object.keys(classes)) {
+                const index = Number(key);
+                const kind = registry.kindOf(rawNames[index]);
+                /* A name whose class the registry does not know (one that came
+                 * back from a query) is left to WebGL: refusing it could break
+                 * a correct app. */
+                if (kind && kind !== classes[key]) {
+                    wrongObjectClass = true;
                 }
             }
         }
@@ -1533,6 +1681,18 @@ export class SDLopHost {
             }
             return typeof value === "number" ? value : 0;
         };
+        /* "createFramebuffer" -> "framebuffer": the class a name was made as,
+         * for glIs*(name) */
+        /* the object class a WebGL method works on: createProgram/deleteProgram
+         * -> "program", isProgram -> "program". The class names are the ones
+         * the API def uses (vertexarray, transformfeedback, ...). */
+        const creatorKind = (creator) => {
+            if (typeof creator !== "string") {
+                return null;
+            }
+            const stripped = creator.replace(/^(create|delete|is)/, "");
+            return stripped === creator ? null : stripped.toLowerCase();
+        };
         const boundBuffer = (target) => {
             if (typeof ctx.getParameter !== "function") return null;
             let binding;
@@ -1548,6 +1708,42 @@ export class SDLopHost {
             default: return null;
             }
             return ctx.getParameter(binding);
+        };
+        /* A pointer and a length the C side handed over: is that many bytes
+         * really in wasm memory? GL says a pointer that does not address the
+         * data the call describes is GL_INVALID_OPERATION; WebGL would either
+         * throw on the view or reject a short one with a less specific error,
+         * so the check happens here and the call reports it. */
+        const addressable = (ptr, length) => {
+            const start = Number(ptr);
+            const size = Number(length);
+            if (!Number.isFinite(start) || !Number.isFinite(size)) {
+                return false;
+            }
+            const total = mem.getMemory().buffer.byteLength;
+            return start >= 0 && size >= 0 && start + size <= total;
+        };
+        /* A count that describes an array (`glGenBuffers(n, ...)`,
+         * `glShaderSource(count, ...)`, `glDrawArrays(..., count, ...)`): GL
+         * rejects a negative one with GL_INVALID_VALUE and does nothing.
+         * WebGL would take a zero-length view and answer as if the call had
+         * simply had nothing to do, so the error is reported here. */
+        const countError = (value) => {
+            const number = Number(value);
+            if (!Number.isFinite(number) || number < 0) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return true;
+            }
+            return false;
+        };
+        /* n enums or names at `ptr`: GL's error for a pointer that does not
+         * address the data a call describes is GL_INVALID_OPERATION. */
+        const arrayError = (ptr, count, unit = 4) => {
+            if (Number(count) > 0 && !addressable(ptr, Math.trunc(Number(count)) * unit)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return true;
+            }
+            return false;
         };
         const pixelSource = (target, pointer, byteLength, type) => {
             if (boundBuffer(target)) return pointer >>> 0;
@@ -1585,16 +1781,130 @@ export class SDLopHost {
             name === "glBindTransformFeedback" || name === "glBindBufferBase" ||
             name === "glBindBufferRange";
         const uniformLocationSetter = name.startsWith("glUniform") && name !== "glUniformBlockBinding";
+        /* glDeleteSync(NULL) is specified to be ignored, like the glDelete*
+         * name arrays; glIsSync(NULL) is FALSE. glClientWaitSync/glWaitSync/
+         * glGetSynciv do require a sync object, so they keep the error. */
+        /* Unbind/detach calls take 0 as "no object" - but only 0: a stale or
+         * foreign name is not a request to bind nothing. glBindBuffer(0x1234)
+         * for a name that is gone is GL_INVALID_VALUE and leaves the binding
+         * alone; treating it as an unbind would be a silent state change. */
         const acceptsMissingObject = kindName === "deleten" || uniformLocationSetter ||
-            name.startsWith("glIs") || (name.startsWith("glDelete") && name !== "glDeleteSync") || nullObjectUnbinds ||
-            name === "glUseProgram" || name === "glFramebufferTexture2D" ||
-            name === "glFramebufferRenderbuffer" || name === "glFramebufferTextureLayer";
+            name.startsWith("glIs") || name.startsWith("glDelete") ||
+            (nullObjectUnbinds && !missingName) ||
+            (name === "glUseProgram" && !missingName) ||
+            ((name === "glFramebufferTexture2D" || name === "glFramebufferRenderbuffer" ||
+              name === "glFramebufferTextureLayer") && !missingName);
         if (missingObject && !acceptsMissingObject) {
-            rendering.error = GL_INVALID_VALUE;
+            /* glBeginQuery(target, 0) and glBindBufferBase(target, index, 0)
+             * are GL_INVALID_OPERATION in GL, not GL_INVALID_VALUE */
+            rendering.error = name === "glBeginQuery" ? GL_INVALID_OPERATION : GL_INVALID_VALUE;
+            return kindName.startsWith("location") ? -1 : 0;
+        }
+        if (wrongObjectClass) {
+            /* GL 2.0 / ES 2.0 "Errors": an argument that names an object of the
+             * wrong type is GL_INVALID_OPERATION, and the call does nothing -
+             * the app's current binding/program stays as it was. (Only a *live*
+             * name can get here; 0 and stale names were handled above.) */
+            rendering.error ||= GL_INVALID_OPERATION;
             return kindName.startsWith("location") ? -1 : 0;
         }
         switch (kindName) {
+        case "norm": {
+            /* GLboolean arguments that go to a WebGL call whose IDL says
+             * boolean (glVertexAttribPointer's normalized, glColorMask,
+             * glDepthMask, glSampleCoverage's invert). A C GLboolean is "any
+             * non-zero", so it is converted to a real boolean here instead of
+             * forwarded as a number WebGL would reject. */
+            const copy = args.slice();
+            for (const index of kindArg.split(",").map(Number)) {
+                if (index >= 1 && index <= copy.length) {
+                    copy[index - 1] = copy[index - 1] !== 0;
+                }
+            }
+            return call(...copy);
+        }
         case "plain": {
+            if (name === "glDeleteSync") {
+                /* the one deleter that takes a single handle instead of
+                 * (count, names). The name has to leave the registry, or
+                 * glIsSync() would keep answering true for an object WebGL has
+                 * already dropped (and the name would pin the object); 0 and
+                 * names that never existed are ignored, like every glDelete*.
+                 * A context without deleteSync() keeps the name: nothing was
+                 * deleted then, and the runtime must not pretend otherwise. */
+                const syncName = rawNames && rawNames[0];
+                const kind = registry.kindOf(syncName);
+                if (syncName !== 0) {
+                    const known = registry.byName.has(syncName);
+                    if (known) {
+                        if (kind && kind !== "sync") {
+                            /* glDeleteSync(<non-sync>): GL ignores a name that is
+                             * not a sync object. Handing it to WebGL's deleteSync()
+                             * throws a WebIDL TypeError that escapes the import and
+                             * aborts the module. Keep the name registered - the app
+                             * still owns the object. Only 0 is silently ignored. */
+                            rendering.error ||= GL_INVALID_VALUE;
+                            return 0;
+                        }
+                        /* right kind or unknown kind - let through */
+                    } else if (syncName > registry.next) {
+                        /* names are issued monotonically from 1; anything
+                         * above the high-water mark was never created */
+                        rendering.error ||= GL_INVALID_VALUE;
+                        return 0;
+                    } else {
+                        /* <= the high-water mark but not in the registry:
+                         * issued once and then released - silent no-op */
+                        return 0;
+                    }
+                }
+                const object = registry.deref(syncName);
+                if (object) {
+                    if (typeof ctx.deleteSync === "function") {
+                        ctx.deleteSync(object);
+                    } else {
+                        this.warnMissingGL(name, "the WebGL context has no deleteSync()");
+                    }
+                }
+                /* 0, a stale name and a deleted one all end up unnamed, which
+                 * is what glIsSync() has to answer from then on */
+                registry.release(rawNames && rawNames[0]);
+                return 0;
+            }
+            if (name === "glDeleteProgram" || name === "glDeleteShader") {
+                const delName = rawNames && rawNames[0];
+                const kind = registry.kindOf(delName);
+                const wanted = name === "glDeleteProgram" ? "program" : "shader";
+                /* Zero is silently ignored, like every glDelete*. A name that
+                 * exists in the registry with a known different class (a buffer
+                 * name handed to glDeleteProgram) must not reach WebGL - it
+                 * would throw a WebIDL TypeError. A name that was created and
+                 * then deleted (retired) is a silent no-op, like GL says for
+                 * re-deleting an object. A name that was never handed out at
+                 * all is GL_INVALID_VALUE and never reaches WebGL. */
+                if (delName !== 0) {
+                    const known = registry.byName.has(delName);
+                    if (known) {
+                        if (kind && kind !== wanted) {
+                            rendering.error ||= GL_INVALID_VALUE;
+                            return 0;
+                        }
+                        /* right class or unknown kind - let through */
+                    } else if (delName > registry.next) {
+                        /* names are issued monotonically from 1; anything
+                         * above the high-water mark was never created */
+                        rendering.error ||= GL_INVALID_VALUE;
+                        return 0;
+                    } else {
+                        /* <= the high-water mark but not in the registry:
+                         * issued once and then released - silent no-op */
+                        return 0;
+                    }
+                }
+                if (delName === 0) {
+                    return 0;
+                }
+            }
             if (name === "glGetError") {
                 const pending = rendering.error | 0;
                 if (pending) {
@@ -1611,9 +1921,33 @@ export class SDLopHost {
                  * shaders). Preserve GL's deferred-deletion behavior. */
                 return 1;
             }
-            if ((name === "glDrawArrays" || name === "glDrawArraysInstanced") && hasMappedVertexBuffer()) {
-                rendering.error ||= GL_INVALID_OPERATION;
-                return 0;
+            /* glIsXxx(name) asks whether the *name* is an object of that type,
+             * and every name glGen*()/glCreate*() handed out is one until it is
+             * deleted - WebGL answers false for a fresh name whose backend it
+             * has not realized yet (nothing bound, no data uploaded), so the
+             * registry, not the context, is the answer. glIsEnabled and
+             * glIsContextLost take no name and are not affected. */
+            if (rawNames && rawNames[0] !== 0 && name.startsWith("glIs") &&
+                name !== "glIsEnabled" && name !== "glIsContextLost") {
+                if (missingObject) {
+                    return 0;
+                }
+                const wanted = name.slice(4).toLowerCase();
+                const kind = registry.kindOf(rawNames[0]);
+                /* an entry whose class is unknown (a name that came back from
+                 * a query) is left to the context */
+                if (kind) {
+                    return kind === wanted ? 1 : 0;
+                }
+            }
+            if (name === "glDrawArrays" || name === "glDrawArraysInstanced") {
+                if (countError(args[2])) {
+                    return 0;
+                }
+                if (hasMappedVertexBuffer()) {
+                    rendering.error ||= GL_INVALID_OPERATION;
+                    return 0;
+                }
             }
             if (name === "glPixelStorei") {
                 const [pname, value] = args;
@@ -1668,6 +2002,12 @@ export class SDLopHost {
             default:
                 break;
             }
+            /* glIs* answers GLboolean (GL_TRUE/GL_FALSE); WebGL returns a JS
+             * boolean, and an entry point whose method was missing must not
+             * make glIsTexture() answer "true" through undefined. */
+            if (name.startsWith("glIs")) {
+                return result ? 1 : 0;
+            }
             return result;
         }
         case "create": {
@@ -1677,7 +2017,11 @@ export class SDLopHost {
                 this.warnMissingGL(name, "the WebGL context cannot create " + kindArg);
                 return 0;
             }
-            return registry.intern(creator.apply(ctx, args));
+            /* the class is the one the WebGL method creates: createVertexArray
+             * is a "vertexarray", which is what glIsVertexArray() asks for.
+             * intern() stores the kind it is given, so it gets the class, not
+             * the creator name. */
+            return registry.intern(creator.apply(ctx, args), creatorKind("create" + kindArg));
         }
         case "location": {
             /* glGetUniformLocation: the last argument is a C string, the
@@ -1699,7 +2043,11 @@ export class SDLopHost {
                 this.warnMissingGL(name, "the WebGL context has no sync objects");
                 return 0;
             }
-            return registry.intern(ctx.fenceSync(args[0], args[1]));
+            /* interned with its class so that glIsSync() and the class check on
+             * glDeleteSync()/glClientWaitSync() can answer for it: a GLsync has
+             * no glGen* counterpart, so this is the only place the class is
+             * known */
+            return registry.intern(ctx.fenceSync(args[0], args[1]), "sync");
         }
         case "clientwaitsync":
             return ctx.clientWaitSync(args[0], args[1], Number(args[2]));
@@ -1721,14 +2069,29 @@ export class SDLopHost {
             } else {
                 info = ctx.getTransformFeedbackVarying(args[0], args[1]);
             }
+            /* GL_INVALID_VALUE for a negative bufSize (ES 3.0 2.10.1) */
+            if (countError(args[2])) {
+                return 0;
+            }
             const bufSize = Math.max(0, args[2]);
+            /* The length GL writes back is the number of characters copied,
+             * *excluding* the terminator, and the name is truncated to
+             * bufSize-1 characters plus '\0'. A query that reports the
+             * untruncated length makes an app read past the end of its own
+             * buffer, so both come from the same writeString() call. */
             const written = info && args[6] ? mem.writeString(args[6], info.name || "", bufSize) : 0;
-            if (args[3]) mem.i32(args[3])[0] = written;
+            if (args[3]) mem.i32(args[3])[0] = info ? written : 0;
             if (args[4]) mem.i32(args[4])[0] = info ? numeric(info.size) : 0;
-            if (args[5]) mem.u32(args[5])[0] = info ? numeric(info.type) : 0;
+            /* GLenum is a 32-bit enum in ES 3 (glGetActiveUniform's `type` is
+             * GL_UNSIGNED_INT >> 0); writing it as a float view would be a
+             * different width, writing it through the byte view a substring */
+            if (args[5]) mem.i32(args[5])[0] = info ? numeric(info.type) : 0;
             return 0;
         }
         case "getblockname": {
+            if (countError(args[2])) {
+                return 0;
+            }
             const text = ctx.getActiveUniformBlockName(args[0], args[1]) || "";
             const written = args[4] ? mem.writeString(args[4], text, Math.max(0, args[2])) : 0;
             if (args[3]) mem.i32(args[3])[0] = written;
@@ -1736,9 +2099,11 @@ export class SDLopHost {
         }
         case "transformfeedbackvaryings": {
             const varyings = [];
-            const count = Math.max(0, args[1]);
-            const pointers = mem.u32(args[2], count);
-            for (let i = 0; i < count; ++i) varyings.push(mem.string(pointers[i]));
+            if (countError(args[1]) || arrayError(args[2], args[1])) {
+                return 0;
+            }
+            const pointers = mem.u32(args[2], args[1]);
+            for (let i = 0; i < pointers.length; ++i) varyings.push(mem.string(pointers[i]));
             return ctx.transformFeedbackVaryings(args[0], varyings, args[3]);
         }
         case "getstring":
@@ -1794,15 +2159,24 @@ export class SDLopHost {
                 text = "OpenGL ES 2.0 (WebGL 1)";
             } else if (kindName === "getstring" && args[0] === GL_SHADING_LANGUAGE_VERSION && /^WebGL GLSL ES 3/i.test(text)) {
                 text = "OpenGL ES GLSL ES 3.00 (WebGL 2)";
+            } else if (kindName === "getstring" && args[0] === GL_SHADING_LANGUAGE_VERSION && /^WebGL GLSL ES 1/i.test(text)) {
+                /* a GLES 2 client parses the leading "OpenGL ES GLSL ES 1.0"
+                 * (and picks its #version from the minor digit) */
+                text = "OpenGL ES GLSL ES 1.00 (WebGL 1)";
             }
             /* One slot per (context, name): string pointers stay stable for the
              * life of a context. glGetStringi has one slot per extension index. */
             const slotName = kindName === "getstringi" ? ((GL_EXTENSIONS + 0x10000 + extensionIndex) | 0) : args[0];
-            const ptr = this.exports.sdlop_web_gl_string(rendering.id, slotName, text.length);
+            /* The slot has to hold the *UTF-8* encoding: String#length counts
+             * UTF-16 code units, and a vendor string with a non-ASCII
+             * character in it would otherwise be cut short (or split in the
+             * middle of a sequence, handing the app invalid UTF-8). */
+            const bytes = mem.encoder.encode(text).length;
+            const ptr = this.exports.sdlop_web_gl_string(rendering.id, slotName, bytes);
             if (!ptr) {
                 return 0;
             }
-            mem.writeString(ptr, text, text.length + 1);
+            mem.writeString(ptr, text, bytes + 1);
             return ptr;
         }
         case "intparami": {
@@ -1812,16 +2186,12 @@ export class SDLopHost {
                 return 0;
             }
             const value = ctx.getIndexedParameter(args[0], args[1]);
-            mem.i32(args[2])[0] = numeric(value);
-            return 0;
-        }
-        case "boolparami": {
-            if (typeof ctx.getIndexedParameter !== "function") {
-                this.warnMissingGL(name, "the WebGL context has no indexed-parameter queries");
-                mem.bytes(args[2], 1)[0] = 0;
-                return 0;
-            }
-            mem.bytes(args[2], 1)[0] = ctx.getIndexedParameter(args[0], args[1]) ? 1 : 0;
+            /* glGetIntegeri_v: a GLint[4] or a single value; the array form is
+             * what GL_BLEND_EQUATION_RGB style enums and the indexed
+             * UBO/transform-feedback bindings answer with */
+            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            const out = mem.i32(args[2], values.length);
+            for (let i = 0; i < values.length && i < out.length; i++) out[i] = numeric(values[i]);
             return 0;
         }
         case "getqueryiv": {
@@ -1835,37 +2205,85 @@ export class SDLopHost {
             return 0;
         }
         case "getsynciv": {
+            /* GLsizei count, GLsizei *length, GLint *values. `count` is the
+             * size of the caller's array, so writing count values into it is
+             * right; `length` (when given) is what was written. */
+            if (countError(args[2])) {
+                return 0;
+            }
             const value = ctx.getSyncParameter(args[0], args[1]);
             const values = value && typeof value.length === "number" ? Array.from(value) : [value];
             const n = Math.min(Math.max(0, args[2]), values.length);
             const out = mem.i32(args[4], n);
-            for (let i = 0; i < n; i++) out[i] = numeric(values[i]);
+            for (let i = 0; i < n && i < out.length; i++) out[i] = numeric(values[i]);
             if (args[3]) mem.i32(args[3])[0] = n;
             return 0;
         }
         case "gettexparam":
         case "getsamplerparam": {
+            /* The answer is one texel of state: a number, or - for a 0x813A
+             * GL_TEXTURE_BORDER_COLOR style pname - an array WebGL fills to the
+             * caller's `count`. Here the caller gives only a pointer, so the
+             * array is sized by what the context returned; the int/float
+             * variant decides the element width, not the numeric value. */
             const value = kindName === "gettexparam"
                 ? ctx.getTexParameter(args[0], args[1])
                 : ctx.getSamplerParameter(args[0], args[1]);
-            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            if (value === null || value === undefined) {
+                return 0; /* WebGL already recorded the GL error */
+            }
+            const values = Array.isArray(value) || ArrayBuffer.isView(value)
+                ? Array.from(value) : [value];
             const view = mem[kindArg === "f" ? "f32" : "i32"](args[2], values.length);
-            for (let i = 0; i < values.length; i++) view[i] = Number(values[i]) || 0;
+            for (let i = 0; i < values.length && i < view.length; i++) {
+                view[i] = kindArg === "f" ? (Number.isFinite(Number(values[i])) ? Number(values[i]) : 0)
+                    : (Number(values[i]) | 0);
+            }
             return 0;
         }
         case "texparam":
         case "samplerparam": {
-            const value = kindArg === "f" ? mem.f32(args[2])[0] : mem.i32(args[2])[0];
-            return kindName === "texparam"
-                ? (kindArg === "f" ? ctx.texParameterf(args[0], args[1], value) : ctx.texParameteri(args[0], args[1], value))
-                : (kindArg === "f" ? ctx.samplerParameterf(args[0], args[1], value) : ctx.samplerParameteri(args[0], args[1], value));
+            /* glTexParameterfv/iv and glSamplerParameterfv/iv take one scalar
+             * (_f/_i suffix) - a vector form does not exist in WebGL for the
+             * setters. A pointer the app did not provide is a no-op with an
+             * error; a float and an int read of the same memory must not be
+             * confused. */
+            if (!args[2]) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
+            const setter = kindName === "texparam" ? "texParameter" : "samplerParameter";
+            const isFloat = kindArg === "f";
+            const method = ctx[setter + (isFloat ? "f" : "i")];
+            if (typeof method !== "function") {
+                this.warnMissingGL(name, "the WebGL context has no " + setter + (isFloat ? "f" : "i"));
+                return 0;
+            }
+            const value = isFloat ? mem.f32(args[2], 1)[0] : mem.i32(args[2], 1)[0];
+            return method.call(ctx, args[0], args[1], value);
         }
         case "getuniform": {
+            /* glGetUniformfv/iv/uiv. WebGL answers the array the uniform's type
+             * needs (a matrix is 4/6/9/16 floats, an array uniform the whole
+             * array), so the view is sized by what came back - never by the
+             * caller, who does not know the length either. A null answer is
+             * "no such uniform location": GL_INVALID_OPERATION, and the caller's
+             * buffer is left alone rather than filled with zeros that look like
+             * real uniform data. */
+            if (!args[2]) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
             const value = ctx.getUniform(args[0], args[1]);
-            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            if (value === null || value === undefined) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            const values = Array.isArray(value) || ArrayBuffer.isView(value)
+                ? Array.from(value) : [value];
             const viewName = kindArg === "f" ? "f32" : kindArg === "u" ? "u32" : "i32";
             const view = mem[viewName](args[2], values.length);
-            for (let i = 0; i < values.length; i++) view[i] = numeric(values[i]);
+            for (let i = 0; i < values.length && i < view.length; i++) view[i] = numeric(values[i]);
             return 0;
         }
         case "intparam":
@@ -1889,7 +2307,14 @@ export class SDLopHost {
                 value = ctx.getParameter(args[0]);
             }
             if (value && typeof value === "object" && typeof value.length !== "number") {
-                value = registry.intern(value);
+                /* Tag query results with their class so that glDeleteProgram/
+                 * glDeleteShader can reject wrong-class names instead of
+                 * forwarding a WebGL object of the wrong type to a typed
+                 * deleter (which would throw a WebIDL TypeError through the
+                 * wasm import). GL_CURRENT_PROGRAM is the only getParameter
+                 * pname that returns a WebGL object. */
+                const queryKind = args[0] === 0x8B8D /* GL_CURRENT_PROGRAM */ ? "program" : null;
+                value = registry.intern(value, queryKind);
             }
             const values = value && typeof value.length === "number" ? Array.from(value) : [value];
             if (kindName === "boolparam") {
@@ -1912,81 +2337,110 @@ export class SDLopHost {
             return 0;
         }
         case "gen": {
+            /* The def names the WebGL creator (gen:createTexture), so a name
+             * match cannot pick the wrong object class - glGenTextures used to
+             * be the fallback for anything unrecognised. */
             const count = args[0];
             const out = args[1];
+            if (countError(count) || arrayError(out, count)) {
+                return 0;
+            }
             const view = mem.u32(out, count);
-            const creator = name.includes("VertexArray")
-                ? "createVertexArray"
-                : (name.includes("Query") || name.includes("Queries"))
-                    ? "createQuery"
-                    : name.includes("Sampler")
-                        ? "createSampler"
-                        : name.includes("TransformFeedback")
-                            ? "createTransformFeedback"
-                            : name.includes("Framebuffer")
-                    ? "createFramebuffer"
-                    : name.includes("Renderbuffer")
-                        ? "createRenderbuffer"
-                        : name.includes("Buffer")
-                            ? "createBuffer"
-                            : "createTexture";
+            const creator = kindArg || "createTexture";
             if (typeof ctx[creator] !== "function") {
-                this.warnMissingGL(name, "the WebGL context cannot create this object type");
+                this.warnMissingGL(name, "the WebGL context has no " + creator + "()");
                 view.fill(0);
                 return 0;
             }
-            for (let i = 0; i < count; i++) {
-                view[i] = registry.intern(ctx[creator]());
+            /* the view is clamped to wasm memory, so a count the C side got
+             * wrong cannot overrun it (or hang the page) */
+            for (let i = 0; i < view.length; i++) {
+                const object = ctx[creator]();
+                /* a context that is out of memory answers null: one failed
+                 * name, not a JS TypeError out of the import */
+                view[i] = object ? registry.intern(object, creatorKind(creator)) : 0;
             }
             return 0;
         }
         case "deleten": {
             const count = args[0];
-            const view = mem.u32(args[1], count);
-            const names = Array.from(view);
-            const deleter = name.includes("VertexArray")
-                ? "deleteVertexArray"
-                : (name.includes("Query") || name.includes("Queries"))
-                    ? "deleteQuery"
-                    : name.includes("Sampler")
-                        ? "deleteSampler"
-                        : name.includes("TransformFeedback")
-                            ? "deleteTransformFeedback"
-                            : name.includes("Framebuffer")
-                    ? "deleteFramebuffer"
-                    : name.includes("Renderbuffer")
-                        ? "deleteRenderbuffer"
-                        : name.includes("Buffer")
-                            ? "deleteBuffer"
-                            : "deleteTexture";
-            if (typeof ctx[deleter] !== "function") {
-                this.warnMissingGL(name, "the WebGL context cannot delete this object type");
+            if (countError(count) || arrayError(args[1], count)) {
                 return 0;
             }
-            for (const objectName of names) {
-                const object = registry.deref(objectName);
-                if (object && name.includes("Buffer") && rendering.mappedBuffers.has(object)) {
-                    rendering.error ||= GL_INVALID_OPERATION;
+            const view = mem.u32(args[1], count);
+            const deleter = kindArg || "deleteTexture";
+            const wanted = creatorKind(deleter);
+            if (typeof ctx[deleter] !== "function") {
+                /* no such WebGL method (they are WebGL 2 only): the names the
+                 * app asked to delete are gone from its point of view, so they
+                 * must not answer glIs*() any more — but only names of this
+                 * class. A name of another class (a texture passed to
+                 * glDeleteSamplers on a WebGL 1 context) is ignored, not
+                 * dropped from the registry. */
+                this.warnMissingGL(name, "the WebGL context has no " + deleter + "()");
+                for (const objectName of Array.from(view)) {
+                    const known = registry.kindOf(objectName);
+                    if (wanted && objectName && known && known !== wanted) {
+                        continue;
+                    }
+                    registry.release(objectName);
+                }
+                return 0;
+            }
+            const unmapBuffer = deleter === "deleteBuffer";
+            const deleterKind = creatorKind(deleter);
+            for (const objectName of Array.from(view)) {
+                const known = registry.kindOf(objectName);
+                if (deleterKind && objectName && known && known !== deleterKind) {
+                    /* glDeleteBuffers with a program name: GL ignores a name
+                     * that is not a buffer object. Handing the program to
+                     * WebGL's deleteBuffer() is a WebIDL TypeError that kills
+                     * the module, and the object must stay alive. */
                     continue;
+                }
+                /* A name the registry has no class for (one that came back
+                 * from a query rather than a creator) is known to be this
+                 * class now: it is about to be handed to that deleteX(). */
+                if (deleterKind && objectName && !known) {
+                    registry.setKind(objectName, deleterKind);
+                }
+                const object = registry.deref(objectName);
+                /* GLES 3: deleting a mapped buffer implicitly unmaps it first -
+                 * drop the emulated mapping block and its bookkeeping, unbind
+                 * if needed, then delete the buffer as usual. */
+                if (object && unmapBuffer && rendering.mappedBuffers.has(object)) {
+                    const mapping = rendering.mappedBuffers.get(object);
+                    rendering.mappedBuffers.delete(object);
+                    if (typeof this.exports.sdlop_web_gl_map_free === "function") {
+                        this.exports.sdlop_web_gl_map_free(mapping.ptr);
+                    }
+                    for (const [target, bound] of rendering.boundBuffers) {
+                        if (bound === object) rendering.boundBuffers.set(target, null);
+                    }
                 }
                 if (object) {
                     ctx[deleter](object);
-                    if (name.includes("Buffer")) {
+                    if (unmapBuffer) {
                         for (const [target, bound] of rendering.boundBuffers) {
                             if (bound === object) rendering.boundBuffers.set(target, null);
                         }
                     }
                 }
+                /* 0 and stale names: nothing to delete (GL ignores them) */
                 registry.release(objectName);
             }
             return 0;
         }
         case "shadersource": {
             const [shader, count, stringsPtr, lengthsPtr] = args;
+            if (countError(count) || arrayError(stringsPtr, count)) {
+                return 0;
+            }
             const pointers = mem.u32(stringsPtr, count);
-            const lengths = lengthsPtr ? mem.i32(lengthsPtr, count) : null;
+            /* clamped: only the pointers that exist in wasm memory are read */
+            const lengths = lengthsPtr ? mem.i32(lengthsPtr, pointers.length) : null;
             let source = "";
-            for (let i = 0; i < count; i++) {
+            for (let i = 0; i < pointers.length; i++) {
                 if (lengths && lengths[i] >= 0) {
                     source += mem.decoder.decode(mem.bytes(pointers[i], lengths[i]));
                 } else {
@@ -1999,6 +2453,9 @@ export class SDLopHost {
         case "getlog":
         case "getsource": {
             const [object, bufferSize, lengthPtr, logPtr] = args;
+            if (countError(bufferSize)) {
+                return 0;
+            }
             const text = kindName === "getlog"
                 ? (name.includes("Program") ? ctx.getProgramInfoLog(object) : ctx.getShaderInfoLog(object))
                 : ctx.getShaderSource(object);
@@ -2011,6 +2468,9 @@ export class SDLopHost {
         }
         case "getuniformindices": {
             const [program, count, namesPtr, indicesPtr] = args;
+            if (countError(count) || arrayError(namesPtr, count) || arrayError(indicesPtr, count)) {
+                return 0;
+            }
             if (typeof ctx.getUniformIndices !== "function") {
                 this.warnMissingGL(name, "the WebGL context has no uniform-index queries");
                 mem.u32(indicesPtr, Math.max(0, count)).fill(0xFFFFFFFF);
@@ -2019,14 +2479,17 @@ export class SDLopHost {
             const pointers = mem.u32(namesPtr, Math.max(0, count));
             const names = Array.from(pointers, (ptr) => mem.string(ptr));
             const values = ctx.getUniformIndices(program, names);
-            const out = mem.u32(indicesPtr, Math.max(0, count));
-            for (let i = 0; i < count; i++) {
+            const out = mem.u32(indicesPtr, pointers.length);
+            for (let i = 0; i < out.length; i++) {
                 out[i] = values && values[i] !== undefined ? values[i] : 0xFFFFFFFF;
             }
             return 0;
         }
         case "getactiveuniforms": {
             const [program, count, indicesPtr, pname, paramsPtr] = args;
+            if (countError(count) || arrayError(indicesPtr, count) || arrayError(paramsPtr, count)) {
+                return 0;
+            }
             if (typeof ctx.getActiveUniforms !== "function") {
                 this.warnMissingGL(name, "the WebGL context has no active-uniform queries");
                 mem.i32(paramsPtr, Math.max(0, count)).fill(0);
@@ -2034,8 +2497,8 @@ export class SDLopHost {
             }
             const indices = mem.u32(indicesPtr, Math.max(0, count));
             const values = ctx.getActiveUniforms(program, Array.from(indices), pname) || [];
-            const out = mem.i32(paramsPtr, Math.max(0, count));
-            for (let i = 0; i < count; i++) {
+            const out = mem.i32(paramsPtr, indices.length);
+            for (let i = 0; i < out.length; i++) {
                 out[i] = values[i] === undefined ? 0 : numeric(values[i]);
             }
             return 0;
@@ -2049,7 +2512,7 @@ export class SDLopHost {
             const value = ctx.getActiveUniformBlockParameter(args[0], args[1], args[2]);
             if (value && typeof value.length === "number") {
                 const out = mem.i32(args[3], value.length);
-                for (let i = 0; i < value.length; i++) out[i] = numeric(value[i]);
+                for (let i = 0; i < value.length && i < out.length; i++) out[i] = numeric(value[i]);
             } else {
                 mem.i32(args[3])[0] = numeric(value);
             }
@@ -2058,10 +2521,10 @@ export class SDLopHost {
         case "getattached": {
             const [program, maxCount, countPtr, shadersPtr] = args;
             const list = ctx.getAttachedShaders(program) || [];
-            const n = Math.min(list.length, maxCount);
+            const n = Math.max(0, Math.min(list.length, maxCount));
             const view = mem.u32(shadersPtr, n);
-            for (let i = 0; i < n; i++) {
-                view[i] = registry.intern(list[i]);
+            for (let i = 0; i < n && i < view.length; i++) {
+                view[i] = registry.intern(list[i], "shader");
             }
             if (countPtr) {
                 mem.i32(countPtr)[0] = n;
@@ -2069,11 +2532,24 @@ export class SDLopHost {
             return 0;
         }
         case "getobjiv": {
+            /* glGetProgramiv/glGetShaderiv: one GLint. WebGL may answer an
+             * array for the pnames that describe a resource (the active
+             * uniform/attribute counts are numbers, but GL_ACTIVE_UNIFORM_BLOCKS
+             * and the binary lengths are not always), so the reply is copied
+             * field by field into the caller's GLint. */
             const [object, pname, out] = args;
             const value = name.includes("Program")
                 ? ctx.getProgramParameter(object, pname)
                 : ctx.getShaderParameter(object, pname);
-            mem.i32(out)[0] = typeof value === "number" ? value : (value ? 1 : 0);
+            if (!out) {
+                return 0;
+            }
+            if (value && typeof value.length === "number") {
+                const view = mem.i32(out, value.length);
+                for (let i = 0; i < value.length && i < view.length; i++) view[i] = numeric(value[i]);
+                return 0;
+            }
+            mem.i32(out)[0] = typeof value === "number" ? (value | 0) : (value ? 1 : 0);
             return 0;
         }
         case "getbufferiv":
@@ -2082,7 +2558,10 @@ export class SDLopHost {
             const buffer = boundBuffer(target);
             const mapping = buffer && rendering.mappedBuffers.get(buffer);
             let value;
-            if ((pname === 0x88BC || pname === 0x911F || pname === 0x9120 || pname === 0x9121) && !buffer) {
+            /* GL: every glGetBufferParameter* with no buffer bound to `target`
+             * is GL_INVALID_OPERATION and writes nothing. WebGL answers
+             * null/0 for some of these instead, which reads as a real value. */
+            if (!buffer) {
                 rendering.error ||= GL_INVALID_OPERATION;
                 value = 0;
             } else if (pname === 0x88BC /* GL_BUFFER_MAPPED */) {
@@ -2108,7 +2587,7 @@ export class SDLopHost {
                 : ctx.getParameter(args[0]);
             const values = value && typeof value.length === "number" ? Array.from(value) : [value];
             const out = mem.i64view(args[kindName === "getint64i" ? 2 : 1], values.length);
-            for (let i = 0; i < values.length; i++) out[i] = asBigInt(values[i]);
+            for (let i = 0; i < values.length && i < out.length; i++) out[i] = asBigInt(values[i]);
             return 0;
         }
         case "getbufferptr": {
@@ -2120,7 +2599,9 @@ export class SDLopHost {
             const buffer = boundBuffer(args[0]);
             if (!buffer) rendering.error ||= GL_INVALID_OPERATION;
             const mapping = buffer && rendering.mappedBuffers.get(buffer);
-            mem.u32(args[2])[0] = mapping ? mapping.ptr : 0;
+            if (args[2]) {
+                mem.u32(args[2])[0] = mapping ? mapping.ptr : 0;
+            }
             return 0;
         }
         case "getinternalformat": {
@@ -2130,10 +2611,21 @@ export class SDLopHost {
                 return 0;
             }
             const value = ctx.getInternalformatParameter(args[0], args[1], args[2]);
-            const values = value && typeof value.length === "number" ? Array.from(value) : [value];
+            /* getInternalformatParameter answers an Int32Array for
+             * GL_NUM_SAMPLE_COUNTS and for GL_SAMPLES, a number for the
+             * single-value enums - and nothing at all for an internal format
+             * the context does not support (GL_INVALID_ENUM is left to WebGL's
+             * own error at the next glGetError). */
+            if (value === null || value === undefined) {
+                return 0;
+            }
+            const values = typeof value.length === "number" ? Array.from(value) : [value];
             const n = Math.min(Math.max(0, args[3]), values.length);
+            if (!args[4]) {
+                return 0;
+            }
             const out = mem.i32(args[4], n);
-            for (let i = 0; i < n; i++) out[i] = numeric(values[i]);
+            for (let i = 0; i < out.length && i < n; i++) out[i] = numeric(values[i]);
             return 0;
         }
         case "getrenderbufiv": {
@@ -2146,6 +2638,9 @@ export class SDLopHost {
              * renderbuffer/texture, the other parameters with numbers or
              * booleans */
             const value = ctx.getFramebufferAttachmentParameter(args[0], args[1], args[2]);
+            if (!args[3]) {
+                return 0;
+            }
             mem.i32(args[3])[0] = numeric(value);
             return 0;
         }
@@ -2209,7 +2704,7 @@ export class SDLopHost {
                 rendering.error ||= GL_INVALID_OPERATION;
                 return 0;
             }
-            const ptr = this.exports.sdlop_web_gl_map_alloc(length);
+            const ptr = this.exports.sdlop_web_gl_map_alloc(rendering.id, length);
             if (!ptr) {
                 rendering.error ||= 0x0505 /* GL_OUT_OF_MEMORY */;
                 return 0;
@@ -2239,7 +2734,11 @@ export class SDLopHost {
                 rendering.error ||= GL_INVALID_VALUE;
                 return 0;
             }
-            if (length > 0) {
+            /* the flush range is part of the mapping, and the mapping is in
+             * wasm memory: a range outside either is GL_INVALID_VALUE-bound
+             * (checked above) and never reaches the typed-array constructor
+             * with a length wasm memory does not have */
+            if (length > 0 && addressable(mapping.ptr + relativeOffset, length)) {
                 ctx.bufferSubData(target, mapping.offset + relativeOffset,
                     mem.bytes(mapping.ptr + relativeOffset, length));
             }
@@ -2254,7 +2753,18 @@ export class SDLopHost {
                 return 0;
             }
             if ((mapping.access & 2) && !(mapping.access & 0x10)) {
-                ctx.bufferSubData(mapping.target, mapping.offset, mem.bytes(mapping.ptr, mapping.length));
+                try {
+                    ctx.bufferSubData(mapping.target, mapping.offset, mem.bytes(mapping.ptr, mapping.length));
+                } catch (error) {
+                    /* WebGL can reject the write (the buffer was resized under
+                     * the mapping, or the context is lost). The mapping is over
+                     * either way and its block is freed; the failure becomes a
+                     * GL error rather than an exception out of the import. */
+                    this.exports.sdlop_web_gl_map_free(mapping.ptr);
+                    rendering.mappedBuffers.delete(buffer);
+                    rendering.error ||= GL_INVALID_OPERATION;
+                    return 0;
+                }
             }
             rendering.mappedBuffers.delete(buffer);
             this.exports.sdlop_web_gl_map_free(mapping.ptr);
@@ -2267,6 +2777,20 @@ export class SDLopHost {
                 rendering.error ||= GL_INVALID_OPERATION;
                 return 0;
             }
+            if (size < 0) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
+            if (dataPtr && size > 0 && !addressable(dataPtr, size)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            /* an unbound buffer is GL_INVALID_OPERATION, and WebGL refuses a
+             * byte count handed to a buffer it cannot see */
+            if (!buffer) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
             const data = dataPtr && size > 0 ? mem.bytes(dataPtr, size) : size;
             ctx.bufferData(target, data, usage);
             return 0;
@@ -2275,6 +2799,10 @@ export class SDLopHost {
             const [target, offset, size, dataPtr] = args;
             const buffer = boundBuffer(target);
             if (buffer && rendering.mappedBuffers.has(buffer)) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
+            if (offset < 0 || size < 0 || !addressable(dataPtr, size)) {
                 rendering.error ||= GL_INVALID_OPERATION;
                 return 0;
             }
@@ -2344,20 +2872,32 @@ export class SDLopHost {
                 this.warnMissingGL(name, "the WebGL context has no buffer readback");
                 return 0;
             }
+            if (!addressable(dataPtr, Math.max(0, size))) {
+                rendering.error ||= GL_INVALID_OPERATION;
+                return 0;
+            }
             ctx.getBufferSubData(target, offset, mem.bytes(dataPtr, Math.max(0, size)));
             return 0;
         }
-        case "enumarray": {
-            if (name === "glInvalidateFramebuffer") {
-                const [target, count, ptr] = args;
-                return call(target, mem.u32(ptr, Math.max(0, count)));
-            }
-            const [count, ptr] = args;
-            return call(mem.u32(ptr, Math.max(0, count)));
-        }
+        case "enumarray":
         case "enumarrayrect": {
-            const [target, count, ptr, x, y, width, height] = args;
-            return call(target, mem.u32(ptr, Math.max(0, count)), x, y, width, height);
+            /* The C side hands over (n, const GLenum *bufs) that WebGL takes as
+             * one array - plus, for glInvalidateFramebuffer, the target in
+             * front and, for glInvalidateSubFramebuffer, the rectangle after.
+             * glDrawBuffers is the only one without a target. */
+            const hasTarget = kindName === "enumarrayrect" || name === "glInvalidateFramebuffer";
+            const count = hasTarget ? args[1] : args[0];
+            const ptr = hasTarget ? args[2] : args[1];
+            /* GL_INVALID_VALUE for a negative count; a zero count is legal and
+             * means "change nothing". */
+            if (countError(count) || arrayError(ptr, count)) {
+                return 0;
+            }
+            const enums = mem.u32(ptr, count);
+            if (kindName === "enumarrayrect") {
+                return call(args[0], enums, args[3], args[4], args[5], args[6]);
+            }
+            return hasTarget ? call(args[0], enums) : call(enums);
         }
         case "uniformclear": {
             const width = args[0] === 0x1800 ? 4 : 1; /* GL_COLOR vs depth/stencil */
@@ -2376,6 +2916,9 @@ export class SDLopHost {
         }
         case "drawelements": {
             const [mode, count, type, indicesPtr] = args;
+            if (countError(count)) {
+                return 0;
+            }
             /* WebGL has no client-side arrays: the pointer is a byte offset
              * into the current VAO's ELEMENT_ARRAY_BUFFER. */
             const elementBuffer = boundBuffer(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */);
@@ -2388,6 +2931,12 @@ export class SDLopHost {
         }
         case "drawrangeelements":
         case "drawelementsinstanced": {
+            /* glDrawRangeElements(mode, start, end, count, type, indices) has
+             * its count in the fourth slot, glDrawElementsInstanced in the
+             * second */
+            if (countError(args[name === "glDrawRangeElements" ? 3 : 1])) {
+                return 0;
+            }
             const elementBuffer = boundBuffer(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */);
             if (!elementBuffer || rendering.mappedBuffers.has(elementBuffer) || hasMappedVertexBuffer()) {
                 rendering.error ||= GL_INVALID_OPERATION;
@@ -2403,6 +2952,15 @@ export class SDLopHost {
             const isInt = kindArg.endsWith("i") || isUnsigned;
             const count = args[1];
             const ptr = args[2];
+            /* GL_INVALID_VALUE for a negative count. WebGL would see a
+             * zero-length array and either ignore the call or throw; the
+             * error is GL's, so it is reported before the call. The error
+             * also sticks: glGetError() has to answer it even though the
+             * call did nothing. */
+            if (!Number.isFinite(Number(count)) || Number(count) < 0) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
             const n = count * components;
             const view = isUnsigned ? mem.u32(ptr, n) : isInt ? mem.i32(ptr, n) : mem.f32(ptr, n);
             return call(args[0], view);
@@ -2410,11 +2968,21 @@ export class SDLopHost {
         case "uniformm": {
             /* C: (location, count, transpose, value)
              * WebGL: uniformMatrixNfv(location, transpose, value) */
+            /* The GLboolean `transpose` is a C integer: forwarding it as the
+             * JS number would still work for 0/1, but an app that passes 2
+             * (true, in C) has to mean true and not "a truthy 2 that WebGL
+             * rejects as a boolean argument". */
             const dimensions = kindArg.split("x").map(Number);
             const count = args[1];
-            const view = mem.f32(args[3], count * dimensions[0] * (dimensions[1] || dimensions[0]));
+            if (!Number.isFinite(Number(count)) || Number(count) < 0) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
+            const columns = dimensions[1] || dimensions[0];
+            const elements = Math.max(0, count) * dimensions[0] * columns;
+            const view = elements > 0 ? mem.f32(args[3], elements) : new Float32Array(0);
             args[3] = view;
-            return call(args[0], !!args[2], args[3]);
+            return call(args[0], args[2] !== 0, args[3]);
         }
         case "attribv": {
             if (kindArg === "i" || kindArg === "u") {
@@ -2425,7 +2993,12 @@ export class SDLopHost {
             return call(args[0], mem.f32(args[1], components));
         }
         default:
-            return 0;
+            /* Unreachable: the KINDS check above refuses a glue file whose kind
+             * has no case here. Never silently "succeed" with a call that did
+             * nothing - that is a bug an app cannot see. */
+            this.warnMissingGL(name, "no marshalling case for kind " + kind);
+            rendering.error ||= GL_INVALID_OPERATION;
+            return kindName.startsWith("location") ? -1 : 0;
         }
     }
 

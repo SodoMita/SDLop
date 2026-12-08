@@ -698,8 +698,8 @@ reactor** and talks to the page through a small, explicit ABI:
 
 | piece | file | what it is |
 |---|---|---|
-| toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
-| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 27 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
+| toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` (see `docs/web.md`) |
+| C <-> JS contract | `src/video/web/sdlop_web_host.h` | the `sdlop_host_*` imports (canvas/DOM/GL/sensors/battery) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`, the GL string/mapping allocators); only i32/f64 cross the boundary, strings go through a scratch arena. The full description is `docs/web.md` |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | WebGL 1 / GLES 2 and WebGL 2 / GLES 3 context selection plus the declared GL entry points are wasm imports from module `gl`; the generator emits C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
@@ -712,22 +712,42 @@ reactor** and talks to the page through a small, explicit ABI:
 The browser driver selects WebGL 1 for the GLES 2 baseline and WebGL 2 when an
 ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
 request fails rather than silently becoming WebGL 1 when the browser cannot
-create it. The generated WebGL bridge now covers every function operation in
-the Khronos WebGL 1 and WebGL 2 IDL inventories that has a C/GL-style entry
-point, plus WebGL-only operations such as `glGetBufferSubData`,
-`glDrawingBufferStorage`, and `glIsContextLost`. WebGL context services are
-represented by their SDL equivalents: `SDL_GL_ExtensionSupported()` and
-`glGetStringi()` enumerate/activate extensions, while `SDL_GL_GetAttribute()`
-reports context attributes. The entry-point table is audited against the
-WebGL IDLs and the dispatcher has a handler for every generated marshalling
-kind; the current generated table contains 246 entries.
+create it, and `SDL_GL_GetAttribute()` then reports the version that really is
+current rather than the attributes the request left behind. The bridge covers
+**every function operation in the Khronos WebGL 1 and WebGL 2 IDL**, plus the
+GLES C spellings WebGL names differently (`glClearDepthf` -> `clearDepth`,
+`glDepthRangef` -> `depthRange`, `glGetString`/`glGetStringi` ->
+`getParameter`, the `glGen*`/`glDelete*` pairs -> `createX`/`deleteX`) and three
+WebGL-only operations without a GLES C entry point: `glGetBufferSubData`,
+`glDrawingBufferStorage`, `glIsContextLost`.
 
-This is a WebGL 1/2 implementation, not an implementation of every GLES 3
-symbol: WebGL deliberately omits program-binary operations (`glGetProgramBinary`,
-`glProgramBinary`, `glProgramParameteri`, and `glShaderBinary`). Extension-only
-features remain conditional on the browser supporting them; probing an
-extension through `SDL_GL_ExtensionSupported()` activates it in the WebGL
-context. The bridge handles pixel-transfer packing/unpacking, PBO offsets,
+On the GLES side the table is:
+
+* **GLES 2.0: 141 of 142 functions.** The only gap is `glShaderBinary`, which WebGL 1 does not provide.
+* **GLES 3.0: 242 of the 246 functions in `gl3.h`.** The four that WebGL 2
+  deliberately does not provide are `glGetProgramBinary`, `glProgramBinary`,
+  `glProgramParameteri` and `glShaderBinary` - and `SDL_GL_GetProcAddress()`
+  returns NULL for them, as the IDL says it must.
+* **GLES 3.1/3.2:** not provided, and `SDL_GL_GetProcAddress()` returns NULL
+  for every one of them. WebGL 2 is ES 3.0: there is no WebGL call behind
+  `glMemoryBarrier`, the `glDispatchCompute` family, SSBOs, atomic counters,
+  `glGetBooleani_v` (an ES 3.1 entry point - it is not part of ES 3.0, so it is
+  not in the table) or the other 3.1 additions. ES contexts above 3.0 are
+  refused at creation rather than downgraded, and with no current context the
+  ES 3 entry points are refused too.
+
+`glGetString`/`glGetStringi` follow the GLES 3 rules: `GL_EXTENSIONS` is a
+`GL_INVALID_ENUM` from `glGetString` on a WebGL 2 context, the extensions come
+from `glGetStringi(GL_EXTENSIONS, i)` with `GL_NUM_EXTENSIONS`, the names keep
+their GLES `GL_` prefix and probing one through `SDL_GL_ExtensionSupported()`
+enables it in the WebGL context. The generated table has 245 entries, and
+`tests/web/test_gl_dispatch.mjs` checks it against the IDL list (every method
+has an entry point, every entry point names a method that exists) on every
+build, in node, against a mock context.
+
+Extension-only features remain conditional on the browser supporting them;
+probing an extension through `SDL_GL_ExtensionSupported()` activates it in the
+WebGL context. The bridge handles pixel-transfer packing/unpacking, PBO offsets,
 integer and non-square uniforms/attributes, object/query/sampler/sync lifetimes,
 transform feedback, emulated buffer mapping/readback, compressed texture data,
 instanced/range drawing, uniform-block queries, invalidation, and 64-bit state.
@@ -1173,6 +1193,27 @@ Notes:
   shader throws a `TypeError` that would take the whole module (the page) down.
   `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
   `glUseProgram(0)` still unbind;
+* every pointer and count the C side passes is checked against wasm memory
+  before it becomes a typed-array view, and every view is clamped. A bad
+  pointer, an overflowed size, a NaN or negative count, a string without a
+  terminator and a pointer past the end of the heap all become an empty or
+  clamped view (and so a GL error or a no-op), never a JavaScript `RangeError`:
+  an exception thrown out of a wasm import aborts the module, which on the web
+  is the whole page. `tests/web/test_gl_dispatch.mjs` drives every entry point
+  with hostile arguments to keep that true;
+* a lost context is not an exception either: the runtime answers the calls
+  WebGL refuses after `WEBGL_lose_context` (`getParameter`, `getError`,
+  `isContextLost`) and everything else stays a no-op, so an app's event loop
+  keeps running until it hears about the loss;
+* GLboolean arguments reach WebGL as real booleans: a C `GLboolean` is "any
+  non-zero", and the four such arguments (`glVertexAttribPointer`'s
+  `normalized`, `glColorMask`, `glDepthMask`, `glSampleCoverage`'s `invert`)
+  are explicitly coerced (`!!value`) before they cross the import. WebIDL
+  would coerce a number via `ToBoolean` anyway, so this is defense in depth,
+  not something WebGL itself rejects. `glIsBuffer()` and the
+  other identity queries answer from the object-name registry with the class
+  the name was created as, because WebGL answers `false` for a name that has
+  not been used yet and GL does not;
 * `glActiveTexture` selects the unit it is given. The generated table used to
   translate its parameter as an object name (the parameter is *called*
   `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing

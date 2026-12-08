@@ -24,6 +24,91 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* What each context this driver created really is. A driver has to answer
+ * SDL_GL_GetAttribute() for the context that is *current*, and the attributes
+ * the app set are only its last request - they stay behind after a context is
+ * destroyed, and a request the driver refused must not read back as granted.
+ *
+ * A list, not a fixed-size ring: SDL lets an app keep as many live contexts as
+ * it likes, and evicting a live entry would make its version report the
+ * leftover attributes instead. Entries go away only when their context does. */
+typedef struct WebGLContextInfo
+{
+    void *handle;  /* the SDL_GLContext pointer handed out */
+    int major;     /* the ES major version that was realised */
+    int minor;
+} WebGLContextInfo;
+
+static WebGLContextInfo *web_gl_contexts;
+static int web_gl_context_count;
+static int web_gl_context_capacity;
+
+static bool web_gl_context_remember(void *handle, int major, int minor)
+{
+    int i;
+
+    for (i = 0; i < web_gl_context_count; i++) {
+        if (web_gl_contexts[i].handle == handle) {
+            web_gl_contexts[i].major = major;
+            web_gl_contexts[i].minor = minor;
+            return true;
+        }
+    }
+    if (web_gl_context_count == web_gl_context_capacity) {
+        const int capacity = web_gl_context_capacity ? web_gl_context_capacity * 2 : 8;
+        WebGLContextInfo *contexts = (WebGLContextInfo *)SDL_realloc(
+            web_gl_contexts, (size_t)capacity * sizeof(*contexts));
+        if (!contexts) {
+            /* out of memory: without an entry the version query would fall
+             * through to the requested attributes, reporting a version the
+             * driver never realized. Fail instead. */
+            return false;
+        }
+        web_gl_contexts = contexts;
+        web_gl_context_capacity = capacity;
+    }
+    web_gl_contexts[web_gl_context_count].handle = handle;
+    web_gl_contexts[web_gl_context_count].major = major;
+    web_gl_contexts[web_gl_context_count].minor = minor;
+    web_gl_context_count++;
+    return true;
+}
+
+static void web_gl_context_forget(void *handle)
+{
+    int i;
+
+    for (i = 0; i < web_gl_context_count; i++) {
+        if (web_gl_contexts[i].handle == handle) {
+            web_gl_contexts[i] = web_gl_contexts[web_gl_context_count - 1];
+            web_gl_context_count--;
+            return;
+        }
+    }
+}
+
+/* 1 when `handle` is a context this driver created and still tracks, 0
+ * otherwise */
+static int web_gl_context_version(void *handle, int *major, int *minor)
+{
+    int i;
+    if (!handle) {
+        return 0;
+    }
+    for (i = 0; i < web_gl_context_count; i++) {
+        if (web_gl_contexts[i].handle == handle) {
+            if (major) {
+                *major = web_gl_contexts[i].major;
+            }
+            if (minor) {
+                *minor = web_gl_contexts[i].minor;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 typedef struct WebWindowData
 {
     int host;          /* canvas handle, >= 0 */
@@ -280,17 +365,94 @@ void SDLOP_WebGLStringRelease(int context)
     }
 }
 
-void *SDLOP_WebGLMapAlloc(int size)
+/* Blocks for emulated buffer mappings. They are tracked so that a mapping the
+ * app never unmapped (it forgot glUnmapBuffer, or the context went away with
+ * the mapping still live - WebGL has no mapping at all, the runtime copies the
+ * range out and back) does not leak the wasm heap: the blocks of *that* context
+ * are freed when it is destroyed. Blocks belong to the context that allocated
+ * them: another context's live mapping is not this context's to free.
+ *
+ * A flat array, because a program has a handful of live mappings at most
+ * (GLES 3 allows one per buffer object, and real programs hold one or two).
+ * The cost of keeping it small is that it is searched linearly, which is fine
+ * at this size and keeps the allocation out of the hot path - a mapping is one
+ * block and one entry, not a linked-list node. */
+typedef struct SDLOP_WebGLMapBlock
 {
+    void *ptr;
+    int size;
+    int context; /* the runtime context handle that allocated it */
+} SDLOP_WebGLMapBlock;
+
+static SDLOP_WebGLMapBlock *gl_map_blocks;
+static int gl_map_block_count;
+static int gl_map_block_capacity;
+
+void *SDLOP_WebGLMapAlloc(int context, int size)
+{
+    void *ptr;
+
     if (size <= 0) {
         return NULL;
     }
-    return SDL_malloc((size_t)size);
+    if (gl_map_block_count == gl_map_block_capacity) {
+        const int capacity = gl_map_block_capacity ? gl_map_block_capacity * 2 : 8;
+        SDLOP_WebGLMapBlock *blocks = (SDLOP_WebGLMapBlock *)SDL_realloc(
+            gl_map_blocks, (size_t)capacity * sizeof(*blocks));
+        if (!blocks) {
+            return NULL;
+        }
+        gl_map_blocks = blocks;
+        gl_map_block_capacity = capacity;
+    }
+    ptr = SDL_malloc((size_t)size);
+    if (!ptr) {
+        return NULL;
+    }
+    gl_map_blocks[gl_map_block_count].ptr = ptr;
+    gl_map_blocks[gl_map_block_count].size = size;
+    gl_map_blocks[gl_map_block_count].context = context;
+    gl_map_block_count++;
+    return ptr;
 }
 
 void SDLOP_WebGLMapFree(void *ptr)
 {
-    SDL_free(ptr);
+    int i;
+
+    if (!ptr) {
+        return;
+    }
+    for (i = 0; i < gl_map_block_count; i++) {
+        if (gl_map_blocks[i].ptr == ptr) {
+            SDL_free(ptr);
+            gl_map_blocks[i] = gl_map_blocks[gl_map_block_count - 1];
+            gl_map_block_count--;
+            return;
+        }
+    }
+    /* not one of ours, or already freed: nothing to do. Calling SDL_free()
+     * here would be the double free this lookup exists to avoid. */
+}
+
+/* Free the mapping blocks of one (destroyed) context: a mapping that outlived
+ * its glUnmapBuffer() would otherwise pin its bytes for the life of the module.
+ * Only that context's blocks - another context can still be alive and using
+ * its own, and freeing those would hand its glUnmapBuffer() freed heap to copy
+ * back into the buffer. */
+void SDLOP_WebGLMapReleaseAll(int context)
+{
+    int i = 0;
+
+    while (i < gl_map_block_count) {
+        if (gl_map_blocks[i].context == context) {
+            SDL_free(gl_map_blocks[i].ptr);
+            gl_map_blocks[i] = gl_map_blocks[gl_map_block_count - 1];
+            gl_map_block_count--;
+        } else {
+            i++;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -605,6 +767,10 @@ static void web_Quit(SDLop_VideoDevice *device)
     while (sdlop.num_displays > 0) {
         SDLOP_DelDisplay(sdlop.displays[sdlop.num_displays - 1].id, false);
     }
+    SDL_free(web_gl_contexts);
+    web_gl_contexts = NULL;
+    web_gl_context_count = 0;
+    web_gl_context_capacity = 0;
 }
 
 static bool web_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
@@ -672,13 +838,17 @@ static void web_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
         return;
     }
     if (d->gl_context) {
+        web_gl_context_forget((void *)(intptr_t)d->gl_context);
         sdlop_host_gl_destroy(d->gl_context);
         /* the window may go without SDL_GL_DestroyContext(): its GL strings
          * belong to that context and must not outlive it */
         SDLOP_WebGLStringRelease(d->gl_context);
     }
     if (d->sw_context && !d->sw_context_is_app) {
+        /* the software presenter never queries a GL string, but its slots are
+         * context-scoped state like the app's: drop them with the context */
         sdlop_host_gl_destroy(d->sw_context);
+        SDLOP_WebGLStringRelease(d->sw_context);
     }
     const bool was_screen = web_is_screen_window(window);
     sdlop_host_win_destroy(d->host);
@@ -1041,8 +1211,22 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("WebGL make-current failed");
         return NULL;
     }
-    d->gl_context = gl;
+    /* Report the realized version, not the requested one: requesting ES 2.1
+     * still gets WebGL 1 (ES 2.0), and requesting below ES 2.0 still gets
+     * ES 2.0. Storing the request would make SDL_GL_GetAttribute() echo an
+     * attribute the driver never realized. */
+    if (!web_gl_context_remember((void *)(intptr_t)gl,
+                                 webgl_major == 2 ? 3 : 2,
+                                 0)) {
+        /* cannot track the realized version: fail context creation rather
+         * than letting SDL_GL_GetAttribute() fall through to the requested
+         * attributes and report a version the driver never realized. */
+        sdlop_host_gl_destroy(gl);
+        SDL_SetError("WebGL context version tracking failed");
+        return NULL;
+    }
     d->gl_major = major;
+    d->gl_context = gl;
     return (void *)(intptr_t)gl;
 }
 
@@ -1052,6 +1236,39 @@ static void web_GetWindowSizeInPixels(SDLop_VideoDevice *device, SDL_Window *win
 {
     (void)device;
     web_window_pixel_size(window, w, h);
+}
+
+/* SDL_GL_GetAttribute() for the version: report the ES version that really is
+ * current, not the attributes the app last set. The app sets its request before
+ * SDL_GL_CreateContext() and the attributes live on afterwards, so a refused
+ * ES 3.1 request would otherwise be reported as the version in use - which is
+ * exactly the kind of "silent downgrade" that has an app link ES 3 entry
+ * points into a WebGL 1 context. */
+static bool web_GL_GetAttribute(SDLop_VideoDevice *device, SDL_GLAttr attr, int *value)
+{
+    (void)device;
+    int major, minor;
+    if (!value) {
+        return SDL_SetError("NULL value pointer");
+    }
+    switch (attr) {
+    case SDL_GL_CONTEXT_MAJOR_VERSION:
+    case SDL_GL_CONTEXT_MINOR_VERSION:
+        if (web_gl_context_version(SDLOP_GL_CurrentContext(), &major, &minor)) {
+            *value = (attr == SDL_GL_CONTEXT_MAJOR_VERSION) ? major : minor;
+            return true;
+        }
+        return false; /* no context of this driver: the default applies */
+    case SDL_GL_CONTEXT_PROFILE_MASK:
+        if (web_gl_context_version(SDLOP_GL_CurrentContext(), &major, &minor)) {
+            /* WebGL is OpenGL ES, whatever else was asked for */
+            *value = SDL_GL_CONTEXT_PROFILE_ES;
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
 }
 
 static bool web_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *context)
@@ -1075,6 +1292,7 @@ static void web_GL_DeleteContext(SDLop_VideoDevice *device, void *context)
 {
     (void)device;
     int gl = (int)(intptr_t)context;
+    web_gl_context_forget(context);
     sdlop_host_gl_destroy(gl);
     /* the strings of *this* context are not valid any more - the ones another
      * live context handed out still are */
@@ -1098,18 +1316,26 @@ static SDL_FunctionPointer web_GL_GetProcAddress(SDLop_VideoDevice *device, cons
 {
     (void)device;
     if (SDLOP_WebGLProcMajor(proc) >= 3) {
+        /* An ES 3 entry point exists only on a WebGL 2 context. There is no
+         * "probably": with no context current, or one this driver did not
+         * create, the answer is NULL. Handing out a pointer that would quietly
+         * do nothing lets an app believe it linked ES 3 and run its ES 3 path
+         * on a WebGL 1 context - the one failure mode that is impossible to
+         * debug from the app side. */
         const int current = sdlop_host_gl_get_current();
-        if (current) {
-            for (SDL_Window *window = sdlop.windows; window; window = window->next) {
-                WebWindowData *d = (WebWindowData *)window->driverdata;
-                if (d && d->gl_context == current) {
-                    if (d->gl_major < 3) {
-                        return NULL;
-                    }
-                    break;
-                }
+        if (!current) {
+            return NULL;
+        }
+        for (SDL_Window *window = sdlop.windows; window; window = window->next) {
+            WebWindowData *d = (WebWindowData *)window->driverdata;
+            if (d && d->gl_context == current) {
+                /* the software presenter's own context is a WebGL 1 context:
+                 * it answers only while an app context is not current */
+                return d->gl_major >= 3 ? (SDL_FunctionPointer)SDLOP_WebGLGetProcAddress(proc)
+                                        : NULL;
             }
         }
+        return NULL;
     }
     return (SDL_FunctionPointer)SDLOP_WebGLGetProcAddress(proc);
 }
@@ -1154,6 +1380,7 @@ SDLop_VideoDevice SDLop_web_device = {
     .DestroyWindowFramebuffer = web_DestroyWindowFramebuffer,
     .GL_CreateContext = web_GL_CreateContext,
     .GL_MakeCurrent = web_GL_MakeCurrent,
+    .GL_GetAttribute = web_GL_GetAttribute,
     .GL_SwapBuffers = web_GL_SwapBuffers,
     .GL_DeleteContext = web_GL_DeleteContext,
     .GL_GetProcAddress = web_GL_GetProcAddress,

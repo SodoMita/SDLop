@@ -4229,6 +4229,7 @@ SDLop_VideoDevice SDLop_wayland_device = {
     SDLOP_Wayland_GL_GetProcAddressThunk,
     SDLOP_Wayland_GL_SetSwapInterval,
     SDLOP_Wayland_GL_GetSwapInterval,
+    .GL_GetAttribute = NULL,
 
     /* Vulkan (lavapipe) - implemented in sdlop_wayland_vulkan.c */
     SDLOP_Wayland_Vulkan_CreateSurface,

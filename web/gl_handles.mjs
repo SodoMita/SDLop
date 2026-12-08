@@ -42,20 +42,52 @@ export class GLHandles {
         this.released = 0;
     }
 
-    /* A WebGL object (or null) -> the GLuint the C side sees. */
-    intern(object) {
+    /* A WebGL object (or null) -> the GLuint the C side sees.
+
+     * `kind` is the object class ("buffer", "texture", "framebuffer", ...) for
+     * the ones the creator knows, so that glIsBuffer() can tell "this name is a
+     * buffer" from "this name is some other object" without asking a context
+     * that has not realized the object yet. */
+    intern(object, kind) {
         if (object === null || object === undefined || object === 0) {
             return 0;
         }
         const existing = this.byObject.get(object);
         if (existing !== undefined) {
+            const entry = this.byName.get(existing);
+            if (entry && kind && !entry.kind) {
+                entry.kind = kind;
+            }
             return existing;
         }
         const name = ++this.next;
-        this.byName.set(name, { object });
+        this.byName.set(name, { object, kind: kind || null });
         this.byObject.set(object, name);
         this.created++;
         return name;
+    }
+
+    /* The object class a name was created as ("buffer", ...) or null when the
+     * name does not exist or its class is not known. */
+    kindOf(name) {
+        if (!name) {
+            return null;
+        }
+        const entry = this.byName.get(name >>> 0);
+        return entry ? entry.kind || null : null;
+    }
+
+    /* Record (or correct) the class of an existing name. A name that came back
+     * from a query has no creator to say what it is; the first call that hands
+     * it to a method of that class is what tells the registry. */
+    setKind(name, kind) {
+        if (!name || !kind) {
+            return;
+        }
+        const entry = this.byName.get(name >>> 0);
+        if (entry) {
+            entry.kind = kind;
+        }
     }
 
     /* The GLuint the C side sees -> the WebGL object (null for 0/unknown). */
@@ -67,7 +99,9 @@ export class GLHandles {
         return entry ? entry.object : null;
     }
 
-    /* The object was deleted: forget the name. */
+    /* The object was deleted: forget the name. Remember that it existed so
+     * glDelete* can tell "delete again" (silent no-op) from "delete a name
+     * that was never created" (GL_INVALID_VALUE). */
     release(name) {
         if (!name) {
             return;

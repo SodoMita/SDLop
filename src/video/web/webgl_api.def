@@ -39,8 +39,16 @@
 #   intparam         (pname, GLint *)          <- gl.getParameter()
 #   floatparam       (pname, GLfloat *)        <- gl.getParameter()
 #   boolparam        (pname, GLboolean *)      <- gl.getParameter()
-#   gen:n            (n, GLuint *)             <- n fresh object names
-#   deleten          (n, const GLuint *)       <- n object names
+#   norm:4,5         GLboolean arguments: WebGL's IDL types these as boolean, so
+#                    a C truth value (any non-zero, not just 1) is converted to
+#                    a real boolean before crossing the import. WebIDL would
+#                    coerce a number via ToBoolean ("2" becomes true), so this
+#                    is defense in depth - the browser does not reject it.
+#   gen:createX      (n, GLuint *)             <- n fresh object names from
+#                    ctx.createX ("" when X is a list: glGenTextures ->
+#                    createTextures); the method is named in the def, so a new
+#                    glGen* cannot silently fall back to the wrong object kind
+#   deleten:deleteX  (n, const GLuint *)       <- n object names, ctx.deleteX
 #   shadersource     (shader, count, const GLchar *const*, const GLint *)
 #   getlog           (obj, bufsize, GLsizei *, GLchar *)
 #   getsource        (shader, bufsize, GLsizei *, GLchar *)
@@ -77,10 +85,10 @@ glClear|void|GLbitfield mask|plain
 glClearColor|void|GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha|plain
 glClearDepthf|void|GLfloat depth|plain
 glClearStencil|void|GLint s|plain
-glColorMask|void|GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha|plain
+glColorMask|void|GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha|norm:1,2,3,4
 glCullFace|void|GLenum mode|plain
 glDepthFunc|void|GLenum func|plain
-glDepthMask|void|GLboolean flag|plain
+glDepthMask|void|GLboolean flag|norm:1
 glDepthRangef|void|GLfloat zNear, GLfloat zFar|plain
 glDisable|void|GLenum cap|plain
 glEnable|void|GLenum cap|plain
@@ -97,7 +105,7 @@ glIsEnabled|GLboolean|GLenum cap|plain
 glLineWidth|void|GLfloat width|plain
 glPixelStorei|void|GLenum pname, GLint param|plain
 glPolygonOffset|void|GLfloat factor, GLfloat units|plain
-glSampleCoverage|void|GLfloat value, GLboolean invert|plain
+glSampleCoverage|void|GLfloat value, GLboolean invert|norm:2
 glScissor|void|GLint x, GLint y, GLsizei width, GLsizei height|plain
 glStencilFunc|void|GLenum func, GLint ref, GLuint mask|plain
 glStencilFuncSeparate|void|GLenum face, GLenum func, GLint ref, GLuint mask|plain
@@ -113,8 +121,8 @@ glCompressedTexImage2D|void|GLenum target, GLint level, GLenum internalformat, G
 glCompressedTexSubImage2D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void *data|ctexsubimage2d
 glCopyTexImage2D|void|GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border|plain
 glCopyTexSubImage2D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height|plain
-glDeleteTextures|void|GLsizei n, const GLuint *textures|deleten
-glGenTextures|void|GLsizei n, GLuint *textures|gen:n
+glDeleteTextures|void|GLsizei n, const GLuint *textures|deleten:deleteTexture
+glGenTextures|void|GLsizei n, GLuint *textures|gen:createTexture
 glGenerateMipmap|void|GLenum target|plain
 glIsTexture|GLboolean|GLuint texture|plain
 glTexImage2D|void|GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels|teximage2d
@@ -126,8 +134,8 @@ glTexSubImage2D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, G
 glBindBuffer|void|GLenum target, GLuint buffer|plain
 glBufferData|void|GLenum target, GLsizeiptr size, const void *data, GLenum usage|bufferdata
 glBufferSubData|void|GLenum target, GLintptr offset, GLsizeiptr size, const void *data|buffersubdata
-glDeleteBuffers|void|GLsizei n, const GLuint *buffers|deleten
-glGenBuffers|void|GLsizei n, GLuint *buffers|gen:n
+glDeleteBuffers|void|GLsizei n, const GLuint *buffers|deleten:deleteBuffer
+glGenBuffers|void|GLsizei n, GLuint *buffers|gen:createBuffer
 glGetBufferParameteriv|void|GLenum target, GLenum pname, GLint *params|getbufferiv
 glIsBuffer|GLboolean|GLuint buffer|plain
 
@@ -171,7 +179,7 @@ glVertexAttrib3f|void|GLuint index, GLfloat x, GLfloat y, GLfloat z|plain
 glVertexAttrib3fv|void|GLuint index, const GLfloat *v|attribv:3f
 glVertexAttrib4f|void|GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w|plain
 glVertexAttrib4fv|void|GLuint index, const GLfloat *v|attribv:4f
-glVertexAttribPointer|void|GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer|plain
+glVertexAttribPointer|void|GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer|norm:4
 glUniform1f|void|GLint location, GLfloat x|plain
 glUniform1fv|void|GLint location, GLsizei count, const GLfloat *value|uniformv:1f
 glUniform1i|void|GLint location, GLint x|plain
@@ -200,12 +208,12 @@ glDrawElements|void|GLenum mode, GLsizei count, GLenum type, const void *indices
 glBindFramebuffer|void|GLenum target, GLuint framebuffer|plain
 glBindRenderbuffer|void|GLenum target, GLuint renderbuffer|plain
 glCheckFramebufferStatus|GLenum|GLenum target|plain
-glDeleteFramebuffers|void|GLsizei n, const GLuint *framebuffers|deleten
-glDeleteRenderbuffers|void|GLsizei n, const GLuint *renderbuffers|deleten
+glDeleteFramebuffers|void|GLsizei n, const GLuint *framebuffers|deleten:deleteFramebuffer
+glDeleteRenderbuffers|void|GLsizei n, const GLuint *renderbuffers|deleten:deleteRenderbuffer
 glFramebufferRenderbuffer|void|GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer|plain
 glFramebufferTexture2D|void|GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level|plain
-glGenFramebuffers|void|GLsizei n, GLuint *framebuffers|gen:n
-glGenRenderbuffers|void|GLsizei n, GLuint *renderbuffers|gen:n
+glGenFramebuffers|void|GLsizei n, GLuint *framebuffers|gen:createFramebuffer
+glGenRenderbuffers|void|GLsizei n, GLuint *renderbuffers|gen:createRenderbuffer
 glGetFramebufferAttachmentParameteriv|void|GLenum target, GLenum attachment, GLenum pname, GLint *params|getfbattachiv
 glGetRenderbufferParameteriv|void|GLenum target, GLenum pname, GLint *params|getrenderbufiv
 glIsFramebuffer|GLboolean|GLuint framebuffer|plain
@@ -217,9 +225,15 @@ glRenderbufferStorage|void|GLenum target, GLenum internalformat, GLsizei width, 
 # ES 3 contexts are requested with SDL_GL_CONTEXT_MAJOR_VERSION >= 3. These
 # entry points map to WebGL 2 APIs. They are not a substitute for the ES 2 API
 # level check: WebGL 1 methods missing at runtime are reported once by name.
+#
+# The marker below states the API level of every entry point that follows it,
+# which is what SDL_GL_GetProcAddress() gates on (an ES 3 entry point is not
+# handed out while a WebGL 1 context is current). It is data, not prose: moving
+# or rewording a section header cannot change it.
+# webgl-level: 3
 glBindVertexArray|void|GLuint array|plain
-glDeleteVertexArrays|void|GLsizei n, const GLuint *arrays|deleten
-glGenVertexArrays|void|GLsizei n, GLuint *arrays|gen:n
+glDeleteVertexArrays|void|GLsizei n, const GLuint *arrays|deleten:deleteVertexArray
+glGenVertexArrays|void|GLsizei n, GLuint *arrays|gen:createVertexArray
 glIsVertexArray|GLboolean|GLuint array|plain
 glTexImage3D|void|GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void *pixels|teximage3d
 glTexSubImage3D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void *pixels|texsubimage3d
@@ -268,8 +282,8 @@ glTexParameteriv|void|GLenum target, GLenum pname, const GLint *params|texparam:
 glDrawRangeElements|void|GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices|drawrangeelements
 glCompressedTexImage3D|void|GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const void *data|cteximage3d
 glCompressedTexSubImage3D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void *data|ctexsubimage3d
-glGenQueries|void|GLsizei n, GLuint *ids|gen:n
-glDeleteQueries|void|GLsizei n, const GLuint *ids|deleten
+glGenQueries|void|GLsizei n, GLuint *ids|gen:createQuery
+glDeleteQueries|void|GLsizei n, const GLuint *ids|deleten:deleteQuery
 glIsQuery|GLboolean|GLuint id|plain
 glBeginQuery|void|GLenum target, GLuint id|plain
 glEndQuery|void|GLenum target|plain
@@ -307,11 +321,10 @@ glClientWaitSync|GLenum|GLsync sync, GLbitfield flags, GLuint64 timeout|clientwa
 glWaitSync|void|GLsync sync, GLbitfield flags, GLuint64 timeout|waitsync
 glGetInteger64v|void|GLenum pname, GLint64 *data|getint64
 glGetInteger64i_v|void|GLenum target, GLuint index, GLint64 *data|getint64i
-glGetBooleani_v|void|GLenum target, GLuint index, GLboolean *data|boolparami
 glGetSynciv|void|GLsync sync, GLenum pname, GLsizei count, GLsizei *length, GLint *values|getsynciv
 glGetBufferParameteri64v|void|GLenum target, GLenum pname, GLint64 *params|getbufferparam64
-glGenSamplers|void|GLsizei count, GLuint *samplers|gen:n
-glDeleteSamplers|void|GLsizei count, const GLuint *samplers|deleten
+glGenSamplers|void|GLsizei count, GLuint *samplers|gen:createSampler
+glDeleteSamplers|void|GLsizei count, const GLuint *samplers|deleten:deleteSampler
 glIsSampler|GLboolean|GLuint sampler|plain
 glBindSampler|void|GLuint unit, GLuint sampler|plain
 glSamplerParameteri|void|GLuint sampler, GLenum pname, GLint param|plain
@@ -322,8 +335,8 @@ glGetSamplerParameteriv|void|GLuint sampler, GLenum pname, GLint *params|getsamp
 glGetSamplerParameterfv|void|GLuint sampler, GLenum pname, GLfloat *params|getsamplerparam:f
 glVertexAttribDivisor|void|GLuint index, GLuint divisor|plain
 glBindTransformFeedback|void|GLenum target, GLuint id|plain
-glDeleteTransformFeedbacks|void|GLsizei n, const GLuint *ids|deleten
-glGenTransformFeedbacks|void|GLsizei n, GLuint *ids|gen:n
+glDeleteTransformFeedbacks|void|GLsizei n, const GLuint *ids|deleten:deleteTransformFeedback
+glGenTransformFeedbacks|void|GLsizei n, GLuint *ids|gen:createTransformFeedback
 glIsTransformFeedback|GLboolean|GLuint id|plain
 glPauseTransformFeedback|void||plain
 glResumeTransformFeedback|void||plain

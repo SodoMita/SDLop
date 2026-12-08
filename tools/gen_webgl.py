@@ -27,6 +27,7 @@ anything (used by CI so a stale generated file cannot be committed).
 """
 
 import os
+import re
 import sys
 
 # GL types used by the entry points. Kept here (instead of pulling in a
@@ -145,6 +146,27 @@ HANDLE_ARG_NAMES = {
     "id",
 }
 
+# The object class each of those names carries, i.e. what the WebGL method's
+# IDL says the argument has to be. A name of the wrong class is a GL error, not
+# a call: WebGL answers `glBindBuffer(GL_ARRAY_BUFFER, <a program>)` with a
+# WebIDL TypeError, which escapes the wasm import and aborts the module, where
+# GL says GL_INVALID_OPERATION. `None` means "do not check" (a name whose class
+# is only known at run time).
+HANDLE_ARG_CLASSES = {
+    "program": "program",
+    "shader": "shader",
+    "buffer": "buffer",
+    "texture": "texture",
+    "framebuffer": "framebuffer",
+    "renderbuffer": "renderbuffer",
+    "vertexarray": "vertexarray",
+    "array": "vertexarray",
+    "sync": "sync",
+    "transformfeedback": "transformfeedback",
+    "query": "query",
+    "sampler": "sampler",
+}
+
 # Entry points whose *return value* is an object name. `glCreateX()` returns a
 # fresh WebGL object (0 on failure) and glGetUniformLocation() returns a
 # WebGLUniformLocation object (-1 when the name is not a uniform).
@@ -182,8 +204,52 @@ def handle_args(fn):
     return args
 
 
+def handle_arg_class(fn_name, arg_name):
+    """The object class a handle argument has to be, or None.
+
+    `id` is the one ambiguous parameter name in the API: it is a query object in
+    the query calls and a transform feedback in the glBind/glIs pair, so the
+    entry point's name decides. Everything else is unambiguous.
+
+    Two things are deliberately not checked:
+
+    * A uniform `location` is a GLint, not a name. -1 means "no such uniform",
+      WebGL takes an arbitrary WebGLUniformLocation or null, and a location
+      value can collide numerically with an unrelated object name, so a class
+      lookup would reject correct calls.
+    * glIs*() is defined to answer FALSE for a name that is not of its type, and
+      glDelete*() ignores such a name: neither is a GL error, so neither gets
+      the check.
+    """
+    if fn_name.startswith("glIs") or fn_name.startswith("glDelete"):
+        return None
+    if arg_name == "id":
+        if "Query" in fn_name:
+            return "query"
+        if "TransformFeedback" in fn_name:
+            return "transformfeedback"
+        return None
+    return HANDLE_ARG_CLASSES.get(arg_name)
+
+
+def handle_arg_classes(fn):
+    """{position: class} for the handle arguments whose class is known."""
+    classes = {}
+    for i, (name, type_) in enumerate(zip(arg_names(fn), arg_types(fn))):
+        if name not in HANDLE_ARG_NAMES:
+            continue
+        if type_ in ("GLuint", "GLsync") or (type_ == "GLint" and name == "location"):
+            cls = handle_arg_class(fn["name"], name)
+            if cls:
+                classes[i] = cls
+    return classes
+
+
 def kind_name(kind):
     return kind.split(":", 1)[0]
+
+
+LEVEL_MARKER = "# webgl-level:"
 
 
 def parse(path):
@@ -192,8 +258,16 @@ def parse(path):
     major = 2
     for lineno, raw in enumerate(open(path), 1):
         line = raw.strip()
-        if line.startswith("# --- WebGL 2"):
-            major = 3
+        # The API level of everything below this marker. It used to key off the
+        # wording of a section header ("# --- WebGL 2 ..."), so rewording that
+        # comment silently dropped the ES3 gate on every entry point below it.
+        if line.startswith(LEVEL_MARKER):
+            value = line[len(LEVEL_MARKER):].strip()
+            if value not in ("2", "3"):
+                raise SystemExit("%s:%d: %s expects 2 or 3, not %r"
+                                 % (path, lineno, LEVEL_MARKER, value))
+            major = int(value)
+            continue
         if not line or line.startswith("#"):
             continue
         parts = [p.strip() for p in line.split("|")]
@@ -307,22 +381,55 @@ def gen_source(fns):
 
 def gen_module(fns):
     out = [HEADER_COMMENT]
-    out.append("// [{ name, kind, handles, ret }] - the JS dispatcher (web/sdlop.mjs)\n")
-    out.append("// forwards each entry point to the current WebGL context: `kind` names the\n")
-    out.append("// pointer-marshalling rule, `handles` lists the arguments that carry a GL\n")
-    out.append("// object name (translated to the WebGL object by web/gl_handles.mjs) and\n")
-    out.append("// `ret: \"handle\"` means the result is such a name too.\n")
+    out.append("// [{ name, kind, handles, classes, ret }] - the JS dispatcher\n")
+    out.append("// (web/sdlop.mjs) forwards each entry point to the current WebGL\n")
+    out.append("// context: `kind` names the pointer-marshalling rule, `handles` lists the\n")
+    out.append("// arguments that carry a GL object name (translated to the WebGL object by\n")
+    out.append("// web/gl_handles.mjs), `classes` says which class each of those has to be\n")
+    out.append("// and `ret: \"handle\"` means the result is such a name too.\n")
     out.append("export const glEntryPoints = [\n")
     for fn in fns:
         handles = handle_args(fn)
         extra = ""
         if handles:
             extra += ", handles: [%s]" % ", ".join(str(i) for i in handles)
+            classes = handle_arg_classes(fn)
+            if classes:
+                extra += ", classes: { %s }" % ", ".join(
+                    "%d: \"%s\"" % (i, classes[i]) for i in sorted(classes))
         if kind_name(fn["kind"]) in HANDLE_RETURNING_KINDS:
             extra += ", ret: \"handle\""
         out.append('  { name: "%s", kind: "%s"%s },\n' % (fn["name"], fn["kind"], extra))
     out.append("];\n")
     return "".join(out)
+
+
+def check_kinds(fns, runtime_path):
+    """Every kind the def uses must have a case in the JS dispatcher.
+
+    A kind the dispatcher does not implement used to fall through to its
+    `default:` arm, i.e. a GL call that returns success and does nothing. The
+    runtime refuses such a glue file when it loads (GL_DISPATCH_KINDS), and
+    this is the same check at generation time, where the error names the entry
+    point. The kind names are read from the dispatcher itself, so the two lists
+    cannot drift: web/sdlop.mjs is the list.
+    """
+    try:
+        text = open(runtime_path).read()
+    except OSError:
+        return []  # a build tree without the runtime: nothing to compare against
+    match = re.search(r"GL_DISPATCH_KINDS = Object\.freeze\(\[(.*?)\]\)", text, re.S)
+    if not match:
+        raise SystemExit("%s: no GL_DISPATCH_KINDS list to check the def against"
+                         % runtime_path)
+    known = set(re.findall(r'"([a-z0-9]+)"', match.group(1)))
+    unknown = []
+    for fn in fns:
+        kind = kind_name(fn["kind"])
+        if kind not in known:
+            unknown.append("%s: kind %r has no marshalling case in %s"
+                           % (fn["name"], kind, runtime_path))
+    return unknown
 
 
 def main(argv):
@@ -332,6 +439,11 @@ def main(argv):
     src = argv[1]
     outdir = argv[2]
     fns = parse(src)
+    runtime = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "web", "sdlop.mjs")
+    unknown = check_kinds(fns, runtime)
+    if unknown:
+        raise SystemExit("\n".join(unknown))
     outputs = {
         "webgl_glue.h": gen_header(fns),
         "webgl_glue.c": gen_source(fns),
