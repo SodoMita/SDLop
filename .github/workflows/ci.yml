@@ -338,7 +338,15 @@ jobs:
           # Ninja now, so read the generated build files: /GL is what MSVC
           # emits for INTERPROCEDURAL_OPTIMIZATION, and its absence on a
           # Release+LTO build means the switch silently did nothing.
-          n=$(grep -rl "/GL" build/CMakeFiles/*.dir/flags.make build/build.ninja 2>/dev/null | wc -l)
+          #
+          # `|| true` matters: under Ninja there are no *.dir/flags.make files,
+          # and bash leaves an unmatched glob as a literal path, so grep exits 2
+          # on "No such file" - which set -e -o pipefail turns into a failed
+          # step on a build that was actually fine. Confirmed by the Release and
+          # Debug rows failing here while Build succeeded.
+          files=$(find build -name 'build.ninja' -o -name 'flags.make' 2>/dev/null || true)
+          echo "build files inspected: ${files:-<none>}"
+          n=$(grep -rl "/GL" $files 2>/dev/null | wc -l || true)
           echo "projects carrying /GL: $n"
           if [ "${{ matrix.lto }}" = "ON" ] && [ "$n" -eq 0 ]; then
             echo "::error::SDLOP_LTO=ON but no /GL in any generated project"; exit 1
