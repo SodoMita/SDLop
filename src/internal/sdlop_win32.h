@@ -121,6 +121,10 @@ int unsetenv(const char *name);
 void qsort_r(void *base, size_t nmemb, size_t size,
              int (*compar)(const void *, const void *, void *), void *arg);
 
+/* <libgen.h> spellings (POSIX semantics: may modify the argument) */
+char *basename(char *path);
+char *dirname(char *path);
+
 /* <unistd.h> spellings */
 char *strdup(const char *s);
 int unlink(const char *path);

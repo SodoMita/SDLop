@@ -365,4 +365,48 @@ BOOL SDLOP_GetDpiForMonitor(HMONITOR monitor, UINT dpiType, UINT *dpiX, UINT *dp
     return get_dpi_for_monitor_fn(monitor, dpiType, dpiX, dpiY) == S_OK;
 }
 
+/* libgen basename/dirname, POSIX semantics: they may modify their argument and
+ * may return a pointer into it, so callers must pass writable storage and not
+ * rely on the pointer outliving it. Used by the portal dialog path, which is
+ * compiled on Windows even though the D-Bus stub makes it unreachable at
+ * runtime - it still has to link. */
+char *basename(char *path)
+{
+    static char dot[] = ".";
+    char *slash;
+    if (!path || !*path) {
+        return dot;
+    }
+    /* strip trailing slashes, but not the root "/" */
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+    slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+char *dirname(char *path)
+{
+    static char dot[] = ".";
+    static char root[] = "/";
+    char *slash;
+    if (!path || !*path) {
+        return dot;
+    }
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+    slash = strrchr(path, '/');
+    if (!slash) {
+        return dot;
+    }
+    if (slash == path) {
+        return root;
+    }
+    *slash = '\0';
+    return path;
+}
+
 #endif /* _WIN32 */
