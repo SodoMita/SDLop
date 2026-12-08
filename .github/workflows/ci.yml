@@ -74,6 +74,11 @@ jobs:
       - name: Build SDL 3.4.20 reference (abi_check, api_subset_check, surface_diff)
         if: steps.sdl3ref.outputs.cache-hit != 'true'
         run: |
+          # rm -rf first: a restore-key hit can restore a *partial* tree from an
+          # older key (that is what restore-keys are for), and `git clone` then
+          # dies with "destination path already exists and is not an empty
+          # directory". Rebuilding from scratch is always correct.
+          rm -rf /tmp/sdl3-ref /tmp/sdl3-ref-build
           git clone -q --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL /tmp/sdl3-ref
           # headless core library only: pixels/surfaces/blitters are what the
           # differential test compares; every optional subsystem is off
@@ -201,6 +206,8 @@ jobs:
       - name: Build SDL 3.4.20 reference DLL (api_subset_check)
         if: steps.sdl3ref.outputs.cache-hit != 'true'
         run: |
+          # See the linux job: a restore-key hit restores a partial tree.
+          rm -rf /tmp/sdl3-ref-win /tmp/sdl3-ref-win-build
           echo "mingw toolchain present: $(x86_64-w64-mingw32-gcc --version | head -1)"
           echo "wine present: $(wine --version 2>/dev/null || echo MISSING)"
           git clone -q --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL /tmp/sdl3-ref-win
@@ -630,7 +637,7 @@ jobs:
                 libxcb-randr0-dev libxcb-render0-dev libxcb-xfixes0-dev \
                 libxcb-sync-dev libxcb-shape0-dev libxcb-xtest0-dev \
                 libx11-6 libxcb-imdkit-dev xkb-data libx11-data x11-xkb-utils \
-                xvfb xauth
+                xvfb xauth"
               ;;
           esac
 
