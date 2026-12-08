@@ -27,29 +27,38 @@ static bool win32_test_interactive_desktop(void)
     return (SDLOP_USEROBJECT_FLAGS(flags) & WSF_VISIBLE) != 0;
 }
 
-/* Can this desktop give a window the foreground?
+/* Can this desktop focus a window at all?
  *
- * This is the precondition the driver itself needs: WM_SETCURSOR only arrives
- * while the desktop tracks a window as active, and SetCapture is dropped for a
- * window the desktop never activates. So "did SetForegroundWindow take" is
- * exactly the question "will the cursor and capture tests mean anything here".
+ * The precondition the driver itself uses: win32_ShowCursor() returns early
+ * when neither keyboard_focus nor mouse_focus is set, because there is no
+ * window of ours to install a cursor on. So "did the library get focus" is
+ * exactly the question "would a cursor or capture assertion mean anything
+ * here".
  *
- * GitHub's windows-latest is Session 0 with no interactive input desktop:
- * there is a mouse, SetCursor() works in isolation, and yet no window ever
- * becomes active - so the driver never receives WM_SETCURSOR and every cursor
- * assertion reads the untouched desktop cursor. */
-static bool win32_test_can_foreground(HWND hwnd)
+ * GetForegroundWindow() is not a substitute. GitHub's windows-latest runs in
+ * Session 0, where it happily returns a handle while no window is really
+ * active - the library never sees the focus messages, every cursor call is a
+ * no-op, and the test reads an untouched desktop cursor. Ask the library.
+ *
+ * Tries to claim the foreground first, since focus is ambient and another
+ * test's window may own it when ctest runs in parallel. */
+static bool win32_test_can_focus(SDL_Window *window, HWND hwnd)
 {
     int tries;
-    if (!hwnd) {
+    if (!window) {
         return false;
     }
-    for (tries = 0; tries < 50 && GetForegroundWindow() != hwnd; tries++) {
-        SetForegroundWindow(hwnd);
+    for (tries = 0; tries < 50; tries++) {
         SDL_PumpEvents();
+        if (SDL_GetKeyboardFocus() == window || SDL_GetMouseFocus() == window) {
+            return true;
+        }
+        if (hwnd) {
+            SetForegroundWindow(hwnd);
+        }
         SDL_Delay(10);
     }
-    return GetForegroundWindow() == hwnd;
+    return false;
 }
 
 #endif /* SDLOP_WIN32_TESTENV_H */
