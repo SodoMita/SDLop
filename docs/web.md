@@ -89,6 +89,21 @@ desktop.
   `glBindTexture`/`glUseProgram`/... get it back. `0` is never handed out: it
   means "no object", like GL. A name only resolves in the context that issued
   it.
+* **Generated names are reserved, not objects.** ES: the names `glGen*` returns
+  "acquire state and type only when they are first bound", so `glIsBuffer()`
+  answers false for a fresh name and true from the first *successful* bind on.
+  A bind that the context rejects (`glBindBuffer(0xDEAD, name)` is
+  `GL_INVALID_ENUM` and binds nothing) does not realize the name either.
+* **One class per name.** A name carries the class its creator gave it
+  (`buffer`, `texture`, `vertexarray`, ...). Handing it to a call of another
+  class is `GL_INVALID_OPERATION` and nothing reaches WebGL - a wrong WebIDL
+  type would throw a `TypeError` through the wasm import and abort the module.
+  Object-valued queries (`GL_ARRAY_BUFFER_BINDING`, `GL_CURRENT_PROGRAM`,
+  `GL_VERTEX_ARRAY_BINDING`, a framebuffer attachment name, ...) return the name
+  of the object they find, classified with the same vocabulary the generated
+  glue uses, so a name that came back from a query answers its own `glIs*()`
+  and reaches its own deleter. An object whose class cannot be determined is a
+  `GL_INVALID_OPERATION` for that query rather than a name nothing can use.
 * **Deferred deletion.** `glDeleteShader()` and `glDeleteProgram()` do not end
   the object while GL keeps it alive: an attached shader and the current program
   stay valid (and keep rendering) until they are detached / no longer current.
@@ -106,7 +121,8 @@ desktop.
   `GL_BUFFER_MAP_OFFSET` answered from the emulation), and drawing from a mapped
   buffer raises `GL_INVALID_OPERATION` as GL requires. Deleting a mapped buffer
   (`glDeleteBuffers`) implicitly unmaps it and frees its mapping block, so the
-  block can be reused by another buffer.
+  block can be reused by another buffer - ES 3.0 2.10.3.1, "Buffers are
+  implicitly unmapped as a side effect of deletion", and it reports no error.
 * **Pixel transfers.** The typed array offered to WebGL is sized from the
   ES pixel-store layout (alignment, row length, row/pixel skips, and for 3D
   uploads image height/image skips) and uses the array class the type demands -
@@ -149,9 +165,13 @@ stays legal: it is the "nothing to do" form GL defines.
 
 Object names get one more GL-compatibility rule: `glIsBuffer()` and friends
 answer from the name registry, with the object class the name was created as.
-WebGL only realizes an object when it is first used, so it answers `false` for
-a name `glGenBuffers()` has just handed out - GL says that name *is* a buffer,
-and code that checks before binding it would take the wrong branch.
+WebGL only realizes an object when it is first *bound*, so it answers `false`
+for a name `glGenBuffers()` has just handed out - and so does this bridge,
+because that is the ES rule too ("they acquire state and type only when they
+are first bound"). The registry's answer and the browser's therefore agree, and
+the name answers `true` from the first successful bind on. A `glCreate*()` name
+(`glCreateShader`, `glCreateProgram`) is an object from the moment it is
+returned, also as in ES.
 
 ## Software-framebuffer windows
 

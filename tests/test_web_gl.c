@@ -1390,6 +1390,37 @@ int main(void)
                 if (mapped) CHECK(unmap(GL_ARRAY_BUFFER), "read-only mapping unmaps successfully");
             }
             gl.DeleteBuffers(1, &map_buffer);
+
+            /* ES 3.0 2.10.3.1: "Buffers are implicitly unmapped as a side effect
+             * of deletion (i.e. calling DeleteBuffers or BufferData)". So
+             * deleting a mapped buffer is legal - it unmaps first - and it must
+             * not report GL_INVALID_OPERATION or leave the emulated mapping (and
+             * its wasm block) behind. */
+            GLuint mapped_deleted = 0;
+            gl.GenBuffers(1, &mapped_deleted);
+            gl.BindBuffer(GL_ARRAY_BUFFER, mapped_deleted);
+            gl.BufferData(GL_ARRAY_BUFFER, sizeof(initial), initial, GL_STATIC_DRAW);
+            unsigned char *doomed = (unsigned char *)map_range(
+                GL_ARRAY_BUFFER, 0, sizeof(initial), GL_MAP_WRITE_BIT);
+            CHECK(doomed != NULL, "a second buffer maps for the delete test");
+            /* drain any error the earlier checks may have left behind */
+            while (gl.GetError() != GL_NO_ERROR) { /* clear */ }
+            gl.DeleteBuffers(1, &mapped_deleted);
+            CHECK(gl.GetError() == GL_NO_ERROR,
+                  "deleting a mapped buffer is legal (implicit unmap), not GL_INVALID_OPERATION");
+            CHECK(!gl.IsBuffer(mapped_deleted),
+                  "the deleted mapped buffer's name is gone");
+            /* map the same size again: the freed block is available, and a new
+             * mapping must not alias the deleted one */
+            gl.GenBuffers(1, &mapped_deleted);
+            gl.BindBuffer(GL_ARRAY_BUFFER, mapped_deleted);
+            gl.BufferData(GL_ARRAY_BUFFER, sizeof(initial), initial, GL_STATIC_DRAW);
+            unsigned char *reused = (unsigned char *)map_range(
+                GL_ARRAY_BUFFER, 0, sizeof(initial), GL_MAP_WRITE_BIT);
+            CHECK(reused != NULL, "the mapping block is reusable after the delete");
+            if (reused) CHECK(unmap(GL_ARRAY_BUFFER), "the new mapping unmaps cleanly");
+            gl.DeleteBuffers(1, &mapped_deleted);
+            /* a buffer name that was never generated is still an error */
             gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
         }
     }
@@ -2040,13 +2071,16 @@ int main(void)
     gl.GenFramebuffers(1, &fbo);
     gl.GenRenderbuffers(1, &rbo);
     CHECK(fbo != 0 && rbo != 0, "framebuffer/renderbuffer names %u/%u", (unsigned)fbo, (unsigned)rbo);
-    /* A name glGen* just handed out IS that object, before it is bound or used
-     * (GL 3.0 "Object Management": the name exists the moment it is returned,
-     * and a WebGL context only realizes its backend on first use). */
-    CHECK(gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
-          "a fresh glGenFramebuffers name is a framebuffer and nothing else");
-    CHECK(gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
-          "a fresh glGenRenderbuffers name is a renderbuffer and nothing else");
+    /* ES 2.0/3.0 glGenBuffers (and every other glGen*): the names are "marked
+     * as used, for the purposes of glGenBuffers only, but they acquire state
+     * and type only when they are first bound". So a fresh name is NOT an
+     * object yet - glIsFramebuffer()/glIsRenderbuffer() answer GL_FALSE for it
+     * until the first bind realizes it. The two checks below the binds assert
+     * the other half of that rule. */
+    CHECK(!gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
+          "a fresh glGenFramebuffers name is not yet a framebuffer");
+    CHECK(!gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
+          "a fresh glGenRenderbuffers name is not yet a renderbuffer");
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
     gl.BindRenderbuffer(GL_RENDERBUFFER, rbo);

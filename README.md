@@ -1188,11 +1188,13 @@ Notes:
   by every setter - the scalar `glUniform1f/2f/3f/4f` and `glUniform1i/2i/3i/4i`
   as well as the `*v` and matrix ones - without raising a GL error, as GL says,
   so the app's next real error is reported on the very next `glGetError()`;
-* a zero or stale object name is `GL_INVALID_VALUE` and the call does nothing,
-  as GL says - it is not handed to WebGL, where passing `null` for a program or
-  shader throws a `TypeError` that would take the whole module (the page) down.
-  `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
-  `glUseProgram(0)` still unbind;
+* an object name that names nothing is never handed to WebGL, where passing
+  `null` for a program or shader throws a `TypeError` that would take the whole
+  module (the page) down. The error follows GL: `0` is not an error at all
+  (`glBind*(.., 0)` and `glUseProgram(0)` unbind, `glDelete*(0)` does nothing),
+  a name that was issued and then deleted is silently ignored by the deleters
+  and answered `false` by `glIs*`, and a name that was never issued - or is a
+  live object of another class - is `GL_INVALID_VALUE`;
 * every pointer and count the C side passes is checked against wasm memory
   before it becomes a typed-array view, and every view is clamped. A bad
   pointer, an overflowed size, a NaN or negative count, a string without a
@@ -1212,8 +1214,11 @@ Notes:
   would coerce a number via `ToBoolean` anyway, so this is defense in depth,
   not something WebGL itself rejects. `glIsBuffer()` and the
   other identity queries answer from the object-name registry with the class
-  the name was created as, because WebGL answers `false` for a name that has
-  not been used yet and GL does not;
+  the name was created as: a `glGen*` name is reserved but not an object until
+  its first *successful* bind (ES: names "acquire state and type only when they
+  are first bound"), a `glCreate*` name is an object immediately, and a name
+  handed to a call of another class is `GL_INVALID_OPERATION` instead of a
+  WebIDL `TypeError` through the wasm import;
 * `glActiveTexture` selects the unit it is given. The generated table used to
   translate its parameter as an object name (the parameter is *called*
   `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing

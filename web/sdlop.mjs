@@ -28,7 +28,7 @@
 */
 
 import { glEntryPoints } from "./webgl_glue.mjs";
-import { GLHandles, GLLifecycle } from "./gl_handles.mjs";
+import { GLHandles, GLLifecycle, glClassOfObject } from "./gl_handles.mjs";
 import { SDLopWebGPU } from "./webgpu.mjs";
 
 /* SDL_SENSOR_ACCEL reports m/s^2 with the gravity part at exactly this
@@ -1679,22 +1679,30 @@ export class SDLopHost {
         /* Derive the object class from a WebGL object so that names handed out
          * for query results (bindings, attachments, ...) are tagged rather
          * than kindless - kindless names would reach WebGL's delete*() as the
-         * wrong object type and throw a WebIDL TypeError. `constructor.name`
-         * covers real WebGL objects; mock objects carry `__glObject`. */
-        const objectKindOf = (value) => {
-            if (value && typeof value === "object") {
-                if (value.__glObject) return String(value.__glObject);
-                const ctor = value.constructor && value.constructor.name;
-                if (ctor) {
-                    const m = /^WebGL(\w+)$/.exec(ctor);
-                    if (m) return m[1].toLowerCase();
-                }
-            }
-            return null;
-        };
+         * wrong object type and throw a WebIDL TypeError.
+         *
+         * The class has to be spelled the way the glue spells it
+         * ("vertexarray", not WebGLVertexArrayObject's "vertexarrayobject"):
+         * glIs*() and the delete guards compare against `classes`, so a name
+         * with an off-vocabulary class answers false to its own glIs*() and is
+         * skipped by its own deleter. glClassOfObject() is the one map from
+         * WebGL interface names to that vocabulary. */
+        const objectKindOf = (value) => glClassOfObject(value);
         const numeric = (value) => {
             if (value && typeof value === "object" && typeof value.length !== "number") {
-                return registry.intern(value, objectKindOf(value));
+                /* A WebGL object in a numeric slot (glGetFramebufferAttachmentParameter's
+                 * GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, a binding query): the C
+                 * side gets the object's GL name. An object whose class cannot be
+                 * named gets no name at all - a handle that no glIs*() recognises
+                 * and no deleter may safely receive is worse than none, and it
+                 * would be indistinguishable from a real name. GL_INVALID_OPERATION
+                 * is the error for a query the implementation cannot answer. */
+                const kind = objectKindOf(value);
+                if (!kind) {
+                    rendering.error ||= GL_INVALID_OPERATION;
+                    return 0;
+                }
+                return registry.intern(value, kind);
             }
             if (typeof value === "boolean") {
                 return value ? 1 : 0;
@@ -1764,6 +1772,63 @@ export class SDLopHost {
                 return true;
             }
             return false;
+        };
+        /* Does this glBind*() call name a target the GLES spec accepts?
+         *
+         * This matters for reserved glGen* names: a bind realizes the name as
+         * an object, and only a bind that really happened may do that.
+         * glBindBuffer(0xDEAD, name) is GL_INVALID_ENUM and binds nothing, so
+         * the name has to stay reserved (glIsBuffer keeps answering false).
+         *
+         * The target sets are the ES 2.0/3.0 ones; a target that is not in here
+         * is treated as invalid, which is the fail-safe direction (the name
+         * stays reserved instead of becoming an object no bind created). WebGL
+         * answers GL_INVALID_ENUM for these anyway, so nothing is swallowed:
+         * the call still reaches the context, which owns the error state.
+         *
+         * Only called when a reserved name is about to be realized, i.e. once
+         * per generated name - never on the ordinary glBind*() path. */
+        const bindTargetValid = () => {
+            const target = rawNames ? rawNames[0] : 0;
+            switch (name) {
+            case "glBindBuffer":
+            case "glBindBufferBase":
+            case "glBindBufferRange":
+                /* GL_ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, and the ES 3 targets
+                 * (COPY_*, PIXEL_PACK/UNPACK, TRANSFORM_FEEDBACK, UNIFORM) */
+                return [0x8892, 0x8893, 0x8F36, 0x8F37, 0x88EB, 0x88EC,
+                        0x8C8E, 0x8A11].includes(target);
+            case "glBindTexture":
+                /* TEXTURE_2D, TEXTURE_CUBE_MAP, and the ES 3 3D/array targets */
+                return [0x0DE1, 0x8513, 0x8C1A, 0x806F, 0x851C].includes(target);
+            case "glBindFramebuffer":
+                return target === 0x8D40 /* FRAMEBUFFER */ ||
+                       target === 0x8CA9 /* DRAW_FRAMEBUFFER */ ||
+                       target === 0x8CA8 /* READ_FRAMEBUFFER */;
+            case "glBindRenderbuffer":
+                return target === 0x8D41; /* RENDERBUFFER */
+            case "glBindSampler": {
+                /* (unit, sampler): the first argument is a texture unit, whose
+                 * valid range only the context knows. A limit the context cannot
+                 * report (0/NaN) is treated as "no information" rather than as
+                 * "nothing is valid" - otherwise a texture unit 0 would stop
+                 * realizing names on a context that simply did not answer. */
+                const limit = Number(ctx.getParameter(0x8B4D /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */));
+                const usable = Number.isFinite(limit) && limit > 0;
+                return Number.isInteger(target) && target >= 0 && (!usable || target < limit);
+            }
+            case "glBindTransformFeedback":
+                return target === 0x8E22; /* TRANSFORM_FEEDBACK */
+            case "glBeginQuery":
+                /* the ES 3 query targets */
+                return [0x8914 /* ANY_SAMPLES_PASSED */,
+                        0x8C2F /* ANY_SAMPLES_PASSED_CONSERVATIVE */,
+                        0x8C87 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */,
+                        0x88BF /* TIME_ELAPSED */].includes(target);
+            default:
+                /* glBindVertexArray / glBindAttribLocation name no target */
+                return true;
+            }
         };
         const pixelSource = (target, pointer, byteLength, type) => {
             if (boundBuffer(target)) return pointer >>> 0;
@@ -1848,8 +1913,15 @@ export class SDLopHost {
                 /* the one deleter that takes a single handle instead of
                  * (count, names). The name has to leave the registry, or
                  * glIsSync() would keep answering true for an object WebGL has
-                 * already dropped (and the name would pin the object); 0 and
-                 * names that never existed are ignored, like every glDelete*.
+                 * already dropped (and the name would pin the object).
+                 *
+                 * What each input gets, per GLES 3.0 (glDeleteSync):
+                 *   0                  silently ignored, like every glDelete*
+                 *   a live sync        released, deleteSync() called
+                 *   already released   silent no-op (re-deleting, GL says)
+                 *   never issued       GL_INVALID_VALUE
+                 *   a non-sync name    GL_INVALID_VALUE, name kept (a program
+                 *                      is not a sync object and stays usable)
                  * A context without deleteSync() keeps the name: nothing was
                  * deleted then, and the runtime must not pretend otherwise. */
                 const syncName = rawNames && rawNames[0];
@@ -1857,16 +1929,22 @@ export class SDLopHost {
                 if (syncName !== 0) {
                     const known = registry.byName.has(syncName);
                     if (known) {
-                        if (kind && kind !== "sync") {
-                            /* glDeleteSync(<non-sync>): GL ignores a name that is
-                             * not a sync object. Handing it to WebGL's deleteSync()
-                             * throws a WebIDL TypeError that escapes the import and
-                             * aborts the module. Keep the name registered - the app
-                             * still owns the object. Only 0 is silently ignored. */
+                        if (kind !== "sync") {
+                            /* GL_INVALID_VALUE for "a value that is not a sync
+                             * object". That covers a live object of another
+                             * class (a program name) *and* a name whose class
+                             * the bridge cannot derive (a query result from an
+                             * object this runtime did not mint).
+                             *
+                             * Forwarding either to WebGL's deleteSync() is a
+                             * WebIDL TypeError that escapes the wasm import and
+                             * aborts the module; and failing closed is the
+                             * documented rule for a name of unknown class (see
+                             * the `classes` check above). The name is kept
+                             * registered: the app still owns that object. */
                             rendering.error ||= GL_INVALID_VALUE;
                             return 0;
                         }
-                        /* right kind or unknown kind - let through */
                     } else if (syncName > registry.next) {
                         /* names are issued monotonically from 1; anything
                          * above the high-water mark was never created */
@@ -1944,12 +2022,14 @@ export class SDLopHost {
                  * shaders). Preserve GL's deferred-deletion behavior. */
                 return 1;
             }
-            /* glIsXxx(name) asks whether the *name* is an object of that type,
-             * and every name glGen*()/glCreate*() handed out is one until it is
-             * deleted - WebGL answers false for a fresh name whose backend it
-             * has not realized yet (nothing bound, no data uploaded), so the
-             * registry, not the context, is the answer. glIsEnabled and
-             * glIsContextLost take no name and are not affected. */
+            /* glIsXxx(name) asks whether the *name* is an object of that type.
+             * The registry answers, not the context: WebGL answers false for a
+             * name it has not realized yet, which for a glCreate*() name (an
+             * object from the moment it is returned) is already the wrong
+             * answer. The registry knows the class, and it knows the one case
+             * where GL also says no - a glGen*() name that has not been bound
+             * yet, which is reserved rather than an object (see below).
+             * glIsEnabled and glIsContextLost take no name. */
             if (rawNames && rawNames[0] !== 0 && name.startsWith("glIs") &&
                 name !== "glIsEnabled" && name !== "glIsContextLost") {
                 if (missingObject) {
@@ -2005,15 +2085,29 @@ export class SDLopHost {
             /* Binding a generated name realizes it as an object of the bound
              * class. GLES: glGen* names are reserved but glIs* is false until
              * first bind, so only a real bind call realizes the name.
+             *
+             * "Real" is the point: glBindBuffer(0xDEAD, name) is
+             * GL_INVALID_ENUM and binds nothing, so it must not turn a
+             * reserved name into an object either - an app that then asks
+             * glIsBuffer() has to keep hearing false. The target is checked
+             * against the set the GLES spec accepts for that entry point; a
+             * target that is not in the set realizes nothing, which is the
+             * fail-safe direction and is also what WebGL does with it.
+             *
              * (entry.classes is set on 55 entry points, most of which do not
-             * bind anything - glAttachShader, glUseProgram, ... - so stamping
-             * a class on every mention would fabricate kinds for names the
-             * sweep handed out without a creator.) */
-            if (entry.classes && (name.startsWith("glBind") || name === "glBeginQuery")) {
+             * bind anything - glAttachShader, glUseProgram, ... - so this is
+             * restricted to the calls that really bind, and bindTargetValid()
+             * is only consulted when one of them carries a reserved name.) */
+            if (entry.classes && rawNames &&
+                (name.startsWith("glBind") || name === "glBeginQuery")) {
+                let valid = null;
                 for (const key of Object.keys(entry.classes)) {
-                    const index = Number(key);
-                    const boundName = rawNames[index];
-                    if (boundName && registry.isReserved(boundName)) {
+                    const boundName = rawNames[Number(key)];
+                    if (!boundName || !registry.isReserved(boundName)) {
+                        continue;
+                    }
+                    valid = valid === null ? bindTargetValid() : valid;
+                    if (valid) {
                         registry.setKind(boundName, entry.classes[key]);
                     }
                 }
@@ -2078,7 +2172,7 @@ export class SDLopHost {
             const copy = args.slice();
             copy[last] = mem.string(args[last]);
             const location = ctx.getUniformLocation(copy[0], copy[1]);
-            return location ? registry.intern(location, "location") : -1;
+            return location ? registry.intern(location, "location", "location") : -1;
         }
         case "plainstr": {
             const last = args.length - 1;
@@ -2122,11 +2216,23 @@ export class SDLopHost {
                 return 0;
             }
             const bufSize = Math.max(0, args[2]);
-            /* The length GL writes back is the number of characters copied,
-             * *excluding* the terminator, and the name is truncated to
-             * bufSize-1 characters plus '\0'. A query that reports the
-             * untruncated length makes an app read past the end of its own
-             * buffer, so both come from the same writeString() call. */
+            /* `length` is the number of characters *actually written* into the
+             * buffer, excluding the terminator - not the length of the whole
+             * name. ES 3.0 glGetActiveUniform:
+             *
+             *   "Returns the number of characters actually written by OpenGL
+             *    in the string indicated by name (excluding the null
+             *    terminator)"
+             *
+             * and for a name that does not fit (glGetProgramResourceName, the
+             * same rule): "the first bufSize-1 characters of the name string
+             * will be written to name, followed by a null terminator."
+             *
+             * So a truncated name reports the truncated count, and an app that
+             * wants to detect truncation compares against its own bufSize
+             * (which it already has). Reporting the untruncated length instead
+             * would make an app read past the end of its own buffer. Both the
+             * string and the count therefore come from one writeString(). */
             const written = info && args[6] ? mem.writeString(args[6], info.name || "", bufSize) : 0;
             if (args[3]) mem.i32(args[3])[0] = info ? written : 0;
             if (args[4]) mem.i32(args[4])[0] = info ? numeric(info.size) : 0;
@@ -2359,10 +2465,27 @@ export class SDLopHost {
                  * glDeleteShader can reject wrong-class names instead of
                  * forwarding a WebGL object of the wrong type to a typed
                  * deleter (which would throw a WebIDL TypeError through the
-                 * wasm import). GL_CURRENT_PROGRAM is the only getParameter
-                 * pname that returns a WebGL object. */
-                const queryKind = args[0] === 0x8B8D /* GL_CURRENT_PROGRAM */ ? "program" : null;
-                value = registry.intern(value, queryKind);
+                 * wasm import).
+                 *
+                 * Every binding query answers with an object, not just
+                 * GL_CURRENT_PROGRAM: GL_ARRAY_BUFFER_BINDING, TEXTURE_BINDING_2D,
+                 * FRAMEBUFFER_BINDING, RENDERBUFFER_BINDING, VERTEX_ARRAY_BINDING,
+                 * SAMPLER_BINDING, ... all do. The class comes from the object
+                 * itself (glClassOfObject), so an object-valued pname this file
+                 * has never heard of is still tagged correctly. */
+                const queryKind = objectKindOf(value);
+                if (!queryKind) {
+                    /* An object whose class this runtime cannot name (not one of
+                     * the WebGL interfaces the glue knows). Handing out a name
+                     * for it would produce a handle no glIs*() recognises and no
+                     * deleter may safely receive, so report GL_INVALID_OPERATION
+                     * and write no name - GL's answer for a query the
+                     * implementation cannot satisfy. */
+                    rendering.error ||= GL_INVALID_OPERATION;
+                    value = 0;
+                } else {
+                    value = registry.intern(value, queryKind);
+                }
             }
             const values = value && typeof value.length === "number" ? Array.from(value) : [value];
             if (kindName === "boolparam") {
@@ -2436,7 +2559,11 @@ export class SDLopHost {
                  * dropped from the registry. */
                 this.warnMissingGL(name, "the WebGL context has no " + deleter + "()");
                 for (const objectName of Array.from(view)) {
-                    const known = registry.kindOf(objectName);
+                    /* originKindOf, not kindOf: a reserved glGen* name has no
+                     * kind yet but was born as one particular class, and it has
+                     * to be protected from a deleter of a different class just
+                     * like a realized object. */
+                    const known = registry.originKindOf(objectName);
                     if (wanted && objectName && known && known !== wanted) {
                         continue;
                     }
@@ -2457,12 +2584,11 @@ export class SDLopHost {
                      * the module, and the object must stay alive. */
                     continue;
                 }
-                /* A name the registry has no class for (one that came back
-                 * from a query rather than a creator) is known to be this
-                 * class now: it is about to be handed to that deleteX(). */
-                if (deleterKind && objectName && !known) {
-                    registry.setKind(objectName, deleterKind);
-                }
+                /* A name born outside any creator (a query result) has no class
+                 * yet. Deliberately nothing here: the name is about to be
+                 * released, so a class would not outlive this loop, and if the
+                 * class is unknown the object is left to WebGL, which is the
+                 * documented rule for query-derived names. */
                 const object = registry.deref(objectName);
                 /* GLES 3: deleting a mapped buffer implicitly unmaps it first -
                  * drop the emulated mapping block and its bookkeeping, unbind
@@ -2519,6 +2645,9 @@ export class SDLopHost {
                 ? (name.includes("Program") ? ctx.getProgramInfoLog(object) : ctx.getShaderInfoLog(object))
                 : ctx.getShaderSource(object);
             const value = text === null || text === undefined ? "" : String(text);
+            /* Same rule as glGetActiveUniform above: `length` is the number of
+             * characters actually written (excluding the terminator), so a
+             * truncated log reports the truncated count, not the full one. */
             const written = mem.writeString(logPtr, value, Math.max(0, bufferSize));
             if (lengthPtr) {
                 mem.i32(lengthPtr)[0] = written;
@@ -2861,7 +2990,19 @@ export class SDLopHost {
                 rendering.error ||= GL_INVALID_OPERATION;
                 return 0;
             }
-            if (offset < 0 || size < 0 || !addressable(dataPtr, size)) {
+            /* ES 3.0 glBufferSubData: a negative offset or size is
+             * GL_INVALID_VALUE - not the INVALID_OPERATION of a mapped buffer
+             * above. (A range past the end of the buffer is the same error, and
+             * WebGL checks that one itself: the GL name cannot tell this side
+             * how large the buffer is.) */
+            if (offset < 0 || size < 0) {
+                rendering.error ||= GL_INVALID_VALUE;
+                return 0;
+            }
+            /* a pointer/count pair that does not fit wasm memory is the one
+             * case GL has no error for, because a real GL implementation's
+             * pointer is not something it can check */
+            if (!addressable(dataPtr, size)) {
                 rendering.error ||= GL_INVALID_OPERATION;
                 return 0;
             }
