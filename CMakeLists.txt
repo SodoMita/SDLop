@@ -1762,7 +1762,15 @@ if(SDLop_BUILD_TESTS)
   target_include_directories(test_quick_suite PRIVATE src)
   target_compile_options(test_quick_suite PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
   add_test(NAME test_quick_suite COMMAND test_quick_suite)
-  sdlop_add_shared_variant(test_quick_suite)
+
+  # Deliberately no _shared variant. sdlop_add_shared_variant() would skip it
+  # anyway - the bundle contains test_events, which calls SDLOP_SendKeyboardKey
+  # and friends - and building it by hand fails with exactly those undefined
+  # references, because the shared library keeps internals local. The individual
+  # sources that *can* link against the shared library (test_ring, test_layouts,
+  # test_iconv, test_threads) still do so as standalone tests, so shared-library
+  # coverage is unchanged.
+  message(STATUS "SDLop: test_quick_suite is static-only (bundles internals-using tests)")
 
   # Everything else stays a standalone test.
   set(_sdlop_standalone ${SDLOP_PORTABLE_TESTS})
