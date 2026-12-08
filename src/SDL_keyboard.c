@@ -13,7 +13,13 @@
 
 #include <string.h>
 #include <stdlib.h>
+#if defined(_MSC_VER)
+#include <string.h> /* MSVC has no <strings.h>; see the strcasecmp macro below */
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 #include "internal/scancode_evdev.h"
 #ifndef _WIN32
 #include "internal/sdlop_xkb_dyn.h"

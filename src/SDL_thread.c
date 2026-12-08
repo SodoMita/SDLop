@@ -26,6 +26,9 @@
 #include "internal/sdlop_internal.h"
 #include <errno.h>
 #include <stdatomic.h>
+#if defined(_MSC_VER)
+#include <intrin.h> /* YieldProcessor */
+#endif
 #include <time.h>
 
 #if !defined(_WIN32) && !defined(SDLOP_WEB)
@@ -58,77 +61,90 @@
 /* Atomics                                                             */
 /* ------------------------------------------------------------------ */
 
-/* SDL_AtomicInt/U32 are { int value; } / { Uint32 value; }: operate on
- * the member through the GCC/Clang __atomic builtins (seq_cst, like SDL3) */
+/* SDL_AtomicInt/U32 are { int value; } / { Uint32 value; }. Operated on with
+ * C11 <stdatomic.h> rather than the GCC/Clang __atomic builtins: the builtins
+ * are GNU-only (MSVC has no __atomic_compare_exchange_n and no __ATOMIC_SEQ_CST,
+ * so every one of these failed to compile there), while _Atomic is C11, which
+ * this project already requires and already uses elsewhere (SDL_pixels.c,
+ * SDL_events.c). MSVC needs /experimental:c11atomics for it - see CMakeLists.
+ *
+ * The cast is because the public structs hold a plain int/Uint32 (they must,
+ * to match SDL3's layout); pointing an _Atomic type at that storage is the
+ * standard way to say "this is accessed atomically" without changing the ABI.
+ * It is what the atomic_load/atomic_store/... helpers exist for, and is
+ * seq_cst by default, which is the memory order SDL3 documents. */
 
 bool SDL_CompareAndSwapAtomicInt(SDL_AtomicInt *a, int oldval, int newval)
 {
-    return __atomic_compare_exchange_n(&a->value, &oldval, newval, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    int expected = oldval;
+    return atomic_compare_exchange_strong((_Atomic int *)&a->value, &expected, newval);
 }
 
 int SDL_SetAtomicInt(SDL_AtomicInt *a, int v)
 {
-    return __atomic_exchange_n(&a->value, v, __ATOMIC_SEQ_CST);
+    return atomic_exchange((_Atomic int *)&a->value, v);
 }
 
 int SDL_GetAtomicInt(SDL_AtomicInt *a)
 {
-    return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+    return atomic_load((_Atomic int *)&a->value);
 }
 
 int SDL_AddAtomicInt(SDL_AtomicInt *a, int v)
 {
-    return __atomic_fetch_add(&a->value, v, __ATOMIC_SEQ_CST);
+    return atomic_fetch_add((_Atomic int *)&a->value, v);
 }
 
 bool SDL_CompareAndSwapAtomicU32(SDL_AtomicU32 *a, Uint32 oldval, Uint32 newval)
 {
-    return __atomic_compare_exchange_n(&a->value, &oldval, newval, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    Uint32 expected = oldval;
+    return atomic_compare_exchange_strong((_Atomic Uint32 *)&a->value, &expected, newval);
 }
 
 Uint32 SDL_SetAtomicU32(SDL_AtomicU32 *a, Uint32 v)
 {
-    return __atomic_exchange_n(&a->value, v, __ATOMIC_SEQ_CST);
+    return atomic_exchange((_Atomic Uint32 *)&a->value, v);
 }
 
 Uint32 SDL_GetAtomicU32(SDL_AtomicU32 *a)
 {
-    return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+    return atomic_load((_Atomic Uint32 *)&a->value);
 }
 
 Uint32 SDL_AddAtomicU32(SDL_AtomicU32 *a, int v)
 {
-    return __atomic_fetch_add(&a->value, (Uint32)v, __ATOMIC_SEQ_CST);
+    return atomic_fetch_add((_Atomic Uint32 *)&a->value, (Uint32)v);
 }
 
 bool SDL_CompareAndSwapAtomicPointer(void **a, void *oldval, void *newval)
 {
-    return __atomic_compare_exchange_n(a, &oldval, newval, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    void *expected = oldval;
+    return atomic_compare_exchange_strong((_Atomic(void **)*)a, &expected, newval);
 }
 
 void *SDL_SetAtomicPointer(void **a, void *v)
 {
-    return __atomic_exchange_n(a, v, __ATOMIC_SEQ_CST);
+    return atomic_exchange((_Atomic(void **)*)a, v);
 }
 
 void *SDL_GetAtomicPointer(void **a)
 {
-    return __atomic_load_n(a, __ATOMIC_SEQ_CST);
+    return atomic_load((_Atomic(void **)*)a);
 }
 
 void SDL_MemoryBarrierReleaseFunction(void)
 {
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    atomic_thread_fence(memory_order_release);
 }
 
 void SDL_MemoryBarrierAcquireFunction(void)
 {
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    atomic_thread_fence(memory_order_acquire);
 }
 
 bool SDL_TryLockSpinlock(SDL_SpinLock *lock)
 {
-    return __atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0;
+    return atomic_exchange_explicit((_Atomic int *)lock, 1, memory_order_acquire) == 0;
 }
 
 void SDL_LockSpinlock(SDL_SpinLock *lock)
@@ -137,7 +153,9 @@ void SDL_LockSpinlock(SDL_SpinLock *lock)
     while (!SDL_TryLockSpinlock(lock)) {
         if (iterations < 32) {
             iterations++;
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(_MSC_VER)
+            YieldProcessor(); /* <intrin.h>, the Microsoft spelling */
+#elif defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
 #endif
         } else {
@@ -148,7 +166,7 @@ void SDL_LockSpinlock(SDL_SpinLock *lock)
 
 void SDL_UnlockSpinlock(SDL_SpinLock *lock)
 {
-    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+    atomic_store_explicit((_Atomic int *)lock, 0, memory_order_release);
 }
 
 /* ------------------------------------------------------------------ */

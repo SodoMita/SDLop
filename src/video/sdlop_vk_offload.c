@@ -14,7 +14,13 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(_MSC_VER)
+#include <string.h> /* MSVC has no <strings.h>; see the strcasecmp macro below */
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Minimal Vulkan definitions (no vulkan.h required)                   */

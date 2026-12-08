@@ -21,7 +21,13 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_MSC_VER)
+#include <string.h> /* MSVC has no <strings.h>; see the strcasecmp macro below */
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
 #include <unistd.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
