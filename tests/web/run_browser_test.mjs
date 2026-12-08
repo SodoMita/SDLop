@@ -6,6 +6,7 @@
                                         [--keep-open] [--verbose]
                                         [--alive <seconds>] [--finish] [--jspi <0|1>]
                                         [--scale <factor>]
+                                        [--forbid-log <text>] [--require-log <text>]
 
   --jspi 0 runs with the spin path even in a browser that has JSPI (and
   --jspi 1 asks for it); the default is to use it when available.
@@ -22,6 +23,11 @@
   checked. The module also has to be *still running* then: an app that died or
   finished during startup answers just as well, and used to pass. --finish adds "and then it still exits cleanly" (used by the
   blocking-loop test, which yields through SDL_Delay and ends on its own).
+
+  --forbid-log and --require-log check the module's log (both the runtime's
+  own diagnostics and the C code's SDL_Log lines) for substrings. --forbid-log
+  is how a test asserts that a warning is NOT emitted: a diagnostic aimed at a
+  case that works is a defect that otherwise looks like a helpful message.
 
   What it does:
 
@@ -67,7 +73,8 @@ const MIME = {
 };
 
 function parseArgs(argv) {
-    const options = { dir: "build-web", module: "test_web.wasm", verbose: false, timeout: 120 };
+    const options = { dir: "build-web", module: "test_web.wasm", verbose: false,
+                      timeout: 120, forbidLog: [], requireLog: [] };
     const rest = [];
     for (let i = 2; i < argv.length; i++) {
         const arg = argv[i];
@@ -83,6 +90,14 @@ function parseArgs(argv) {
             options.jspi = argv[++i] !== "0";
         } else if (arg === "--scale") {
             options.scale = parseFloat(argv[++i]);
+        } else if (arg === "--forbid-log") {
+            /* A log line that must NOT appear. Diagnostics have to be tested
+             * for their absence as well as their presence: a warning about a
+             * pass that works is a bug the run would otherwise call a pass. */
+            options.forbidLog.push(argv[++i]);
+        } else if (arg === "--require-log") {
+            /* A log line that must appear. */
+            options.requireLog.push(argv[++i]);
         } else if (arg === "--verbose") {
             options.verbose = true;
         } else if (arg.startsWith("-")) {
@@ -450,6 +465,25 @@ async function main() {
             console.error(result.error);
         }
         const failedLog = result.log.some((line) => line.startsWith("FAIL"));
+        /* ---- log assertions ---------------------------------------------
+         * Diagnostics are behaviour: a warning about a pass that works is a
+         * bug, and "the pass was not rejected" cannot prove its absence. Both
+         * directions are collected here and folded into `passed` below. */
+        const logFailures = [];
+        for (const needle of options.requireLog) {
+            if (!result.log.some((line) => line.includes(needle))) {
+                logFailures.push(`the log was expected to mention '${needle}' and did not`);
+            }
+        }
+        for (const needle of options.forbidLog) {
+            const hit = result.log.find((line) => line.includes(needle));
+            if (hit !== undefined) {
+                logFailures.push(`the log mentioned '${needle}', which it must not: ${hit}`);
+            }
+        }
+        for (const failure of logFailures) {
+            console.log(`FAIL ${failure}`);
+        }
         const exitedCleanly = result.exitCode === 0 && result.log.some((line) => line.includes("PASS"));
         /* --alive: the page answered *and* the module was still running when it
          * did (an app that died at startup answers just as well) */
@@ -480,10 +514,11 @@ async function main() {
         const webgpuPixelsOk = options.module !== "webgpu_triangle.wasm" ||
             (!!px && NEAR(px.centre, [31, 184, 240]) && NEAR(px.corner, [6, 9, 20]));
 
+        const logOk = logFailures.length === 0;
         const passed = options.alive
             ? aliveOk && webgpuTriangleOk && webgpuPixelsOk && !failedLog && !result.error &&
-              pageErrors.length === 0 && (!options.finish || exitedCleanly)
-            : exitedCleanly && !failedLog && !result.error && pageErrors.length === 0;
+              pageErrors.length === 0 && logOk && (!options.finish || exitedCleanly)
+            : exitedCleanly && !failedLog && !result.error && pageErrors.length === 0 && logOk;
         console.log(`browser: ${result.userAgent}`);
         console.log(`webgl2: ${result.webgl2 ? "yes" : "no"}, webgpu: ${result.webgpu ? "yes" : "no"}, ` +
                     `exit code: ${result.exitCode}, jspi: ${result.jspi ? "on" : "off"}`);

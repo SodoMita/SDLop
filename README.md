@@ -688,14 +688,35 @@ stencil-only one, or ops on an aspect marked read-only - it resolves the
 descriptor to something valid and logs what it dropped, rather than either
 forwarding an invalid pass or discarding the request silently.
 
-A view may also select a single aspect - the usual attempt at a shadow pass -
-and WebGPU refuses such a view as a depth/stencil attachment outright, with
-"must encompass all aspects of its texture's format", whatever ops are supplied.
-The sibling formats are not exchangeable view formats either. The bridge
-recognises the case and explains it, because the alternative is a validation
-error that says nothing about which of the two mistakes was made: restricting a
-view's aspect is not how a depth-only pass is built. A depth-only pass wants a
-depth-only *format*.
+An op code is not the same thing as an unset op code. `WGPULoadOp` has a real
+zero, so `enumStr()` returning `undefined` can mean either "the caller left it
+at `_INIT`" or "the descriptor holds a number that is not in the enum". The two
+need opposite treatment: the first is completed with a default, the second
+refuses the pass, because guessing an operation for an unrecognised code turns a
+broken descriptor into a pass that runs and does something else. `enumCodec()`
+separates them, and both `test_web_webgpu_aspects` colour and depth/stencil cases
+check it - a colour attachment with a bogus code throws a `TypeError` out of
+`beginRenderPass` rather than raising a validation error, so a half-built
+descriptor cannot even be observed by the caller.
+
+A view may select a single aspect, and what happens then depends on whether the
+format has the aspect being left out - measured on Chromium 156:
+
+  - view selects an aspect the format does not have (`depth-only` of
+    `depth24plus`, `stencil-only` of `stencil8`) - refused when the *view* is
+    created, so there is no pass to record at all;
+  - view drops an aspect the format *does* have (`depth-only` of
+    `depth24plus-stencil8`) - a legal view and an illegal attachment, "must
+    encompass all aspects of its texture's format";
+  - view selects the only aspect the format has (`depth-only` of
+    `depth24plus`) - **valid**, and accepted.
+
+That third case used to be warned about as though it would be rejected: a
+diagnostic accusing a working pass. The bridge now separates them, and the test
+proves the absence of the false warning as well as the presence of the true one
+(`--forbid-log` / `--require-log` on the runner), because a C-side PASS cannot
+distinguish "the pass worked" from "the pass worked and the bridge complained
+about it anyway".
 
 `test_web_webgpu_aspects_browser` covers those shapes by running each one as a
 real pass under a validation error scope and requiring no error. It ends with a

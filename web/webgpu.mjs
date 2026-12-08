@@ -46,6 +46,31 @@ function enumStr(table, value) {
     return map ? map[value >>> 0] : undefined;
 }
 
+/* Decode an enum value that has a defined zero ("undefined") member, such as
+ * WGPULoadOp/WGPUStoreOp. Returns one of
+ *
+ *   "undefined"  the explicit zero code - the caller said nothing
+ *   "known"      a code the table names; .name holds it
+ *   "unknown"    anything else; .code holds the raw value
+ *
+ * enumStr() cannot tell these apart: ENUM_TO_STR deliberately omits the
+ * zero-valued name, so both "the caller left it unset" and "the descriptor
+ * carries a code that does not exist" come back as undefined. Rewriting an
+ * unknown code into a valid operation would hide a malformed descriptor
+ * behind a pass that runs, so the two are separated here. */
+function enumCodec(table, value) {
+    const code = value >>> 0;
+    const zero = ENUM_VAL[table] && ENUM_VAL[table].undefined;
+    if (typeof zero === "number" && code === (zero >>> 0)) {
+        return { kind: "undefined", code };
+    }
+    const name = enumStr(table, code);
+    if (name !== undefined) {
+        return { kind: "known", name, code };
+    }
+    return { kind: "unknown", code };
+}
+
 function strEnum(table, text, fallback = 0) {
     if (typeof text !== "string") {
         return fallback;
@@ -1778,6 +1803,10 @@ export class SDLopWebGPU {
                 const tex = self.handles.get(textureId);
                 if (!tex) return 0;
                 let desc;
+                /* The decoded aspect NAME, or undefined when the caller did not
+                 * name one. Declared out here because it is recorded on the view
+                 * below, which happens whether or not a descriptor was passed. */
+                let aspect;
                 if (descPtr && descLen > 0) {
                     const r = self.reader(descPtr, descLen);
                     desc = {};
@@ -1792,7 +1821,8 @@ export class SDLopWebGPU {
                     desc.baseArrayLayer = r.u32();
                     const layerCount = r.u32();
                     if (layerCount !== U32_UNDEFINED) desc.arrayLayerCount = layerCount;
-                    const aspect = enumStr("texture_aspect", r.u32());
+                    const aspectCode = r.u32();
+                    aspect = enumStr("texture_aspect", aspectCode);
                     if (aspect !== undefined) desc.aspect = aspect;
                     const usage = r.u32();
                     if (usage !== 0) desc.usage = usage;
@@ -1815,6 +1845,11 @@ export class SDLopWebGPU {
                     if (view) {
                         view.__sdlopFormat = (desc && desc.format) || tex.__sdlopFormat;
                         view.__sdlopAspect = (desc && desc.aspect) || "all";
+                        /* The raw code too. A code outside the table means
+                         * createView() fell back to 'all', which would read as
+                         * "the view exposes everything" when in fact the
+                         * caller asked for something that does not exist. */
+                        view.__sdlopAspectName = aspect;
                     }
                     return self.handles.intern(view);
                 } catch (err) {
@@ -2034,6 +2069,10 @@ export class SDLopWebGPU {
                 self.decodeLabel(r, desc);
                 const colorCount = r.u32();
                 const colorAttachments = [];
+                /* Set when the descriptor cannot be translated faithfully. The
+                 * pass is then refused as a whole; see the notes on the colour
+                 * and depth/stencil decode paths. */
+                let badDescriptor = false;
                 for (let i = 0; i < colorCount; i++) {
                     const viewId = r.u32();
                     if (!viewId) {
@@ -2051,10 +2090,46 @@ export class SDLopWebGPU {
                     const cg = r.f64();
                     const cb = r.f64();
                     const ca = r.f64();
-                    const loadOp = enumStr("load_op", loadOpCode);
-                    const storeOp = enumStr("store_op", storeOpCode);
-                    if (loadOp !== undefined) att.loadOp = loadOp;
-                    if (storeOp !== undefined) att.storeOp = storeOp;
+                    /* A color attachment with no ops at all is not a pass
+                     * that preserves the target, it is a TypeError inside
+                     * beginRenderPass ("required member ... is undefined") -
+                     * the one place in this bridge where a malformed
+                     * descriptor throws instead of going quiet. Same decoding
+                     * rule as the depth/stencil aspects: only an explicit
+                     * Undefined is filled in, and an unrecognised code refuses
+                     * the pass rather than running something the caller never
+                     * asked for. */
+                    const load = enumCodec("load_op", loadOpCode);
+                    const store = enumCodec("store_op", storeOpCode);
+                    if (load.kind === "unknown") {
+                        self.warn(`color attachment has an unrecognised load operation ` +
+                            `code (${load.code}); no such WGPULoadOp exists, so the pass ` +
+                            `cannot be translated and is refused instead of drawing ` +
+                            `something the descriptor does not describe.`);
+                    }
+                    if (store.kind === "unknown") {
+                        self.warn(`color attachment has an unrecognised store operation ` +
+                            `code (${store.code}); no such WGPUStoreOp exists, so the pass ` +
+                            `cannot be translated and is refused instead of drawing ` +
+                            `something the descriptor does not describe.`);
+                    }
+                    if (load.kind === "unknown" || store.kind === "unknown") {
+                        /* Refuse the pass, don't half-build one. Leaving the
+                         * key out makes the browser throw a TypeError out of
+                         * beginRenderPass - which is not a validation error the
+                         * caller can observe, it is an exception crossing the
+                         * wasm boundary - and filling the key in makes the
+                         * malformed descriptor run. Returning no pass is the
+                         * same shape as any other pass that could not be
+                         * created, and it is already reported above. */
+                        badDescriptor = true;
+                        colorAttachments.push(att);
+                        continue;
+                    }
+                    att.loadOp = load.kind === "known" ? load.name : "clear";
+                    att.storeOp = store.kind === "known" ? store.name : "store";
+                    /* The clear value describes what loadOp=clear means, so it
+                     * is carried whenever the caller set one up. */
                     if (loadOpCode === ENUM_VAL.load_op.clear) {
                         att.clearValue = { r: cr, g: cg, b: cb, a: ca };
                     }
@@ -2096,8 +2171,15 @@ export class SDLopWebGPU {
                      *    so a depth-only format must carry no stencil fields and
                      *    a stencil format must describe both aspects.
                      *
+                     * 4. An op code that names nothing is not the same as an op
+                     *    code that is merely unset. Rewriting an unknown code into
+                     *    "clear" makes a malformed descriptor run - so an
+                     *    unknown code refuses the pass and is reported, never
+                     *    guessed at. See enumCodec().
+                     *
                      * Each emitted aspect ends in exactly one of two shapes: a
-                     * read-only flag with no ops, or a complete load/store pair. */
+                     * read-only flag with no ops, or a complete load/store pair.
+                     * An undecodable code means no pass at all (badDescriptor). */
                     const view = ds.view;
                     const fmt = view && typeof view.__sdlopFormat === "string"
                         ? view.__sdlopFormat
@@ -2109,10 +2191,41 @@ export class SDLopWebGPU {
                     const viewAspect = view && typeof view.__sdlopAspect === "string"
                         ? view.__sdlopAspect
                         : "all";
+                    /* undefined when the caller's aspect code was not in the
+                     * table; createView() then fell back to 'all' and the view
+                     * does NOT mean what the descriptor said. */
+                    const unknownAspect = view &&
+                        typeof view.__sdlopAspectName !== "string" &&
+                        view.__sdlopAspectName !== undefined;
                     const formatHasDepth = fmt === undefined ? undefined : fmt.indexOf("depth") === 0;
                     const formatHasStencil = fmt === undefined
                         ? undefined
                         : fmt.indexOf("stencil") !== -1;
+                    /* Two different things are refused by the device, and they
+                     * are refused at different moments (measured on Chromium 156):
+                     *
+                     *   a view naming an aspect the format does not have -
+                     *     depth-only of depth24plus, stencil-only of depth24plus,
+                     *     stencil-only of stencil8 - is refused when the VIEW is
+                     *     created ("Texture format ... does not have the texture
+                     *     view's selected aspect"), before any pass exists. Such
+                     *     a view describes nothing this bridge can draw into.
+                     *
+                     *   a view that drops an aspect the format DOES have -
+                     *     depth-only of depth24plus-stencil8 - is a legal view and
+                     *     an illegal depth/stencil attachment ("must encompass all
+                     *     aspects of its texture's format").
+                     *
+                     * Neither can be repaired here. The first is not a pass at
+                     * all; the second has no descriptor that the device accepts
+                     * while the view excludes an aspect the pass is required to
+                     * describe. Both are reported for what they are, and only
+                     * when they are actually true: a depth-only view of
+                     * depth24plus is perfectly valid and used to be warned
+                     * about, which is a diagnostic pointing at a working pass. */
+                    const viewExcludesNothing = viewAspect === "all" ||
+                        (viewAspect === "depth-only" && formatHasStencil === false) ||
+                        (viewAspect === "stencil-only" && formatHasDepth === false);
                     let hasDepthAspect;
                     let hasStencilAspect;
                     if (viewAspect === "depth-only") {
@@ -2127,22 +2240,31 @@ export class SDLopWebGPU {
                             ? (sLoadCode !== 0 || sStoreCode !== 0 || sRO)
                             : formatHasStencil;
                     }
-                    if (viewAspect !== "all") {
-                        /* Measured on Chromium 156: a depth/stencil attachment
-                         * whose view names a single aspect is rejected outright
-                         * - "must encompass all aspects of its texture's
-                         * format" - whatever ops are supplied, and the sibling
-                         * formats are not exchangeable view formats either. So
-                         * this descriptor cannot be made valid here; say exactly
-                         * that instead of emitting a pass that fails with the
-                         * same message minus the explanation. */
-                        self.warn(`depth/stencil attachment view selects only the ` +
-                            `'${viewAspect}' aspect of '${fmt || "its texture"}'. WebGPU ` +
-                            `requires a depth/stencil attachment view to encompass every ` +
-                            `aspect of its format, so the pass will be rejected. Create the ` +
-                            `view with aspect 'all'. (A shadow pass wants a depth-only ` +
-                            `FORMAT such as depth24plus; restricting the view's aspect is ` +
-                            `not the same thing and is not allowed.)`);
+                    if (unknownAspect) {
+                        self.warn("depth/stencil attachment view names a texture aspect code " +
+                            `that does not exist; the view was created with aspect 'all' ` +
+                            `instead of what the descriptor said.`);
+                    }
+                    if (!viewExcludesNothing && fmt !== undefined) {
+                        const missing = (viewAspect === "all" ? "" :
+                            `the '${viewAspect}' aspect was left out`);
+                        if ((viewAspect === "depth-only" && formatHasDepth === false) ||
+                            (viewAspect === "stencil-only" && formatHasStencil === false)) {
+                            self.warn(`depth/stencil attachment view selects the ` +
+                                `'${viewAspect}' aspect of '${fmt}', which has no ` +
+                                `such aspect. The device refuses that view when it is created ` +
+                                `("does not have the texture view's selected aspect"), so no pass ` +
+                                `can be recorded with it. Create the view with aspect 'all'.`);
+                        } else {
+                            self.warn(`depth/stencil attachment view is limited to ` +
+                                `${missing ? `'${viewAspect}'` : "part"} of ` +
+                                `'${fmt}', but WebGPU requires a depth/stencil attachment view to ` +
+                                `encompass every aspect of its format, so the pass will be ` +
+                                `rejected. Create the view with aspect 'all'. (A shadow pass ` +
+                                `wants a depth-only FORMAT such as depth24plus; restricting ` +
+                                `the view's aspect is not the same thing and is not allowed ` +
+                                `when the format also has a stencil aspect.)`);
+                        }
                     }
                     if (fmt === undefined) {
                         /* Without the format the safe fallback is the caller's
@@ -2158,13 +2280,45 @@ export class SDLopWebGPU {
                      * discarding it is never what they asked for), a store with
                      * no load is cleared (the only reading that keeps their
                      * clear value meaningful), and an untouched writable aspect
-                     * is cleared then stored, the default for a new pass target. */
-                    const aspect = (loadCode, storeCode, readOnly, fallbackLoad, fallbackStore) => {
+                     * is cleared then stored, the default for a new pass target.
+                     *
+                     * Only an explicitly Undefined code gets a fallback. A code
+                     * that is not in the table at all refuses the pass: inventing
+                     * an operation for it turns a broken descriptor into a pass
+                     * that runs and silently does something the caller did not
+                     * ask for, which is the failure this whole translation
+                     * exists to prevent. */
+                    const aspect = (which, loadCode, storeCode, readOnly,
+                                    fallbackLoad, fallbackStore) => {
+                        const load = enumCodec("load_op", loadCode);
+                        const store = enumCodec("store_op", storeCode);
                         if (readOnly) {
                             return { readOnly: true };
                         }
-                        const loadOp = enumStr("load_op", loadCode) || fallbackLoad;
-                        const storeOp = enumStr("store_op", storeCode) || fallbackStore;
+                        if (load.kind === "unknown") {
+                            self.warn(`depth/stencil attachment has an unrecognised ${which} ` +
+                                `load operation code (${load.code}); no such WGPULoadOp ` +
+                                `exists, so the descriptor cannot be translated and the pass ` +
+                                `is refused. A descriptor built from memory the bridge does ` +
+                                `not own is the usual cause.`);
+                        }
+                        if (store.kind === "unknown") {
+                            self.warn(`depth/stencil attachment has an unrecognised ${which} ` +
+                                `store operation code (${store.code}); no such WGPUStoreOp ` +
+                                `exists, so the descriptor cannot be translated and the pass ` +
+                                `is refused. A descriptor built from memory the bridge does ` +
+                                `not own is the usual cause.`);
+                        }
+                        if (load.kind === "unknown" || store.kind === "unknown") {
+                            /* Reported above. Not a guessed op and not a
+                             * read-only reinterpretation - the caller asked to
+                             * write this aspect, and quietly turning that into
+                             * "do not touch it" changes what the pass does.
+                             * The pass is refused instead. */
+                            return { rejected: true };
+                        }
+                        const loadOp = load.kind === "known" ? load.name : fallbackLoad;
+                        const storeOp = store.kind === "known" ? store.name : fallbackStore;
                         return { readOnly: false, loadOp, storeOp };
                     };
                     /* An aspect marked read-only that also carries ops is a
@@ -2182,8 +2336,10 @@ export class SDLopWebGPU {
                             "A read-only aspect cannot write.");
                     }
                     if (hasDepthAspect) {
-                        const a = aspect(dLoadCode, dStoreCode, dRO, "clear", "store");
-                        if (a.readOnly) {
+                        const a = aspect("depth", dLoadCode, dStoreCode, dRO, "clear", "store");
+                        if (a.rejected) {
+                            badDescriptor = true;
+                        } else if (a.readOnly) {
                             ds.depthReadOnly = true;
                         } else {
                             ds.depthLoadOp = a.loadOp;
@@ -2216,8 +2372,10 @@ export class SDLopWebGPU {
                             `pass needs the stencil test.`);
                     }
                     if (hasStencilAspect) {
-                        const a = aspect(sLoadCode, sStoreCode, sRO, "clear", "store");
-                        if (a.readOnly) {
+                        const a = aspect("stencil", sLoadCode, sStoreCode, sRO, "clear", "store");
+                        if (a.rejected) {
+                            badDescriptor = true;
+                        } else if (a.readOnly) {
                             ds.stencilReadOnly = true;
                         } else {
                             ds.stencilLoadOp = a.loadOp;
@@ -2240,6 +2398,14 @@ export class SDLopWebGPU {
                 }
                 if (r.u8val()) {
                     desc.maxDrawCount = Number(r.u64());
+                }
+                if (badDescriptor) {
+                    /* One untranslatable field refuses the whole pass. Half a
+                     * pass is not a smaller pass: the device would either
+                     * reject it for a reason the caller cannot see, or accept
+                     * it and do something else. The reason was reported at the
+                     * field that caused it. */
+                    return 0;
                 }
                 return self.handles.intern(enc.beginRenderPass(desc));
             },

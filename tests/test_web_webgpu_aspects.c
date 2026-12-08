@@ -18,6 +18,13 @@
  * what makes the descriptor invalid - so this test asserts that each of these
  * six shapes produces NO validation error, and that a deliberately wrong shape
  * does produce one (otherwise the scopes would prove nothing).
+ *
+ * Cases 11-18 cover the other half of decoding an enum: a code that is not in
+ * the table at all. Rewriting one into a valid operation (the old behaviour)
+ * turns a malformed descriptor into a pass that runs and does something else,
+ * so an unknown load or store code must refuse the pass. Both are checked -
+ * the pass handle, and that no pass was recorded - because a pass that is
+ * never begun leaves the device with nothing to complain about.
  */
 
 static WGPUInstance instance;
@@ -25,8 +32,8 @@ static WGPUAdapter adapter;
 static WGPUDevice device;
 static bool finished;
 
-static const char *case_names[16];
-static bool case_ok[16];
+static const char *case_names[24];
+static bool case_ok[24];
 static int case_count;
 static int completed;
 
@@ -222,6 +229,212 @@ static void run_control_case(void)
     wgpuDevicePopErrorScope(device, info);
 }
 
+/* An unknown enum code in a load/store operation. The bridge cannot translate
+ * it, so it must refuse the pass: a null handle and no error scope needed. The
+ * point is that the value is NOT silently rewritten into "clear" or "store",
+ * which is what used to happen for every code the table did not name. */
+static void run_unknown_op_case(const char *name, WGPUTextureFormat format,
+                                WGPULoadOp load, WGPUStoreOp store)
+{
+    const int index = case_count++;
+    SDL_assert(index < (int)SDL_arraysize(case_names));
+    case_names[index] = name;
+    case_ok[index] = false;
+
+    WGPUTextureDescriptor tex_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    tex_desc.size = (WGPUExtent3D){ 16, 16, 1 };
+    tex_desc.format = format;
+    tex_desc.usage = WGPUTextureUsage_RenderAttachment;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &tex_desc);
+    WGPUTextureView view = texture ? wgpuTextureCreateView(texture, NULL) : NULL;
+
+    bool refused = false;
+    if (view) {
+        WGPURenderPassDepthStencilAttachment ds =
+            WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        ds.view = view;
+        ds.depthLoadOp = load;
+        ds.depthStoreOp = store;
+        ds.depthClearValue = 1.0f;
+
+        WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        pass_desc.depthStencilAttachment = &ds;
+
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+        if (encoder) {
+            /* (WGPULoadOp)7 / (WGPUStoreOp)9 are not names in the enum. */
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+            refused = (pass == NULL);
+            if (pass) {
+                wgpuRenderPassEncoderEnd(pass);
+                wgpuRenderPassEncoderRelease(pass);
+            }
+            wgpuCommandEncoderRelease(encoder);
+        }
+    }
+
+    if (refused) {
+        case_ok[index] = true;
+    } else {
+        SDL_Log("  case '%s': an unknown load/store code was turned into a render pass "
+                "instead of being refused", name);
+        case_ok[index] = false;
+    }
+    completed++;
+
+    if (view) wgpuTextureViewRelease(view);
+    if (texture) wgpuTextureRelease(texture);
+}
+
+/* The same decoding rule for a COLOUR attachment. It is the same class of bug
+ * - an unknown code silently rewritten into a valid operation - and it fails
+ * louder here: the browser throws a TypeError out of beginRenderPass rather
+ * than raising a validation error, so a half-built descriptor cannot even be
+ * observed by the caller. The bridge must refuse the pass itself, which is
+ * what `pass == NULL` checks.
+ *
+ * The second half of the case is the one that must still WORK: an explicit
+ * WGPULoadOp_Undefined is not an unknown code, it is the caller saying
+ * nothing, and the bridge completes it. Both are run so that "refuse
+ * everything" cannot pass this case. */
+static void run_unknown_color_op_case(const char *name, bool expect_refused,
+                                      WGPULoadOp load, WGPUStoreOp store)
+{
+    const int index = case_count++;
+    SDL_assert(index < (int)SDL_arraysize(case_names));
+    case_names[index] = name;
+    case_ok[index] = false;
+
+    WGPUTextureDescriptor tex_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    tex_desc.size = (WGPUExtent3D){ 16, 16, 1 };
+    tex_desc.format = WGPUTextureFormat_RGBA8Unorm;
+    tex_desc.usage = WGPUTextureUsage_RenderAttachment;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &tex_desc);
+    WGPUTextureView view = texture ? wgpuTextureCreateView(texture, NULL) : NULL;
+
+    bool refused = false;
+    if (view) {
+        WGPURenderPassColorAttachment color =
+            WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        color.view = view;
+        color.loadOp = load;
+        color.storeOp = store;
+        color.clearValue = (WGPUColor){ 0.1, 0.2, 0.3, 1.0 };
+
+        WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        pass_desc.colorAttachmentCount = 1;
+        pass_desc.colorAttachments = &color;
+
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+        if (encoder) {
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+            refused = (pass == NULL);
+            if (pass) {
+                wgpuRenderPassEncoderEnd(pass);
+                wgpuRenderPassEncoderRelease(pass);
+                WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+                if (commands) {
+                    wgpuQueueSubmit(wgpuDeviceGetQueue(device), 1, &commands);
+                    wgpuCommandBufferRelease(commands);
+                }
+            }
+            wgpuCommandEncoderRelease(encoder);
+        }
+    }
+
+    if (refused == expect_refused) {
+        case_ok[index] = true;
+    } else {
+        SDL_Log("  case '%s': expected the pass to be %s and it was %s", name,
+                expect_refused ? "refused" : "recorded",
+                refused ? "refused" : "recorded");
+        case_ok[index] = false;
+    }
+    completed++;
+
+    if (view) wgpuTextureViewRelease(view);
+    if (texture) wgpuTextureRelease(texture);
+}
+
+/* The mirror image of run_aspect_restricted_case(): a view that selects the
+ * ONLY aspect its format has. depth24plus has no stencil aspect, so a
+ * depth-only view of it exposes everything the format has and the pass is
+ * legal - measured on Chromium 156, it is accepted. The bridge used to warn
+ * that such a pass "will be rejected", i.e. it accused a working pass. This
+ * case asserts the device accepts it; the false warning is visible in the
+ * log as a line mentioning this case's format.
+ *
+ * Same for stencil8 with a stencil-only view: a single-aspect format needs a
+ * single-aspect view, and that is not a restriction. */
+static void run_single_aspect_format_case(const char *name, WGPUTextureFormat format,
+                                          WGPUTextureAspect aspect)
+{
+    const int index = case_count++;
+    SDL_assert(index < (int)SDL_arraysize(case_names));
+    case_names[index] = name;
+    case_ok[index] = false;
+
+    WGPUTextureDescriptor tex_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    tex_desc.size = (WGPUExtent3D){ 16, 16, 1 };
+    tex_desc.format = format;
+    tex_desc.usage = WGPUTextureUsage_RenderAttachment;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &tex_desc);
+    WGPUTextureView view = NULL;
+    if (texture) {
+        WGPUTextureViewDescriptor view_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        view_desc.aspect = aspect;
+        view = wgpuTextureCreateView(texture, &view_desc);
+    }
+
+    if (view) {
+        WGPURenderPassDepthStencilAttachment ds =
+            WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        ds.view = view;
+        if (aspect == WGPUTextureAspect_StencilOnly) {
+            ds.stencilLoadOp = WGPULoadOp_Clear;
+            ds.stencilStoreOp = WGPUStoreOp_Store;
+            ds.stencilClearValue = 0;
+        } else {
+            ds.depthLoadOp = WGPULoadOp_Clear;
+            ds.depthStoreOp = WGPUStoreOp_Store;
+            ds.depthClearValue = 1.0f;
+        }
+
+        WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        pass_desc.depthStencilAttachment = &ds;
+
+        wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+        if (encoder) {
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+            if (pass) {
+                wgpuRenderPassEncoderEnd(pass);
+                wgpuRenderPassEncoderRelease(pass);
+            }
+            WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+            if (commands) {
+                wgpuQueueSubmit(wgpuDeviceGetQueue(device), 1, &commands);
+                wgpuCommandBufferRelease(commands);
+            }
+            wgpuCommandEncoderRelease(encoder);
+        }
+        WGPUPopErrorScopeCallbackInfo info = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+        info.mode = WGPUCallbackMode_AllowSpontaneous;
+        info.callback = on_scope;
+        info.userdata1 = (void *)(intptr_t)index;
+        wgpuDevicePopErrorScope(device, info);
+    } else {
+        SDL_Log("  case '%s': could not create the single-aspect view", name);
+        completed++;
+        if (completed >= case_count) {
+            finish_test(false, "a single-aspect view could not be created");
+        }
+    }
+
+    if (view) wgpuTextureViewRelease(view);
+    if (texture) wgpuTextureRelease(texture);
+}
+
 static void run_all_cases(void)
 {
     WGPURenderPassDepthStencilAttachment ds;
@@ -292,6 +505,41 @@ static void run_all_cases(void)
      *    line starting with FAIL, and the bridge's own message is checked
      *    below by looking for the specific case outcome. */
     run_aspect_restricted_case();
+
+    /* 10-11. The same view shape on a format that has only that one aspect:
+     *    a depth-only view of depth24plus and a stencil-only view of stencil8
+     *    are both valid, and the bridge must not claim otherwise. */
+    run_single_aspect_format_case("single-aspect format, depth-only view",
+                                  WGPUTextureFormat_Depth24Plus,
+                                  WGPUTextureAspect_DepthOnly);
+    run_single_aspect_format_case("single-aspect format, stencil-only view",
+                                  WGPUTextureFormat_Stencil8,
+                                  WGPUTextureAspect_StencilOnly);
+
+    /* 11-14. An unknown (not merely unset) load or store code. Refusing the
+     *    pass is the only faithful translation, and it is what keeps a
+     *    malformed descriptor from quietly becoming a working one. */
+    run_unknown_op_case("unknown depth load op (7)",
+                        WGPUTextureFormat_Depth24Plus, (WGPULoadOp)7, WGPUStoreOp_Store);
+    run_unknown_op_case("unknown depth store op (9)",
+                        WGPUTextureFormat_Depth24Plus, WGPULoadOp_Clear, (WGPUStoreOp)9);
+    run_unknown_op_case("unknown stencil load op (7)",
+                        WGPUTextureFormat_Depth24PlusStencil8, (WGPULoadOp)7, WGPUStoreOp_Store);
+    run_unknown_op_case("unknown depth store op (5)",
+                        WGPUTextureFormat_Depth24PlusStencil8, WGPULoadOp_Clear, (WGPUStoreOp)5);
+
+    /* 15-18. Colour attachments use the same enum decoding, and there the old
+     *    behaviour was worse: the browser throws a TypeError out of
+     *    beginRenderPass instead of raising a validation error. An unknown code
+     *    refuses the pass; an explicit Undefined is completed and runs. */
+    run_unknown_color_op_case("unknown colour load op (7), pass refused", true,
+                              (WGPULoadOp)7, WGPUStoreOp_Store);
+    run_unknown_color_op_case("unknown colour store op (9), pass refused", true,
+                              WGPULoadOp_Clear, (WGPUStoreOp)9);
+    run_unknown_color_op_case("colour ops Undefined, completed and recorded", false,
+                              WGPULoadOp_Undefined, WGPUStoreOp_Undefined);
+    run_unknown_color_op_case("colour ops Clear/Store, recorded", false,
+                              WGPULoadOp_Clear, WGPUStoreOp_Store);
 
     /* 10. CONTROL: an invalid buffer usage, which the bridge forwards verbatim
      *    and the device must reject. This is not a depth/stencil case - it is

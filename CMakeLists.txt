@@ -343,10 +343,21 @@ exec env CTEST_PARALLEL_LEVEL=${SDLOP_TEST_JOBS} \"${SDLOP_REAL_CTEST}\" \"\$@\"
     target_include_directories(test_web_webgpu_aspects PRIVATE src ${SDLOP_WEB_GENERATED})
     target_compile_options(test_web_webgpu_aspects PRIVATE -UNDEBUG)
     target_link_options(test_web_webgpu_aspects PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    # The two log checks are the point of cases 10 and 11: a depth-only view of
+    # depth24plus (a single-aspect format) is a VALID pass, so the bridge must
+    # not claim it will be rejected. The forbidden substring is that exact
+    # complaint; the required one proves the genuinely invalid depth-only view
+    # of depth24plus-stencil8 still gets its explanation, so "warn about
+    # nothing" cannot pass this test.
     add_test(NAME test_web_webgpu_aspects_browser
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
-                     --module test_web_webgpu_aspects.wasm --timeout 60)
+                     --module test_web_webgpu_aspects.wasm --timeout 60
+                     --forbid-log "aspect of 'depth24plus', which has no such aspect"
+                     --forbid-log "aspect of 'stencil8', which has no such aspect"
+                     --forbid-log "'depth-only' of 'depth24plus', but"
+                     --forbid-log "'stencil-only' of 'stencil8', but"
+                     --require-log "'depth-only' of 'depth24plus-stencil8'")
 
     # A buffer mapped, unmapped and mapped again: WebGPU allows this, and a
     # buffer left mapped rejects the second map. Covers the MapWrite +
