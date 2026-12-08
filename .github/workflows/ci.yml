@@ -333,8 +333,20 @@ jobs:
               echo "$HOME/.local/bin" >> "$GITHUB_PATH"
               ;;
             linux)
-              # Xvfb so the video paths are exercised, not just the dummy driver
-              sudo apt-get install -y --no-install-recommends xvfb xauth
+              # Same dependency set as the main linux job: SDL_VIDEO=ON makes
+              # wayland-client and xkbcommon pkg_check_modules REQUIRED, and
+              # image-based builds need the EGL/GL/Vulkan stacks. Xvfb to run
+              # the tests headless with a real driver rather than the dummy one.
+              sudo apt-get install -y --no-install-recommends \
+                libwayland-dev libwayland-bin wayland-protocols \
+                libxkbcommon-dev libxkbcommon-x11-dev \
+                libegl-dev libgbm-dev libdrm-dev libgles-dev \
+                libvulkan-dev mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri \
+                libxcb1-dev libxcb-shm0-dev libxcb-xkb-dev libxcb-xinput-dev \
+                libxcb-randr0-dev libxcb-render0-dev libxcb-xfixes0-dev \
+                libxcb-sync-dev libxcb-shape0-dev libxcb-xtest0-dev \
+                libx11-6 libxcb-imdkit-dev xkb-data libx11-data x11-xkb-utils \
+                xvfb xauth
               ;;
           esac
 
@@ -343,6 +355,15 @@ jobs:
           common="-DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DSDLOP_LTO=${{ matrix.lto }}"
           case "${{ matrix.platform }}" in
             windows)
+              # wine has to be resolvable at CONFIGURE time: the mingw toolchain
+              # file find_program()s it and bakes the path into every add_test().
+              # Without it the emulator is silently dropped and ctest tries to
+              # exec the .exe directly, which fails with
+              # "MZ\x90\x03...: not found" for every test.
+              for d in /usr/lib/wine /usr/lib/x86_64-linux-gnu/wine /usr/libexec/wine; do
+                [ -d "$d" ] && export PATH="$d:$PATH"
+              done
+              command -v wine64 >/dev/null || { echo "no wine64 at configure time" >&2; exit 1; }
               # The shared library here is a real DLL: this is the only place
               # DLL_EXPORT's move onto the object library is load-tested.
               cmake -S . -B build -G Ninja $common \
@@ -369,10 +390,16 @@ jobs:
           case "${{ matrix.platform }}" in
             windows)
               export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
-              # A DLL test needs the DLL beside it or in the Wine path; the
-              # build tree already has it, and Wine maps the cwd into the
-              # Windows drive, so run from there.
-              cd build && xvfb-run -a ctest --output-on-failure --timeout 180
+              # Not under /tmp: root-owned on the runner and wine refuses a
+              # prefix whose parent it does not own.
+              export WINEPREFIX="$RUNNER_TEMP/wineprefix"
+              export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdgrt"
+              mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+              wineboot -i >/dev/null 2>&1 || true
+              wineserver -w
+              # The shared-library tests load SDLop.dll through the loader, so
+              # put the build dir on the Windows search path as well as the cwd.
+              ctest --test-dir build --output-on-failure --timeout 180
               ;;
             web)
               ctest --test-dir build --output-on-failure -E _browser --timeout 180
