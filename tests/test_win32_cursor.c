@@ -54,6 +54,8 @@ static BOOL CALLBACK find_window(HWND hwnd, LPARAM param)
 int main(void)
 {
     SDL_Window *window;
+    HWND hwnd;
+    bool desktop_tracks;
     if (!win32_test_interactive_desktop()) {
         printf("skipped: no interactive desktop for cursor/capture injection\n");
         return 77;
@@ -120,12 +122,17 @@ int main(void)
 
     /* Hiding must take the cursor off the screen. Win32's ShowCursor() is a
      * process-global counter, so the driver installs NULL instead; GetCursor()
-     * is what the window manager would put up, so it is the honest probe. */
-    /* GetCursor() is the desktop's cursor: on a runner with no mouse attached
-     * (GitHub's windows-latest is Session 0 with no pointer device) hiding it
-     * is a no-op and the probe proves nothing either way. The rest of this test
-     * - handles, hot spots, image cursors - still runs there. */
-    if (win32_test_setcursor_honoured()) {
+     * is what the window manager would put up, so it is the honest probe.
+     *
+     * That probe only means anything if the desktop is tracking this window:
+     * the driver applies the cursor from WM_SETCURSOR, which never arrives on
+     * a session where no window can take the foreground (GitHub's
+     * windows-latest). The rest of this test - handles, hot spots, image
+     * cursors - still runs everywhere. */
+    hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    desktop_tracks = win32_test_can_foreground(hwnd);
+    if (desktop_tracks) {
         SDL_PumpEvents();
         SDL_HideCursor();
         CHECK(GetCursor() == NULL, "SDL_HideCursor left a cursor installed");
@@ -168,23 +175,13 @@ int main(void)
      *
      * Capture requires this window to have focus, and focus is ambient: when
      * ctest runs tests in parallel another test's window can own it. Claim it
-     * explicitly rather than inheriting whatever happens to be focused. */
-    {
-        HWND self = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
-                                                 SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
-        int tries;
-        if (self) {
-            for (tries = 0; tries < 50 && GetForegroundWindow() != self; tries++) {
-                SetForegroundWindow(self);
-                SDL_PumpEvents();
-                SDL_Delay(10);
-            }
-        }
-    }
-    /* Same reason: SetCapture on a window that the desktop never considers
-     * active is dropped, so GetCapture() stays NULL and this would report a
-     * library failure for a missing input device. */
-    if (win32_test_setcursor_honoured()) {
+     * explicitly rather than inheriting whatever happens to be focused -
+     * desktop_tracks above already did, and re-running the loop here would
+     * just spend another half second failing the same way. */
+    /* Same reason: SetCapture on a window the desktop never activates is
+     * dropped, so GetCapture() stays NULL and this would blame the driver for
+     * the session it runs in. */
+    if (desktop_tracks) {
         CHECK(SDL_CaptureMouse(true), "SDL_CaptureMouse(true): %s", SDL_GetError());
         CHECK((window->flags & SDL_WINDOW_MOUSE_CAPTURE) != 0,
               "SDL_WINDOW_MOUSE_CAPTURE not set after SDL_CaptureMouse(true)");

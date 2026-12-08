@@ -10,6 +10,7 @@
 #define SDLOP_WIN32_TESTENV_H
 
 #include <stdbool.h>
+#include <SDL3/SDL.h>
 #include <windows.h>
 
 /* USEROBJECTFLAGS has dwFlags on MSVC and Wine as well as MinGW. */
@@ -26,23 +27,29 @@ static bool win32_test_interactive_desktop(void)
     return (SDLOP_USEROBJECT_FLAGS(flags) & WSF_VISIBLE) != 0;
 }
 
-/* Does this desktop honour SetCursor() at all?
+/* Can this desktop give a window the foreground?
  *
- * Not the same question as "is there a pointer device": GitHub's
- * windows-latest reports SM_MOUSEPRESENT yet silently ignores SetCursor(NULL)
- * outside a WM_SETCURSOR, so GetCursor() keeps returning the arrow and a
- * "hide the cursor" assertion fails on a driver that did nothing wrong.
- * Rather than hard-code which runners are like that, ask the OS directly and
- * let the tests skip where the answer is no. Restores the arrow before
- * returning, so it leaves no trace. */
-static bool win32_test_setcursor_honoured(void)
+ * This is the precondition the driver itself needs: WM_SETCURSOR only arrives
+ * while the desktop tracks a window as active, and SetCapture is dropped for a
+ * window the desktop never activates. So "did SetForegroundWindow take" is
+ * exactly the question "will the cursor and capture tests mean anything here".
+ *
+ * GitHub's windows-latest is Session 0 with no interactive input desktop:
+ * there is a mouse, SetCursor() works in isolation, and yet no window ever
+ * becomes active - so the driver never receives WM_SETCURSOR and every cursor
+ * assertion reads the untouched desktop cursor. */
+static bool win32_test_can_foreground(HWND hwnd)
 {
-    HCURSOR saved = GetCursor();
-    HCURSOR seen;
-    SetCursor(NULL);
-    seen = GetCursor();
-    SetCursor(saved);
-    return seen == NULL;
+    int tries;
+    if (!hwnd) {
+        return false;
+    }
+    for (tries = 0; tries < 50 && GetForegroundWindow() != hwnd; tries++) {
+        SetForegroundWindow(hwnd);
+        SDL_PumpEvents();
+        SDL_Delay(10);
+    }
+    return GetForegroundWindow() == hwnd;
 }
 
 #endif /* SDLOP_WIN32_TESTENV_H */
