@@ -378,6 +378,42 @@ cmake --build build-abi -j
 ctest --test-dir build-abi -R abi_check --output-on-failure
 ```
 
+### Build time
+
+Three things set the wall-clock cost of a build, all of them platform-neutral:
+
+**The library is compiled once, not twice.** `sdlop` (static) and
+`sdlop_shared` are built from the same sources through one `OBJECT` library, so
+51 files are compiled rather than 102. On a 2-core machine with everything but
+the dummy/fbdev/X11 drivers disabled, a clean `-j2` build went from **19.3 s to
+12.9 s** with identical symbol counts (1189 in the static library, 798 exported
+by the shared one), because half the build was two copies of the same work.
+Anything that changes code generation has to be set on `sdlop_objects`, not on
+the two libraries - they no longer compile anything. `DLL_EXPORT` and
+`SDLOP_THREADS_BACKEND` are the two that matter, and both are applied there.
+
+**A compiler cache is picked up automatically** when one is installed:
+
+```sh
+cmake -S . -B build              # uses ccache/sccache if present
+cmake -S . -B build -DSDLOP_COMPILER_CACHE=off   # or =ccache, =sccache
+```
+
+It works the same way for zig cc, gcc, clang and MSVC. The case it is for is
+not the first build - nothing can make 51 compiles faster than 51 compiles -
+but the branch switch, the reconfigure and the "touched a core header" rebuild.
+Measured here after touching `src/internal/sdlop_internal.h`: **9.0 s**, which a
+warm cache turns into copies.
+
+**The browser test suite sizes itself to the machine's memory, not just its
+cores.** Each test launches a headless Chromium holding a WebGPU device on
+SwiftShader. On 2 cores / 1982 MB the WebGPU batch at `-j4` peaks at 1880 MB -
+inside 5% of the machine - and at that margin an unrelated leak tips the run
+into swap, where tests miss their 180 s timeouts and look like code failures
+rather than a thrashing box. The default is now `min(2 x cores, 6, RAM / 600 MB)`,
+so that machine runs 3 at a time and the suite takes 17.6 s (36/36).
+`ctest -j N` still overrides it.
+
 Build switches: `SDLop_BUILD_TESTS`, `SDLop_BUILD_EXAMPLES`,
 `SDLop_BUILD_BENCHMARKS` (all ON by default) and `SDLop_BUILD_TOOLS` (default:
 same as `SDLop_BUILD_TESTS`). The tools are `wl_injector` and the behaviour

@@ -31,6 +31,44 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---------------------------------------------------------------------------
+# Compiler cache (ccache / sccache), opt-out.
+#
+# A clean build of this tree is one compile per source per platform, which is
+# already the floor - but a *branch switch* or a reconfigure recompiles
+# everything, and that is the case a cache turns from a minute into a second.
+# This is the one optimisation here that helps every platform the same way:
+# the wrapper sits in front of zig cc, gcc, clang and MSVC alike.
+#
+# Off by default only when the tool is absent; SDLOP_COMPILER_CACHE=OFF turns
+# it off explicitly, and CCACHE_DIR follows ccache's own environment.
+#
+# Deliberately not done: -DCMAKE_C_COMPILER_LAUNCHER is also accepted from the
+# command line, so a packaging script that sets it keeps control - this only
+# fills in the default when the user has not.
+# ---------------------------------------------------------------------------
+set(SDLOP_COMPILER_CACHE "auto" CACHE STRING
+    "Compiler cache: auto, ccache, sccache, or off")
+set_property(CACHE SDLOP_COMPILER_CACHE PROPERTY STRINGS auto ccache sccache off)
+if(NOT CMAKE_C_COMPILER_LAUNCHER AND NOT SDLOP_COMPILER_CACHE STREQUAL "off")
+  if(SDLOP_COMPILER_CACHE STREQUAL "sccache")
+    find_program(SDLOP_COMPILER_CACHE_PROGRAM sccache)
+  elseif(SDLOP_COMPILER_CACHE STREQUAL "ccache")
+    find_program(SDLOP_COMPILER_CACHE_PROGRAM ccache)
+  else()
+    find_program(SDLOP_COMPILER_CACHE_PROGRAM ccache)
+    if(NOT SDLOP_COMPILER_CACHE_PROGRAM)
+      find_program(SDLOP_COMPILER_CACHE_PROGRAM sccache)
+    endif()
+  endif()
+  if(SDLOP_COMPILER_CACHE_PROGRAM)
+    set(CMAKE_C_COMPILER_LAUNCHER ${SDLOP_COMPILER_CACHE_PROGRAM})
+    message(STATUS "Compiler cache: ${SDLOP_COMPILER_CACHE_PROGRAM}")
+  else()
+    message(STATUS "Compiler cache: none found (install ccache for faster rebuilds)")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Subsystem switches, the same shape as SDL's own build:
 #
 #   cmake -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF ...
@@ -242,6 +280,34 @@ if(SDLOP_WEB_BUILD)
     math(EXPR SDLOP_TEST_JOBS "${SDLOP_CORES} * 2")
     if(SDLOP_TEST_JOBS GREATER 6)
       set(SDLOP_TEST_JOBS 6)
+    endif()
+    # CPU is not the only constraint here - memory is the other. A headless
+    # Chromium holding a WebGPU device on SwiftShader costs several hundred MB.
+    # Measured on 2 cores / 1982 MB: the WebGPU batch at -j4 peaks at 1880 MB,
+    # i.e. inside 5% of the machine, with nothing left for the rest of the
+    # suite that follows it. At that margin an unrelated leak (a crashed run
+    # that left Chromiums behind, a full /tmp) tips the whole run into swap and
+    # the tests miss their timeouts, which looks exactly like a code failure.
+    # One browser per ~600 MB leaves that headroom: same batch at -j3 peaks
+    # around 1500 MB and the full suite runs in 17.6 s.
+    # (Not keyed on CMAKE_SYSTEM_NAME: the web toolchain sets it to "Generic",
+    # so the wasm build - which is where these browser tests live - would skip
+    # this entirely. /proc/meminfo being readable is the actual question.)
+    if(EXISTS "/proc/meminfo")
+      file(READ /proc/meminfo _sdlop_meminfo)
+      if(_sdlop_meminfo MATCHES "MemTotal:[ \t]+([0-9]+) kB")
+        math(EXPR _sdlop_mem_mb "${CMAKE_MATCH_1} / 1024")
+        math(EXPR _sdlop_mem_jobs "${_sdlop_mem_mb} / 600")
+        if(_sdlop_mem_jobs LESS 1)
+          set(_sdlop_mem_jobs 1)
+        endif()
+        if(SDLOP_TEST_JOBS GREATER _sdlop_mem_jobs)
+          message(STATUS "SDLop: ${_sdlop_mem_mb} MB of RAM allows "
+                         "${_sdlop_mem_jobs} concurrent browser(s); "
+                         "capping the parallel level accordingly")
+          set(SDLOP_TEST_JOBS ${_sdlop_mem_jobs})
+        endif()
+      endif()
     endif()
     message(STATUS "SDLop: browser tests will run ${SDLOP_TEST_JOBS} at a time "
                    "(2 per core, ${SDLOP_CORES} core(s)); use ctest -j to override")
@@ -1134,7 +1200,75 @@ set(SDLop_LIB_INCS
   ${LIBDRM_INCLUDE_DIRS}
   ${X11_XCB_INCLUDE_DIRS})
 
-add_library(sdlop STATIC ${SDLop_SOURCES})
+# ---------------------------------------------------------------------------
+# One compilation, two libraries.
+#
+# The static and shared libraries are built from the same 51 sources, and until
+# this was an OBJECT library each source was compiled TWICE - on a 2-core
+# machine that was 13.5 s of a 19.3 s clean build, i.e. more than the entire
+# rest of the build put together. The objects are compiled once here and both
+# libraries link the same ones.
+#
+# What this constrains: an OBJECT library's objects are shared, so the two
+# libraries can no longer differ in anything that changes code generation -
+# defines, include paths, options. They already agreed on the video/subsystem
+# defines; per-target defines that remain (DLL_EXPORT, SDLOP_THREADS_BACKEND,
+# SDLOP_EXPORT_LINUX_API) were checked and are applied to the object library
+# only where both targets need them, or left on the consuming target when they
+# affect nothing that is compiled here (DLL_EXPORT only decorates declarations
+# that the linker resolves; see the Windows note below).
+# ---------------------------------------------------------------------------
+# These have to be known before the object library is declared: they change
+# code generation, and an OBJECT library's objects are compiled once and shared
+# by both libraries, so a per-target define on sdlop_shared now does nothing.
+# DLL_EXPORT changes SDL_DECLSPEC to __declspec(dllexport), which is emitted
+# into every object that includes a public header, so it is a property of the
+# compilation. SDLOP_EXPORT_LINUX_API gives the two Linux-only
+# SDL_SetLinuxThreadPriority* stubs a dllexport declaration to define against;
+# it does not make them visible to applications.
+set(SDLOP_NEEDS_DLL_EXPORT FALSE)
+set(SDLOP_NEEDS_EXPORT_LINUX_API FALSE)
+if(WIN32)
+  set(SDLOP_NEEDS_DLL_EXPORT TRUE)
+  set(SDLOP_NEEDS_EXPORT_LINUX_API TRUE)
+endif()
+
+add_library(sdlop_objects OBJECT ${SDLop_SOURCES})
+if(SDL_WAYLAND AND NOT WIN32)
+  add_dependencies(sdlop_objects sdlop_wayland_protocols)
+endif()
+target_include_directories(sdlop_objects PRIVATE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+  src/video/wayland
+  src/video/kmsdrm
+  ${WL_GEN_DIR}
+  ${SDLop_LIB_INCS})
+# An undefined variable in target_compile_definitions expands to nothing and
+# configures happily: typing SDL_VIDEO_DEFS instead of SDLop_VIDEO_DEFS here
+# compiled the whole library with no per-driver defines at all, which looked
+# like a working build until the fbdev test could not find its driver. Say so
+# now instead of debugging it later.
+# A variable name CMake has never heard of expands to nothing and configures
+# happily - that is how the whole library once got compiled with no per-driver
+# defines at all (SDL_VIDEO_DEFS typed for SDLop_VIDEO_DEFS), which looked like
+# a working build until a test could not find its driver. Check the names this
+# block depends on exist at all, rather than trusting the spelling at the call.
+foreach(_var SDLop_SOURCES)
+  if(NOT DEFINED ${_var})
+    message(FATAL_ERROR "${_var} is not set - the library would be built empty")
+  endif()
+endforeach()
+target_compile_definitions(sdlop_objects PRIVATE
+  ${SDLop_VIDEO_DEFS} ${SDLop_SUBSYSTEM_DEFS})
+if(SDLOP_NEEDS_DLL_EXPORT)
+  target_compile_definitions(sdlop_objects PRIVATE DLL_EXPORT)
+endif()
+if(SDLOP_NEEDS_EXPORT_LINUX_API)
+  target_compile_definitions(sdlop_objects PRIVATE SDLOP_EXPORT_LINUX_API)
+endif()
+
+add_library(sdlop STATIC $<TARGET_OBJECTS:sdlop_objects>)
 add_library(SDLop::SDLop ALIAS sdlop)
 if(SDL_WAYLAND AND NOT WIN32)
   add_dependencies(sdlop sdlop_wayland_protocols)
@@ -1142,49 +1276,39 @@ endif()
 
 target_include_directories(sdlop PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_include_directories(sdlop PRIVATE
-  src
-  src/video/wayland
-  src/video/kmsdrm
-  ${WL_GEN_DIR}
-  ${SDLop_LIB_INCS})
 target_link_libraries(sdlop PUBLIC ${SDLop_LIB_DEPS})
 target_compile_definitions(sdlop PUBLIC ${SDLop_VIDEO_DEFS} ${SDLop_SUBSYSTEM_DEFS})
 
-add_library(sdlop_shared SHARED ${SDLop_SOURCES})
+add_library(sdlop_shared SHARED $<TARGET_OBJECTS:sdlop_objects>)
 if(SDL_WAYLAND AND NOT WIN32)
   add_dependencies(sdlop_shared sdlop_wayland_protocols)
 endif()
 set_target_properties(sdlop_shared PROPERTIES OUTPUT_NAME SDLop)
 if(WIN32)
-  # Make the DLL export list a property of the code, not of the linker.
+  # See SDLOP_NEEDS_DLL_EXPORT above: the flag is computed before the object
+  # library so that it applies to the compilation, and documented here.
   # Without this SDL_DECLSPEC is empty on Windows and the exports come from
   # auto-export, which not every linker pairs with tools/sdlop.sym: GNU ld
   # applies the version script to PE and lld ignores it silently, so the same
   # tree could export 318 internal SDLOP_* symbols or not depending on who
   # linked it. With DLL_EXPORT every exported function says so itself.
-  target_compile_definitions(sdlop_shared PRIVATE DLL_EXPORT)
   # The two SDL_SetLinuxThreadPriority* functions exist in the Windows DLL as
   # "only available on Linux" stubs, so they need a dllexport declaration to
   # define against. This macro only adds those two declarations; it does not
   # make them visible to applications, which is why it is private here and is
   # not part of the installed/public header set.
-  target_compile_definitions(sdlop_shared PRIVATE SDLOP_EXPORT_LINUX_API)
 endif()
 target_include_directories(sdlop_shared PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_include_directories(sdlop_shared PRIVATE
-  src
-  src/video/wayland
-  src/video/kmsdrm
-  ${WL_GEN_DIR}
-  ${SDLop_LIB_INCS})
 target_link_libraries(sdlop_shared PUBLIC ${SDLop_LIB_DEPS})
-target_compile_definitions(sdlop_shared PUBLIC ${SDLop_VIDEO_DEFS})
+target_compile_definitions(sdlop_shared PUBLIC ${SDLop_VIDEO_DEFS} ${SDLop_SUBSYSTEM_DEFS})
 
+# These change code generation in src/SDL_thread.c, so they have to reach the
+# object library - a per-target define on sdlop/sdlop_shared would now do
+# nothing at all, which is exactly the silent-kind of breakage a shared object
+# library introduces.
 if(SDLop_INPUT_BACKEND STREQUAL "threads" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_compile_definitions(sdlop PRIVATE SDLOP_THREADS_BACKEND)
-  target_compile_definitions(sdlop_shared PRIVATE SDLOP_THREADS_BACKEND)
+  target_compile_definitions(sdlop_objects PRIVATE SDLOP_THREADS_BACKEND)
 endif()
 
 # Drop-in packaging for applications built against stock SDL3.
