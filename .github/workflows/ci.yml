@@ -175,6 +175,14 @@ jobs:
         env:
           WINEDEBUG: '-all'
           WINEDLLOVERRIDES: 'mscoree,mshtml='
+          # Server-side synchronisation instead of a wineserver round trip per
+          # wait. esync is the Linux-only one that needs no kernel support;
+          # fsync needs futex_waitv (kernel 5.16+, ubuntu-24.04 has 6.8) and
+          # falls back to esync by itself if unavailable. Wine 9.0 (here) has
+          # both. These have to be in the environment ctest inherits, because
+          # each test is a separate wine process.
+          WINEESYNC: '1'
+          WINEFSYNC: '1'
         run: |
           # NOT under /tmp: it is root-owned on the runner, and wine refuses
           # to create a prefix whose parent it does not own ("'/tmp' is not
@@ -218,7 +226,16 @@ jobs:
             echo "::error title=no wine emulator::CTestTestfile.cmake has no wine command; CMAKE_CROSSCOMPILING_EMULATOR was not set at configure time"
             exit 1
           fi
-          if ! ctest --output-on-failure --timeout 180 -j1; then
+          # -j1 was costing a full wine startup per test, serially: 52 tests at
+          # ~1.3 s of process creation each before any test body runs. Only 36
+          # of the 52 are RUN_SERIAL (the ones that inject input or own global
+          # desktop state, plus their _shared twins, plus test_core); the other
+          # 16 are independent and were being queued behind them for no reason.
+          # ctest keeps RUN_SERIAL tests exclusive on its own, so a plain -jN
+          # is correct here and the serial ones still never overlap anything.
+          JOBS=$(nproc)
+          echo "running ctest -j$JOBS (RUN_SERIAL tests stay exclusive)"
+          if ! ctest --output-on-failure --timeout 180 -j"$JOBS"; then
             {
               echo "failed: $(cut -d: -f2 Testing/Temporary/LastTestsFailed.log | tr '\n' ' ')"
               grep -hE 'FAIL|Assertion|timeout' Testing/Temporary/LastTest.log | head -30
@@ -510,6 +527,9 @@ jobs:
               # Mirrors the windows job step for step; each of these was a
               # separate failure when rediscovered here.
               export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+              # Server-side synchronisation; see the windows job for why these
+              # are environment variables and not wine flags.
+              export WINEESYNC=1 WINEFSYNC=1
               # Not under /tmp: root-owned on the runner and wine refuses a
               # prefix whose parent it does not own.
               export WINEPREFIX="$RUNNER_TEMP/wineprefix"
@@ -539,7 +559,9 @@ jobs:
                 echo "::error title=no wine emulator::CTestTestfile.cmake has no wine command"
                 exit 1
               fi
-              ctest --test-dir build --output-on-failure --timeout 180
+              # Not serial: RUN_SERIAL keeps the input-injecting tests
+              # exclusive, and the rest were queuing behind them for nothing.
+              ctest --test-dir build --output-on-failure --timeout 180 -j"$(nproc)"
               ;;
             web)
               ctest --test-dir build --output-on-failure -E _browser --timeout 180
