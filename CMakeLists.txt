@@ -1418,6 +1418,17 @@ if(SDL_WAYLAND AND NOT WIN32)
 endif()
 set_target_properties(sdlop_shared PROPERTIES OUTPUT_NAME SDLop)
 if(WIN32)
+  # The static library is sdlop.lib; a DLL named SDLop produces the import
+  # library SDLop.lib. NTFS is case-insensitive, so those are the SAME FILE and
+  # whichever links last overwrites the other. The symptom is confusing
+  # rather than obvious: sdlop.lib becomes a 2 KB import library, so every
+  # test linking the static target suddenly has hundreds of unresolved SDLOP_*
+  # and libc symbols that are plainly defined in the sources.
+  # Give the DLL an ARCHIVE output name that cannot collide. The DLL itself
+  # stays SDLop.dll, which is what users load.
+  set_target_properties(sdlop_shared PROPERTIES ARCHIVE_OUTPUT_NAME SDLop_import)
+endif()
+if(WIN32)
   # See SDLOP_NEEDS_DLL_EXPORT above: the flag is computed before the object
   # library so that it applies to the compilation, and documented here.
   # Without this SDL_DECLSPEC is empty on Windows and the exports come from
