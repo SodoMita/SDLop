@@ -389,16 +389,38 @@ jobs:
         run: |
           case "${{ matrix.platform }}" in
             windows)
+              # Mirrors the windows job step for step; each of these was a
+              # separate failure when rediscovered here.
               export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
               # Not under /tmp: root-owned on the runner and wine refuses a
               # prefix whose parent it does not own.
               export WINEPREFIX="$RUNNER_TEMP/wineprefix"
               export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdgrt"
               mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+              for d in /usr/lib/wine /usr/lib/x86_64-linux-gnu/wine /usr/libexec/wine; do
+                [ -d "$d" ] && export PATH="$d:$PATH"
+              done
               wineboot -i >/dev/null 2>&1 || true
-              wineserver -w
-              # The shared-library tests load SDLop.dll through the loader, so
-              # put the build dir on the Windows search path as well as the cwd.
+              wineserver -w || true
+              # Windowed tests need a display.
+              Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp &
+              export DISPLAY=:99
+              for i in $(seq 100); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
+              # The PE loader looks in the executable's own directory first, so
+              # SDLop.dll and the MinGW runtime have to sit next to the tests.
+              # Without this every *_shared test fails with a loader error.
+              cp -v build/libSDLop.dll build/ 2>/dev/null || true
+              for dll in $(x86_64-w64-mingw32-gcc -print-file-name=libgcc_s_seh-1.dll) \
+                         $(find /usr -name 'libwinpthread-1.dll' 2>/dev/null | head -1); do
+                [ -f "$dll" ] && cp -v "$dll" build/ || true
+              done
+              export PATH="$PWD/build:$PATH"
+              # If configure did not pick up wine, ctest executes the .exe
+              # directly and every test reports a failure unrelated to the code.
+              if ! grep -q wine build/CTestTestfile.cmake; then
+                echo "::error title=no wine emulator::CTestTestfile.cmake has no wine command"
+                exit 1
+              fi
               ctest --test-dir build --output-on-failure --timeout 180
               ;;
             web)
