@@ -147,11 +147,13 @@ is `GL_INVALID_VALUE`, and a count the C pointer cannot address is
 `GL_INVALID_OPERATION` rather than a silently shortened array. A count of zero
 stays legal: it is the "nothing to do" form GL defines.
 
-Object names get one more GL-compatibility rule: `glIsBuffer()` and friends
-answer from the name registry, with the object class the name was created as.
-WebGL only realizes an object when it is first used, so it answers `false` for
-a name `glGenBuffers()` has just handed out - GL says that name *is* a buffer,
-and code that checks before binding it would take the wrong branch.
+Object names follow GLES for `glIsBuffer()` and friends, and answer from the
+name registry. A name `glGenBuffers()` has just handed out is reserved, not an
+object: `glIsBuffer()` is `false` for it until the first `glBindBuffer()`
+realizes it, as the ES 2.0/3.0 specifications say. A deleted name, and a name
+of another class, are `false` too. Names that a query returns (a binding, an
+attachment, a uniform location) carry the class of the WebGL object they name,
+so a wrong-class delete is refused without reaching WebGL.
 
 ## Software-framebuffer windows
 

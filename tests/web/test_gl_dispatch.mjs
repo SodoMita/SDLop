@@ -2833,6 +2833,112 @@ async function main() {
               JSON.stringify(lostThrows.slice(0, 8)));
     }
 
+    /* ---------- 5. query results carry their class ---------- */
+    /* A binding query answers with a WebGL object. The name it becomes must
+     * carry the object's class - under the WebGL interface's own spelling
+     * mapped to the API def's vocabulary - or a wrong-class delete reaches
+     * WebGL as a WebIDL TypeError, or a right-class glIs* answers false. */
+    {
+        const out = 7000;
+        const u32 = () => new Uint32Array(wasmMemory.buffer, out, 1)[0];
+        const i32 = () => new Int32Array(wasmMemory.buffer, out, 1)[0];
+
+        /* a VAO from VERTEX_ARRAY_BINDING: WebGLVertexArrayObject is a
+         * "vertexarray", the class glIsVertexArray and glDeleteVertexArrays use */
+        class WebGLVertexArrayObject {}
+        const vao = new WebGLVertexArrayObject();
+        mock.objects.add(vao);
+        mock.params.set(0x85B5, vao);
+        contextEntry.error = 0;
+        dispatcher("glGetIntegerv")(0x85B5, out);
+        const vaoName = i32();
+        check(vaoName !== 0 && contextEntry.error === 0, "a VAO query answers with a name",
+              String(vaoName) + "/" + String(contextEntry.error));
+        check(contextEntry.handles.kindOf(vaoName) === "vertexarray",
+              "the VAO name is classed as vertexarray, not vertexarrayobject",
+              String(contextEntry.handles.kindOf(vaoName)));
+        check(dispatcher("glIsVertexArray")(vaoName) === 1,
+              "glIsVertexArray(queried VAO name) is true");
+        mock.calls.length = 0;
+        contextEntry.error = 0;
+        dispatcher("glDeleteVertexArrays")(1, out);
+        check(contextEntry.error === 0 && mock.last("deleteVertexArray") !== null,
+              "glDeleteVertexArrays(queried VAO name) reaches WebGL and is not an error",
+              String(contextEntry.error));
+        mock.params.delete(0x85B5);
+
+        /* a texture binding queried, then handed to the wrong deleters: the
+         * name must be refused, reach no WebGL call, and keep its object */
+        class WebGLTexture {}
+        const texture = new WebGLTexture();
+        mock.params.set(0x8069, texture);
+        contextEntry.error = 0;
+        dispatcher("glGetIntegerv")(0x8069, out);
+        const textureName = i32();
+        check(contextEntry.handles.kindOf(textureName) === "texture",
+              "a queried TEXTURE_BINDING_2D name is classed as texture",
+              String(contextEntry.handles.kindOf(textureName)));
+        mock.calls.length = 0;
+        contextEntry.error = 0;
+        dispatcher("glDeleteProgram")(textureName);
+        check(contextEntry.error === 0x0501 && mock.last("deleteProgram") === null,
+              "glDeleteProgram(queried texture name) is GL_INVALID_VALUE, not a WebIDL TypeError",
+              String(contextEntry.error));
+        contextEntry.error = 0;
+        dispatcher("glDeleteShader")(textureName);
+        check(contextEntry.error === 0x0501 && mock.last("deleteShader") === null,
+              "glDeleteShader(queried texture name) is GL_INVALID_VALUE");
+        contextEntry.error = 0;
+        dispatcher("glDeleteBuffers")(1, out);
+        check(contextEntry.handles.kindOf(textureName) === "texture",
+              "the texture name survives the wrong-class deletes");
+        mock.params.delete(0x8069);
+
+        /* a uniform location queried from the program is a "location": no
+         * deleter may take it, and glIs* answers false for it */
+        class WebGLUniformLocation {}
+        const location = new WebGLUniformLocation();
+        mock.params.set(GL.CURRENT_PROGRAM, location);
+        contextEntry.error = 0;
+        dispatcher("glGetIntegerv")(GL.CURRENT_PROGRAM, out);
+        const locationName = i32();
+        check(contextEntry.handles.kindOf(locationName) === "location",
+              "a location-valued query is classed as location",
+              String(contextEntry.handles.kindOf(locationName)));
+        check(dispatcher("glIsProgram")(locationName) === 0,
+              "glIsProgram(location name) is false");
+        mock.calls.length = 0;
+        contextEntry.error = 0;
+        dispatcher("glDeleteShader")(locationName);
+        check(contextEntry.error === 0x0501 && mock.last("deleteShader") === null,
+              "glDeleteShader(location name) is GL_INVALID_VALUE and reaches no WebGL call");
+        mock.params.delete(GL.CURRENT_PROGRAM);
+    }
+
+    /* ---------- 6. glDeleteSync with a name of another class ---------- */
+    /* A reserved glGen* buffer name is not a sync object either: GL ignores
+     * it with GL_INVALID_VALUE, and the buffer name must stay usable. */
+    {
+        const out = 7100;
+        const u32 = () => new Uint32Array(wasmMemory.buffer, out, 1)[0];
+        dispatcher("glGenBuffers")(1, out);
+        const reservedBuffer = u32();
+        check(reservedBuffer !== 0, "a buffer name for the sync test", String(reservedBuffer));
+        mock.calls.length = 0;
+        contextEntry.error = 0;
+        dispatcher("glDeleteSync")(reservedBuffer);
+        check(contextEntry.error === 0x0501 && mock.last("deleteSync") === null,
+              "glDeleteSync(buffer name) is GL_INVALID_VALUE and reaches no WebGL call",
+              String(contextEntry.error));
+        check(contextEntry.handles.byName.has(reservedBuffer),
+              "the buffer name stays registered after the invalid glDeleteSync");
+        contextEntry.error = 0;
+        dispatcher("glBindBuffer")(GL.ARRAY_BUFFER, reservedBuffer);
+        check(contextEntry.error === 0 && dispatcher("glIsBuffer")(reservedBuffer) === 1,
+              "the buffer still binds and is a buffer after the invalid glDeleteSync");
+        dispatcher("glBindBuffer")(GL.ARRAY_BUFFER, 0);
+    }
+
     console.log(`\n${checks - failures}/${checks} checks passed`);
     return failures === 0 ? 0 : 1;
 }

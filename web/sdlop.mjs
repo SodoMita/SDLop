@@ -120,6 +120,38 @@ export const GL_DISPATCH_KINDS = Object.freeze([
 }
 
 
+/* The object-class vocabulary the API def and gl_handles.mjs use
+ * ("buffer", "vertexarray", "location", ...), keyed by the lowercased
+ * WebGL class name. The WebGL interface names do not always match it
+ * (WebGLVertexArrayObject is a "vertexarray", WebGLUniformLocation is a
+ * "location"), and a mismatch would make glIs*()/the wrong-class guards
+ * ignore a live object. */
+const GL_OBJECT_KIND_NAMES = Object.freeze({
+    vertexarrayobject: "vertexarray",
+    uniformlocation: "location",
+});
+function glueKindName(name) {
+    return GL_OBJECT_KIND_NAMES[name] || name;
+}
+
+/* The object class of a WebGL object a query returned (a binding, an
+ * attachment, a uniform location), in the API def's vocabulary, or null.
+ * Every such object is interned with its class, so no name a query returns
+ * is kindless: a kindless name would reach WebGL's typed delete*() as the
+ * wrong object type and throw a WebIDL TypeError out of the import.
+ * `__glObject` is how the test mocks say what they are. */
+const objectKindOf = (value) => {
+    if (value && typeof value === "object") {
+        if (value.__glObject) return glueKindName(String(value.__glObject));
+        const ctor = value.constructor && value.constructor.name;
+        if (ctor) {
+            const m = /^WebGL(\w+)$/.exec(ctor);
+            if (m) return glueKindName(m[1].toLowerCase());
+        }
+    }
+    return null;
+};
+
 /* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
 function pixelSize(format, type) {
     /* Packed pixel types have a fixed transfer width independent of the
@@ -1497,7 +1529,7 @@ export class SDLopHost {
                  * but restoring the saved application state above bypasses
                  * those wrappers. Keep deferred GL object lifetime tracking in
                  * sync with the raw context restoration. */
-                entry.lifecycle.useProgram(state.program ? entry.handles.intern(state.program) : 0);
+                entry.lifecycle.useProgram(state.program ? entry.handles.intern(state.program, objectKindOf(state.program)) : 0);
                 entry.present = null;
                 /* the presenter's handle was current during the blit: the app's
                  * context goes back, or its names would stop resolving */
@@ -1660,24 +1692,6 @@ export class SDLopHost {
                 this.warnMissingGL(name, "the WebGL context has no such method");
                 return 0;
             };
-        /* A query can answer with a WebGL object (a binding, an attachment):
-         * the C side must get the GL name it handed out, not 0. */
-        /* Derive the object class from a WebGL object so that names handed out
-         * for query results (bindings, attachments, ...) are tagged rather
-         * than kindless - kindless names would reach WebGL's delete*() as the
-         * wrong object type and throw a WebIDL TypeError. `constructor.name`
-         * covers real WebGL objects; mock objects carry `__glObject`. */
-        const objectKindOf = (value) => {
-            if (value && typeof value === "object") {
-                if (value.__glObject) return String(value.__glObject);
-                const ctor = value.constructor && value.constructor.name;
-                if (ctor) {
-                    const m = /^WebGL(\w+)$/.exec(ctor);
-                    if (m) return m[1].toLowerCase();
-                }
-            }
-            return null;
-        };
         const numeric = (value) => {
             if (value && typeof value === "object" && typeof value.length !== "number") {
                 return registry.intern(value, objectKindOf(value));
@@ -1819,8 +1833,9 @@ export class SDLopHost {
             /* GLboolean arguments that go to a WebGL call whose IDL says
              * boolean (glVertexAttribPointer's normalized, glColorMask,
              * glDepthMask, glSampleCoverage's invert). A C GLboolean is "any
-             * non-zero", so it is converted to a real boolean here instead of
-             * forwarded as a number WebGL would reject. */
+             * non-zero", so it is converted to a real boolean here. WebIDL
+             * would coerce a number with ToBoolean anyway; the explicit
+             * conversion is defence in depth, not a browser requirement. */
             const copy = args.slice();
             for (const index of kindArg.split(",").map(Number)) {
                 if (index >= 1 && index <= copy.length) {
@@ -1834,12 +1849,14 @@ export class SDLopHost {
                 /* the one deleter that takes a single handle instead of
                  * (count, names). The name has to leave the registry, or
                  * glIsSync() would keep answering true for an object WebGL has
-                 * already dropped (and the name would pin the object); 0 and
-                 * names that never existed are ignored, like every glDelete*.
+                 * already dropped (and the name would pin the object). 0 is
+                 * ignored; a name that was never a sync object is
+                 * GL_INVALID_VALUE, and a name already released is a silent
+                 * no-op (see below).
                  * A context without deleteSync() keeps the name: nothing was
                  * deleted then, and the runtime must not pretend otherwise. */
                 const syncName = rawNames && rawNames[0];
-                const kind = registry.kindOf(syncName);
+                const kind = registry.originKindOf(syncName);
                 if (syncName !== 0) {
                     const known = registry.byName.has(syncName);
                     if (known) {
@@ -2341,14 +2358,10 @@ export class SDLopHost {
                 value = ctx.getParameter(args[0]);
             }
             if (value && typeof value === "object" && typeof value.length !== "number") {
-                /* Tag query results with their class so that glDeleteProgram/
-                 * glDeleteShader can reject wrong-class names instead of
-                 * forwarding a WebGL object of the wrong type to a typed
-                 * deleter (which would throw a WebIDL TypeError through the
-                 * wasm import). GL_CURRENT_PROGRAM is the only getParameter
-                 * pname that returns a WebGL object. */
-                const queryKind = args[0] === 0x8B8D /* GL_CURRENT_PROGRAM */ ? "program" : null;
-                value = registry.intern(value, queryKind);
+                /* A binding or attachment query answers with a WebGL object:
+                 * intern it with the class it has, so that a delete or glIs*
+                 * of the wrong class is refused before WebGL sees it. */
+                value = registry.intern(value, objectKindOf(value));
             }
             const values = value && typeof value.length === "number" ? Array.from(value) : [value];
             if (kindName === "boolparam") {
@@ -2442,12 +2455,6 @@ export class SDLopHost {
                      * WebGL's deleteBuffer() is a WebIDL TypeError that kills
                      * the module, and the object must stay alive. */
                     continue;
-                }
-                /* A name the registry has no class for (one that came back
-                 * from a query rather than a creator) is known to be this
-                 * class now: it is about to be handed to that deleteX(). */
-                if (deleterKind && objectName && !known) {
-                    registry.setKind(objectName, deleterKind);
                 }
                 const object = registry.deref(objectName);
                 /* GLES 3: deleting a mapped buffer implicitly unmaps it first -
@@ -3015,8 +3022,9 @@ export class SDLopHost {
              * WebGL: uniformMatrixNfv(location, transpose, value) */
             /* The GLboolean `transpose` is a C integer: forwarding it as the
              * JS number would still work for 0/1, but an app that passes 2
-             * (true, in C) has to mean true and not "a truthy 2 that WebGL
-             * rejects as a boolean argument". */
+             * (true, in C) has to mean true, not a truthy number: the explicit
+             * conversion below is defence in depth (WebIDL's ToBoolean would
+             * do the same). */
             const dimensions = kindArg.split("x").map(Number);
             const count = args[1];
             if (!Number.isFinite(Number(count)) || Number(count) < 0) {
