@@ -1225,7 +1225,9 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("WebGL context version tracking failed");
         return NULL;
     }
-    d->gl_major = major;
+    /* the realized API, not the request: ES 1.x also gets ES 2.0 (the
+     * presenter's blit-shader choice reads this) */
+    d->gl_major = webgl_major == 2 ? 3 : 2;
     d->gl_context = gl;
     return (void *)(intptr_t)gl;
 }
