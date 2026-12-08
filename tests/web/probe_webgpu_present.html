@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<!--
+  Minimal WebGPU presentation probe.
+
+  Renders a solid BLUE clear into:
+    (a) a canvas current texture        -> presentation path
+    (b) an offscreen texture            -> readback path
+  Then reports both results on window.__probe so a driver can decide which half
+  of the pipeline is broken.
+
+  Colour is deliberately not white and not black so the canvas background
+  cannot be mistaken for a result:  blue = (0.0, 0.0, 1.0) opaque.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>WebGPU presentation probe</title></head>
+<body style="margin:0;background:#101014">
+<canvas id="c" width="320" height="240" style="display:block"></canvas>
+<pre id="out" style="color:#ddd;font:12px monospace"></pre>
+<script type="module">
+const out = [];
+const log = (m) => { out.push(m); document.getElementById("out").textContent = out.join("\n"); };
+window.__probe = { done: false, steps: out };
+
+function fail(where, err) {
+    log(`FAIL ${where}: ${err && err.message ? err.message : err}`);
+    if (err && err.name === "ValidationError") log("  (validation error — a GPU error the app did not capture)");
+    window.__probe.done = true;
+    window.__probe.error = `${where}: ${err && err.message ? err.message : err}`;
+}
+
+async function main() {
+    if (!navigator.gpu) { log("FAIL no navigator.gpu"); window.__probe.done = true; return; }
+    log("navigator.gpu: present");
+
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) { log("FAIL requestAdapter returned null"); window.__probe.done = true; return; }
+    const info = adapter.info || {};
+    log(`adapter: vendor=${info.vendor} arch=${info.architecture} device=${info.device} fallback=${info.isFallbackAdapter}`);
+    window.__probe.adapter = `${info.vendor}/${info.architecture}/${info.device}`;
+
+    let device;
+    try { device = await adapter.requestDevice(); }
+    catch (e) { return fail("requestDevice", e); }
+    if (!device) { log("FAIL requestDevice returned null"); window.__probe.done = true; return; }
+    log("device: created");
+
+    /* flag any loss, and say WHY — this is the whole point of the probe */
+    device.lost.then((i) => {
+        log(`DEVICE LOST reason=${i.reason} message=${i.message}`);
+        window.__probe.lost = { reason: i.reason, message: i.message };
+    });
+    device.addEventListener("uncapturederror", (e) => {
+        log(`UNCAPTURED ERROR: ${e.error.message}`);
+    });
+
+    const fmt = navigator.gpu.getPreferredCanvasFormat();
+    log(`preferred canvas format: ${fmt}`);
+
+    const shader = device.createShaderModule({ code: `
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+            var p = array<vec2f, 3>(vec2f(0.0, 0.65), vec2f(-0.65, -0.55), vec2f(0.65, -0.55));
+            return vec4f(p[i], 0.0, 1.0);
+        }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 0.0, 1.0, 1.0); }
+    ` });
+
+    const pipeline = device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module: shader, entryPoint: "vs" },
+        fragment: { module: shader, entryPoint: "fs", targets: [{ format: fmt }] },
+        primitive: { topology: "triangle-list" },
+    });
+
+    /* ---------- (b) OFFSCREEN texture + readback — the control ---------- */
+    try {
+        device.pushErrorScope("validation");
+        const tex = device.createTexture({
+            size: [8, 8], format: "rgba8unorm",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        });
+        const buf = device.createBuffer({ size: 256 * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+            colorAttachments: [{
+                view: tex.createView(), loadOp: "clear", storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 1, a: 1 },
+            }],
+        });
+        pass.end();
+        enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: 256 }, [8, 8]);
+        device.queue.submit([enc.finish()]);
+        await buf.mapAsync(GPUMapMode.READ);
+        const px = new Uint8Array(buf.getMappedRange()).slice(0, 4);
+        buf.unmap();
+        const scoped = await device.popErrorScope();
+        if (scoped) log(`offscreen validation error: ${scoped.message}`);
+        log(`offscreen readback: rgba=${px[0]},${px[1]},${px[2]},${px[3]}  (expect 0,0,255,255)`);
+        window.__probe.offscreen = [px[0], px[1], px[2], px[3]];
+    } catch (e) {
+        log(`FAIL offscreen readback: ${e.message}`);
+        window.__probe.offscreenError = e.message;
+    }
+
+    /* ---------- (a) CANVAS — the presentation path ---------- */
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("webgpu");
+    if (!ctx) { log("FAIL canvas.getContext('webgpu') returned null"); window.__probe.done = true; return; }
+    ctx.configure({ device, format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC, alphaMode: "opaque" });
+    log("canvas configured");
+
+    let frames = 0;
+    async function frame() {
+        try {
+            const cur = ctx.getCurrentTexture();
+            if (!cur) { log("FAIL getCurrentTexture returned null"); window.__probe.done = true; return; }
+            if (frames === 0) log(`getCurrentTexture #1: ${cur.width}x${cur.height} ${cur.format}`);
+            const enc = device.createCommandEncoder();
+            const pass = enc.beginRenderPass({
+                colorAttachments: [{
+                    view: cur.createView(), loadOp: "clear", storeOp: "store",
+                    clearValue: { r: 1, g: 0, b: 1, a: 1 },   /* MAGENTA clear */
+                }],
+            });
+            pass.setPipeline(pipeline);
+            pass.draw(3);
+            pass.end();
+            device.queue.submit([enc.finish()]);
+            frames++;
+            window.__probe.frames = frames;
+            if (frames < 120) { requestAnimationFrame(frame); return; }
+            log(`canvas: ${frames} frames submitted`);
+            /* DECISIVE: read the canvas texture back with copyTextureToBuffer.
+             * If this holds the drawn pixels, rendering works and only
+             * PRESENTATION to the compositor is broken. */
+            try {
+                device.pushErrorScope("validation");
+                const cur = ctx.getCurrentTexture();
+                const W = cur.width, H = cur.height;
+                const rowBytes = Math.ceil(W * 4 / 256) * 256;
+                const rb = device.createBuffer({ size: rowBytes * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+                const e = device.createCommandEncoder();
+                e.copyTextureToBuffer({ texture: cur }, { buffer: rb, bytesPerRow: rowBytes }, [W, H]);
+                device.queue.submit([e.finish()]);
+                await rb.mapAsync(GPUMapMode.READ);
+                const all = new Uint8Array(rb.getMappedRange());
+                const at = (x, y) => { const o = y * rowBytes + x * 4; return [all[o], all[o+1], all[o+2], all[o+3]]; };
+                const centre = at((W/2)|0, (H/2)|0);
+                const corner = at(2, 2);
+                rb.unmap();
+                const scoped = await device.popErrorScope();
+                if (scoped) log(`canvas readback validation error: ${scoped.message}`);
+                log(`CANVAS TEXTURE centre=${centre}  corner=${corner}`);
+                window.__probe.canvasCentre = centre;
+                window.__probe.canvasCorner = corner;
+            } catch (e) { log(`FAIL canvas readback: ${e.message}`); }
+            window.__probe.done = true;
+        } catch (e) {
+            fail(`frame ${frames}`, e);
+        }
+    }
+    requestAnimationFrame(frame);
+}
+
+main().catch((e) => fail("main", e));
+</script>
+</body>
+</html>

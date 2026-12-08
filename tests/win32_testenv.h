@@ -27,22 +27,26 @@ static bool win32_test_interactive_desktop(void)
     return (SDLOP_USEROBJECT_FLAGS(flags) & WSF_VISIBLE) != 0;
 }
 
-/* Can this desktop focus a window at all?
+/* Is the pointer over one of this application's windows, with focus?
  *
- * The precondition the driver itself uses: win32_ShowCursor() returns early
- * when neither keyboard_focus nor mouse_focus is set, because there is no
- * window of ours to install a cursor on. So "did the library get focus" is
- * exactly the question "would a cursor or capture assertion mean anything
- * here".
+ * This is the state the driver's cursor and capture paths need, and it is two
+ * things, not one:
  *
- * GetForegroundWindow() is not a substitute. GitHub's windows-latest runs in
- * Session 0, where it happily returns a handle while no window is really
- * active - the library never sees the focus messages, every cursor call is a
- * no-op, and the test reads an untouched desktop cursor. Ask the library.
+ *   - focus, because win32_ShowCursor() returns early when neither
+ *     keyboard_focus nor mouse_focus is set - there is no window of ours to
+ *     install a cursor on;
+ *   - the pointer over our window, because update_mouse_capture() captures
+ *     only when sdlop.mouse_focus is set, and SDL_CaptureMouse() reports
+ *     success while that update quietly does nothing.
  *
- * Tries to claim the foreground first, since focus is ambient and another
- * test's window may own it when ctest runs in parallel. */
-static bool win32_test_can_focus(SDL_Window *window, HWND hwnd)
+ * Both have to be true or the assertions are measuring the session rather than
+ * the library. On GitHub's windows-latest (Session 0, no interactive input
+ * desktop) no window ever really becomes active, so neither can be arranged
+ * and the tests skip instead of blaming the driver.
+ *
+ * Focus is ambient and another test's window can own it when ctest runs in
+ * parallel, so this nudges SetForegroundWindow while it polls. */
+static bool win32_test_input_on_window(SDL_Window *window, HWND hwnd)
 {
     int tries;
     if (!window) {
@@ -50,7 +54,7 @@ static bool win32_test_can_focus(SDL_Window *window, HWND hwnd)
     }
     for (tries = 0; tries < 50; tries++) {
         SDL_PumpEvents();
-        if (SDL_GetKeyboardFocus() == window || SDL_GetMouseFocus() == window) {
+        if (SDL_GetMouseFocus() == window && SDL_GetKeyboardFocus() == window) {
             return true;
         }
         if (hwnd) {

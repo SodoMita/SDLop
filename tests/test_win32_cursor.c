@@ -131,7 +131,7 @@ int main(void)
      * cursors - still runs everywhere. */
     hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
                                        SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
-    desktop_tracks = win32_test_can_focus(window, hwnd);
+    desktop_tracks = win32_test_input_on_window(window, hwnd);
     if (desktop_tracks) {
         SDL_PumpEvents();
         SDL_HideCursor();
