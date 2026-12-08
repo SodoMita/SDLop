@@ -26,4 +26,23 @@ static bool win32_test_interactive_desktop(void)
     return (SDLOP_USEROBJECT_FLAGS(flags) & WSF_VISIBLE) != 0;
 }
 
+/* Does this desktop honour SetCursor() at all?
+ *
+ * Not the same question as "is there a pointer device": GitHub's
+ * windows-latest reports SM_MOUSEPRESENT yet silently ignores SetCursor(NULL)
+ * outside a WM_SETCURSOR, so GetCursor() keeps returning the arrow and a
+ * "hide the cursor" assertion fails on a driver that did nothing wrong.
+ * Rather than hard-code which runners are like that, ask the OS directly and
+ * let the tests skip where the answer is no. Restores the arrow before
+ * returning, so it leaves no trace. */
+static bool win32_test_setcursor_honoured(void)
+{
+    HCURSOR saved = GetCursor();
+    HCURSOR seen;
+    SetCursor(NULL);
+    seen = GetCursor();
+    SetCursor(saved);
+    return seen == NULL;
+}
+
 #endif /* SDLOP_WIN32_TESTENV_H */

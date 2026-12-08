@@ -125,7 +125,7 @@ int main(void)
      * (GitHub's windows-latest is Session 0 with no pointer device) hiding it
      * is a no-op and the probe proves nothing either way. The rest of this test
      * - handles, hot spots, image cursors - still runs there. */
-    if (GetSystemMetrics(SM_MOUSEPRESENT)) {
+    if (win32_test_setcursor_honoured()) {
         SDL_PumpEvents();
         SDL_HideCursor();
         CHECK(GetCursor() == NULL, "SDL_HideCursor left a cursor installed");
@@ -184,7 +184,7 @@ int main(void)
     /* Same reason: SetCapture on a window that the desktop never considers
      * active is dropped, so GetCapture() stays NULL and this would report a
      * library failure for a missing input device. */
-    if (GetSystemMetrics(SM_MOUSEPRESENT)) {
+    if (win32_test_setcursor_honoured()) {
         CHECK(SDL_CaptureMouse(true), "SDL_CaptureMouse(true): %s", SDL_GetError());
         CHECK((window->flags & SDL_WINDOW_MOUSE_CAPTURE) != 0,
               "SDL_WINDOW_MOUSE_CAPTURE not set after SDL_CaptureMouse(true)");
