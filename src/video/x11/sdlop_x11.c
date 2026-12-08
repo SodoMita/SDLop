@@ -4501,6 +4501,7 @@ SDLop_VideoDevice SDLop_x11_device = {
     SDLOP_X11_GL_GetProcAddress,
     SDLOP_X11_GL_SetSwapInterval,
     SDLOP_X11_GL_GetSwapInterval,
+    .GL_GetAttribute = NULL,
 
     /* Vulkan (VK_KHR_xcb_surface) */
     SDLOP_X11_Vulkan_CreateSurface,

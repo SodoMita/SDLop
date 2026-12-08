@@ -374,6 +374,10 @@ static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 static int close_requests;
 static int terminations;
 
+/* Sets the attributes for a request the driver must refuse, checks that it
+ * did, then puts the attributes back: they are the app's last *request*, and
+ * SDL_GL_GetAttribute() reports them while no context is current, so leaving
+ * the refused one behind would make the caller read its own leftover. */
 static void expect_gl_context_rejected(SDL_Window *window, int profile, int major, int minor,
                                        const char *description)
 {
@@ -388,6 +392,9 @@ static void expect_gl_context_rejected(SDL_Window *window, int profile, int majo
     if (rejected) {
         SDL_GL_DestroyContext(rejected);
     }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 }
 
 static bool SDLCALL close_watch(void *userdata, SDL_Event *e)
@@ -705,18 +712,21 @@ static void test_browser_driver(void)
         /* no feedback loop: SDL's own resize must not come back as an event */
         SDL_FlushEvents(SDL_EVENT_WINDOW_RESIZED, SDL_EVENT_WINDOW_RESIZED);
         SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
-        /* Deliberately make the clip extend to the enlarged bounds. Shrinking
-         * back to the original size would otherwise leave this stale clip
-         * larger than the new pixel allocation if the resize path forgot to
-         * reset it. */
-        SDL_Rect enlarged_clip = { 0, 0, w0 + 32, h0 + 16 };
-        CHECK(SDL_SetSurfaceClipRect(resized, &enlarged_clip),
-              "set enlarged surface clip rect before shrinking");
+        /* Grow the surface, then give it an explicit clip that the *final*
+         * size does not describe: a clip of (8,8 24x16) survives a resize that
+         * only rewrites w/h/pitch, and the check below would then read it back
+         * unchanged. Shrinking the canvas must drop the app's clip back to the
+         * whole surface - that is what makes this test fail without the reset
+         * in web_set_surface_size(). */
+        SDL_Rect app_clip = { 8, 8, 24, 16 };
+        CHECK(SDL_SetSurfaceClipRect(resized, &app_clip),
+              "set an app clip rect before shrinking");
         CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
         while (SDL_PollEvent(&e)) { }
 
-        /* Shrinking a previously enlarged software surface must also shrink its
-         * clip rect: filling the whole surface must never run past its pixels. */
+        /* Shrinking a previously enlarged software surface must also drop its
+         * clip rect: filling the whole surface must never run past its pixels
+         * (and the stale clip would silently crop the app's drawing). */
         SDL_Rect clip;
         CHECK(SDL_GetWindowSurface(w) == resized, "the window keeps its resized surface");
         CHECK(SDL_GetSurfaceClipRect(resized, &clip), "get resized surface clip rect");
@@ -725,6 +735,31 @@ static void test_browser_driver(void)
               clip.x, clip.y, clip.w, clip.h, w0, h0);
         CHECK(SDL_FillSurfaceRect(resized, NULL, SDL_MapSurfaceRGB(resized, 255, 0, 255)),
               "fill the shrunken window surface: %s", SDL_GetError());
+        /* the fill really covered the whole surface, not just the old clip */
+        {
+            Uint32 magenta = SDL_MapSurfaceRGB(resized, 255, 0, 255);
+            CHECK(resized->pixels != NULL, "the shrunken surface has pixels");
+            int corner_x[2] = { 1, resized->w - 2 }, corner_y[2] = { 1, resized->h - 2 };
+            bool covered = resized->pixels != NULL;
+            for (int i = 0; i < 2 && covered; i++) {
+                for (int j = 0; j < 2 && covered; j++) {
+                    Uint8 *pixel = (Uint8 *)resized->pixels +
+                        (size_t)corner_y[i] * (size_t)resized->pitch +
+                        (size_t)corner_x[j] * (size_t)SDL_BYTESPERPIXEL(resized->format);
+                    Uint32 got = 0;
+                    SDL_memcpy(&got, pixel, sizeof(got));
+                    if (SDL_BYTESPERPIXEL(resized->format) == 4) {
+                        const SDL_PixelFormatDetails *details = SDL_GetPixelFormatDetails(resized->format);
+                        Uint8 want_r, want_g, want_b, want_a;
+                        SDL_GetRGBA(magenta, details, NULL, &want_r, &want_g, &want_b, &want_a);
+                        Uint8 got_r, got_g, got_b, got_a;
+                        SDL_GetRGBA(got, details, NULL, &got_r, &got_g, &got_b, &got_a);
+                        covered = got_r == want_r && got_g == want_g && got_b == want_b;
+                    }
+                }
+            }
+            CHECK(covered, "the whole shrunken surface was filled, not just the old clip");
+        }
         CHECK(SDL_UpdateWindowSurface(w), "present the shrunken window surface: %s", SDL_GetError());
         dispatch_js(
             "(function () {"
@@ -841,6 +876,19 @@ static void test_browser_driver(void)
     CHECK(ctx != NULL, "WebGL context: %s", SDL_GetError());
     if (ctx) {
         SDL_GL_MakeCurrent(gw, ctx);
+        /* SDL_GL_GetAttribute() reports the context that is current, not the
+         * attributes the application last set: those stay behind after the
+         * context is gone, and a request the driver refused must not read back
+         * as if it had been granted. */
+        int attr_major = -1, attr_minor = -1, attr_profile = -1;
+        CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &attr_major) &&
+                  SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &attr_minor),
+              "GetAttribute reports the context version");
+        CHECK(attr_major == 2 && attr_minor == 0,
+              "the WebGL1 context is ES 2.0 (%d.%d)", attr_major, attr_minor);
+        CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &attr_profile) &&
+                  attr_profile == SDL_GL_CONTEXT_PROFILE_ES,
+              "the WebGL context is an ES profile (%d)", attr_profile);
         /* WebGL without linking GL at build time: query through SDL */
         typedef const unsigned char *(*PFN_glGetString)(unsigned int);
         PFN_glGetString gls = (PFN_glGetString)SDL_GL_GetProcAddress("glGetString");
@@ -857,6 +905,11 @@ static void test_browser_driver(void)
                       SDL_GL_GetProcAddress("glGetStringi") == NULL &&
                       SDL_GL_GetProcAddress("glTexImage3D") == NULL,
                   "ES3-only proc addresses are unavailable on the WebGL1 context");
+            /* the gate is not "above 2": ES 2.0 function that ES 3.0 kept
+             * must stay reachable */
+            CHECK(SDL_GL_GetProcAddress("glGetString") != NULL &&
+                      SDL_GL_GetProcAddress("glTexImage2D") != NULL,
+                  "ES 2.0 entry points stay available on the WebGL1 context");
         }
         /* one draw through the generated glue: clear + read back a pixel */
         typedef void (*PFN_glClearColor)(float, float, float, float);
@@ -893,10 +946,86 @@ static void test_browser_driver(void)
         expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_ES, 3, 1, "ES 3.1");
         expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_ES, 4, 0, "ES 4.0");
         expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_CORE, 2, 0, "desktop core");
+        /* With no context current, GetAttribute reports the request (as stock
+         * SDL does), not a version the driver made up - and the ES 3 entry
+         * points are NULL, because there is no WebGL 2 context for them to
+         * talk to. A "probably a WebGL 2 context" answer here is the failure
+         * that lets an app link ES 3 and then run it against WebGL 1. */
+        {
+            int attr_major = -1;
+            CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &attr_major) &&
+                      attr_major == 3,
+                  "with no current context the requested version is reported (%d)", attr_major);
+            CHECK(SDL_GL_GetProcAddress("glGenVertexArrays") == NULL &&
+                      SDL_GL_GetProcAddress("glCreateShader") != NULL,
+                  "the ES 3 gate is closed with no current context");
+        }
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         SDL_DestroyWindow(gw);
+    }
+
+    /* More than 8 live contexts: the old fixed-size ring evicted the first
+     * entry, so switching back to it reported leftover attributes. The
+     * context table is growable - every live context keeps its own version,
+     * and a handle never tracked answers 0. */
+    {
+        SDL_Window *extra[9];
+        SDL_GLContext extra_ctx[9];
+        int n = 0;
+        /* first context: ES 2.0 */
+        extra[0] = SDL_CreateWindow("extra0", 16, 16, SDL_WINDOW_OPENGL);
+        if (extra[0]) {
+            extra_ctx[0] = SDL_GL_CreateContext(extra[0]);
+            if (!extra_ctx[0]) { SDL_DestroyWindow(extra[0]); extra[0] = NULL; }
+            else n++;
+        }
+        /* the remaining eight: request ES 3.0 so Chromium realises WebGL 2 */
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        for (int i = 1; i < 9; i++) {
+            extra[i] = SDL_CreateWindow("extra", 16, 16, SDL_WINDOW_OPENGL);
+            if (!extra[i]) break;
+            extra_ctx[n] = SDL_GL_CreateContext(extra[i]);
+            if (!extra_ctx[n]) { SDL_DestroyWindow(extra[i]); break; }
+            n++;
+        }
+        /* restore ES 2.0 request for later tests */
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        CHECK(n == 9, "nine live contexts (%d)", n);
+        if (n == 9) {
+            int major = -1, minor = -1;
+            /* switching back to the first (ES 2.0) must still report 2.0,
+             * not the leftover 3.0 from the contexts created after it */
+            CHECK(SDL_GL_MakeCurrent(extra[0], extra_ctx[0]),
+                  "make the first context current again");
+            CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &major) &&
+                      SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &minor) &&
+                      major == 2 && minor == 0,
+                  "the first context still reports ES 2.0 (%d.%d)", major, minor);
+            /* every context reports its own version: context 0 is ES 2.0,
+             * contexts 1-8 are ES 3.0 */
+            int ok = 1;
+            for (int i = 0; i < n; i++) {
+                int a = -1, b = -1;
+                SDL_GL_MakeCurrent(extra[i], extra_ctx[i]);
+                SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &a);
+                SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &b);
+                if (i == 0) {
+                    if (a != 2 || b != 0) ok = 0;
+                } else {
+                    if (a != 3 || b != 0) ok = 0;
+                }
+            }
+            CHECK(ok, "every context reports its own version");
+            for (int i = 0; i < n; i++) {
+                SDL_GL_MakeCurrent(extra[i], NULL);
+                SDL_GL_DestroyContext(extra_ctx[i]);
+                SDL_DestroyWindow(extra[i]);
+            }
+        }
     }
 
     /* A long title must be bounded by the runtime's string arena. */

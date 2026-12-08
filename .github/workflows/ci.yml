@@ -271,4 +271,14 @@ jobs:
         run: |
           export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome -perm -u+x | head -1)"
           echo "browser: $CHROME_PATH ($("$CHROME_PATH" --version))"
-          ctest --test-dir build-web --output-on-failure -R _browser --timeout 300
+          if ! ctest --test-dir build-web --output-on-failure -R _browser --timeout 300; then
+            # surface the FAIL lines as an annotation: the raw job log lives
+            # outside the repo, so without this a browser-only failure shows up
+            # as a bare "exit code 8" and nothing to fix from.
+            {
+              echo "failed: $(cut -d: -f2 build-web/Testing/Temporary/LastTestsFailed.log | tr '\n' ' ')"
+              grep -hE '^FAIL |Assertion|^ERROR|Uncaught' build-web/Testing/Temporary/LastTest.log | head -40
+            } | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annot
+            echo "::error title=Web browser test failures::$(cat /tmp/annot)"
+            exit 1
+          fi

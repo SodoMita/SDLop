@@ -278,6 +278,14 @@ bool SDL_GL_GetAttribute(SDL_GLAttr attr, int *value)
     if (!value) {
         return SDL_SetError("NULL value pointer");
     }
+    /* A driver that knows what its live context really is answers for the
+     * version/profile it created: the attributes the app requested are not the
+     * same thing, because they stay behind after a context is destroyed or
+     * replaced. Every other driver leaves this to the requested attributes. */
+    if (sdlop.video && sdlop.video->GL_GetAttribute &&
+        sdlop.video->GL_GetAttribute(sdlop.video, attr, value)) {
+        return true;
+    }
     /* framebuffer properties come from the current context, as in stock */
     if (query_realised_attribute(attr, value)) {
         return true;

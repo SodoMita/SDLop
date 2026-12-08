@@ -1,0 +1,195 @@
+# The web (WebAssembly) build
+
+SDLop's web backend is a plain **wasm32-wasi reactor** plus a small JavaScript
+runtime. There is no Emscripten: no `emcc`, no `emscripten.h`, no toolchain
+generated JS glue. Any C compiler that can target wasm32-wasi and ships a
+wasi-libc works - zig's bundled clang, the wasi-sdk, or a distro clang with a
+wasi sysroot. `src/video/web/sdlop_web_host.h` is the whole contract between the
+two halves.
+
+## Building
+
+```sh
+# zig (bundles wasi-libc; `pip install ziglang` puts it on PATH)
+cmake -S . -B build-web -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake
+cmake --build build-web
+
+# wasi-sdk
+cmake -S . -B build-web -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+      -DWASI_SDK_PATH=/opt/wasi-sdk
+```
+
+The build writes the modules (`test_web.wasm`, `example_*.wasm`, ...) and a
+`web/` directory holding the runtime (`sdlop.mjs`, `gl_handles.mjs`) and the
+generated WebGL glue (`webgl_glue.mjs`, from `tools/gen_webgl.py`).
+
+Two test tiers:
+
+```sh
+ctest --test-dir build-web -E browser   # node: the runtime, the WASI shim,
+                                        # the WebGL dispatcher against a mock context
+ctest --test-dir build-web -R browser   # headless Chromium: a real DOM, a real
+                                        # WebGL 1/2 context, real input events
+```
+
+The browser tier needs a Chromium binary (`CHROME_PATH`) and
+`tests/web/node_modules` (`npm install` in `tests/web`); without them the
+browser tests fail rather than skip.
+
+## Running a module
+
+```js
+import { boot } from "./build-web/web/sdlop.mjs";
+
+await boot({ wasm: "./build-web/example_window.wasm" });
+```
+
+`boot()` instantiates the module, runs `_initialize`, installs the DOM listeners
+and calls the application's entry point. It resolves with the exit code.
+`loadSDLop()` is the same without the entry point, for a page that wants to
+drive the module itself.
+
+A page that embeds somebody else's module should pass the options that keep the
+host from acting on the module's behalf: `allowEval: false` (the default) leaves
+`sdlop_host_eval()` - the test hook that evaluates JavaScript in the page -
+disabled, and `autoMotionPermission: false` stops the runtime from re-asking for
+the iOS motion permission on the first press.
+
+## The pieces
+
+| file | what it is |
+|---|---|
+| `src/video/web/sdlop_web.c` | the video driver: canvas windows, input, the software-framebuffer presenter, GL context creation |
+| `src/video/web/sdlop_web_host.h` | the host ABI: 27 `sdlop_host_*` imports, three sleep imports, and the `sdlop_web_*` exports the page calls |
+| `src/video/web/webgl_api.def` | the GL entry-point table (name, C signature, marshalling kind) |
+| `tools/gen_webgl.py` | turns the def into C trampolines, the import table and the JS entry-point list |
+| `web/sdlop.mjs` | the runtime: WASI, DOM input, WebGL dispatch, sensors, frames |
+| `web/gl_handles.mjs` | GL name <-> WebGL object registry, and GL's deferred delete rules |
+| `web/webgl_glue.mjs` | generated (in the build tree, not in the source tree) |
+| `src/SDL_keyboard_web.c` | a US layout keymap: there is no xkbcommon on the web |
+
+## WebGL
+
+GL is not linked. Every GL entry point is a wasm import from the module `gl`,
+and the runtime forwards it to the current `WebGLRenderingContext`. The
+generated C trampoline of the same name is what `SDL_GL_GetProcAddress()`
+returns, so an app links against the numbers it gets from SDL exactly as on the
+desktop.
+
+* **Context selection.** `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` asks for `webgl2`,
+  everything else for `webgl`. A request the browser cannot satisfy fails
+  (`SDL_GL_CreateContext()` returns NULL with an error) - never a quiet
+  downgrade - and profiles other than ES, or ES above 3.0, are refused.
+  `SDL_GL_GetAttribute()` reports the version of the context that is current,
+  not the attributes left over from the request.
+* **Object names.** WebGL returns and takes JavaScript objects where GL uses
+  `GLuint`s. A per-context registry (`web/gl_handles.mjs`) maps one to the
+  other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and
+  `glBindTexture`/`glUseProgram`/... get it back. `0` is never handed out: it
+  means "no object", like GL. A name only resolves in the context that issued
+  it.
+* **Deferred deletion.** `glDeleteShader()` and `glDeleteProgram()` do not end
+  the object while GL keeps it alive: an attached shader and the current program
+  stay valid (and keep rendering) until they are detached / no longer current.
+  `glIsShader`/`glIsProgram` agree, because a test that says "the name is dead"
+  while the app still draws with it is a lie.
+* **Client arrays.** WebGL has no client-side vertex or index arrays:
+  `glVertexAttribPointer`/`glDrawElements` take a byte offset into the bound
+  buffer, so an app has to `glBufferData()` its data first. The software
+  presenter does exactly that.
+* **PBO and buffer mapping.** GLES 3 pixel-pack/unpack buffers are byte offsets
+  in WebGL, so the C pointer is forwarded as an offset when one is bound.
+  `glMapBufferRange`/`glFlushMappedBufferRange`/`glUnmapBuffer` are emulated on
+  top of `getBufferSubData`/`bufferSubData` (with the ES state queries
+  `GL_BUFFER_MAPPED`, `GL_BUFFER_ACCESS_FLAGS`, `GL_BUFFER_MAP_LENGTH`,
+  `GL_BUFFER_MAP_OFFSET` answered from the emulation), and drawing from a mapped
+  buffer raises `GL_INVALID_OPERATION` as GL requires.
+* **Pixel transfers.** The typed array offered to WebGL is sized from the
+  ES pixel-store layout (alignment, row length, row/pixel skips, and for 3D
+  uploads image height/image skips) and uses the array class the type demands -
+  a `GL_UNSIGNED_SHORT_5_6_5` upload must be a `Uint16Array`. The same applies
+  to `glReadPixels` and its pack state.
+* **State queries.** `glGetIntegerv`/`glGetFloatv`/`glGetBooleanv` go through
+  `getParameter()`; a result that is an object (a binding, an attachment) comes
+  back as the GL name the app knows.
+* **Extensions.** `glGetStringi(GL_EXTENSIONS, i)` + `GL_NUM_EXTENSIONS` on
+  WebGL 2, the `GL_EXTENSIONS` string on WebGL 1, names with the GLES `GL_`
+  prefix, and probing one through `SDL_GL_ExtensionSupported()` enables it in
+  the context (WebGL extensions are opt-in).
+* **A lost context is not an exception.** The runtime keeps answering the calls
+  WebGL still serves and turns the rest into no-ops, so the app's loop keeps
+  running until it hears about the loss.
+
+What is *not* there, and why: WebGL 2 is GLES 3.0, so the four GLES 3.0
+functions WebGL 2 deliberately lacks (`glGetProgramBinary`, `glProgramBinary`,
+`glProgramParameteri`, `glShaderBinary`) are not bridged - `GetProcAddress`
+returns NULL - and nothing from GLES 3.1/3.2 is (no SSBOs, atomics, compute,
+`glMemoryBarrier`, no `glGetBooleani_v`, which is 3.1 and not 3.0). GLES 2.0 is
+complete: 141 of 142 functions; the only gap is `glShaderBinary`, which WebGL 1 does not provide.
+
+`SDL_GL_GetProcAddress()` fails closed: an ES 3 entry point answers NULL unless
+a WebGL 2 context this driver created is current, so an app that probes before
+creating its context cannot end up with an ES 3 pointer it will call against
+WebGL 1.
+
+Counts and pointers are checked before WebGL sees them, because WebGL cannot
+express either error: a negative count (`glGenBuffers`, `glDeleteBuffers`,
+`glShaderSource`, `glTransformFeedbackVaryings`, `glGetUniformIndices`,
+`glGetActiveUniformsiv`, `glDrawArrays[Instanced]`,
+`glDrawElements[Instanced]`, `glDrawRangeElements`, `glDrawBuffers`,
+`glInvalidate[Sub]Framebuffer`, `glUniform*[v]`, `glUniformMatrix*`, and the
+`bufSize` of `glGetShaderInfoLog`/`glGetProgramInfoLog`/`glGetShaderSource`/
+`glGetActive[Attrib|Uniform]`/`glGetActiveUniformBlockName`/`glGetSynciv`)
+is `GL_INVALID_VALUE`, and a count the C pointer cannot address is
+`GL_INVALID_OPERATION` rather than a silently shortened array. A count of zero
+stays legal: it is the "nothing to do" form GL defines.
+
+Object names get one more GL-compatibility rule: `glIsBuffer()` and friends
+answer from the name registry, with the object class the name was created as.
+WebGL only realizes an object when it is first used, so it answers `false` for
+a name `glGenBuffers()` has just handed out - GL says that name *is* a buffer,
+and code that checks before binding it would take the wrong branch.
+
+## Software-framebuffer windows
+
+A canvas has exactly one WebGL context. `SDL_GetWindowSurface()` on a window
+that also has an `SDL_GLContext` therefore blits through the app's context: the
+runtime snapshots the app's state before the blit (program, viewport, the
+texture bindings of the active unit and unit 0, the array-buffer binding, the
+unpack layout, the vertex attrib arrays it uses, the enable bits a full-screen
+quad must not inherit, the colour mask) and restores all of it afterwards, along
+with the context that was current. A software-only window gets a WebGL 1 context
+of its own, created on first present.
+
+## Characteristics worth knowing
+
+* one thread: `SDL_CreateThread()` fails as on any threadless platform and
+  semaphores are counters. The mutex/once/rwlock/TLS primitives compile to plain
+  code, so the link does not depend on a wasi-libc's pthread stubs.
+* sleeping needs the host. With JSPI (`WebAssembly.Suspending`/`promising`,
+  auto-detected) `SDL_Delay` really is a timer and the page keeps running;
+  without it the same call spins and blocks the page. `SDL_MAIN_USE_CALLBACKS`
+  is the entry point that never needs to block.
+* there are no files: stdin/stdout/stderr work, everything else answers
+  `ENOSYS`, and `fd_seek` answers `ESPIPE` rather than pretending.
+* `SDL_OpenURL()` only opens `http:`/`https:` URLs - a `javascript:` or `data:`
+  URL executes in the page's own origin, and a page that runs a module it does
+  not fully trust must not be talked into that.
+* strings handed to the page (titles, URLs) are copied into a fixed 4096-byte
+  arena with a bound, so a very long title is truncated rather than running off
+  the end of it.
+
+## Tests
+
+| test | what it covers |
+|---|---|
+| `test_web` (node + browser) | the driver: windows, canvas sizing, resize, title, display modes, the GL-string cache, GL context rejections |
+| `test_web_gl` (browser) | the GL object model end to end: shaders, programs, uniforms, buffers, textures, FBOs, VAOs, queries, samplers, syncs, transform feedback, 3D textures, ES 3.0 attributes and uniforms, deletion |
+| `test_web_frames`, `test_web_block`, `test_web_dom_sleep`, `test_web_rate` | the frame loop, blocking `SDL_Delay` with and without JSPI |
+| `test_web_sensor`, `test_web_hidpi` | DeviceMotion sensors, and high-density canvases at ratio 2 |
+| `test_web_dom_sleep` | `SDL_Delay` from a DOM handler must spin, not suspend |
+| `test_canvas_size` (node) | backing store vs CSS box vs logical size, and mouse coordinates |
+| `test_host_policy` (node) | `sdlop_host_eval` off by default, URL policy, the iOS motion-permission state machine |
+| `test_gl_dispatch` (node) | the WebGL bridge against a mock context: full IDL/GLES coverage, every entry point reaches a real method, argument marshalling, hostile arguments and lost contexts never throw |
+| `check_no_pthread` (node) | the web objects reference no `pthread_*` symbol |
