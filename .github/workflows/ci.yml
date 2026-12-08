@@ -9,6 +9,7 @@ jobs:
   linux:
     name: Linux (${{ matrix.wm }}${{ matrix.sanitizers == 'ON' && ', ASan+UBSan' || '' }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -118,6 +119,7 @@ jobs:
     # how three filesystem bugs and a clipboard bug survived a full audit.
     name: Windows (MinGW-w64 + Wine)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -233,6 +235,7 @@ jobs:
     # place the DOM/WebGL ABI is.
     name: Web (wasm32-wasi + headless Chromium)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -289,6 +292,7 @@ jobs:
   msvc:
     name: MSVC ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
     runs-on: windows-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -390,6 +394,12 @@ jobs:
   library-matrix:
     name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
     runs-on: ubuntu-24.04
+    # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
+    # not hypothetical: `windows Release` hung in the apt step on three separate
+    # runs, blocking the whole run's conclusion and telling us nothing. A real
+    # build of any row here is a few minutes, so an hour is generous, and a
+    # timeout at least reports as a failure instead of hanging.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -412,14 +422,22 @@ jobs:
 
       - name: Install host tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build pkgconf
+          # Same reason as the platform toolchain below: an unresponsive mirror
+          # should fail this step rather than hold the job open for hours.
+          timeout 300 sudo apt-get update -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2
+          timeout 300 sudo apt-get install -y --no-install-recommends cmake ninja-build pkgconf
 
       - name: Install the platform toolchain
         run: |
           case "${{ matrix.platform }}" in
             windows)
+              # Bounded: a mirror that stops sending data must fail the step in
+              # minutes, not hang the job. These are large packages (wine64
+              # wants a good chunk of the mono/gecko tree), so the ceilings are
+              # well above a healthy install.
               sudo apt-get install -y --no-install-recommends \
+                -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+                -o Acquire::Retries=2 \
                 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 xvfb xauth xkb-data
               ;;
             web)
@@ -435,6 +453,8 @@ jobs:
               # image-based builds need the EGL/GL/Vulkan stacks. Xvfb to run
               # the tests headless with a real driver rather than the dummy one.
               sudo apt-get install -y --no-install-recommends \
+                -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+                -o Acquire::Retries=2 \
                 libwayland-dev libwayland-bin wayland-protocols \
                 libxkbcommon-dev libxkbcommon-x11-dev \
                 libegl-dev libgbm-dev libdrm-dev libgles-dev \
