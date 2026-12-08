@@ -2016,8 +2016,9 @@ async function main() {
 
     /* ---------- 4jb. glDeleteSync rejects stale/unknown names ---------- */
     /* glDeleteSync takes a single handle. A name that was never handed out
-     * (or that was already released) is not a valid sync object: GL specifies
-     * GL_INVALID_VALUE, and only zero is silently ignored. */
+     * is GL_INVALID_VALUE; zero is silently ignored; a name that was created
+     * and then released (re-delete under the high-water scheme) is also a
+     * silent no-op - GL says deleting an already-deleted object is legal. */
     {
         const staleMock = new MockContext();
         const staleMemory = new WebAssembly.Memory({ initial: 2 });

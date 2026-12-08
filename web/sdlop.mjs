@@ -1676,9 +1676,25 @@ export class SDLopHost {
             };
         /* A query can answer with a WebGL object (a binding, an attachment):
          * the C side must get the GL name it handed out, not 0. */
+        /* Derive the object class from a WebGL object so that names handed out
+         * for query results (bindings, attachments, ...) are tagged rather
+         * than kindless - kindless names would reach WebGL's delete*() as the
+         * wrong object type and throw a WebIDL TypeError. `constructor.name`
+         * covers real WebGL objects; mock objects carry `__glObject`. */
+        const objectKindOf = (value) => {
+            if (value && typeof value === "object") {
+                if (value.__glObject) return String(value.__glObject);
+                const ctor = value.constructor && value.constructor.name;
+                if (ctor) {
+                    const m = /^WebGL(\w+)$/.exec(ctor);
+                    if (m) return m[1].toLowerCase();
+                }
+            }
+            return null;
+        };
         const numeric = (value) => {
             if (value && typeof value === "object" && typeof value.length !== "number") {
-                return registry.intern(value);
+                return registry.intern(value, objectKindOf(value));
             }
             if (typeof value === "boolean") {
                 return value ? 1 : 0;
@@ -1988,12 +2004,16 @@ export class SDLopHost {
             const result = call(...args);
             /* Binding a generated name realizes it as an object of the bound
              * class. GLES: glGen* names are reserved but glIs* is false until
-             * first bind, so the bind call sets the kind here. */
-            if (entry.classes) {
+             * first bind, so only a real bind call realizes the name.
+             * (entry.classes is set on 55 entry points, most of which do not
+             * bind anything - glAttachShader, glUseProgram, ... - so stamping
+             * a class on every mention would fabricate kinds for names the
+             * sweep handed out without a creator.) */
+            if (entry.classes && (name.startsWith("glBind") || name === "glBeginQuery")) {
                 for (const key of Object.keys(entry.classes)) {
                     const index = Number(key);
                     const boundName = rawNames[index];
-                    if (boundName) {
+                    if (boundName && registry.isReserved(boundName)) {
                         registry.setKind(boundName, entry.classes[key]);
                     }
                 }
@@ -2049,12 +2069,16 @@ export class SDLopHost {
         }
         case "location": {
             /* glGetUniformLocation: the last argument is a C string, the
-             * result is a WebGLUniformLocation (or null -> -1, like GL) */
+             * result is a WebGLUniformLocation (or null -> -1, like GL).
+             * Tagged "location" so wrong-class guards never hand a
+             * WebGLUniformLocation to deleteProgram/deleteShader (which would
+             * throw a WebIDL TypeError and kill the module). glIs* answers
+             * false for it, classes checks exclude it. */
             const last = args.length - 1;
             const copy = args.slice();
             copy[last] = mem.string(args[last]);
             const location = ctx.getUniformLocation(copy[0], copy[1]);
-            return location ? registry.intern(location) : -1;
+            return location ? registry.intern(location, "location") : -1;
         }
         case "plainstr": {
             const last = args.length - 1;
