@@ -672,11 +672,23 @@ class MockContext {
     }
 
     /* --- queries, samplers, syncs, transform feedback --- */
-    beginQuery(target, query) { this._record("beginQuery", [target, query]); }
-    endQuery(target) { this._record("endQuery", [target]); }
+    beginQuery(target, query) {
+        this._record("beginQuery", [target, query]);
+        /* a begin binds the name to its target until endQuery, like the
+         * context: getQuery(target, CURRENT_QUERY) must see it so the
+         * dispatcher can refuse a second begin on the same target */
+        if (!this.activeQueries) this.activeQueries = new Map();
+        this.activeQueries.set(target, query);
+    }
+    endQuery(target) {
+        this._record("endQuery", [target]);
+        if (this.activeQueries) this.activeQueries.delete(target);
+    }
     getQuery(target, pname) {
         this._record("getQuery", [target, pname]);
-        if (pname === 0x8865 /* CURRENT_QUERY */) return this.currentQuery || null;
+        if (pname === 0x8865 /* CURRENT_QUERY */) {
+            return (this.activeQueries && this.activeQueries.get(target)) || null;
+        }
         return 0;
     }
     getQueryParameter(query, pname) {
@@ -2954,6 +2966,10 @@ async function main() {
               glCall("glIsQuery", [timerQuery]) === 0,
               "glBeginQuery(TIME_ELAPSED) without the extension does not realize the name",
               String(bindContext.handles.kindOf(timerQuery)));
+        /* the context rejected the begin, so no query is active on this
+         * target; clear the mock's record (which the begin above set) the
+         * way the real context would never have bound anything */
+        glCall("glEndQuery", [0x88BF]);
         delete bindMock.getExtension; /* back to the default (answers truthy) */
         glCall("glGenQueries", [1, 3040]);
         const timerQueryExt = new Uint32Array(bindMemory.buffer, 3040, 1)[0];
@@ -2972,7 +2988,7 @@ async function main() {
         const bindCases = [
             ["glGenFramebuffers", 3012, "glBindFramebuffer", 0x8D40, "framebuffer"],
             ["glGenRenderbuffers", 3016, "glBindRenderbuffer", 0x8D41, "renderbuffer"],
-            ["glGenQueries", 3020, "glBeginQuery", 0x8914 /* ANY_SAMPLES_PASSED */, "query"],
+            ["glGenQueries", 3020, "glBeginQuery", 0x8C2F /* ANY_SAMPLES_PASSED */, "query"],
             ["glGenSamplers", 3024, "glBindSampler", 0 /* unit 0 */, "sampler"],
         ];
         for (const [generator, slot, binder, goodTarget, kind] of bindCases) {
@@ -2991,6 +3007,46 @@ async function main() {
                   "and a valid " + binder + " realizes it as a " + kind,
                   String(bindContext.handles.kindOf(generated)));
         }
+
+        /* GL_SAMPLES_PASSED (0x8914) is desktop GL: WebGL 2's occlusion
+         * targets are ANY_SAMPLES_PASSED (0x8C2F) and its conservative
+         * variant, so beginQuery(0x8914) is INVALID_ENUM and the
+         * generated name must stay reserved */
+        glCall("glGenQueries", [1, 3048]);
+        const samplesQuery = new Uint32Array(bindMemory.buffer, 3048, 1)[0];
+        glCall("glBeginQuery", [0x8914 /* GL_SAMPLES_PASSED */, samplesQuery]);
+        check(bindContext.handles.isReserved(samplesQuery) &&
+              glCall("glIsQuery", [samplesQuery]) === 0,
+              "glBeginQuery(GL_SAMPLES_PASSED) keeps the query name reserved",
+              String(bindContext.handles.kindOf(samplesQuery)));
+
+        /* a second begin on a target whose query is still active is
+         * INVALID_OPERATION - nothing binds, so the new name must not be
+         * realized (the TF query begun above is still active on 0x8C88) */
+        glCall("glGenQueries", [1, 3052]);
+        const secondTfQuery = new Uint32Array(bindMemory.buffer, 3052, 1)[0];
+        glCall("glBeginQuery", [0x8C88, secondTfQuery]);
+        check(bindContext.handles.isReserved(secondTfQuery) &&
+              glCall("glIsQuery", [secondTfQuery]) === 0,
+              "a second glBeginQuery on an already-active target keeps the name reserved",
+              String(bindContext.handles.kindOf(secondTfQuery)));
+
+        /* rebinding a transform feedback buffer while transform feedback
+         * runs is INVALID_OPERATION, so the name stays reserved - and
+         * realizes once the operation has ended */
+        glCall("glGenBuffers", [1, 3056]);
+        const tfActiveBuf = new Uint32Array(bindMemory.buffer, 3056, 1)[0];
+        bindMock.params.set(0x8E24, true); /* TRANSFORM_FEEDBACK_ACTIVE */
+        glCall("glBindBufferBase", [0x8C8E, 0, tfActiveBuf]);
+        check(bindContext.handles.isReserved(tfActiveBuf) &&
+              glCall("glIsBuffer", [tfActiveBuf]) === 0,
+              "glBindBufferBase(TRANSFORM_FEEDBACK_BUFFER) while transform feedback is active keeps the name reserved",
+              String(bindContext.handles.kindOf(tfActiveBuf)));
+        bindMock.params.delete(0x8E24);
+        glCall("glBindBufferBase", [0x8C8E, 0, tfActiveBuf]);
+        check(bindContext.handles.kindOf(tfActiveBuf) === "buffer",
+              "the same bind realizes the name once transform feedback is inactive",
+              String(bindContext.handles.kindOf(tfActiveBuf)));
     }
 
     /* ---------- 4r. WebGL 1 rejects the ES 3 bind targets --------------- */

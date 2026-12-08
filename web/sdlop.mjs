@@ -1824,6 +1824,13 @@ export class SDLopHost {
                     return indexInBounds(0x8A2F /* MAX_UNIFORM_BUFFER_BINDINGS */);
                 }
                 if (target === 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
+                    if (ctx.getParameter(0x8E24 /* TRANSFORM_FEEDBACK_ACTIVE */)) {
+                        /* ES 3.0 2.13.2 / ARB_transform_feedback2: rebinding
+                         * a transform feedback buffer while the operation
+                         * runs is INVALID_OPERATION, so the name must stay
+                         * reserved. */
+                        return false;
+                    }
                     return indexInBounds(0x8C8B /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */);
                 }
                 return false;
@@ -1856,17 +1863,25 @@ export class SDLopHost {
                 return target === 0x8E22; /* TRANSFORM_FEEDBACK */
             case "glBeginQuery":
                 /* WebGL 1 has no query objects at all; on WebGL 2 the targets
-                 * are the ES 3 occlusion/TF queries, and TIME_ELAPSED exists
+                 * are the ES 3 occlusion/TF queries (GL_SAMPLES_PASSED is
+                 * desktop-only and never valid here), and TIME_ELAPSED exists
                  * only behind its extension - without it the call is
                  * INVALID_ENUM and must not realize the name. */
                 if (major < 2) return false;
                 if (target === 0x88BF /* TIME_ELAPSED */) {
-                    return !!ctx.getExtension("EXT_disjoint_timer_query_webgl2");
+                    if (!ctx.getExtension("EXT_disjoint_timer_query_webgl2")) {
+                        return false;
+                    }
+                } else if (![0x8C2F /* ANY_SAMPLES_PASSED */,
+                             0x8D6A /* ANY_SAMPLES_PASSED_CONSERVATIVE */,
+                             0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */
+                            ].includes(target)) {
+                    return false;
                 }
-                return [0x8914 /* SAMPLES_PASSED */,
-                        0x8C2F /* ANY_SAMPLES_PASSED */,
-                        0x8D6A /* ANY_SAMPLES_PASSED_CONSERVATIVE */,
-                        0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */].includes(target);
+                /* A target that already has an active query answers
+                 * INVALID_OPERATION without binding the new name, so a
+                 * reserved name must stay reserved there too. */
+                return !ctx.getQuery(target, 0x8865 /* CURRENT_QUERY */);
             default:
                 /* glBindVertexArray / glBindAttribLocation name no target */
                 return true;
@@ -2124,6 +2139,23 @@ export class SDLopHost {
                     }
                 }
             }
+            /* Decide realization for reserved names BEFORE the call: the
+             * predicates read context state - an already-active query on the
+             * target, active transform feedback - that the call itself would
+             * change (a successful beginQuery activates its own target), so
+             * evaluating after the call would always see "already active".
+             * The call runs either way; the context owns the error state. */
+            let bindValid = null;
+            if (entry.classes && rawNames &&
+                (name.startsWith("glBind") || name === "glBeginQuery")) {
+                for (const key of Object.keys(entry.classes)) {
+                    const boundName = rawNames[Number(key)];
+                    if (boundName && registry.isReserved(boundName)) {
+                        bindValid = bindTargetValid();
+                        break;
+                    }
+                }
+            }
             const result = call(...args);
             /* Binding a generated name realizes it as an object of the bound
              * class. GLES: glGen* names are reserved but glIs* is false until
@@ -2141,16 +2173,10 @@ export class SDLopHost {
              * bind anything - glAttachShader, glUseProgram, ... - so this is
              * restricted to the calls that really bind, and bindTargetValid()
              * is only consulted when one of them carries a reserved name.) */
-            if (entry.classes && rawNames &&
-                (name.startsWith("glBind") || name === "glBeginQuery")) {
-                let valid = null;
+            if (bindValid) {
                 for (const key of Object.keys(entry.classes)) {
                     const boundName = rawNames[Number(key)];
-                    if (!boundName || !registry.isReserved(boundName)) {
-                        continue;
-                    }
-                    valid = valid === null ? bindTargetValid() : valid;
-                    if (valid) {
+                    if (boundName && registry.isReserved(boundName)) {
                         registry.setKind(boundName, entry.classes[key]);
                     }
                 }

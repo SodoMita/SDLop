@@ -94,6 +94,12 @@ desktop.
   answers false for a fresh name and true from the first *successful* bind on.
   A bind that the context rejects (`glBindBuffer(0xDEAD, name)` is
   `GL_INVALID_ENUM` and binds nothing) does not realize the name either.
+  The runtime also pre-checks the state it can see: a `glBeginQuery` on a
+  target that already has an active query, or a transform-feedback buffer
+  rebind while transform feedback is active, is `GL_INVALID_OPERATION` and
+  leaves the name reserved too. Checks it does not model - buffer sizes and
+  offset alignment for `glBindBufferRange`, for instance - are the
+  context's to raise, and a name may still be realized for those.
 * **One class per name.** A name carries the class its creator gave it
   (`buffer`, `texture`, `vertexarray`, ...). Handing it to a call of another
   class is `GL_INVALID_OPERATION` and nothing reaches WebGL - a wrong WebIDL
@@ -175,7 +181,10 @@ returned, also as in ES.
 
 ## Software-framebuffer windows
 
-A canvas has exactly one WebGL context. `SDL_GetWindowSurface()` on a window
+A canvas has exactly one WebGL context. Calling `SDL_GL_CreateContext()`
+again on a window that already has one returns `NULL` with the error
+`This window already has a WebGL context`; each window keeps its own
+context. `SDL_GetWindowSurface()` on a window
 that also has an `SDL_GLContext` therefore blits through the app's context: the
 runtime snapshots the app's state before the blit (program, viewport, the
 texture bindings of the active unit and unit 0, the array-buffer binding, the
