@@ -22,4 +22,8 @@ runs:
       env:
         SDLOP_PACKAGES: ${{ inputs.packages }}
         SDLOP_APT_ARGS: ${{ inputs.extra-args }}
-      run: "${{ github.action_path }}/run.sh" "$SDLOP_PACKAGES" "$SDLOP_APT_ARGS"
+      # Block scalar, not a quoted scalar: a bare value containing ": " is
+      # parsed as a nested mapping and the whole action manifest fails to load
+      # ("did not find expected key", every job using it red at once).
+      run: |
+        "${{ github.action_path }}/run.sh" "$SDLOP_PACKAGES" "$SDLOP_APT_ARGS"
