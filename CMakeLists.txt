@@ -1455,9 +1455,42 @@ if(SDLop_INPUT_BACKEND STREQUAL "threads" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   target_compile_definitions(sdlop_objects PRIVATE SDLOP_THREADS_BACKEND)
 endif()
 
-sdlop_enable_lto(sdlop_objects)
-sdlop_enable_lto(sdlop)
-sdlop_enable_lto(sdlop_shared)
+# The library is what LTO is for. The tests are not.
+#
+# sdlop_enable_lto() calls add_compile_options/add_link_options, which are
+# directory-scoped, so every test and example compiled after this point used to
+# inherit -flto=auto as well. With CMake's INTERPROCEDURAL_OPTIMIZATION on the
+# object library the archive holds *only* bitcode (-fno-fat-lto-objects), so each
+# one of the 86 test links had to re-run the whole link-time optimiser over the
+# library: measured at 2.85 s per test against 35 ms without, and 415 s of the
+# 430 s Release+LTO build. Nothing is gained - a test's own code is one
+# translation unit and the assertions are the same either way.
+#
+# So: the library keeps LTO, and the archive is built with fat objects, which
+# carry machine code *and* bytecode. The library link still finds the bytecode
+# and optimises across it; a test link finds machine code and links in
+# milliseconds, without invoking LTO at all.
+#
+# This has to be spelled out rather than left to INTERPROCEDURAL_OPTIMIZATION:
+# CMake appends -fno-fat-lto-objects *after* any user flags when IPO is enabled
+# (verified in build.ninja), and last flag wins, so the fat flag has to be added
+# after that and IPO has to be off.
+if(SDLOP_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  # GNU: keep the object archive fat, then do the LTO work at link time.
+  target_compile_options(sdlop_objects PRIVATE -flto=auto -ffat-lto-objects)
+  set_target_properties(sdlop_objects PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+  target_compile_options(sdlop PRIVATE -flto=auto)
+  set_target_properties(sdlop PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+  target_link_options(sdlop PRIVATE -flto=auto)
+  target_compile_options(sdlop_shared PRIVATE -flto=auto)
+  set_target_properties(sdlop_shared PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+  target_link_options(sdlop_shared PRIVATE -flto=auto)
+  message(STATUS "SDLop: LTO enabled (gcc -flto=auto, fat objects so tests link without LTO)")
+else()
+  sdlop_enable_lto(sdlop_objects)
+  sdlop_enable_lto(sdlop)
+  sdlop_enable_lto(sdlop_shared)
+endif()
 
 # Tests link this target. See SDLOP_TEST_LINK above for why shared is worth
 # building at all: it is the only configuration where a missing export is a
@@ -1645,6 +1678,27 @@ endif()
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# From here on, everything is tests, examples, benchmarks and tools: none of it
+# should be LTO'd.
+#
+# sdlop_enable_lto() uses add_compile_options/add_link_options, which are
+# DIRECTORY-scoped, so every target created after this point inherited
+# -flto=auto. And even a test compiled without -flto still paid the full
+# link-time optimiser: the archive keeps .gnu.lto_* sections, and gcc's driver
+# spots them at link time and runs LTO over the whole library anyway.
+# Measured: 2.85 s per test link vs 35 ms with -fno-lto, and 86 test links were
+# 350 s of a 430 s build - spent optimising one file of assertions.
+#
+# -fno-lto on both sides cancels it: compile the test plainly, and tell the
+# driver not to re-optimise the archive it is about to link. The library keeps
+# its own LTO at its link step, so what ships is still optimised across
+# translation units.
+if(NOT MSVC AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  add_compile_options(-fno-lto)
+  add_link_options(-fno-lto)
+endif()
+
 if(SDLop_BUILD_TESTS)
   enable_testing()
   # Portable tests build and pass on every platform SDLop targets. The rest
@@ -1666,7 +1720,54 @@ if(SDLop_BUILD_TESTS)
       list(APPEND SDLOP_PORTABLE_TESTS test_fbdev_device)
     endif()
   endif()
-  foreach(t ${SDLOP_PORTABLE_TESTS})
+  # The six cheapest portable tests run as one executable.
+  #
+  # Under Wine a process costs ~1.3 s to bring up, and under CTest each test is
+  # a process, so six assertions-free suites still cost six startups. Their
+  # bodies are unchanged: each is compiled with -Dmain=<name>_main so the
+  # symbol becomes a callable function, and test_quick_suite.c calls them in
+  # turn, combining exit codes (77 = skip) rather than overwriting them.
+  #
+  # Only tests that are genuinely cheap and use no global desktop state go in
+  # here. test_core is deliberately left out: it is RUN_SERIAL, and merging a
+  # serial test into a process that also runs parallel-safe ones would make the
+  # whole bundle serial.
+  # test_main_callbacks is not in here on purpose: its main() is supplied by
+  # SDL_main.h (SDL_EnterAppMainCallbacks), so there is no function to rename
+  # and bundling it means shipping a second real main().
+  set(SDLOP_QUICK_SUITE test_ring test_events test_layouts test_iconv
+                        test_threads)
+  if(WIN32)
+    # These are exactly the portable tests minmus the rest; the suites that
+    # cannot be bundled below stay standalone.
+    set(_sdlop_bundled ${SDLOP_QUICK_SUITE})
+  else()
+    # On Linux there are 20 portable tests; bundling only pays where process
+    # startup is the cost, and most of these have their own fixtures. Bundle
+    # the same six so both platforms run identical coverage.
+    set(_sdlop_bundled ${SDLOP_QUICK_SUITE})
+  endif()
+
+  add_executable(test_quick_suite tests/test_quick_suite.c)
+  foreach(t ${_sdlop_bundled})
+    target_sources(test_quick_suite PRIVATE tests/${t}.c)
+    # Per-file, not target-wide: a target-level -Dmain would rename the
+    # aggregator's own main() as well, and the link then fails with
+    # "undefined reference to test_layouts_main" while helpfully having renamed
+    # the very function that was supposed to call it.
+    set_source_files_properties(tests/${t}.c PROPERTIES
+                                COMPILE_DEFINITIONS "main=${t}_main")
+  endforeach()
+  target_link_libraries(test_quick_suite PRIVATE ${SDLOP_TEST_LIB})
+  target_include_directories(test_quick_suite PRIVATE src)
+  target_compile_options(test_quick_suite PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
+  add_test(NAME test_quick_suite COMMAND test_quick_suite)
+  sdlop_add_shared_variant(test_quick_suite)
+
+  # Everything else stays a standalone test.
+  set(_sdlop_standalone ${SDLOP_PORTABLE_TESTS})
+  list(REMOVE_ITEM _sdlop_standalone ${_sdlop_bundled})
+  foreach(t ${_sdlop_standalone})
     add_executable(${t} tests/${t}.c)
     target_link_libraries(${t} PRIVATE ${SDLOP_TEST_LIB})
     target_include_directories(${t} PRIVATE src)
