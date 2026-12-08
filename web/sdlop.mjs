@@ -1925,7 +1925,7 @@ export class SDLopHost {
                  * A context without deleteSync() keeps the name: nothing was
                  * deleted then, and the runtime must not pretend otherwise. */
                 const syncName = rawNames && rawNames[0];
-                const kind = registry.kindOf(syncName);
+                const kind = registry.originKindOf(syncName);
                 if (syncName !== 0) {
                     const known = registry.byName.has(syncName);
                     if (known) {
