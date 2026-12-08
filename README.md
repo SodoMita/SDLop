@@ -363,6 +363,66 @@ SDLop_SetWindowClearColor(w, 0x30, 0xA0, 0x40);  /* no renderer needed */
 `struct input_event` semantics. The standard SDL event queue keeps working in
 parallel; mix both models freely.
 
+## Prebuilt libraries
+
+Every CI run publishes the libraries it built as downloadable artifacts - no
+build required, no toolchain to install. Open the run (Actions -> CI -> the run
+for your commit), scroll to **Artifacts**, and download the one you want:
+
+| artifact | static library | shared library |
+|---|---|---|
+| `SDLop-linux-Release-LTO` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-linux-Release` / `-Debug` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-windows-Release-LTO` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
+| `SDLop-msvc-Release` / `-Debug` / `-Release-LTO` | `sdlop.lib` | `SDLop.dll` + `SDLop_import.lib` (MSVC) |
+| `SDLop-web-Release` / `-Debug` / `-Release-LTO` | `libsdlop.a` (wasm32-wasi) | - (wasm is static only) |
+
+Each zip is a drop-in tree:
+
+```
+include/SDL3/...        the public headers, matching these binaries
+include/webgpu/...
+lib/                    the libraries above
+BUILD_INFO.txt          commit, build time, runner, run id, and a
+                        size + sha256 table for every file
+```
+
+**Pick MSVC or MinGW by your compiler, not by your OS.** The `windows-*`
+artifacts are cross-compiled with `x86_64-w64-mingw32`; their import library
+(`.dll.a`) cannot be linked by `cl.exe`, and the `msvc-*` `.lib` files cannot be
+linked by MinGW. Both ship the same API.
+
+```sh
+Every command below was run against the unpacked artifacts before this
+section was written.
+
+```sh
+# Linux, shared
+gcc app.c -I include -L lib -lSDLop -Wl,-rpath,'$ORIGIN/lib' -o app
+
+# Linux, static
+gcc app.c -I include lib/libsdlop.a -lm -ldl -lpthread -o app
+
+# MinGW, shared. NOTE: -lSDLop_import, not -lSDLop - on Windows the shared
+# library's import archive carries the dll's name (see CMakeLists, where that
+# is forced by NTFS being case-insensitive and sdlop.lib being taken).
+x86_64-w64-mingw32-gcc app.c -I include -L lib -lSDLop_import -o app.exe
+
+# MinGW, static - Windows resolves imports at link time, so the system
+# libraries the code calls have to be named:
+x86_64-w64-mingw32-gcc app.c -I include lib/libsdlop.a -o app.exe \
+    -lwinpthread -lws2_32 -luuid -lole32 -loleaut32 -luser32 -lgdi32 \
+    -lshell32 -ladvapi32 -limm32 -lversion -lsetupapi -lopengl32
+
+# MSVC, shared
+cl app.c /I include /link lib\SDLop_import.lib
+```
+
+Artifacts are kept for 30 days and are tied to the commit in `BUILD_INFO.txt`.
+An artifact is uploaded even when the row's tests fail (`if: always()`), so a
+binary is always available for the commit a bug report names - check the
+`BUILD_INFO.txt` hash against your checkout before trusting one from a red run.
+
 ## Build
 
 ```sh

@@ -31,25 +31,28 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /var/cache/apt/archives
-            /var/lib/apt/lists
+            /var/cache/apt/archives/*.deb
+            /var/lib/apt/lists/*_Packages
+            /var/lib/apt/lists/*_InRelease
+            /var/lib/apt/lists/*_Release
+            /var/lib/apt/lists/*Packages.gz
           key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             apt-${{ runner.os }}-
 
       - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkgconf \
-            libwayland-dev libwayland-bin wayland-protocols \
-            libxkbcommon-dev libxkbcommon-x11-dev \
-            libegl-dev libgbm-dev libdrm-dev libgles-dev \
-            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libegl-mesa0 libgl1-mesa-dri \
-            libxcb1-dev libxcb-shm0-dev libxcb-xkb-dev libxcb-xinput-dev \
-            libxcb-randr0-dev libxcb-render0-dev libxcb-xfixes0-dev libxcb-sync-dev libxcb-shape0-dev libxcb-xtest0-dev libx11-6 libxcb-imdkit-dev \
-            xkb-data libx11-data x11-xkb-utils \
-            xvfb xauth openbox \
+        uses: ./.github/actions/apt-ensure
+        with:
+          packages: >-
+            cmake ninja-build pkgconf
+            libwayland-dev libwayland-bin wayland-protocols
+            libxkbcommon-dev libxkbcommon-x11-dev
+            libegl-dev libgbm-dev libdrm-dev libgles-dev
+            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libegl-mesa0 libgl1-mesa-dri
+            libxcb1-dev libxcb-shm0-dev libxcb-xkb-dev libxcb-xinput-dev
+            libxcb-randr0-dev libxcb-render0-dev libxcb-xfixes0-dev libxcb-sync-dev libxcb-shape0-dev libxcb-xtest0-dev libx11-6 libxcb-imdkit-dev
+            xkb-data libx11-data x11-xkb-utils
+            xvfb xauth openbox
             weston
 
       # The reference library is a fixed upstream tag built with a fixed option
@@ -158,27 +161,29 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /var/cache/apt/archives
-            /var/lib/apt/lists
+            /var/cache/apt/archives/*.deb
+            /var/lib/apt/lists/*_Packages
+            /var/lib/apt/lists/*_InRelease
+            /var/lib/apt/lists/*_Release
+            /var/lib/apt/lists/*Packages.gz
           key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             apt-${{ runner.os }}-
 
+      # `wine` (the metapackage) pulls in the wine32/WoW64 path, whose package
+      # configuration prompts interactively and hangs a non-interactive
+      # runner. wine64 alone runs these 64-bit test exes.
+      # xkb-data: without it wine has no keyboard layout at all, so every
+      # raw-input packet arrives with VKey 0 and the keyboard tests cannot see
+      # a single key. libgl1-mesa-dri/mesa-vulkan are the GL and Vulkan
+      # implementations for wine's own rendering.
       - name: Install dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update
-          # `wine` (the metapackage) pulls in the wine32/WoW64 path, whose
-          # package configuration prompts interactively and hangs a
-          # non-interactive runner. wine64 alone runs these 64-bit test exes.
-          # xkb-data: without it wine has no keyboard layout at all, so
-          # every raw-input packet arrives with VKey 0 and the keyboard tests
-          # cannot see a single key. libgl1-mesa-dri/mesa-vulkan are the GL and
-          # Vulkan implementations for wine's own rendering.
-          sudo -E apt-get install -y --no-install-recommends \
-            cmake ninja-build gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+        uses: ./.github/actions/apt-ensure
+        with:
+          packages: >-
+            cmake ninja-build gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
             wine64 xvfb xauth xkb-data libgl1-mesa-dri mesa-vulkan-drivers
+          extra-args: --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2
 
       # Same cache as the linux job, different key: this one is cross-compiled
       # with MinGW and produces libSDL3.dll, so the two must not collide.
@@ -570,18 +575,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /var/cache/apt/archives
-            /var/lib/apt/lists
+            /var/cache/apt/archives/*.deb
+            /var/lib/apt/lists/*_Packages
+            /var/lib/apt/lists/*_InRelease
+            /var/lib/apt/lists/*_Release
+            /var/lib/apt/lists/*Packages.gz
           key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             apt-${{ runner.os }}-
 
       - name: Install host tools
-        run: |
-          # Same reason as the platform toolchain below: an unresponsive mirror
-          # should fail this step rather than hold the job open for hours.
-          timeout 300 sudo apt-get update -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2
-          timeout 300 sudo apt-get install -y --no-install-recommends cmake ninja-build pkgconf
+        uses: ./.github/actions/apt-ensure
+        with:
+          packages: cmake ninja-build pkgconf
+          extra-args: --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2
 
       - name: Cache the zig toolchain
         if: matrix.platform == 'web'
@@ -596,14 +603,11 @@ jobs:
         run: |
           case "${{ matrix.platform }}" in
             windows)
-              # Bounded: a mirror that stops sending data must fail the step in
-              # minutes, not hang the job. These are large packages (wine64
-              # wants a good chunk of the mono/gecko tree), so the ceilings are
-              # well above a healthy install.
-              sudo apt-get install -y --no-install-recommends \
-                -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-                -o Acquire::Retries=2 \
-                gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 xvfb xauth xkb-data
+              # Same helper as the other jobs: it no-ops when everything is
+              # already on the image, which is the usual case, and only then is
+              # an apt-get update worth its seconds.
+              "$GITHUB_WORKSPACE/.github/actions/apt-ensure/run.sh" \
+                "gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 xvfb xauth xkb-data"
               ;;
             web)
               python3 -m pip install --user ziglang
@@ -617,10 +621,8 @@ jobs:
               # wayland-client and xkbcommon pkg_check_modules REQUIRED, and
               # image-based builds need the EGL/GL/Vulkan stacks. Xvfb to run
               # the tests headless with a real driver rather than the dummy one.
-              sudo apt-get install -y --no-install-recommends \
-                -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-                -o Acquire::Retries=2 \
-                libwayland-dev libwayland-bin wayland-protocols \
+              "$GITHUB_WORKSPACE/.github/actions/apt-ensure/run.sh" \
+                "libwayland-dev libwayland-bin wayland-protocols \
                 libxkbcommon-dev libxkbcommon-x11-dev \
                 libegl-dev libgbm-dev libdrm-dev libgles-dev \
                 libvulkan-dev mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri \
