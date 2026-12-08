@@ -208,6 +208,14 @@ endif()
 # compile fail on an unknown option before it ever reached the code.
 if(MSVC)
   add_compile_options(/W3)
+  # MSVC ships <stdatomic.h> but leaves C11 atomics switched off unless asked:
+  # including it without this gives
+  #   vcruntime_c11_stdatomic.h(12): fatal error C1189:
+  #   #error: "C atomic support is not enabled"
+  # The library includes it in sdlop_internal.h and the ring header, so nothing
+  # compiles without it. It is genuinely still experimental in MSVC, which is
+  # why it is opt-in rather than default.
+  add_compile_options(/experimental:c11atomics)
 else()
   add_compile_definitions(_GNU_SOURCE)
   add_compile_options(-Wall -Wextra)
