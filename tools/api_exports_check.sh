@@ -34,6 +34,18 @@ else
         | sort -u > "$tmp/exported"
 fi
 cp "$tmp/exported" "$tmp/all_exported"
+
+# Compiler-generated split fragments are not API. LTO's hot/cold partitioning
+# renames the cold half of a function to name.part.N, and on Windows that
+# fragment inherits the dllexport of SDL_DECLSPEC, so it lands in the DLL's
+# export table: SDL_Quit.part.0, SDL_PumpEvents.part.0 and so on. They are not
+# declared in any header and an application must not bind to one, so they are
+# reported separately from real undocumented exports - a real one is a bug in
+# the library, a fragment is a build artefact, and lumping them together hides
+# which is which.
+grep -E '\.(part|constprop|isra|cold)(\.[0-9]+)?$' "$tmp/exported" > "$tmp/fragments" || true
+grep -vE '\.(part|constprop|isra|cold)(\.[0-9]+)?$' "$tmp/exported" > "$tmp/exported.clean" || true
+mv "$tmp/exported.clean" "$tmp/exported"
 grep -E '^SDL_' "$tmp/exported" > "$tmp/exported.sdl" && mv "$tmp/exported.sdl" "$tmp/exported"
 
 # SDLop's own API (SDLop.h: "extern <type> SDLop_Name(") must be exported too
@@ -70,6 +82,11 @@ if [ -n "$extra" ]; then
     echo "api_exports_check: FAIL - exported but not declared in the headers:" >&2
     printf '  %s\n' $extra >&2
     status=1
+fi
+if [ -s "$tmp/fragments" ]; then
+    echo "api_exports_check: WARNING - $(( $(wc -l < "$tmp/fragments") )) compiler-generated function fragments in the export table (LTO hot/cold splitting):" >&2
+    printf '  %s\n' $(cat "$tmp/fragments") >&2
+    echo "  (SDLOP_LTO with GNU on Windows disables the split; these would not appear otherwise)" >&2
 fi
 [ $status -eq 0 ] && echo "api_exports_check: PASS ($(wc -l < "$tmp/declared") SDL_* + $(wc -l < "$tmp/sdlop_declared") SDLop_* functions declared and exported)"
 exit $status

@@ -1505,6 +1505,21 @@ if (SDLOP_SYMBOL_VERSIONING AND NOT APPLE)
   target_link_options(sdlop_shared PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/tools/sdlop.sym")
   set_property(TARGET sdlop_shared APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/sdlop.sym)
 endif()
+# On Windows the export list is the .drectve directives DLL_EXPORT emits, not a
+# version script - there is no -fvisibility to hide anything with, so LTO's
+# function splitting is visible in the DLL's export table:
+# SDL_Quit.part.0, SDL_PumpEvents.part.0, SDL_DestroyWindow.part.0 and four more
+# appear as exports, because the split fragment inherits the dllexport of
+# SDL_DECLSPEC. api_exports_check catches it (correctly - they are not declared
+# in any header), and an application could bind to one.
+#
+# -fno-reorder-blocks-and-partition stops gcc from splitting hot and cold parts
+# of a function into separate symbols, which is what creates the fragments; the
+# cost is giving up the cold-section placement for a handful of functions, which
+# is worth an export table that means what it says.
+if(WIN32 AND SDLOP_LTO AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(sdlop_objects PRIVATE -fno-reorder-blocks-and-partition)
+endif()
 if (SDLOP_SDL3_SONAME)
   file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/include/SDL3/SDL_version.h _sdl_minor REGEX "^#define SDL_MINOR_VERSION +[0-9]+")
   file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/include/SDL3/SDL_version.h _sdl_micro REGEX "^#define SDL_MICRO_VERSION +[0-9]+")
