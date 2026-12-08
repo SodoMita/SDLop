@@ -300,10 +300,22 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Configure
+        shell: pwsh
         run: |
-          # MSVC is not a Unix-style compiler: no -D, no toolchain file, and the
-          # generator is the Visual Studio one rather than Ninja.
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          # Ninja + the MSVC environment, not the "Visual Studio 17 2022"
+          # generator: windows-latest no longer ships VS 2022 ("could not find
+          # any instance of Visual Studio"), and hard-coding a generator version
+          # ties the job to whichever image happens to be current. Entering the
+          # developer environment finds cl.exe and cmake whatever VS version the
+          # runner has.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio with C++ tools on this runner" }
+          echo "VS: $vs"
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64'
+          Write-Host "cl: $((Get-Command cl.exe).Source)"
+          cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
             -DSDLOP_LTO=${{ matrix.lto }} `
             -DSDLOP_TEST_LINK=both `
@@ -312,15 +324,21 @@ jobs:
             -DSDLOP_BUILD_BENCHMARKS=OFF
 
       - name: Build
-        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64'
+          cmake --build build --parallel
 
       - name: LTO was applied (or not) as requested
         shell: bash
         run: |
-          # %(AdditionalOptions) lands in the .vcxproj; /GL is what MSVC emits
-          # for INTERPROCEDURAL_OPTIMIZATION, and its absence on a Release+LTO
-          # build means the switch silently did nothing.
-          n=$(grep -rl "AdditionalOptions.*\/GL" build/*.vcxproj 2>/dev/null | wc -l)
+          # Ninja now, so read the generated build files: /GL is what MSVC
+          # emits for INTERPROCEDURAL_OPTIMIZATION, and its absence on a
+          # Release+LTO build means the switch silently did nothing.
+          n=$(grep -rl "/GL" build/CMakeFiles/*.dir/flags.make build/build.ninja 2>/dev/null | wc -l)
           echo "projects carrying /GL: $n"
           if [ "${{ matrix.lto }}" = "ON" ] && [ "$n" -eq 0 ]; then
             echo "::error::SDLOP_LTO=ON but no /GL in any generated project"; exit 1
@@ -330,9 +348,15 @@ jobs:
           fi
 
       - name: Test
-        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --timeout 180
+        shell: pwsh
         env:
           SDL_VIDEODRIVER: dummy
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64'
+          ctest --test-dir build --output-on-failure --timeout 180
 
   # ---------------------------------------------------------------------------
   # Library matrix: every platform, Debug and Release, static and shared, with
