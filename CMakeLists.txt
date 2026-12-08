@@ -216,6 +216,10 @@ if(MSVC)
   # compiles without it. It is genuinely still experimental in MSVC, which is
   # why it is opt-in rather than default.
   add_compile_options(/experimental:c11atomics)
+  # Sources use the POSIX spellings (strcasecmp, no <strings.h> on MSVC) and
+  # eleven files include <strings.h>. Force-include a shim rather than putting
+  # an #ifdef in each one; see the header for why it is not a fake strings.h.
+  add_compile_options(/FI${CMAKE_CURRENT_SOURCE_DIR}/src/internal/sdlop_msvc_compat.h)
 else()
   add_compile_definitions(_GNU_SOURCE)
   add_compile_options(-Wall -Wextra)

@@ -14,11 +14,7 @@
 
 #include <stdlib.h>
 #include <string.h>
-#if defined(_MSC_VER)
-#include <string.h> /* MSVC has no <strings.h>; see the strcasecmp macro below */
-#define strcasecmp _stricmp
-#define strncasecmp _strnicmp
-#else
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
 #endif
 

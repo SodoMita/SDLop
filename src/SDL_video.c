@@ -6,7 +6,13 @@
 */
 
 #include "internal/sdlop_internal.h"
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
+#endif
+#endif
+#endif
 #include <math.h>
 
 static SDLop_Display *display_by_id(SDL_DisplayID displayID);
