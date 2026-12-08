@@ -119,17 +119,17 @@ Uint32 SDL_AddAtomicU32(SDL_AtomicU32 *a, int v)
 bool SDL_CompareAndSwapAtomicPointer(void **a, void *oldval, void *newval)
 {
     void *expected = oldval;
-    return atomic_compare_exchange_strong((_Atomic(void **)*)a, &expected, newval);
+    return atomic_compare_exchange_strong((_Atomic(void *)*)a, &expected, newval);
 }
 
 void *SDL_SetAtomicPointer(void **a, void *v)
 {
-    return atomic_exchange((_Atomic(void **)*)a, v);
+    return atomic_exchange((_Atomic(void *)*)a, v);
 }
 
 void *SDL_GetAtomicPointer(void **a)
 {
-    return atomic_load((_Atomic(void **)*)a);
+    return atomic_load((_Atomic(void *)*)a);
 }
 
 void SDL_MemoryBarrierReleaseFunction(void)

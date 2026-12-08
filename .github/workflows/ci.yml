@@ -357,8 +357,12 @@ jobs:
 
       - name: Test
         shell: pwsh
-        env:
-          SDL_VIDEODRIVER: dummy
+        # No SDL_VIDEODRIVER here: the Win32 tests drive the real windows
+        # driver and assert on HWNDs, cursor handles and injected input. With
+        # dummy forced globally they all create driver-less windows and fail
+        # on "the HWND is not set" - which looks like a library bug. CTest
+        # already sets dummy on the individual tests that want it
+        # (test_win32_scancodes, see CMakeLists).
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
