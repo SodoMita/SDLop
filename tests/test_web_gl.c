@@ -2040,13 +2040,12 @@ int main(void)
     gl.GenFramebuffers(1, &fbo);
     gl.GenRenderbuffers(1, &rbo);
     CHECK(fbo != 0 && rbo != 0, "framebuffer/renderbuffer names %u/%u", (unsigned)fbo, (unsigned)rbo);
-    /* A name glGen* just handed out IS that object, before it is bound or used
-     * (GL 3.0 "Object Management": the name exists the moment it is returned,
-     * and a WebGL context only realizes its backend on first use). */
-    CHECK(gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
-          "a fresh glGenFramebuffers name is a framebuffer and nothing else");
-    CHECK(gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
-          "a fresh glGenRenderbuffers name is a renderbuffer and nothing else");
+    /* GLES glGen* reserves names; they become objects on first valid bind, so
+     * glIs* is false before that point (the same lazy realization WebGL uses). */
+    CHECK(!gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
+          "fresh glGenFramebuffers/glGenRenderbuffers names are not objects yet");
+    CHECK(!gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
+          "fresh generated names are not renderbuffer objects yet");
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
     gl.BindRenderbuffer(GL_RENDERBUFFER, rbo);

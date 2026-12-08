@@ -145,13 +145,17 @@ express either error: a negative count (`glGenBuffers`, `glDeleteBuffers`,
 `glGetActive[Attrib|Uniform]`/`glGetActiveUniformBlockName`/`glGetSynciv`)
 is `GL_INVALID_VALUE`, and a count the C pointer cannot address is
 `GL_INVALID_OPERATION` rather than a silently shortened array. A count of zero
-stays legal: it is the "nothing to do" form GL defines.
+stays legal: it is the "nothing to do" form GL defines. For
+`glBufferSubData()` and `glGetBufferSubData()`, negative offsets or sizes are
+`GL_INVALID_VALUE`; a client pointer that cannot address the requested bytes
+is `GL_INVALID_OPERATION`.
 
-Object names get one more GL-compatibility rule: `glIsBuffer()` and friends
-answer from the name registry, with the object class the name was created as.
-WebGL only realizes an object when it is first used, so it answers `false` for
-a name `glGenBuffers()` has just handed out - GL says that name *is* a buffer,
-and code that checks before binding it would take the wrong branch.
+Object names get one more GLES-compatibility rule: a `glGen*()` name is
+reserved until its first valid bind, so `glIsBuffer()` and friends answer
+`false` before that bind and `true` afterward. The registry tracks the reserved
+name's original class and only realizes it after a valid bind, matching GLES
+without passing a wrong-class WebGL object through its typed WebIDL methods.
+Names from `glCreateShader()`/`glCreateProgram()` are objects immediately.
 
 ## Software-framebuffer windows
 

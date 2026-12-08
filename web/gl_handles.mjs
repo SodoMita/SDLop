@@ -48,10 +48,11 @@ export class GLHandles {
 
     /* A WebGL object (or null) -> the GLuint the C side sees.
 
-     * `kind` is the realized object class ("buffer", "texture", ...) - null
-     * for glGen* names until first bind realizes them. `createdAs` is the
-     * class the name was born as (the glGen* creator), kept so that wrong-class
-     * guards can still catch a name whose kind is not yet realized. */
+     * `kind` is the realized object class ("buffer", "texture", ...) or the
+     * "unknown" fail-closed marker for an unclassifiable query result; it is
+     * null for glGen* names until first bind realizes them. `createdAs` is the
+     * class the name was born as (the glGen* creator), kept so wrong-class
+     * guards can catch a name before it is realized. */
     intern(object, kind, createdAs) {
         if (object === null || object === undefined || object === 0) {
             return 0;
@@ -76,10 +77,10 @@ export class GLHandles {
         return name;
     }
 
-    /* The object class a name was created as ("buffer", ...) - the glGen*
-     * creator's class - or null when the name did not come from a creator
-     * (e.g. a name that came back from a query). This is distinct from kindOf,
-     * which is null for glGen* names until first bind. */
+    /* The object's known class (the glGen* creator's class, or the class
+     * learned from a query) - or "unknown" when a queried object's class could
+     * not be identified. This is distinct from kindOf(), which is null for a
+     * glGen* name until first bind realizes it. */
     originKindOf(name) {
         if (!name) {
             return null;
@@ -106,8 +107,9 @@ export class GLHandles {
         return this.reserved.has(name >>> 0);
     }
 
-    /* The object class a name was created as ("buffer", ...) or null when the
-     * name does not exist or its class is not known. */
+    /* The realized object class ("buffer", ...), or null when a glGen* name
+     * is still reserved. A queried object with no identifiable class is tagged
+     * "unknown" so typed calls can reject it safely. */
     kindOf(name) {
         if (!name) {
             return null;
@@ -116,12 +118,10 @@ export class GLHandles {
         return entry ? entry.kind || null : null;
     }
 
-    /* Record (or correct) the class of an existing name. A name that came back
-     * from a query has no creator to say what it is; the first call that hands
-     * it to a method of that class is what tells the registry. Setting a kind
-     * also realizes a reserved glGen* name (first bind). Only fills a null
-     * kind - never overwrites a kind the creator already set - and only for
-     * names the registry knows are reserved. */
+    /* Realize a reserved glGen* name after its first valid bind. Query results
+     * are classed when they are interned; this only fills a null kind for a
+     * name the registry knows is reserved, and never overwrites the creator's
+     * original class. */
     setKind(name, kind) {
         if (!name || !kind) {
             return;

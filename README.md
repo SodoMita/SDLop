@@ -830,11 +830,12 @@ Notes:
   by every setter - the scalar `glUniform1f/2f/3f/4f` and `glUniform1i/2i/3i/4i`
   as well as the `*v` and matrix ones - without raising a GL error, as GL says,
   so the app's next real error is reported on the very next `glGetError()`;
-* a zero or stale object name is `GL_INVALID_VALUE` and the call does nothing,
-  as GL says - it is not handed to WebGL, where passing `null` for a program or
-  shader throws a `TypeError` that would take the whole module (the page) down.
-  `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
-  `glUseProgram(0)` still unbind;
+* stale or foreign nonzero object names are handled before they reach a typed
+  WebGL method, where passing the wrong object would throw a `TypeError` and
+  take the whole module (the page) down. `glIs*` answers false; a zero name
+  remains the no-object value (`glBind*(.., 0)` / `glUseProgram(0)` unbind), and
+  deletion follows GL's per-object rules: zero and retired names are no-ops,
+  while never-issued program, shader, or sync names report `GL_INVALID_VALUE`;
 * every pointer and count the C side passes is checked against wasm memory
   before it becomes a typed-array view, and every view is clamped. A bad
   pointer, an overflowed size, a NaN or negative count, a string without a
@@ -852,10 +853,10 @@ Notes:
   `normalized`, `glColorMask`, `glDepthMask`, `glSampleCoverage`'s `invert`)
   are explicitly coerced (`!!value`) before they cross the import. WebIDL
   would coerce a number via `ToBoolean` anyway, so this is defense in depth,
-  not something WebGL itself rejects. `glIsBuffer()` and the
-  other identity queries answer from the object-name registry with the class
-  the name was created as, because WebGL answers `false` for a name that has
-  not been used yet and GL does not;
+  not something WebGL itself rejects. For object identity, GLES `glGen*` names
+  are reserved until their first valid bind; `glIs*` is false before that and
+  true afterward. The registry tracks that transition and the name's class,
+  while `glCreateShader`/`glCreateProgram` objects exist immediately;
 * `glActiveTexture` selects the unit it is given. The generated table used to
   translate its parameter as an object name (the parameter is *called*
   `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing

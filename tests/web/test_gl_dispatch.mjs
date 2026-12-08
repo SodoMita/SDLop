@@ -61,7 +61,13 @@ const GL = {
     UNIFORM_BUFFER_BINDING: 0x8A28,
     TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8C8F,
     COPY_READ_BUFFER_BINDING: 0x8F36, COPY_WRITE_BUFFER_BINDING: 0x8F37,
-    TEXTURE_BINDING_2D: 0x8069, ACTIVE_TEXTURE: 0x84E0, TEXTURE0: 0x84C0,
+    FRAMEBUFFER_BINDING: 0x8CA6, READ_FRAMEBUFFER_BINDING: 0x8CAA,
+    RENDERBUFFER_BINDING: 0x8CA7,
+    TEXTURE_BINDING_2D: 0x8069, TEXTURE_BINDING_CUBE_MAP: 0x8514,
+    TEXTURE_BINDING_3D: 0x806A, TEXTURE_BINDING_2D_ARRAY: 0x8C1D,
+    SAMPLER_BINDING: 0x8919, TRANSFORM_FEEDBACK_BINDING: 0x8E25,
+    VERTEX_ARRAY_BINDING: 0x85B5,
+    ACTIVE_TEXTURE: 0x84E0, TEXTURE0: 0x84C0,
     TEXTURE_2D: 0x0DE1, TEXTURE_3D: 0x806F, TEXTURE_CUBE_MAP: 0x8513,
     TEXTURE_2D_ARRAY: 0x8C1A,
     RGBA: 0x1908, RGB: 0x1907, RED: 0x1903, RG: 0x8227,
@@ -1785,11 +1791,29 @@ async function main() {
         glCall("glBufferData", [GL.ARRAY_BUFFER, -16, 0, 0x88E4]);
         check(bufMock.last("bufferData") === null && bufContext.error === 0x0501,
               "glBufferData with a negative size is 0x0501", String(bufContext.error));
-        /* a negative offset into the buffer */
+        /* a negative offset is GL_INVALID_VALUE, not an invalid wasm pointer */
         bufContext.error = 0;
+        bufMock.calls.length = 0;
         glCall("glBufferSubData", [GL.ARRAY_BUFFER, -4, 16, 2048]);
-        check(bufContext.error === 0x0502,
-              "glBufferSubData with a negative offset is an error", String(bufContext.error));
+        check(bufMock.last("bufferSubData") === null && bufContext.error === 0x0501,
+              "glBufferSubData with a negative offset is 0x0501", String(bufContext.error));
+        bufContext.error = 0;
+        bufMock.calls.length = 0;
+        glCall("glBufferSubData", [GL.ARRAY_BUFFER, 0, -16, 2048]);
+        check(bufMock.last("bufferSubData") === null && bufContext.error === 0x0501,
+              "glBufferSubData with a negative size is 0x0501", String(bufContext.error));
+        /* glGetBufferSubData has the same signed range errors, distinct from
+         * an unaddressable wasm pointer. */
+        bufContext.error = 0;
+        bufMock.calls.length = 0;
+        glCall("glGetBufferSubData", [GL.ARRAY_BUFFER, -4, 16, 2048]);
+        check(bufMock.last("getBufferSubData") === null && bufContext.error === 0x0501,
+              "glGetBufferSubData with a negative offset is 0x0501", String(bufContext.error));
+        bufContext.error = 0;
+        bufMock.calls.length = 0;
+        glCall("glGetBufferSubData", [GL.ARRAY_BUFFER, 0, -16, 2048]);
+        check(bufMock.last("getBufferSubData") === null && bufContext.error === 0x0501,
+              "glGetBufferSubData with a negative size is 0x0501", String(bufContext.error));
         /* a buffer name that never existed is 0x0501, and the
          * dispatcher must not pass the null on to WebGL */
         bufContext.error = 0;
@@ -1802,10 +1826,10 @@ async function main() {
 
     /* ---------- 4f. identity queries are answered by the registry ---------- */
     /* glIsBuffer/glIsTexture/... ask "is this name an object of that type".
-     * WebGL realizes an object lazily, so it answers false for a name that was
-     * only just created and not bound or filled yet - while GL says the name
-     * exists from the moment glGen* returns it. The registry closes that gap;
-     * this is the browser test's `glIsFramebuffer(fresh name)` in node. */
+     * GLES glGen* returns a reserved name, not an object: glIs* is false until
+     * a valid first bind realizes it. WebGL also realizes objects lazily, and
+     * the registry tracks both the reserved class and that first bind so the
+     * bridge matches GLES instead of trusting WebGL's identity query alone. */
     {
         const isMock = new MockContext();
         const isContext = {
@@ -1847,7 +1871,20 @@ async function main() {
         check(call("glIsFramebuffer", [0]) === 0, "name 0 is no object");
         check(call("glIsFramebuffer", [0xDEADBEEF]) === 0, "a stale name is no object");
 
-        /* Binding realizes the name: glIs* answers true after first bind. */
+        /* An invalid target leaves the generated name reserved; the bind still
+         * reaches WebGL so its GL_INVALID_ENUM remains observable. */
+        call("glBindBuffer", [0xDEAD, bufferName]);
+        check(isMock.last("bindBuffer") !== null && isContext.handles.isReserved(bufferName) &&
+              call("glIsBuffer", [bufferName]) === 0,
+              "glBindBuffer with an invalid target does not realize the name");
+        call("glGenBuffers", [1, 2056]);
+        const indexedBufferName = new Uint32Array(isHost.memory._buffer, 2056, 1)[0];
+        call("glBindBufferBase", [0xDEAD, 0, indexedBufferName]);
+        check(isContext.handles.isReserved(indexedBufferName) &&
+              call("glIsBuffer", [indexedBufferName]) === 0,
+              "glBindBufferBase with an invalid target does not realize the name");
+
+        /* Binding realizes the name: glIs* answers true after first valid bind. */
         call("glBindFramebuffer", [0x8D40 /* GL_FRAMEBUFFER */, framebufferName]);
         check(call("glIsFramebuffer", [framebufferName]) === 1,
               "glIsFramebuffer(bound name) is true after first bind");
@@ -1963,11 +2000,10 @@ async function main() {
               String(clsContext.error));
     }
 
-    /* ---------- 4j. glDeleteSync ignores names of another class ---------- */
-    /* glDeleteSync takes a single handle. A program name handed to it must be
-     * ignored - WebGL's deleteSync() would throw a WebIDL TypeError for a
-     * non-sync object, which escapes the import and kills the module. The
-     * name still leaves the registry so glIsSync() answers false. */
+    /* ---------- 4j. glDeleteSync rejects names of another class ---------- */
+    /* glDeleteSync takes a single handle. A program name is GL_INVALID_VALUE,
+     * must stay registered, and must not reach WebGL's typed deleteSync()
+     * (which would throw a WebIDL TypeError through the wasm import). */
     {
         const syncMock = new MockContext();
         const syncMemory = new WebAssembly.Memory({ initial: 2 });
@@ -2006,6 +2042,15 @@ async function main() {
         check(syncContext.handles.kindOf(program) === "program",
               "program name stays registered after invalid deleteSync",
               String(syncContext.handles.kindOf(program)));
+        syncMock.calls.length = 0;
+        syncContext.error = 0;
+        check(glCall("glIsProgram", [program]) === 1 && syncContext.error === 0,
+              "glIsProgram remains true after invalid deleteSync", String(syncContext.error));
+        syncMock.calls.length = 0;
+        syncContext.error = 0;
+        glCall("glUseProgram", [program]);
+        check(syncMock.last("useProgram") !== null && syncContext.error === 0,
+              "the program remains usable after invalid deleteSync", String(syncContext.error));
 
         /* deleting the real sync still works */
         syncMock.calls.length = 0;
@@ -2229,6 +2274,88 @@ async function main() {
               String(delMock.last("deleteProgram")));
         check(delContext.error === 0,
               "glDeleteProgram(queried program name) reports no error",
+              String(delContext.error));
+
+        /* Binding queries may intern objects without a creator call having
+         * assigned their class. Verify every object-valued getParameter pname
+         * exposed here; an unregistered WebGLBuffer must not reach a mismatched
+         * typed deleter. */
+        const objectQueryCases = [
+            [GL.CURRENT_PROGRAM, "program"],
+            [GL.ARRAY_BUFFER_BINDING, "buffer"],
+            [GL.ELEMENT_ARRAY_BUFFER_BINDING, "buffer"],
+            [GL.PIXEL_PACK_BUFFER_BINDING, "buffer"],
+            [GL.PIXEL_UNPACK_BUFFER_BINDING, "buffer"],
+            [GL.COPY_READ_BUFFER_BINDING, "buffer"],
+            [GL.COPY_WRITE_BUFFER_BINDING, "buffer"],
+            [GL.UNIFORM_BUFFER_BINDING, "buffer"],
+            [GL.TRANSFORM_FEEDBACK_BUFFER_BINDING, "buffer"],
+            [GL.FRAMEBUFFER_BINDING, "framebuffer"],
+            [GL.READ_FRAMEBUFFER_BINDING, "framebuffer"],
+            [GL.RENDERBUFFER_BINDING, "renderbuffer"],
+            [GL.TEXTURE_BINDING_2D, "texture"],
+            [GL.TEXTURE_BINDING_CUBE_MAP, "texture"],
+            [GL.TEXTURE_BINDING_3D, "texture"],
+            [GL.TEXTURE_BINDING_2D_ARRAY, "texture"],
+            [GL.SAMPLER_BINDING, "sampler"],
+            [GL.TRANSFORM_FEEDBACK_BINDING, "transformfeedback"],
+            [GL.VERTEX_ARRAY_BINDING, "vertexarray"],
+        ];
+        let queriedBuffer = 0;
+        const queriedBufferObject = {};
+        for (let i = 0; i < objectQueryCases.length; i++) {
+            const [pname, expectedKind] = objectQueryCases[i];
+            const object = pname === GL.ARRAY_BUFFER_BINDING ? queriedBufferObject : {};
+            const out = 6400 + i * 4;
+            delMock.params.set(pname, object);
+            delContext.error = 0;
+            glCall("glGetIntegerv", [pname, out]);
+            const name = new Int32Array(delMemory.buffer, out, 1)[0];
+            check(name !== 0 && delContext.handles.kindOf(name) === expectedKind,
+                  `getParameter object pname 0x${pname.toString(16)} is classed as ${expectedKind}`,
+                  String(delContext.handles.kindOf(name)));
+            if (pname === GL.ARRAY_BUFFER_BINDING) queriedBuffer = name;
+        }
+        delMock.calls.length = 0;
+        delContext.error = 0;
+        glCall("glDeleteProgram", [queriedBuffer]);
+        check(delMock.last("deleteProgram") === null && delContext.error === 0x0501 &&
+              delContext.handles.deref(queriedBuffer) === queriedBufferObject,
+              "glDeleteProgram(query-created buffer name) is rejected without deleting it",
+              String(delContext.error));
+
+        const queriedLocationObject = { __glObject: "uniformlocation" };
+        delMock.params.set(0xDEAE, queriedLocationObject);
+        glCall("glGetIntegerv", [0xDEAE, 7196]);
+        const queriedLocation = new Int32Array(delMemory.buffer, 7196, 1)[0];
+        check(delContext.handles.kindOf(queriedLocation) === "location",
+              "WebGLUniformLocation class names normalize to the location kind",
+              String(delContext.handles.kindOf(queriedLocation)));
+
+        /* If an extension or browser-specific query returns an object that
+         * cannot be classified, fail closed rather than passing it to a typed
+         * WebGL method. */
+        const unclassifiedObject = {};
+        delMock.params.set(0xDEAD, unclassifiedObject);
+        delMock.calls.length = 0;
+        delContext.error = 0;
+        glCall("glGetIntegerv", [0xDEAD, 7200]);
+        const unclassifiedName = new Int32Array(delMemory.buffer, 7200, 1)[0];
+        check(unclassifiedName !== 0 && delContext.handles.kindOf(unclassifiedName) === "unknown",
+              "unclassified query objects get the fail-closed sentinel");
+        delMock.calls.length = 0;
+        delContext.error = 0;
+        glCall("glBindBuffer", [GL.ARRAY_BUFFER, unclassifiedName]);
+        check(delMock.last("bindBuffer") === null && delContext.error === 0x0502 &&
+              delContext.handles.deref(unclassifiedName) === unclassifiedObject,
+              "typed binding rejects an unclassified query object without forwarding it",
+              String(delContext.error));
+        delMock.calls.length = 0;
+        delContext.error = 0;
+        glCall("glDeleteProgram", [unclassifiedName]);
+        check(delMock.last("deleteProgram") === null && delContext.error === 0x0501 &&
+              delContext.handles.deref(unclassifiedName) === unclassifiedObject,
+              "typed deletion rejects an unclassified query object without forwarding it",
               String(delContext.error));
     }
 
@@ -2787,6 +2914,52 @@ async function main() {
         real.writeString(100, "hello", 16);
         check(real.string(100) === "hello", "writeString/string round-trip", real.string(100));
         check(real.string(0) === "", "a NULL string is empty, not a throw", real.string(0));
+
+        /* wasm32 pointers with bit 31 set arrive as negative JS i32 values.
+         * This memory size is still below wasm32's 4 GiB address limit and
+         * lets the test exercise a real, addressable upper-half pointer. */
+        const highMemory = new WebAssembly.Memory({ initial: 32769, maximum: 32769 });
+        const high = new runtime.Memory(() => highMemory);
+        const highAddress = 0x80000000;
+        const signedHighAddress = highAddress | 0;
+        new Uint8Array(highMemory.buffer, highAddress, 8).set([65, 66, 67, 68, 0, 0, 0, 0]);
+        const highBytes = high.bytes(signedHighAddress, 4);
+        const highPixels = high.pixels(signedHighAddress, 4, GL.UNSIGNED_BYTE);
+        check(highBytes.length === 4 && highBytes[0] === 65 && highBytes[3] === 68,
+              "Memory.view reads a valid high-bit wasm pointer");
+        check(highPixels.length === 4 && highPixels[0] === 65 && highPixels[3] === 68,
+              "pixel views normalize high-bit wasm pointers");
+        check(high.string(signedHighAddress) === "ABCD",
+              "string pointers normalize the wasm32 sign bit");
+        const highOutput = (highAddress + 32) | 0;
+        const highWritten = high.writeString(highOutput, "wasm32", 8);
+        check(highWritten === 6 && high.string(highOutput) === "wasm32",
+              "writeString accepts an upper-half wasm address");
+
+        const highMock = new MockContext();
+        const highContext = {
+            id: 1, ctx: highMock, canvas: {}, webglMajor: 2,
+            handles: new handlesModule.GLHandles(),
+            unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
+            pack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 },
+            mappedBuffers: new Map(), boundBuffers: new Map(), error: 0,
+        };
+        highContext.lifecycle = new handlesModule.GLLifecycle(highContext.handles);
+        const highHost = new runtime.SDLopHost({});
+        highHost.memory = high;
+        highHost.contexts.set(1, highContext);
+        highHost.currentContext = 1;
+        highHost.exports = {};
+        const highCall = (name, args) => highHost.dispatchGL(
+            glEntryPoints.find((entry) => entry.name === name), args);
+        const highBuffer = highContext.handles.intern(glObject("buffer"), "buffer");
+        highCall("glBindBuffer", [GL.ARRAY_BUFFER, highBuffer]);
+        highCall("glBufferData", [GL.ARRAY_BUFFER, 4, signedHighAddress, 0x88E4]);
+        const highUpload = highMock.last("bufferData");
+        check(highContext.error === 0 && highUpload && highUpload.args[1].length === 4 &&
+              highUpload.args[1][0] === 65 && highUpload.args[1][3] === 68,
+              "GL pointer addressability and upload views accept bit-31 addresses",
+              String(highContext.error));
     }
 
     /* ---------- 6. a lost context is not an exception ---------- */
