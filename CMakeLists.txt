@@ -359,6 +359,30 @@ exec env CTEST_PARALLEL_LEVEL=${SDLOP_TEST_JOBS} \"${SDLOP_REAL_CTEST}\" \"\$@\"
                      --forbid-log "'stencil-only' of 'stencil8', but"
                      --require-log "'depth-only' of 'depth24plus-stencil8'")
 
+    # Every descriptor field that names an enum, fed a code that is not in the
+    # enum. The class of bug behind four separate review findings: enumStr()
+    # returns undefined both for the _Undefined member and for garbage, so a
+    # decoder that only checks `!== undefined` gives garbage the device's
+    # default. Required fields must refuse the create(); the defaults that
+    # applications actually rely on must keep working (the control cases).
+    add_executable(test_web_webgpu_enums tests/test_web_webgpu_enums.c)
+    set_target_properties(test_web_webgpu_enums PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_webgpu_enums PRIVATE sdlop)
+    target_include_directories(test_web_webgpu_enums PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_webgpu_enums PRIVATE -UNDEBUG)
+    target_link_options(test_web_webgpu_enums PRIVATE ${SDLOP_WEB_LINK_OPTIONS})
+    add_test(NAME test_web_webgpu_enums_browser
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                     --module test_web_webgpu_enums.wasm --timeout 60
+                     --require-log "is not a member of WGPUTextureFormat"
+                     --require-log "is not a member of WGPUFilterMode"
+                     --require-log "is not a member of WGPUAddressMode"
+                     --require-log "is not a member of WGPUVertexFormat"
+                     --require-log "is not a member of WGPUQueryType"
+                     --require-log "is not a member of WGPUTextureAspect"
+                     --require-log "is not a member of WGPUFeatureName")
+
     # A buffer mapped, unmapped and mapped again: WebGPU allows this, and a
     # buffer left mapped rejects the second map. Covers the MapWrite +
     # WriteMappedRange + Unmap path the readback test never touches.

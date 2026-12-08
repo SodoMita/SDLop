@@ -71,6 +71,81 @@ function enumCodec(table, value) {
     return { kind: "unknown", code };
 }
 
+/* Decode an enum value where zero is not a member of the enum: either the
+ * caller meant something (a 1-based code this table names) or it passed a code
+ * that does not exist. There is no third "unset" state, so an unrecognised
+ * code is a defect in the descriptor, not a default, and it decodes to
+ * undefined. Callers decide what that costs them - see requiredEnum(). */
+function optionalEnum(table, value) {
+    const code = value >>> 0;
+    const name = enumStr(table, code);
+    return name === undefined ? undefined : { kind: "known", name, code };
+}
+
+/* An enum field with no valid "unset" state, which the device requires. When
+ * the code cannot be decoded the bridge must not substitute a plausible
+ * default: it reports the field, marks the descriptor as refused, and the
+ * owning create() returns 0. Returns the decoded name or undefined. */
+/* The name a C developer would search for: the message used to say
+ * "not a member of texture_format", which is the table's internal key and
+ * appears nowhere in webgpu.h. */
+const C_ENUM_NAMES = {
+    texture_format: "WGPUTextureFormat",
+    vertex_format: "WGPUVertexFormat",
+    index_format: "WGPUIndexFormat",
+    address_mode: "WGPUAddressMode",
+    filter_mode: "WGPUFilterMode",
+    mipmap_filter_mode: "WGPUMipmapFilterMode",
+    compare_function: "WGPUCompareFunction",
+    texture_aspect: "WGPUTextureAspect",
+    query_type: "WGPUQueryType",
+    feature_name: "WGPUFeatureName",
+    error_filter: "WGPUErrorFilter",
+    storage_texture_access: "WGPUStorageTextureAccess",
+    texture_view_dimension: "WGPUTextureViewDimension",
+    texture_dimension: "WGPUTextureDimension",
+    primitive_topology: "WGPUPrimitiveTopology",
+    front_face: "WGPUFrontFace",
+    cull_mode: "WGPUCullMode",
+    vertex_step_mode: "WGPUVertexStepMode",
+    blend_operation: "WGPUBlendOperation",
+    blend_factor: "WGPUBlendFactor",
+    stencil_operation: "WGPUStencilOperation",
+    predefined_color_space: "WGPUPredefinedColorSpace",
+    tone_mapping_mode: "WGPUToneMappingMode",
+    component_swizzle: "WGPUComponentSwizzle",
+};
+
+function enumName(table) {
+    return C_ENUM_NAMES[table] || table;
+}
+
+function requiredEnum(ctx, table, value, what) {
+    const decoded = optionalEnum(table, value);
+    if (decoded === undefined) {
+        ctx.warn(`${ctx.descriptorOwner} cannot be created: ${what} is ` +
+            `${value >>> 0}, which is not a member of ${enumName(table)}. A descriptor built ` +
+            `from memory the bridge does not own usually looks like this; the ` +
+            `create() call was refused rather than silently given a different value.`);
+        ctx.badDescriptor = true;
+        return undefined;
+    }
+    return decoded.name;
+}
+
+/* Decode an enum whose zero member means "not specified". Both the explicit
+ * zero and an unrecognised code used to arrive as undefined, and callers could
+ * not tell them apart - that ambiguity is what turned a damaged load operation
+ * into a "clear". enumCodec() is the shared answer: undefined is completed from
+ * the caller's other fields, anything the table does not name refuses the
+ * descriptor. */
+function optionalBoolField(value) {
+    /* WGPUOptionalBool: false=0, true=1, Undefined=2, and nothing else. */
+    if ((value >>> 0) === ENUM_VAL.optional_bool.true) return true;
+    if ((value >>> 0) === ENUM_VAL.optional_bool.false) return false;
+    return undefined;
+}
+
 function strEnum(table, text, fallback = 0) {
     if (typeof text !== "string") {
         return fallback;
@@ -461,31 +536,46 @@ export class SDLopWebGPU {
         }
     }
 
-    decodeBlendComponent(r) {
-        const op = enumStr("blend_operation", r.u32());
-        const src = enumStr("blend_factor", r.u32());
-        const dst = enumStr("blend_factor", r.u32());
+    /* A decode context: which create() is being decoded, and whether anything
+     * in its descriptor could not be translated. Every enum field that the
+     * device requires goes through requiredEnum(ctx, ...), which records the
+     * first refusal here, so the create() can return the same "no object" a
+     * handle-less call would - rather than a plausible-looking object built
+     * from values the caller never wrote. */
+    decodeContext(owner) {
+        return { descriptorOwner: owner, badDescriptor: false,
+                 warn: (message) => this.warn(message) };
+    }
+
+    /* Blend and stencil fields default to a well-defined behaviour when the
+     * enum's zero member is used (a blend component with no operation is the
+     * GPU's default replace-with-source), so only an unrecognised NONZERO code
+     * is a refusal - the zero case keeps working exactly as before. */
+    decodeBlendComponent(r, ctx) {
+        const op = optionalEnum("blend_operation", r.u32());
+        const src = optionalEnum("blend_factor", r.u32());
+        const dst = optionalEnum("blend_factor", r.u32());
         const c = {};
-        if (op !== undefined) c.operation = op;
-        if (src !== undefined) c.srcFactor = src;
-        if (dst !== undefined) c.dstFactor = dst;
+        if (op) c.operation = op.name;
+        if (src) c.srcFactor = src.name;
+        if (dst) c.dstFactor = dst.name;
         return c;
     }
 
-    decodeStencilFace(r) {
-        const compare = enumStr("compare_function", r.u32());
-        const failOp = enumStr("stencil_operation", r.u32());
-        const depthFailOp = enumStr("stencil_operation", r.u32());
-        const passOp = enumStr("stencil_operation", r.u32());
+    decodeStencilFace(r, ctx) {
+        const compare = optionalEnum("compare_function", r.u32());
+        const failOp = optionalEnum("stencil_operation", r.u32());
+        const depthFailOp = optionalEnum("stencil_operation", r.u32());
+        const passOp = optionalEnum("stencil_operation", r.u32());
         const s = {};
-        if (compare !== undefined) s.compare = compare;
-        if (failOp !== undefined) s.failOp = failOp;
-        if (depthFailOp !== undefined) s.depthFailOp = depthFailOp;
-        if (passOp !== undefined) s.passOp = passOp;
+        if (compare) s.compare = compare.name;
+        if (failOp) s.failOp = failOp.name;
+        if (depthFailOp) s.depthFailOp = depthFailOp.name;
+        if (passOp) s.passOp = passOp.name;
         return s;
     }
 
-    decodeComputePipelineDesc(ptr, len) {
+    decodeComputePipelineDesc(ptr, len, ctx = this.decodeContext("compute pipeline")) {
         const r = this.reader(ptr, len);
         const desc = {};
         this.decodeLabel(r, desc);
@@ -501,7 +591,7 @@ export class SDLopWebGPU {
         return desc;
     }
 
-    decodeRenderPipelineDesc(ptr, len) {
+    decodeRenderPipelineDesc(ptr, len, ctx = this.decodeContext("render pipeline")) {
         const r = this.reader(ptr, len);
         const desc = {};
         this.decodeLabel(r, desc);
@@ -519,18 +609,24 @@ export class SDLopWebGPU {
                 buffers.push(null);
                 continue;
             }
-            const stepMode = enumStr("vertex_step_mode", r.u32());
+            const stepMode = optionalEnum("vertex_step_mode", r.u32());
             const arrayStride = Number(r.u64());
             const attrCount = r.u32();
             const attributes = [];
             for (let j = 0; j < attrCount; j++) {
-                const format = enumStr("vertex_format", r.u32());
+                /* format is required by the device: an attribute whose format
+                 * decodes to nothing used to be pushed as { format: undefined }
+                 * and failed as "required member is undefined", an error that
+                 * names the JS member and not the WGPUVertexFormat code that
+                 * actually caused it. */
+                const format = requiredEnum(ctx, "vertex_format", r.u32(),
+                    `vertex buffer ${i} attribute ${j} format`);
                 const offset = Number(r.u64());
                 const shaderLocation = r.u32();
                 attributes.push({ format, offset, shaderLocation });
             }
             const vb = { arrayStride, attributes };
-            if (stepMode !== undefined) vb.stepMode = stepMode;
+            if (stepMode) vb.stepMode = stepMode.name;
             buffers.push(vb);
         }
         const vertex = { module: vMod };
@@ -539,29 +635,41 @@ export class SDLopWebGPU {
         if (buffers.length > 0) vertex.buffers = buffers;
         desc.vertex = vertex;
 
-        const topology = enumStr("primitive_topology", r.u32());
-        const stripIndexFormat = enumStr("index_format", r.u32());
-        const frontFace = enumStr("front_face", r.u32());
-        const cullMode = enumStr("cull_mode", r.u32());
+        const topology = optionalEnum("primitive_topology", r.u32());
+        const stripIndexFormat = optionalEnum("index_format", r.u32());
+        const frontFace = optionalEnum("front_face", r.u32());
+        const cullMode = optionalEnum("cull_mode", r.u32());
         const unclippedDepth = r.u8val() !== 0;
         const primitive = {};
-        if (topology !== undefined) primitive.topology = topology;
-        if (stripIndexFormat !== undefined) primitive.stripIndexFormat = stripIndexFormat;
-        if (frontFace !== undefined) primitive.frontFace = frontFace;
-        if (cullMode !== undefined) primitive.cullMode = cullMode;
+        if (topology) primitive.topology = topology.name;
+        if (stripIndexFormat) primitive.stripIndexFormat = stripIndexFormat.name;
+        if (frontFace) primitive.frontFace = frontFace.name;
+        if (cullMode) primitive.cullMode = cullMode.name;
         if (unclippedDepth) primitive.unclippedDepth = true;
         desc.primitive = primitive;
 
         if (r.u8val()) {
-            const ds = { format: enumStr("texture_format", r.u32()) };
-            const dwe = r.u32();
-            if (dwe === ENUM_VAL.optional_bool.false) ds.depthWriteEnabled = false;
-            else if (dwe === ENUM_VAL.optional_bool.true) ds.depthWriteEnabled = true;
-            const depthCompare = enumStr("compare_function", r.u32());
-            if (depthCompare !== undefined) ds.depthCompare = depthCompare;
-            const front = this.decodeStencilFace(r);
+            const ds = { format: requiredEnum(ctx, "texture_format", r.u32(),
+                "depthStencil format") };
+            /* WGPUOptionalBool is three-valued and a fourth value is a defect,
+             * not "leave it to the default": false/true/Undefined are the only
+             * members, and anything else used to be silently read as Unset. */
+            const dweCode = r.u32() >>> 0;
+            const dwe = optionalBoolField(dweCode);
+            if (dwe !== undefined) {
+                ds.depthWriteEnabled = dwe;
+            } else if (dweCode !== ENUM_VAL.optional_bool.undefined &&
+                       dweCode !== U32_UNDEFINED) {
+                ctx.badDescriptor = true;
+                this.warn(`render pipeline cannot be created: depthStencil ` +
+                    `depthWriteEnabled is ${dweCode}, which is not a member of ` +
+                    `WGPUOptionalBool (only false, true and Undefined exist).`);
+            }
+            const depthCompare = optionalEnum("compare_function", r.u32());
+            if (depthCompare) ds.depthCompare = depthCompare.name;
+            const front = this.decodeStencilFace(r, ctx);
             if (Object.keys(front).length > 0) ds.stencilFront = front;
-            const back = this.decodeStencilFace(r);
+            const back = this.decodeStencilFace(r, ctx);
             if (Object.keys(back).length > 0) ds.stencilBack = back;
             ds.stencilReadMask = r.u32();
             ds.stencilWriteMask = r.u32();
@@ -591,11 +699,12 @@ export class SDLopWebGPU {
                     targets.push(null);
                     continue;
                 }
-                const target = { format: enumStr("texture_format", fmtCode) };
+                const target = { format: requiredEnum(ctx, "texture_format", fmtCode,
+                    `fragment target ${i} format`) };
                 if (r.u8val()) {
                     target.blend = {
-                        color: this.decodeBlendComponent(r),
-                        alpha: this.decodeBlendComponent(r),
+                        color: this.decodeBlendComponent(r, ctx),
+                        alpha: this.decodeBlendComponent(r, ctx),
                     };
                 }
                 target.writeMask = r.u32();
@@ -616,8 +725,17 @@ export class SDLopWebGPU {
             mipLevel: mip >>> 0,
             origin: { x: ox >>> 0, y: oy >>> 0, z: oz >>> 0 },
         };
-        const aspect = enumStr("texture_aspect", aspectCode);
-        if (aspect !== undefined) info.aspect = aspect;
+        /* Omitting the aspect means 'all', which is the only safe reading of a
+         * code that decodes to nothing - but a nonzero code that is not in the
+         * table is a defect, because copying the depth aspect when the caller
+         * asked for stencil is a silent wrong result, not a missing default. */
+        const decoded = optionalEnum("texture_aspect", aspectCode);
+        if (decoded) info.aspect = decoded.name;
+        else if ((aspectCode >>> 0) !== 0) {
+            this.warn(`texel copy aspect is ${aspectCode >>> 0}, which is not a member ` +
+                `of ${enumName("texture_aspect")}; the copy used aspect 'all', which may not be ` +
+                `what the descriptor meant.`);
+        }
         return info;
     }
 
@@ -804,17 +922,17 @@ export class SDLopWebGPU {
                 if (descPtr && descLen > 0) {
                     const r = self.reader(descPtr, descLen);
                     options = {};
-                    const fl = enumStr("feature_level", r.u32());
-                    if (fl && fl !== "undefined") options.featureLevel = fl;
-                    const pp = enumStr("power_preference", r.u32());
-                    if (pp && pp !== "undefined") options.powerPreference = pp;
+                    const fl = optionalEnum("feature_level", r.u32());
+                    if (fl) options.featureLevel = fl.name;
+                    const pp = optionalEnum("power_preference", r.u32());
+                    if (pp) options.powerPreference = pp.name;
                     if (r.u8val()) options.forceFallbackAdapter = true;
-                    const backend = enumStr("backend_type", r.u32());
+                    const backend = optionalEnum("backend_type", r.u32());
                     const compatibleSurface = r.u32();
                     const xrCompatible = r.u8val() !== 0;
                     // This runtime only exposes the browser's WebGPU backend;
                     // native-only backend constraints cannot be satisfied here.
-                    if (backend && backend !== "undefined" && backend !== "WebGPU") {
+                    if (backend && backend.name !== "WebGPU") {
                         invalidOptions = true;
                     }
                     // Browser GPU adapters are inherently compatible with
@@ -886,7 +1004,16 @@ export class SDLopWebGPU {
                 }
                 const r = self.reader(descPtr, descLen);
                 const device = self.handles.get(r.u32());
-                const requestedFormat = enumStr("texture_format", r.u32());
+                const requestedFormatCode = r.u32();
+                const requestedFormat = enumStr("texture_format", requestedFormatCode);
+                /* A code the table does not name is not the same as the
+                 * Undefined member (0): the first is a broken descriptor, the
+                 * second is "you decide". Both used to take the same branch. */
+                if (requestedFormat === undefined && (requestedFormatCode >>> 0) !== 0) {
+                    self.warn(`surface configure asked for texture format ` +
+                        `${requestedFormatCode >>> 0}, which is not a member of ` +
+                        `${enumName("texture_format")}; the preferred canvas format was used instead.`);
+                }
                 const usage = r.u32();
                 /* A canvas only presents in the format the browser prefers.
                  * Configure with anything else and the failure is either a
@@ -917,8 +1044,18 @@ export class SDLopWebGPU {
                 const vfCount = r.u32();
                 const viewFormats = [];
                 for (let i = 0; i < vfCount; i++) {
-                    const f = enumStr("texture_format", r.u32());
-                    if (f !== undefined) viewFormats.push(f);
+                    const code = r.u32();
+                    const f = enumStr("texture_format", code);
+                    if (f !== undefined) {
+                        viewFormats.push(f);
+                    } else if ((code >>> 0) !== 0) {
+                        /* Dropping it silently would make the canvas accept a
+                         * view format it was never told about; the caller's
+                         * createView() then fails much later, somewhere else. */
+                        self.warn(`canvas viewFormats[${i}] is texture format ` +
+                            `${code >>> 0}, which is not a member of ${enumName("texture_format")}; ` +
+                            `it was dropped from the configuration.`);
+                    }
                 }
                 /* The view formats were chosen against the format the caller
                  * ASKED for. When that format is coerced, the view formats
@@ -990,10 +1127,23 @@ export class SDLopWebGPU {
                     alphaMode,
                 };
                 if (r.u8val()) {
-                    const cs = enumStr("predefined_color_space", r.u32());
-                    if (cs !== undefined) cfg.colorSpace = cs;
-                    const tm = enumStr("tone_mapping_mode", r.u32());
-                    if (tm !== undefined) cfg.toneMapping = { mode: tm };
+                    /* Both have an _Undefined member that means "leave the
+                     * default"; an unrecognised nonzero code is a defect and is
+                     * reported rather than silently becoming the default. */
+                    const csCode = r.u32();
+                    const cs = optionalEnum("predefined_color_space", csCode);
+                    if (cs) cfg.colorSpace = cs.name;
+                    else if ((csCode >>> 0) !== 0) {
+                        self.warn(`surface colorSpace is ${csCode >>> 0}, which is not a ` +
+                            `member of ${enumName("predefined_color_space")}; the default was used.`);
+                    }
+                    const tmCode = r.u32();
+                    const tm = optionalEnum("tone_mapping_mode", tmCode);
+                    if (tm) cfg.toneMapping = { mode: tm.name };
+                    else if ((tmCode >>> 0) !== 0) {
+                        self.warn(`surface toneMapping mode is ${tmCode >>> 0}, which is not ` +
+                            `a member of ${enumName("tone_mapping_mode")}; the default was used.`);
+                    }
                 }
                 /* The backing store has one owner: the window layer, which
                  * sizes it from the logical size and devicePixelRatio
@@ -1103,6 +1253,10 @@ export class SDLopWebGPU {
                 return 1;
             },
             wgpu_adapter_has_feature(adapterId, feature) {
+                /* An unrecognised code answers "no", which is the honest
+                 * answer to "do you have a feature that does not exist" - but
+                 * it is also indistinguishable from "this build lacks it", so
+                 * requestDevice() is where an unknown feature is refused. */
                 const adapter = self.handles.get(adapterId);
                 const name = enumStr("feature_name", feature);
                 return adapter && adapter.features && name && adapter.features.has(name) ? 1 : 0;
@@ -1132,6 +1286,7 @@ export class SDLopWebGPU {
                     return;
                 }
                 let desc;
+                const ctx = self.decodeContext("device");
                 if (descPtr && descLen > 0) {
                     const r = self.reader(descPtr, descLen);
                     desc = {};
@@ -1140,8 +1295,18 @@ export class SDLopWebGPU {
                     if (fCount > 0) {
                         const requiredFeatures = [];
                         for (let i = 0; i < fCount; i++) {
-                            const f = enumStr("feature_name", r.u32());
-                            if (f !== undefined) requiredFeatures.push(f);
+                            const code = r.u32();
+                            const f = optionalEnum("feature_name", code);
+                            if (f) {
+                                requiredFeatures.push(f.name);
+                            } else {
+                                /* Dropping a required feature is the difference
+                                 * between a device that can run the app and one
+                                 * that fails later inside a shader, so say it. */
+                                ctx.badDescriptor = true;
+                                self.warn(`device cannot be created: required feature ` +
+                                    `${code >>> 0} is not a member of ${enumName("feature_name")}.`);
+                            }
                         }
                         desc.requiredFeatures = requiredFeatures;
                     }
@@ -1183,7 +1348,10 @@ export class SDLopWebGPU {
                 }
                 let raw;
                 try {
-                    raw = desc ? adapter.requestDevice(desc) : adapter.requestDevice();
+                    raw = ctx.badDescriptor
+                        ? Promise.reject(new Error("device descriptor could not be " +
+                            "translated (see the log)"))
+                        : desc ? adapter.requestDevice(desc) : adapter.requestDevice();
                 } catch (err) {
                     raw = Promise.reject(err);
                 }
@@ -1265,9 +1433,18 @@ export class SDLopWebGPU {
             },
             wgpu_device_push_error_scope(deviceId, filter) {
                 const dev = self.handles.get(deviceId);
-                const name = enumStr("error_filter", filter);
-                if (dev && name) {
-                    dev.pushErrorScope(name);
+                /* A dropped push does not fail alone: it leaves the matching
+                 * pop() to observe the NEXT scope's errors, or none at all -
+                 * a validation check that silently stopped checking. */
+                const decoded = optionalEnum("error_filter", filter);
+                if (!decoded) {
+                    self.warn(`error scope was not pushed: filter ${filter >>> 0} is ` +
+                        `not a member of ${enumName("error_filter")}. The matching pop will not ` +
+                        `report what this scope was meant to catch.`);
+                    return;
+                }
+                if (dev) {
+                    dev.pushErrorScope(decoded.name);
                 }
             },
             wgpu_device_pop_error_scope(deviceId, futureId) {
@@ -1330,15 +1507,26 @@ export class SDLopWebGPU {
                 const desc = {};
                 self.decodeLabel(r, desc);
                 desc.usage = r.u32();
-                const dim = enumStr("texture_dimension", r.u32());
-                if (dim !== undefined) desc.dimension = dim;
+                const ctx = self.decodeContext("texture");
+                const dim = optionalEnum("texture_dimension", r.u32());
+                if (dim) desc.dimension = dim.name;
                 desc.size = {
                     width: r.u32(),
                     height: r.u32(),
                     depthOrArrayLayers: r.u32(),
                 };
-                desc.format = enumStr("texture_format", r.u32());
+                /* The format is required and is remembered for the depth/
+                 * stencil aspect logic below: an undecodable one must not
+                 * become a texture that createTexture() then rejects for
+                 * "required member format is undefined", and must not be
+                 * remembered as if it were a real format either. */
+                desc.format = requiredEnum(ctx, "texture_format", r.u32(), "format");
                 rememberedFormat = desc.format;
+                if (ctx.badDescriptor) {
+                    /* Still consume the rest of the descriptor so the reader is
+                     * not left mid-structure, but do not create anything. */
+                    return 0;
+                }
                 const mipLevelCount = r.u32();
                 if (mipLevelCount > 0) desc.mipLevelCount = mipLevelCount;
                 const sampleCount = r.u32();
@@ -1347,13 +1535,15 @@ export class SDLopWebGPU {
                 if (vfCount > 0) {
                     const viewFormats = [];
                     for (let i = 0; i < vfCount; i++) {
-                        const f = enumStr("texture_format", r.u32());
+                        const code = r.u32();
+                        const f = requiredEnum(ctx, "texture_format", code,
+                            `viewFormats[${i}]`);
                         if (f !== undefined) viewFormats.push(f);
                     }
                     desc.viewFormats = viewFormats;
                 }
-                const tbvd = enumStr("texture_view_dimension", r.u32());
-                if (tbvd !== undefined) desc.textureBindingViewDimension = tbvd;
+                const tbvd = optionalEnum("texture_view_dimension", r.u32());
+                if (tbvd) desc.textureBindingViewDimension = tbvd.name;
                 try {
                     const texture = dev.createTexture(desc);
                     /* Tag it: a later depth/stencil attachment needs to know
@@ -1375,15 +1565,21 @@ export class SDLopWebGPU {
                     const r = self.reader(descPtr, descLen);
                     desc = {};
                     self.decodeLabel(r, desc);
-                    const amU = enumStr("address_mode", r.u32());
-                    const amV = enumStr("address_mode", r.u32());
-                    const amW = enumStr("address_mode", r.u32());
-                    const mag = enumStr("filter_mode", r.u32());
-                    const min = enumStr("filter_mode", r.u32());
-                    const mip = enumStr("mipmap_filter_mode", r.u32());
+                    /* Address and filter modes have an _Undefined member but
+                     * no default the device will accept: 'clamp-to-edge' is
+                     * the sensible default and 'undefined' is a real member,
+                     * so an undecodable code is refused rather than turned
+                     * into whichever mode happens to be listed first. */
+                    const ctx = self.decodeContext("sampler");
+                    const amU = requiredEnum(ctx, "address_mode", r.u32(), "addressModeU");
+                    const amV = requiredEnum(ctx, "address_mode", r.u32(), "addressModeV");
+                    const amW = requiredEnum(ctx, "address_mode", r.u32(), "addressModeW");
+                    const mag = requiredEnum(ctx, "filter_mode", r.u32(), "magFilter");
+                    const min = requiredEnum(ctx, "filter_mode", r.u32(), "minFilter");
+                    const mip = requiredEnum(ctx, "mipmap_filter_mode", r.u32(), "mipmapFilter");
                     const lodMin = r.f32();
                     const lodMax = r.f32();
-                    const cmp = enumStr("compare_function", r.u32());
+                    const cmp = optionalEnum("compare_function", r.u32());
                     const maxAniso = r.u32();
                     if (amU !== undefined) desc.addressModeU = amU;
                     if (amV !== undefined) desc.addressModeV = amV;
@@ -1393,8 +1589,9 @@ export class SDLopWebGPU {
                     if (mip !== undefined) desc.mipmapFilter = mip;
                     if (!Number.isNaN(lodMin)) desc.lodMinClamp = lodMin;
                     if (!Number.isNaN(lodMax)) desc.lodMaxClamp = lodMax;
-                    if (cmp !== undefined) desc.compare = cmp;
+                    if (cmp) desc.compare = cmp.name;
                     if (maxAniso > 0) desc.maxAnisotropy = maxAniso;
+                    if (ctx.badDescriptor) return 0;
                 }
                 try {
                     return self.handles.intern(desc ? dev.createSampler(desc) : dev.createSampler());
@@ -1409,6 +1606,7 @@ export class SDLopWebGPU {
                 const r = self.reader(descPtr, descLen);
                 const desc = {};
                 self.decodeLabel(r, desc);
+                const ctx = self.decodeContext("bind group layout");
                 const count = r.u32();
                 const entries = [];
                 for (let i = 0; i < count; i++) {
@@ -1421,32 +1619,37 @@ export class SDLopWebGPU {
                         entry.bindingArraySize = bindingArraySize;
                     }
                     if (kind === 1) {
-                        const type = enumStr("buffer_binding_type", r.u32());
+                        const type = optionalEnum("buffer_binding_type", r.u32());
                         const hasDynamicOffset = r.u8val() !== 0;
                         const minBindingSize = Number(r.u64());
                         const b = { hasDynamicOffset, minBindingSize };
-                        if (type !== undefined) b.type = type;
+                        if (type) b.type = type.name;
                         entry.buffer = b;
                     } else if (kind === 2) {
-                        const type = enumStr("sampler_binding_type", r.u32());
+                        const type = optionalEnum("sampler_binding_type", r.u32());
                         const s = {};
-                        if (type !== undefined) s.type = type;
+                        if (type) s.type = type.name;
                         entry.sampler = s;
                     } else if (kind === 3) {
-                        const sampleType = enumStr("texture_sample_type", r.u32());
-                        const viewDimension = enumStr("texture_view_dimension", r.u32());
+                        const sampleType = optionalEnum("texture_sample_type", r.u32());
+                        const viewDimension = optionalEnum("texture_view_dimension", r.u32());
                         const multisampled = r.u8val() !== 0;
                         const t = { multisampled };
-                        if (sampleType !== undefined) t.sampleType = sampleType;
-                        if (viewDimension !== undefined) t.viewDimension = viewDimension;
+                        if (sampleType) t.sampleType = sampleType.name;
+                        if (viewDimension) t.viewDimension = viewDimension.name;
                         entry.texture = t;
                     } else if (kind === 4) {
-                        const access = enumStr("storage_texture_access", r.u32());
-                        const format = enumStr("texture_format", r.u32());
-                        const viewDimension = enumStr("texture_view_dimension", r.u32());
+                        const access = optionalEnum("storage_texture_access", r.u32());
+                        /* format is required on a storage texture binding and
+                         * was being written as undefined - the device then
+                         * rejects the LAYOUT with an error that names the JS
+                         * member rather than the WGPUTextureFormat code. */
+                        const format = requiredEnum(ctx, "texture_format", r.u32(),
+                            `storage texture binding ${binding} format`);
+                        const viewDimension = optionalEnum("texture_view_dimension", r.u32());
                         const st = { format };
-                        if (access !== undefined) st.access = access;
-                        if (viewDimension !== undefined) st.viewDimension = viewDimension;
+                        if (access) st.access = access.name;
+                        if (viewDimension) st.viewDimension = viewDimension.name;
                         entry.storageTexture = st;
                     } else if (kind === 5) {
                         entry.externalTexture = {};
@@ -1454,6 +1657,7 @@ export class SDLopWebGPU {
                     entries.push(entry);
                 }
                 desc.entries = entries;
+                if (ctx.badDescriptor) return 0;
                 try {
                     return self.handles.intern(dev.createBindGroupLayout(desc));
                 } catch (err) {
@@ -1542,7 +1746,9 @@ export class SDLopWebGPU {
                 const dev = self.handles.get(deviceId);
                 if (!dev) return 0;
                 try {
-                    const desc = self.decodeComputePipelineDesc(descPtr, descLen);
+                    const ctx = self.decodeContext("compute pipeline");
+                    const desc = self.decodeComputePipelineDesc(descPtr, descLen, ctx);
+                    if (ctx.badDescriptor) return 0;
                     return self.handles.intern(dev.createComputePipeline(desc));
                 } catch (err) {
                     host.emit(`sdlop: device.createComputePipeline failed: ${errorMessage(err)}\n`);
@@ -1557,8 +1763,16 @@ export class SDLopWebGPU {
                     raw = Promise.reject(new Error("Invalid WGPUDevice handle"));
                 } else {
                     try {
-                        const desc = self.decodeComputePipelineDesc(descPtr, descLen);
-                        raw = dev.createComputePipelineAsync(desc);
+                        const ctx = self.decodeContext("compute pipeline");
+                        const desc = self.decodeComputePipelineDesc(descPtr, descLen, ctx);
+                        /* Reported by requiredEnum(); the future is resolved
+                         * with a failure the same way a device-side compile
+                         * error would be, because that is what the caller is
+                         * already prepared to handle. */
+                        raw = ctx.badDescriptor
+                            ? Promise.reject(new Error(`${ctx.descriptorOwner} descriptor ` +
+                                `could not be translated (see the log)`))
+                            : dev.createComputePipelineAsync(desc);
                     } catch (err) {
                         raw = Promise.reject(err);
                     }
@@ -1578,7 +1792,9 @@ export class SDLopWebGPU {
                 const dev = self.handles.get(deviceId);
                 if (!dev) return 0;
                 try {
-                    const desc = self.decodeRenderPipelineDesc(descPtr, descLen);
+                    const ctx = self.decodeContext("render pipeline");
+                    const desc = self.decodeRenderPipelineDesc(descPtr, descLen, ctx);
+                    if (ctx.badDescriptor) return 0;
                     return self.handles.intern(dev.createRenderPipeline(desc));
                 } catch (err) {
                     host.emit(`sdlop: device.createRenderPipeline failed: ${errorMessage(err)}\n`);
@@ -1593,8 +1809,12 @@ export class SDLopWebGPU {
                     raw = Promise.reject(new Error("Invalid WGPUDevice handle"));
                 } else {
                     try {
-                        const desc = self.decodeRenderPipelineDesc(descPtr, descLen);
-                        raw = dev.createRenderPipelineAsync(desc);
+                        const ctx = self.decodeContext("render pipeline");
+                        const desc = self.decodeRenderPipelineDesc(descPtr, descLen, ctx);
+                        raw = ctx.badDescriptor
+                            ? Promise.reject(new Error(`${ctx.descriptorOwner} descriptor ` +
+                                `could not be translated (see the log)`))
+                            : dev.createRenderPipelineAsync(desc);
                     } catch (err) {
                         raw = Promise.reject(err);
                     }
@@ -1625,17 +1845,22 @@ export class SDLopWebGPU {
                 self.decodeLabel(r, desc);
                 const count = r.u32();
                 const colorFormats = [];
+                const ctx = self.decodeContext("render bundle encoder");
                 for (let i = 0; i < count; i++) {
                     const f = r.u32();
-                    colorFormats.push(f ? enumStr("texture_format", f) : null);
+                    /* 0 is the sentinel for "no attachment at this slot"; any
+                     * other value must name a format. */
+                    colorFormats.push(f ? requiredEnum(ctx, "texture_format", f,
+                        `colorFormats[${i}]`) : null);
                 }
                 desc.colorFormats = colorFormats;
-                const dsFmt = enumStr("texture_format", r.u32());
-                if (dsFmt !== undefined) desc.depthStencilFormat = dsFmt;
+                const dsFmt = optionalEnum("texture_format", r.u32());
+                if (dsFmt) desc.depthStencilFormat = dsFmt.name;
                 const sampleCount = r.u32();
                 if (sampleCount > 0) desc.sampleCount = sampleCount;
                 if (r.u8val()) desc.depthReadOnly = true;
                 if (r.u8val()) desc.stencilReadOnly = true;
+                if (ctx.badDescriptor) return 0;
                 try {
                     return self.handles.intern(dev.createRenderBundleEncoder(desc));
                 } catch (err) {
@@ -1646,12 +1871,14 @@ export class SDLopWebGPU {
             wgpu_device_create_query_set(deviceId, labelPtr, labelLen, type, count) {
                 const dev = self.handles.get(deviceId);
                 if (!dev) return 0;
+                const ctx = self.decodeContext("query set");
                 const desc = {
-                    type: enumStr("query_type", type),
+                    type: requiredEnum(ctx, "query_type", type, "type"),
                     count: count >>> 0,
                 };
                 const label = self.readStr(labelPtr, labelLen);
                 if (label) desc.label = label;
+                if (ctx.badDescriptor) return 0;
                 try {
                     return self.handles.intern(dev.createQuerySet(desc));
                 } catch (err) {
@@ -1668,8 +1895,8 @@ export class SDLopWebGPU {
                 const desc = { source };
                 const label = self.readStr(labelPtr, labelLen);
                 if (label) desc.label = label;
-                const cs = enumStr("predefined_color_space", colorSpace);
-                if (cs !== undefined) desc.colorSpace = cs;
+                const cs = optionalEnum("predefined_color_space", colorSpace);
+                if (cs) desc.colorSpace = cs.name;
                 try {
                     return self.handles.intern(dev.importExternalTexture(desc));
                 } catch (err) {
@@ -1811,10 +2038,22 @@ export class SDLopWebGPU {
                     const r = self.reader(descPtr, descLen);
                     desc = {};
                     self.decodeLabel(r, desc);
-                    const fmt = enumStr("texture_format", r.u32());
-                    if (fmt !== undefined) desc.format = fmt;
-                    const dim = enumStr("texture_view_dimension", r.u32());
-                    if (dim !== undefined) desc.dimension = dim;
+                    /* Undefined (0) is a real member here and means "inherit
+                     * the texture's format", which is the common case - but a
+                     * code that is not in the table at all must not take that
+                     * same branch, or a view asking for a specific format
+                     * silently gets the texture's. */
+                    const fmtCode = r.u32();
+                    const fmt = enumStr("texture_format", fmtCode);
+                    if (fmt !== undefined) {
+                        desc.format = fmt;
+                    } else if ((fmtCode >>> 0) !== 0) {
+                        self.warn(`texture view cannot be created: format ` +
+                            `${fmtCode >>> 0} is not a member of ${enumName("texture_format")}.`);
+                        return 0;
+                    }
+                    const dim = optionalEnum("texture_view_dimension", r.u32());
+                    if (dim) desc.dimension = dim.name;
                     desc.baseMipLevel = r.u32();
                     const mipCount = r.u32();
                     if (mipCount !== U32_UNDEFINED) desc.mipLevelCount = mipCount;
@@ -1823,15 +2062,40 @@ export class SDLopWebGPU {
                     if (layerCount !== U32_UNDEFINED) desc.arrayLayerCount = layerCount;
                     const aspectCode = r.u32();
                     aspect = enumStr("texture_aspect", aspectCode);
-                    if (aspect !== undefined) desc.aspect = aspect;
+                    if (aspect !== undefined) {
+                        desc.aspect = aspect;
+                    } else if ((aspectCode >>> 0) !== 0) {
+                        /* Omitting it means 'all'. A code outside the table
+                         * would therefore silently widen the view to every
+                         * aspect instead of selecting one - the opposite of
+                         * what was asked. */
+                        self.warn(`texture view cannot be created: aspect code ` +
+                            `${aspectCode >>> 0} is not a member of ${enumName("texture_aspect")} ` +
+                            `('all' would not be what the descriptor asked for).`);
+                        return 0;
+                    }
                     const usage = r.u32();
                     if (usage !== 0) desc.usage = usage;
                     if (r.u8val()) {
-                        const sr = enumStr("component_swizzle", r.u32()) || "r";
-                        const sg = enumStr("component_swizzle", r.u32()) || "g";
-                        const sb = enumStr("component_swizzle", r.u32()) || "b";
-                        const sa = enumStr("component_swizzle", r.u32()) || "a";
-                        desc.swizzle = sr + sg + sb + sa;
+                        /* Undefined swizzles are the identity swizzle ("rgba"),
+                         * which is the default anyway; a code outside the table
+                         * is not identity and must not quietly become it. */
+                        const ident = ["r", "g", "b", "a"];
+                        let bad = 0;
+                        const parts = ident.map((fallback, k) => {
+                            const code = r.u32();
+                            const name = enumStr("component_swizzle", code);
+                            if (name !== undefined) return name;
+                            if ((code >>> 0) !== 0) bad++;
+                            return fallback;
+                        });
+                        if (bad > 0) {
+                            self.warn(`texture view cannot be created: ${bad} swizzle ` +
+                                `component(s) are not members of ${enumName("component_swizzle")}; ` +
+                                `an identity swizzle is not what the descriptor said.`);
+                            return 0;
+                        }
+                        desc.swizzle = parts.join("");
                     }
                 }
                 try {
@@ -2022,8 +2286,8 @@ export class SDLopWebGPU {
                     flipY: flipY !== 0,
                 };
                 const dstInfo = self.decodeTexelCopyTexture(dstTexId, mip, dx, dy, dz, aspect);
-                const cs = enumStr("predefined_color_space", colorSpace);
-                if (cs !== undefined) dstInfo.colorSpace = cs;
+                const cs = optionalEnum("predefined_color_space", colorSpace);
+                if (cs) dstInfo.colorSpace = cs.name;
                 dstInfo.premultipliedAlpha = premulAlpha !== 0;
                 queue.copyExternalImageToTexture(srcInfo, dstInfo, {
                     width: w >>> 0,
@@ -2561,7 +2825,18 @@ export class SDLopWebGPU {
                 const enc = self.handles.get(encId);
                 if (!enc) return;
                 const buf = self.handles.get(bufId);
-                const fmt = enumStr("index_format", format);
+                /* setIndexBuffer THROWS on an undefined format rather than
+                 * raising a validation error, so an undecodable code used to
+                 * become an exception crossing the wasm boundary. Nothing is
+                 * recorded and the reason is logged instead. */
+                const decodedFmt = optionalEnum("index_format", format);
+                if (!decodedFmt) {
+                    self.warn(`render pass cannot set an index buffer: format ` +
+                        `${format >>> 0} is not a member of ${enumName("index_format")} (only ` +
+                        `uint16 and uint32 exist). The call was dropped.`);
+                    return;
+                }
+                const fmt = decodedFmt.name;
                 const sizeNum = u64ToOptNum(size);
                 if (sizeNum === undefined) {
                     enc.setIndexBuffer(buf, fmt, Number(asU64(offset)));

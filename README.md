@@ -718,6 +718,19 @@ proves the absence of the false warning as well as the presence of the true one
 distinguish "the pass worked" from "the pass worked and the bridge complained
 about it anyway".
 
+That finding was one instance of a class, so the whole decode path was audited
+before merge (see `ENUM_AUDIT.md`). Every one of the 75 places that turns a
+`WGPU` enum code into a JavaScript value now declares which of three policies it
+follows:
+
+  - **required** — the device rejects the object with the field absent, so a code
+    that is not in the enum refuses the `create()` and names the field and the C
+    enum (`requiredEnum()`);
+  - **optional** — the field has a documented default, so `_Undefined` keeps its
+    meaning and only an unrecognised code is reported (`optionalEnum()`);
+  - **tri-state** — `WGPULoadOp` / `WGPUStoreOp` / `WGPUOptionalBool`, where the
+    zero member and an unknown code mean different things (`enumCodec()`).
+
 `test_web_webgpu_aspects_browser` covers those shapes by running each one as a
 real pass under a validation error scope and requiring no error. It ends with a
 control case - a buffer with an illegal usage, which the bridge forwards
