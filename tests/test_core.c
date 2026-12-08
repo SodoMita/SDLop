@@ -24,29 +24,40 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
-#include <unistd.h>
-#endif
 
 /* Base name of the running executable, extension kept on Windows like the
-   metadata does. Used to check the default app name without hard-coding it. */
-static const char *self_exe_name(void)
+   metadata does. Taken from argv[0] rather than a hard-coded literal: the
+   shared-library variant of this test runs as test_core_shared, and asserting
+   the string "test_core" failed for a reason that had nothing to do with the
+   library. argv[0] is the one portable answer - /proc/self/exe does not exist
+   on Windows, and SDL_GetCurrentPath is the working directory, not the exe. */
+static const char *exe_base_name(const char *argv0, char *buf, size_t buflen)
 {
-#if defined(__linux__)
-    static char buf[256];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        const char *slash = strrchr(buf, '/');
-        return slash ? slash + 1 : buf;
+    const char *fwd, *back, *last;
+    size_t len;
+
+    if (!argv0 || !*argv0) {
+        return NULL;
     }
-    return NULL;
-#else
-    return NULL;
-#endif
+    fwd = SDL_strrchr(argv0, '/');
+    back = SDL_strrchr(argv0, '\\');
+    last = (!fwd) ? back : ((!back) ? fwd : (fwd > back ? fwd : back));
+    last = last ? last + 1 : argv0;
+
+    len = SDL_strlen(last);
+    if (len == 0 || len >= buflen) {
+        return NULL;
+    }
+    SDL_memcpy(buf, last, len + 1);
+    return buf;
 }
 
 static int failures = 0;
+
+/* argv[0] of the running test, captured in main(). The metadata check below
+   lives in a helper that has no access to argv, and the portable way to learn
+   the executable's own name is argv[0] (not /proc, which is Linux-only). */
+static const char *g_argv0;
 
 #define CHECK(cond, ...)                                     \
     do {                                                     \
@@ -628,9 +639,16 @@ static void test_misc(void)
        the library. Compare against what the OS actually launched. */
     {
         const char *exe = SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING);
-        const char *base = self_exe_name();
-        CHECK(exe && base && SDL_strcasecmp(exe, base) == 0,
-              "exe name default: '%s' vs argv[0] '%s'", exe ? exe : "(null)", base ? base : "(null)");
+        char basebuf[512];
+        const char *base = exe_base_name(g_argv0, basebuf, sizeof(basebuf));
+        if (base) {
+            CHECK(exe && SDL_strcasecmp(exe, base) == 0,
+                  "exe name default: '%s' vs argv[0] '%s'", exe ? exe : "(null)", base);
+        } else {
+            /* No usable argv[0] (some launchers pass nothing): require only
+               that the default is non-empty, which is the contract. */
+            CHECK(exe && *exe, "exe name default is empty");
+        }
     }
     CHECK(SDL_SetAppMetadata("Core", "1.0", "org.sdlop.core"), "set metadata");
     CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "Core") == 0, "name");
@@ -639,8 +657,9 @@ static void test_misc(void)
     CHECK(!SDL_SetAppMetadataProperty("SDL.app.metadata.bogus", "x"), "bogus rejected");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    g_argv0 = (argc > 0) ? argv[0] : NULL;
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
     test_hints();
     test_properties();
