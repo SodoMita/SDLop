@@ -1389,7 +1389,18 @@ int main(void)
                       "read mappings initialize wasm memory from the WebGL buffer");
                 if (mapped) CHECK(unmap(GL_ARRAY_BUFFER), "read-only mapping unmaps successfully");
             }
+            /* GLES 3: deleting a buffer that is still mapped implicitly unmaps
+             * it first - the command is not an error, and the name stops being
+             * a buffer object. (The map_range() result is deliberately not
+             * dereferenced afterwards: the block it pointed at is freed by the
+             * delete, which is exactly what the emulation documents.) */
+            const void *still_mapped = map_range(GL_ARRAY_BUFFER, 0, sizeof(initial), GL_MAP_READ_BIT);
+            CHECK(still_mapped != NULL, "re-mapping for the delete test");
             gl.DeleteBuffers(1, &map_buffer);
+            CHECK(gl.GetError() == GL_NO_ERROR,
+                  "deleting a mapped buffer is not an error (implicit unmap)");
+            CHECK(!gl.IsBuffer(map_buffer), "a deleted mapped buffer is no longer an object");
+            map_buffer = 0;
             gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
         }
     }
@@ -2040,13 +2051,14 @@ int main(void)
     gl.GenFramebuffers(1, &fbo);
     gl.GenRenderbuffers(1, &rbo);
     CHECK(fbo != 0 && rbo != 0, "framebuffer/renderbuffer names %u/%u", (unsigned)fbo, (unsigned)rbo);
-    /* A name glGen* just handed out IS that object, before it is bound or used
-     * (GL 3.0 "Object Management": the name exists the moment it is returned,
-     * and a WebGL context only realizes its backend on first use). */
-    CHECK(gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
-          "a fresh glGenFramebuffers name is a framebuffer and nothing else");
-    CHECK(gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
-          "a fresh glGenRenderbuffers name is a renderbuffer and nothing else");
+    /* ES 2.0 glIsBuffer (the same rule for every glIs*): "a name returned by
+     * glGenBuffers, but not yet associated with a buffer object by calling
+     * glBindBuffer, is not the name of a buffer object". A generated name is
+     * reserved, not an object, until a bind realizes it. */
+    CHECK(!gl.IsFramebuffer(fbo) && !gl.IsFramebuffer(rbo) && !gl.IsFramebuffer(0),
+          "a fresh glGenFramebuffers name is not yet a framebuffer");
+    CHECK(!gl.IsRenderbuffer(rbo) && !gl.IsRenderbuffer(fbo) && !gl.IsRenderbuffer(0),
+          "a fresh glGenRenderbuffers name is not yet a renderbuffer");
 
     gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
     gl.BindRenderbuffer(GL_RENDERBUFFER, rbo);

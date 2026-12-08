@@ -145,13 +145,20 @@ express either error: a negative count (`glGenBuffers`, `glDeleteBuffers`,
 `glGetActive[Attrib|Uniform]`/`glGetActiveUniformBlockName`/`glGetSynciv`)
 is `GL_INVALID_VALUE`, and a count the C pointer cannot address is
 `GL_INVALID_OPERATION` rather than a silently shortened array. A count of zero
-stays legal: it is the "nothing to do" form GL defines.
+stays legal: it is the "nothing to do" form GL defines. The same split applies
+to `glBufferSubData()`/`glGetBufferSubData()`: a negative offset or size is
+`GL_INVALID_VALUE` (ES 2.0 for the write, ES 3.0 for the read), while a pointer
+that is not in wasm memory is `GL_INVALID_OPERATION`.
 
-Object names get one more GL-compatibility rule: `glIsBuffer()` and friends
-answer from the name registry, with the object class the name was created as.
-WebGL only realizes an object when it is first used, so it answers `false` for
-a name `glGenBuffers()` has just handed out - GL says that name *is* a buffer,
-and code that checks before binding it would take the wrong branch.
+Object names follow ES: a name `glGenBuffers()`/`glGenFramebuffers()` returns
+is *reserved*, not an object, until the first bind realizes it. The ES 2.0
+refpage is explicit - such a name "is not the name of a buffer object" -
+so `glIsBuffer()` answers `false` before that bind and `true` after it. The
+registry, not the context, answers `glIs*`: that also keeps a delete-pending
+shader or program (one a live program still references) answering `true`, and
+a released name answering `false`. `glGetUniformLocation()` names never match
+an object class, so `glIs*` is `false` for them and no typed deleter is handed
+one.
 
 ## Software-framebuffer windows
 

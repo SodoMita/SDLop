@@ -162,6 +162,15 @@ class MockContext {
         getQueryParameter: [0],
     };
 
+    /* buffer base/range targets -> the indexed binding pname that reports what
+     * is bound there */
+    static INDEXED_BINDINGS = {
+        0x8A11: 0x8A28, /* UNIFORM_BUFFER */
+        0x8C8E: 0x8C8F, /* TRANSFORM_FEEDBACK_BUFFER */
+        0x92C0: 0x92C1, /* ATOMIC_COUNTER_BUFFER */
+        0x90D2: 0x90D3, /* SHADER_STORAGE_BUFFER */
+    };
+
     /* record every call: the dispatcher forwards GL names to methods, so the
      * arguments as WebGL saw them are exactly what has to be checked */
     _record(name, args) {
@@ -271,10 +280,29 @@ class MockContext {
             0x8A28: GL.UNIFORM_BUFFER, 0x8C8F: GL.TRANSFORM_FEEDBACK_BUFFER,
             0x8F36: GL.COPY_READ_BUFFER, 0x8F37: GL.COPY_WRITE_BUFFER,
             0x8069: GL.TEXTURE_BINDING_2D,
+            0x8514: 0x8514, /* TEXTURE_BINDING_CUBE_MAP */
+            0x806A: 0x806A, /* TEXTURE_BINDING_3D */
+            0x8C1D: 0x8C1D, /* TEXTURE_BINDING_2D_ARRAY */
         }[pname];
         if (binding !== undefined) {
             const bound = this.bindings.get(binding);
             return bound === undefined ? null : bound;
+        }
+        /* the object bindings, which a real context answers from the same
+         * state the corresponding bind call wrote */
+        switch (pname) {
+        case 0x8CA6: /* FRAMEBUFFER_BINDING (= DRAW_FRAMEBUFFER_BINDING) */
+            return (this.fbBindings && this.fbBindings.get(0x8D40)) || null;
+        case 0x8CAA: /* READ_FRAMEBUFFER_BINDING */
+            return (this.fbBindings && this.fbBindings.get(0x8CA8)) || null;
+        case 0x8CA7: /* RENDERBUFFER_BINDING */
+            return (this.rbBindings && this.rbBindings.get(0x8D41)) || null;
+        case 0x85B5: /* VERTEX_ARRAY_BINDING */
+            return this.vao || null;
+        case 0x8E25: /* TRANSFORM_FEEDBACK_BINDING */
+            return this.tfBinding || null;
+        default:
+            break;
         }
         switch (pname) {
         case GL.VERSION: return "WebGL 2.0 (OpenGL ES 3.0 Chromium)";
@@ -293,6 +321,14 @@ class MockContext {
 
     getIndexedParameter(target, index) {
         this._record("getIndexedParameter", [target, index]);
+        if (target === 0x8919 /* SAMPLER_BINDING */) {
+            const sampler = this.samplers && this.samplers.get(index);
+            return sampler === undefined ? null : sampler;
+        }
+        const indexed = this.indexedBindings && this.indexedBindings.get(target + ":" + index);
+        if (indexed !== undefined) {
+            return indexed;
+        }
         return index < 16 ? 0x4000 + index : null;
     }
 
@@ -544,7 +580,14 @@ class MockContext {
         this._record("bindTexture", [target, texture]);
         if (!this.texBindings) this.texBindings = new Map();
         this.texBindings.set(target, texture);
-        this.bindings.set(GL.TEXTURE_BINDING_2D, texture);
+        /* only the target's own binding changes; an invalid target is
+         * GL_INVALID_ENUM and leaves every binding alone */
+        const pname = {
+            0x0DE1: 0x8069, 0x8513: 0x8514, 0x806F: 0x806A, 0x8C1A: 0x8C1D,
+        }[target];
+        if (pname) {
+            this.bindings.set(pname, texture);
+        }
     }
     activeTexture(unit) {
         this._record("activeTexture", [unit]);
@@ -727,16 +770,24 @@ class MockContext {
     resumeTransformFeedback() { this._record("resumeTransformFeedback", []); }
     bindTransformFeedback(target, id) {
         this._record("bindTransformFeedback", [target, id]);
+        if (target === 0x8E22 /* TRANSFORM_FEEDBACK */) {
+            this.tfBinding = id;
+        }
     }
     bindBufferBase(target, index, buffer) {
         this._record("bindBufferBase", [target, index, buffer]);
         if (!this.indexedBindings) this.indexedBindings = new Map();
-        this.indexedBindings.set(target + ":" + index, buffer);
+        /* keyed by the binding pname an indexed query uses */
+        const pname = MockContext.INDEXED_BINDINGS[target];
+        if (pname) {
+            this.indexedBindings.set(pname + ":" + index, buffer);
+        }
     }
     bindBufferRange(target, index, buffer, offset, size) {
         this._record("bindBufferRange", [target, index, buffer, offset, size]);
         if (!this.rangeBindings) this.rangeBindings = new Map();
         this.rangeBindings.set(target + ":" + index, { buffer, offset, size });
+        this.bindBufferBase(target, index, buffer);
     }
     copyBufferSubData(...a) { this._record("copyBufferSubData", a); }
     getActiveUniformBlockName(program, index) {
@@ -1787,9 +1838,17 @@ async function main() {
               "glBufferData with a negative size is 0x0501", String(bufContext.error));
         /* a negative offset into the buffer */
         bufContext.error = 0;
+        bufMock.calls.length = 0;
         glCall("glBufferSubData", [GL.ARRAY_BUFFER, -4, 16, 2048]);
+        check(bufContext.error === 0x0501 && bufMock.last("bufferSubData") === null,
+              "glBufferSubData with a negative offset is GL_INVALID_VALUE (ES 2.0)",
+              String(bufContext.error));
+        /* a pointer outside wasm memory is separately GL_INVALID_OPERATION */
+        bufContext.error = 0;
+        glCall("glBufferSubData", [GL.ARRAY_BUFFER, 0, 16, 0x7FF00000]);
         check(bufContext.error === 0x0502,
-              "glBufferSubData with a negative offset is an error", String(bufContext.error));
+              "glBufferSubData with an unaddressable pointer is GL_INVALID_OPERATION",
+              String(bufContext.error));
         /* a buffer name that never existed is 0x0501, and the
          * dispatcher must not pass the null on to WebGL */
         bufContext.error = 0;
@@ -1880,6 +1939,178 @@ async function main() {
         call("glDeleteSync", [0]);
         check(call("glIsSync", [0]) === 0 && isContext.error === 0,
               "glDeleteSync(0)/glIsSync(0) are not errors", String(isContext.error));
+    }
+
+    /* ---------- 4q. a rejected bind does not realize a generated name ---------- */
+    /* glBindBuffer(0xDEAD, name) is GL_INVALID_ENUM: WebGL records the error and
+     * binds nothing, so the name is still a reserved glGenBuffers name and
+     * glIs* has to keep answering false until a call really binds it. The same
+     * holds for glBindBufferBase() with a target it does not accept. */
+    {
+        const badMock = new MockContext();
+        const badMemory = new WebAssembly.Memory({ initial: 2 });
+        const badContext = {
+            id: 1, ctx: badMock, canvas: {}, webglMajor: 2,
+            handles: new handlesModule.GLHandles(),
+            unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
+            pack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 },
+            mappedBuffers: new Map(), boundBuffers: new Map(), error: 0,
+        };
+        badContext.lifecycle = new handlesModule.GLLifecycle(badContext.handles);
+        const badHost = new runtime.SDLopHost({});
+        badHost.memory = new runtime.Memory(() => badMemory);
+        badHost.contexts.set(1, badContext);
+        badHost.currentContext = 1;
+        badHost.exports = { sdlop_web_gl_string: () => 0 };
+        const glCall = (name, args) => badHost.dispatchGL(
+            glEntryPoints.find((entry) => entry.name === name), args);
+
+        glCall("glGenBuffers", [1, 2048]);
+        const name = new Uint32Array(badMemory.buffer, 2048, 1)[0];
+        check(name !== 0, "a generated buffer name", String(name));
+        check(glCall("glIsBuffer", [name]) === 0,
+              "a fresh glGenBuffers name is not a buffer yet");
+
+        /* an invalid target: WebGL rejects it and binds nothing */
+        badContext.error = 0;
+        glCall("glBindBuffer", [0xDEAD, name]);
+        check(badContext.error === 0,
+              "the runtime does not invent an error for glBindBuffer(0xDEAD, ...)",
+              String(badContext.error));
+        check(badContext.handles.isReserved(name),
+              "an invalid-target bind leaves the name reserved");
+        check(glCall("glIsBuffer", [name]) === 0,
+              "glIsBuffer is still false after glBindBuffer(0xDEAD, name)");
+
+        /* an invalid target on the indexed bind */
+        glCall("glBindBufferBase", [0xDEAD, 0, name]);
+        check(badContext.handles.isReserved(name),
+              "an invalid-target glBindBufferBase leaves the name reserved");
+        check(glCall("glIsBuffer", [name]) === 0,
+              "glIsBuffer is still false after glBindBufferBase(0xDEAD, ...)");
+
+        /* a valid bind realizes it */
+        glCall("glBindBuffer", [GL.ARRAY_BUFFER, name]);
+        check(!badContext.handles.isReserved(name),
+              "a real bind realizes the name");
+        check(glCall("glIsBuffer", [name]) === 1,
+              "glIsBuffer is true after the first real bind");
+
+        /* the same for a texture and a target glBindTexture does not take */
+        glCall("glGenTextures", [1, 2052]);
+        const textureName = new Uint32Array(badMemory.buffer, 2052, 1)[0];
+        check(textureName !== 0, "a generated texture name", String(textureName));
+        glCall("glBindTexture", [0x8D40 /* a framebuffer target */, textureName]);
+        check(glCall("glIsTexture", [textureName]) === 0,
+              "glBindTexture(framebuffer target, name) does not realize the texture");
+        glCall("glBindTexture", [GL.TEXTURE_2D, textureName]);
+        check(glCall("glIsTexture", [textureName]) === 1,
+              "glBindTexture(GL_TEXTURE_2D, name) realizes the texture");
+    }
+
+    /* ---------- 4r. names from a binding query carry the glue's class ---------- */
+    /* A name the registry has never seen can still arrive through a query:
+     * glGetIntegerv(GL_VERTEX_ARRAY_BINDING) answers the VAO object. That object
+     * is a WebGLVertexArrayObject, while the def, glIs* and the delete guard
+     * speak about a "vertexarray" - mapped verbatim, the name would answer
+     * glIsVertexArray() false and glDeleteVertexArrays() would skip it as a
+     * foreign class, pinning the object forever. The same path classes a
+     * queried GL_TEXTURE_BINDING_2D as "texture" and keeps glGetUniformLocation's
+     * names out of the typed deleters. */
+    {
+        class WebGLVertexArrayObject {}
+        class WebGLTexture {}
+        class WebGLUniformLocation {}
+
+        const queryMock = new MockContext();
+        const vaoObject = new WebGLVertexArrayObject();
+        const textureObject = new WebGLTexture();
+        queryMock.objects.add(vaoObject);
+        queryMock.objects.add(textureObject);
+        queryMock.vao = vaoObject;                       /* GL_VERTEX_ARRAY_BINDING */
+        queryMock.bindings.set(0x8069, textureObject);   /* GL_TEXTURE_BINDING_2D */
+        queryMock.getUniformLocation = function (program, name) {
+            this._record("getUniformLocation", [program, name]);
+            return name === "tint" ? new WebGLUniformLocation() : null;
+        };
+        const queryMemory = new WebAssembly.Memory({ initial: 2 });
+        const queryContext = {
+            id: 1, ctx: queryMock, canvas: {}, webglMajor: 2,
+            handles: new handlesModule.GLHandles(),
+            unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
+            pack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 },
+            mappedBuffers: new Map(), boundBuffers: new Map(), error: 0,
+        };
+        queryContext.lifecycle = new handlesModule.GLLifecycle(queryContext.handles);
+        const queryHost = new runtime.SDLopHost({});
+        queryHost.memory = new runtime.Memory(() => queryMemory);
+        queryHost.contexts.set(1, queryContext);
+        queryHost.currentContext = 1;
+        queryHost.exports = { sdlop_web_gl_string: () => 0 };
+        const glCall = (name, args) => queryHost.dispatchGL(
+            glEntryPoints.find((entry) => entry.name === name), args);
+        const i32 = (offset) => new Int32Array(queryMemory.buffer, offset, 1)[0];
+
+        /* the queried VAO is a "vertexarray", not a "vertexarrayobject" */
+        glCall("glGetIntegerv", [0x85B5 /* GL_VERTEX_ARRAY_BINDING */, 6000]);
+        const vaoName = i32(6000);
+        check(vaoName !== 0, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING) answers a name",
+              String(vaoName));
+        check(queryContext.handles.kindOf(vaoName) === "vertexarray",
+              "the queried VAO is classed vertexarray",
+              String(queryContext.handles.kindOf(vaoName)));
+        check(glCall("glIsVertexArray", [vaoName]) === 1,
+              "glIsVertexArray(queried VAO) is true");
+        queryMock.calls.length = 0;
+        new Uint32Array(queryMemory.buffer, 6004, 1)[0] = vaoName;
+        glCall("glDeleteVertexArrays", [1, 6004]);
+        check(queryMock.last("deleteVertexArray") !== null,
+              "glDeleteVertexArrays(queried VAO) reaches WebGL",
+              String(queryMock.last("deleteVertexArray")));
+        check(!queryContext.handles.byName.has(vaoName),
+              "and releases the name");
+
+        /* a queried texture binding is not a program */
+        glCall("glGetIntegerv", [0x8069 /* GL_TEXTURE_BINDING_2D */, 6008]);
+        const textureName = i32(6008);
+        check(textureName !== 0,
+              "glGetIntegerv(GL_TEXTURE_BINDING_2D) answers a name", String(textureName));
+        check(queryContext.handles.kindOf(textureName) === "texture",
+              "the queried binding is classed texture",
+              String(queryContext.handles.kindOf(textureName)));
+        queryMock.calls.length = 0;
+        queryContext.error = 0;
+        glCall("glDeleteProgram", [textureName]);
+        check(queryMock.last("deleteProgram") === null,
+              "glDeleteProgram(queried texture) does not reach WebGL");
+        check(queryContext.error === 0x0501,
+              "glDeleteProgram(queried texture) reports GL_INVALID_VALUE",
+              String(queryContext.error));
+        check(queryContext.handles.byName.has(textureName),
+              "the texture name survives");
+
+        /* a uniform location is a "location": no typed deleter may see it */
+        const program = glCall("glCreateProgram", []);
+        const nameBytes = new TextEncoder().encode("tint\0");
+        new Uint8Array(queryMemory.buffer, 6012, nameBytes.length).set(nameBytes);
+        const location = glCall("glGetUniformLocation", [program, 6012]);
+        check(location > 0, "glGetUniformLocation answers a location name", String(location));
+        check(queryContext.handles.kindOf(location) === "location",
+              "the location name is classed location",
+              String(queryContext.handles.kindOf(location)));
+        for (const deleter of ["glDeleteProgram", "glDeleteShader", "glDeleteSync"]) {
+            queryMock.calls.length = 0;
+            queryContext.error = 0;
+            glCall(deleter, [location]);
+            check(queryContext.error === 0x0501 && queryMock.calls.length === 0,
+                  deleter + "(uniform location) is GL_INVALID_VALUE and never reaches WebGL",
+                  String(queryContext.error) + "/" + String(queryMock.calls.length));
+        }
+        queryMock.calls.length = 0;
+        check(glCall("glIsProgram", [location]) === 0 && queryMock.last("isProgram") === null,
+              "glIsProgram(uniform location) is false without asking WebGL");
+        check(queryContext.handles.byName.has(location),
+              "the location name is still registered");
     }
 
     /* ---------- 4i. a name of the wrong class is GL_INVALID_OPERATION ---------- */
