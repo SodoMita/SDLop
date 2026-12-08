@@ -305,16 +305,17 @@ class Memory {
     }
 
     /* A typed-array view of `count` elements at `ptr`, clamped to the memory
-     * and aligned down so the constructor cannot throw. */
+     * and aligned down so the constructor cannot throw. wasm i32 pointer
+     * arguments arrive signed at the JS boundary (bit 31 set -> negative),
+     * so normalize with >>> 0 before clamping. Lengths/counts stay signed. */
     view(Kind, ptr, count) {
         this.refresh();
         const length = this._buffer.byteLength;
         const unit = Kind.BYTES_PER_ELEMENT;
-        let start = Number(ptr);
-        start = Number.isFinite(start) ? Math.trunc(start) : 0;
+        let start = Number(ptr) >>> 0;
         let elements = Number(count);
         elements = Number.isFinite(elements) ? Math.trunc(elements) : 0;
-        start = Math.min(Math.max(0, start), length);
+        start = Math.min(start, length);
         const room = Math.floor((length - start) / unit);
         elements = Math.min(Math.max(0, elements), room);
         if (start % unit !== 0) {
@@ -1645,10 +1646,13 @@ export class SDLopHost {
         if (classes) {
             for (const key of Object.keys(classes)) {
                 const index = Number(key);
-                const kind = registry.kindOf(rawNames[index]);
-                /* A name whose class the registry does not know (one that came
-                 * back from a query) is left to WebGL: refusing it could break
-                 * a correct app. */
+                /* kindOf is null for glGen* names until first bind; originKindOf
+                 * also reports the class they were born as, so a wrong-class
+                 * name is caught even before it is realized. A name whose class
+                 * the registry does not know at all (one that came back from a
+                 * query) is left to WebGL: refusing it could break a correct
+                 * app. */
+                const kind = registry.originKindOf(rawNames[index]);
                 if (kind && kind !== classes[key]) {
                     wrongObjectClass = true;
                 }
@@ -1715,13 +1719,13 @@ export class SDLopHost {
          * throw on the view or reject a short one with a less specific error,
          * so the check happens here and the call reports it. */
         const addressable = (ptr, length) => {
-            const start = Number(ptr);
+            const start = Number(ptr) >>> 0;
             const size = Number(length);
             if (!Number.isFinite(start) || !Number.isFinite(size)) {
                 return false;
             }
             const total = mem.getMemory().buffer.byteLength;
-            return start >= 0 && size >= 0 && start + size <= total;
+            return size >= 0 && start + size <= total;
         };
         /* A count that describes an array (`glGenBuffers(n, ...)`,
          * `glShaderSource(count, ...)`, `glDrawArrays(..., count, ...)`): GL
@@ -1873,7 +1877,10 @@ export class SDLopHost {
             }
             if (name === "glDeleteProgram" || name === "glDeleteShader") {
                 const delName = rawNames && rawNames[0];
-                const kind = registry.kindOf(delName);
+                /* kindOf is null for glGen* names until first bind; originKindOf
+                 * also reports the class they were born as, so glDeleteProgram
+                 * on a freshly gen'd buffer name is caught as wrong class. */
+                const kind = registry.originKindOf(delName);
                 const wanted = name === "glDeleteProgram" ? "program" : "shader";
                 /* Zero is silently ignored, like every glDelete*. A name that
                  * exists in the registry with a known different class (a buffer
@@ -1934,6 +1941,11 @@ export class SDLopHost {
                 }
                 const wanted = name.slice(4).toLowerCase();
                 const kind = registry.kindOf(rawNames[0]);
+                /* glGen* names are reserved but not objects until first bind
+                 * (GLES: glIsBuffer is false before first bind). */
+                if (registry.isReserved(rawNames[0])) {
+                    return 0;
+                }
                 /* an entry whose class is unknown (a name that came back from
                  * a query) is left to the context */
                 if (kind) {
@@ -1974,6 +1986,18 @@ export class SDLopHost {
                 }
             }
             const result = call(...args);
+            /* Binding a generated name realizes it as an object of the bound
+             * class. GLES: glGen* names are reserved but glIs* is false until
+             * first bind, so the bind call sets the kind here. */
+            if (entry.classes) {
+                for (const key of Object.keys(entry.classes)) {
+                    const index = Number(key);
+                    const boundName = rawNames[index];
+                    if (boundName) {
+                        registry.setKind(boundName, entry.classes[key]);
+                    }
+                }
+            }
             /* Object lifetimes GL does not end at glDelete* time: an attached
              * shader and the current program outlive their delete, so their
              * names have to keep working until the object really goes away
@@ -2357,8 +2381,17 @@ export class SDLopHost {
             for (let i = 0; i < view.length; i++) {
                 const object = ctx[creator]();
                 /* a context that is out of memory answers null: one failed
-                 * name, not a JS TypeError out of the import */
-                view[i] = object ? registry.intern(object, creatorKind(creator)) : 0;
+                 * name, not a JS TypeError out of the import. glGen* names are
+                 * reserved but not objects until first bind (GLES: glIsBuffer
+                 * is false before first bind), so intern without a kind and
+                 * mark the name as reserved; the bind call realizes it. */
+                if (object) {
+                    const name = registry.intern(object, null, creatorKind(creator));
+                    registry.reserve(name);
+                    view[i] = name;
+                } else {
+                    view[i] = 0;
+                }
             }
             return 0;
         }
@@ -2390,7 +2423,9 @@ export class SDLopHost {
             const unmapBuffer = deleter === "deleteBuffer";
             const deleterKind = creatorKind(deleter);
             for (const objectName of Array.from(view)) {
-                const known = registry.kindOf(objectName);
+                /* kindOf is null for glGen* names until first bind;
+                 * originKindOf also reports the class they were born as. */
+                const known = registry.originKindOf(objectName);
                 if (deleterKind && objectName && known && known !== deleterKind) {
                     /* glDeleteBuffers with a program name: GL ignores a name
                      * that is not a buffer object. Handing the program to

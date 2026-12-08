@@ -1838,14 +1838,23 @@ async function main() {
         const bufferName = new Uint32Array(isHost.memory._buffer, 2052, 1)[0];
         check(framebufferName !== 0 && bufferName !== 0, "gen handed out two names",
               String(framebufferName) + "/" + String(bufferName));
-        check(call("glIsFramebuffer", [framebufferName]) === 1,
-              "glIsFramebuffer(fresh name) is true even though WebGL says false");
-        check(call("glIsBuffer", [bufferName]) === 1,
-              "glIsBuffer(fresh name) is true even though WebGL says false");
+        check(call("glIsFramebuffer", [framebufferName]) === 0,
+              "glIsFramebuffer(fresh gen name) is false before first bind");
+        check(call("glIsBuffer", [bufferName]) === 0,
+              "glIsBuffer(fresh gen name) is false before first bind");
         check(call("glIsFramebuffer", [bufferName]) === 0,
               "a buffer name is not a framebuffer");
         check(call("glIsFramebuffer", [0]) === 0, "name 0 is no object");
         check(call("glIsFramebuffer", [0xDEADBEEF]) === 0, "a stale name is no object");
+
+        /* Binding realizes the name: glIs* answers true after first bind. */
+        call("glBindFramebuffer", [0x8D40 /* GL_FRAMEBUFFER */, framebufferName]);
+        check(call("glIsFramebuffer", [framebufferName]) === 1,
+              "glIsFramebuffer(bound name) is true after first bind");
+        call("glBindBuffer", [0x8892 /* GL_ARRAY_BUFFER */, bufferName]);
+        check(call("glIsBuffer", [bufferName]) === 1,
+              "glIsBuffer(bound name) is true after first bind");
+
         call("glDeleteFramebuffers", [1, 2048]);
         check(call("glIsFramebuffer", [framebufferName]) === 0,
               "a deleted name is no longer an object");
@@ -2094,8 +2103,8 @@ async function main() {
         /* create a texture, then glDeleteSamplers with its name */
         glCall("glGenTextures", [1, 4000]);
         const texture = new Uint32Array(w1Memory.buffer, 4000, 1)[0];
-        check(texture !== 0 && w1Context.handles.kindOf(texture) === "texture",
-              "a texture name", String(texture) + "/" + w1Context.handles.kindOf(texture));
+        check(texture !== 0 && w1Context.handles.kindOf(texture) === null,
+              "a texture name (gen reserves without kind)", String(texture) + "/" + w1Context.handles.kindOf(texture));
 
         w1Mock.calls.length = 0;
         w1Context.error = 0;
@@ -2104,8 +2113,8 @@ async function main() {
         check(w1Mock.last("deleteSampler") === null,
               "deleteSamplers(texture name) does not reach WebGL",
               String(w1Mock.last("deleteSampler")));
-        check(w1Context.error === 0 && w1Context.handles.kindOf(texture) === "texture",
-              "texture name stays in the registry",
+        check(w1Context.error === 0 && w1Context.handles.kindOf(texture) === null,
+              "texture name stays reserved (wrong-class delete does not realize it)",
               String(w1Context.error) + "/" + w1Context.handles.kindOf(texture));
     }
 
@@ -2151,8 +2160,8 @@ async function main() {
               "glDeleteProgram(buffer name) does not reach WebGL",
               String(delMock.last("deleteProgram")));
         check(delContext.error === 0x0501 &&
-              delContext.handles.kindOf(buffer) === "buffer",
-              "GL_INVALID_VALUE reported, buffer name still a buffer",
+              delContext.handles.kindOf(buffer) === null,
+              "GL_INVALID_VALUE reported, buffer name stays reserved",
               String(delContext.error) + "/" + delContext.handles.kindOf(buffer));
 
         /* glDeleteShader(program name): does not reach WebGL, program stays */
@@ -2743,6 +2752,7 @@ async function main() {
         const mem = new runtime.Memory(() => new WebAssembly.Memory({ initial: 1 }));
         const cases = [
             ["negative pointer", () => mem.u32(-8)],
+            ["high-bit pointer (wasm i32 signed)", () => mem.u32(-2147483648)],
             ["pointer past the end", () => mem.u32(1 << 30, 4)],
             ["count that overflows", () => mem.u32(0, 0x7FFFFFFF)],
             ["huge float view", () => mem.f32(64, 0xFFFFFF)],

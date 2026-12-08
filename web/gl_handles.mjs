@@ -40,31 +40,70 @@ export class GLHandles {
         this.byObject = new WeakMap();
         this.created = 0;
         this.released = 0;
+        /* Names handed out by glGen* that are reserved but not yet objects.
+         * GLES: glIs* returns false for these until first bind realizes them.
+         * Bound names are removed from this set by the bind call. */
+        this.reserved = new Set();
     }
 
     /* A WebGL object (or null) -> the GLuint the C side sees.
 
-     * `kind` is the object class ("buffer", "texture", "framebuffer", ...) for
-     * the ones the creator knows, so that glIsBuffer() can tell "this name is a
-     * buffer" from "this name is some other object" without asking a context
-     * that has not realized the object yet. */
-    intern(object, kind) {
+     * `kind` is the realized object class ("buffer", "texture", ...) - null
+     * for glGen* names until first bind realizes them. `createdAs` is the
+     * class the name was born as (the glGen* creator), kept so that wrong-class
+     * guards can still catch a name whose kind is not yet realized. */
+    intern(object, kind, createdAs) {
         if (object === null || object === undefined || object === 0) {
             return 0;
         }
         const existing = this.byObject.get(object);
         if (existing !== undefined) {
             const entry = this.byName.get(existing);
-            if (entry && kind && !entry.kind) {
-                entry.kind = kind;
+            if (entry) {
+                if (kind && !entry.kind) {
+                    entry.kind = kind;
+                }
+                if (createdAs && !entry.createdAs) {
+                    entry.createdAs = createdAs;
+                }
             }
             return existing;
         }
         const name = ++this.next;
-        this.byName.set(name, { object, kind: kind || null });
+        this.byName.set(name, { object, kind: kind || null, createdAs: createdAs || null });
         this.byObject.set(object, name);
         this.created++;
         return name;
+    }
+
+    /* The object class a name was created as ("buffer", ...) - the glGen*
+     * creator's class - or null when the name did not come from a creator
+     * (e.g. a name that came back from a query). This is distinct from kindOf,
+     * which is null for glGen* names until first bind. */
+    originKindOf(name) {
+        if (!name) {
+            return null;
+        }
+        const entry = this.byName.get(name >>> 0);
+        return entry ? (entry.createdAs || entry.kind || null) : null;
+    }
+
+    /* Mark a glGen* name as reserved: not an object until first bind,
+     * so glIs* answers false for it. */
+    reserve(name) {
+        if (!name) {
+            return;
+        }
+        this.reserved.add(name >>> 0);
+    }
+
+    /* True when `name` is a glGen* name that has not been bound yet:
+     * glIs* answers false for reserved names. */
+    isReserved(name) {
+        if (!name) {
+            return false;
+        }
+        return this.reserved.has(name >>> 0);
     }
 
     /* The object class a name was created as ("buffer", ...) or null when the
@@ -79,14 +118,17 @@ export class GLHandles {
 
     /* Record (or correct) the class of an existing name. A name that came back
      * from a query has no creator to say what it is; the first call that hands
-     * it to a method of that class is what tells the registry. */
+     * it to a method of that class is what tells the registry. Setting a kind
+     * also realizes a reserved glGen* name (first bind). */
     setKind(name, kind) {
         if (!name || !kind) {
             return;
         }
-        const entry = this.byName.get(name >>> 0);
+        const key = name >>> 0;
+        const entry = this.byName.get(key);
         if (entry) {
             entry.kind = kind;
+            this.reserved.delete(key);
         }
     }
 
@@ -113,6 +155,7 @@ export class GLHandles {
         }
         this.byName.delete(key);
         this.byObject.delete(entry.object);
+        this.reserved.delete(key);
         this.released++;
     }
 
