@@ -172,11 +172,31 @@ void *SDL_aligned_alloc(size_t alignment, size_t size)
         padding = 0;
     }
     size_t total;
+#ifdef _MSC_VER
+    /* MSVC has no __builtin_add_overflow; <intsafe.h> equivalents are not
+       usable from C. Both operands are size_t, so the sum wrapped exactly
+       when it came out smaller than either addend. */
+    total = size + padding;
+    if (total < size) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    {
+        const size_t extra = alignment + sizeof(void *);
+        const size_t prev = total;
+        total += extra;
+        if (total < prev) {
+            SDL_OutOfMemory();
+            return NULL;
+        }
+    }
+#else
     if (__builtin_add_overflow(size, padding, &total) ||
         __builtin_add_overflow(total, alignment + sizeof(void *), &total)) {
         SDL_OutOfMemory();
         return NULL;
     }
+#endif
     Uint8 *original = (Uint8 *)SDL_malloc(total);
     if (!original) {
         return NULL;
@@ -307,7 +327,13 @@ char * SDL_strcasestr(const char *haystack, const char *needle)
 
 char * SDL_strtok_r(char *str, const char *delim, char **saveptr)
 {
+#ifdef _MSC_VER
+    /* strtok_r is POSIX; the MSVC spelling is strtok_s with the same
+       signature (str, delim, context). */
+    return strtok_s(str, delim, saveptr);
+#else
     return strtok_r(str, delim, saveptr);
+#endif
 }
 
 int SDL_atoi(const char *str)

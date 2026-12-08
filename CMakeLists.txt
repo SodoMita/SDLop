@@ -1531,7 +1531,11 @@ endfunction()
 #    conflicts with an installed SDL3.
 option(SDLOP_SYMBOL_VERSIONING "Tag exports with SDL3's version node SDL3_0.0.0 and hide internals" ON)
 option(SDLOP_SDL3_SONAME "Name the shared library libSDL3.so.0 (SONAME) like stock SDL3" OFF)
-if (SDLOP_SYMBOL_VERSIONING AND NOT APPLE)
+# Also not MSVC: -Wl,--version-script is a GNU ld option and link.exe chokes on
+# it ("/out:... -Wl,--version-script=... " is passed through verbatim). MSVC
+# uses a .def file or __declspec(dllexport), and this project already does the
+# latter for Windows.
+if (SDLOP_SYMBOL_VERSIONING AND NOT APPLE AND NOT MSVC)
   target_link_options(sdlop_shared PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/tools/sdlop.sym")
   set_property(TARGET sdlop_shared APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/sdlop.sym)
 endif()
