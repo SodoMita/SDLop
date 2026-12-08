@@ -30,6 +30,18 @@ static void finish_test(bool success, const char *message)
     SDL_Log("%s WebGPU surface test: %s", success ? "PASS" : "FAIL", message);
 }
 
+/* The sRGB twin of a canvas colour format, or Undefined if it has none. */
+static WGPUTextureFormat srgbTwin(WGPUTextureFormat format)
+{
+    switch (format) {
+    case WGPUTextureFormat_BGRA8Unorm:    return WGPUTextureFormat_BGRA8UnormSrgb;
+    case WGPUTextureFormat_BGRA8UnormSrgb: return WGPUTextureFormat_BGRA8Unorm;
+    case WGPUTextureFormat_RGBA8Unorm:    return WGPUTextureFormat_RGBA8UnormSrgb;
+    case WGPUTextureFormat_RGBA8UnormSrgb: return WGPUTextureFormat_RGBA8Unorm;
+    default: return WGPUTextureFormat_Undefined;
+    }
+}
+
 static void SDLCALL on_device(WGPURequestDeviceStatus status, WGPUDevice received,
                               WGPUStringView message, void *userdata1, void *userdata2)
 {
@@ -71,12 +83,22 @@ static void SDLCALL on_device(WGPURequestDeviceStatus status, WGPUDevice receive
         WGPUTextureFormat format;
         int alphaMode;
         int expectAlpha;
+        /* the base format's sRGB twin, as a view format, chosen to be tied to
+         * whatever base format the caller asked for */
+        bool withSrgbView;
     } cases[] = {
-        { "preferred format, opaque",          preferredFormat,           (int)WGPUCompositeAlphaMode_Opaque,         (int)WGPUCompositeAlphaMode_Opaque         },
-        { "preferred format, premultiplied",   preferredFormat,           (int)WGPUCompositeAlphaMode_Premultiplied,  (int)WGPUCompositeAlphaMode_Premultiplied  },
-        { "preferred format, auto",            preferredFormat,           (int)WGPUCompositeAlphaMode_Auto,           (int)WGPUCompositeAlphaMode_Opaque         },
-        { "preferred format, unpremultiplied", preferredFormat,           (int)WGPUCompositeAlphaMode_Unpremultiplied, (int)WGPUCompositeAlphaMode_Opaque        },
-        { "wrong format, opaque",              otherFormat,               (int)WGPUCompositeAlphaMode_Opaque,         (int)WGPUCompositeAlphaMode_Opaque         },
+        { "preferred format, opaque",          preferredFormat,           (int)WGPUCompositeAlphaMode_Opaque,         (int)WGPUCompositeAlphaMode_Opaque,         false },
+        { "preferred format, premultiplied",   preferredFormat,           (int)WGPUCompositeAlphaMode_Premultiplied,  (int)WGPUCompositeAlphaMode_Premultiplied,  false },
+        { "preferred format, auto",            preferredFormat,           (int)WGPUCompositeAlphaMode_Auto,           (int)WGPUCompositeAlphaMode_Opaque,         false },
+        { "preferred format, unpremultiplied", preferredFormat,           (int)WGPUCompositeAlphaMode_Unpremultiplied, (int)WGPUCompositeAlphaMode_Opaque,        false },
+        { "wrong format, opaque",              otherFormat,               (int)WGPUCompositeAlphaMode_Opaque,         (int)WGPUCompositeAlphaMode_Opaque,         false },
+        /* The interesting one: a viewFormats array tied to the format that
+         * gets coerced away. An sRGB view over a linear canvas is how a page
+         * gets gamma-correct drawing, so this is not a contrived pairing - and
+         * if the view format is left dangling on the old base format,
+         * configure() rejects the whole thing and the surface quietly keeps
+         * its previous configuration. */
+        { "wrong format with an sRGB view",    otherFormat,               (int)WGPUCompositeAlphaMode_Opaque,         (int)WGPUCompositeAlphaMode_Opaque,         true  },
     };
 
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -89,6 +111,13 @@ static void SDLCALL on_device(WGPURequestDeviceStatus status, WGPUDevice receive
         config.width = (uint32_t)w;
         config.height = (uint32_t)h;
         config.alphaMode = (WGPUCompositeAlphaMode)cases[i].alphaMode;
+
+        WGPUTextureFormat viewFormat = WGPUTextureFormat_Undefined;
+        if (cases[i].withSrgbView) {
+            viewFormat = srgbTwin(cases[i].format);
+            config.viewFormatCount = 1;
+            config.viewFormats = &viewFormat;
+        }
 
         /* Start from a known, different state. If the configure below throws in
          * the browser, the surface keeps this configuration - and reading it
@@ -145,6 +174,30 @@ static void SDLCALL on_device(WGPURequestDeviceStatus status, WGPUDevice receive
             finish_test(false, why);
             wgpuSurfaceRelease(surface);
             return;
+        }
+        if (cases[i].withSrgbView) {
+            /* The view format must have followed the base format: a live sRGB
+             * view of the configured format, not the one that was asked for. */
+            const WGPUTextureFormat wantView = srgbTwin(preferredFormat);
+            const bool hasView = got.viewFormatCount > 0 && got.viewFormats &&
+                                 got.viewFormats[0] == wantView;
+            SDL_Log("  case '%s': viewFormatCount=%zu first=%d (want %d)",
+                    cases[i].name, got.viewFormatCount,
+                    got.viewFormatCount > 0 && got.viewFormats ? (int)got.viewFormats[0] : -1,
+                    (int)wantView);
+            if (!hasView) {
+                char why[220];
+                SDL_snprintf(why, sizeof why,
+                             "case '%s' left viewFormats as [%d] after the base format was "
+                             "coerced to %d - expected the sRGB twin %d",
+                             cases[i].name,
+                             got.viewFormatCount > 0 && got.viewFormats ? (int)got.viewFormats[0] : -1,
+                             (int)preferredFormat, (int)wantView);
+                SDLop_WebGPUSurfaceConfigurationInfoFreeMembers(got);
+                finish_test(false, why);
+                wgpuSurfaceRelease(surface);
+                return;
+            }
         }
         if ((int)got.alphaMode != cases[i].expectAlpha) {
             char why[220];

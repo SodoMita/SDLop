@@ -1816,9 +1816,15 @@ export class SDLopHost {
                     }
                 }
             };
+            /* Declared OUTSIDE the try: a frame that throws still has to be
+             * reported with the time it actually spent. Inside the block it
+             * would go out of scope before the catch could read it, and the
+             * fallback there measures from the catch - always ~0 - which is
+             * the opposite of useful. */
+            let startedAt = 0;
             try {
                 if (!this.jspi) {
-                    const startedAt = clock();
+                    startedAt = clock();
                     this.instance.exports.sdlop_web_frame();
                     measure(startedAt);
                     return;
@@ -1828,7 +1834,7 @@ export class SDLopHost {
                     return;
                 }
                 this.framePending = true;
-                const startedAt = clock();
+                startedAt = clock();
                 this.invokePromising(call).then(() => {
                     measure(startedAt);
                     this.framePending = false;
@@ -1837,12 +1843,15 @@ export class SDLopHost {
                         this.scheduleFrame();
                     }
                 }, (error) => {
+                    /* A frame that rejected spent real time before it failed;
+                     * it is exactly the frame whose duration someone wants. */
+                    measure(startedAt);
                     this.framePending = false;
                     this.fail(error);
                 });
             } catch (error) {
-                /* the call itself threw; charge the time it got to spend */
-                measure(typeof startedAt === "number" ? startedAt : clock());
+                /* the call threw synchronously: charge the time it got to spend */
+                measure(startedAt || clock());
                 this.fail(error);
             }
         };

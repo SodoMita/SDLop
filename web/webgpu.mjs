@@ -895,6 +895,34 @@ export class SDLopWebGPU {
                     const f = enumStr("texture_format", r.u32());
                     if (f !== undefined) viewFormats.push(f);
                 }
+                /* The view formats were chosen against the format the caller
+                 * ASKED for. When that format is coerced, the view formats
+                 * that were derived from it have to move with it - the sRGB
+                 * twin is the usual pair, because an sRGB view over a linear
+                 * canvas is how a page gets gamma-correct drawing. A view
+                 * format tied to the old base but left behind is how
+                 * configure() ends up rejecting the whole configuration, which
+                 * the surface survives by silently keeping its previous one.
+                 *
+                 * Only the replaced format and its twin are touched; anything
+                 * else the caller listed was never derived from it. */
+                if (viewFormats.length > 0 && format !== requestedFormat &&
+                    requestedFormat !== undefined) {
+                    const twin = (f) => (f.endsWith("-srgb")
+                        ? f.slice(0, -"-srgb".length)
+                        : `${f}-srgb`);
+                    const remapped = viewFormats.map((vf) => {
+                        if (vf === requestedFormat) return format;
+                        if (vf === twin(requestedFormat)) return twin(format);
+                        return vf;
+                    });
+                    if (remapped.some((v, i) => v !== viewFormats[i])) {
+                        self.warn(`canvas view formats remapped for the coerced base format: ` +
+                            `[${viewFormats.join(", ")}] -> [${remapped.join(", ")}]`);
+                        viewFormats.length = 0;
+                        viewFormats.push(...remapped);
+                    }
+                }
                 const alphaModeCode = r.u32();
                 /* Only "opaque" and "premultiplied" exist in
                  * GPUCanvasConfiguration; passing "auto", "unpremultiplied" or

@@ -547,8 +547,9 @@ running at once. Configure writes a small `bin/ctest` wrapper into the build
 directory that sets a default `CTEST_PARALLEL_LEVEL` (two browsers per core,
 capped at six) and otherwise passes everything through, so a plain `ctest` gets
 that scheduling without anyone having to remember `-j`. Put
-`build-web/bin` on `PATH` to use it; `ctest -j N` still overrides it, and
-`SDLOP_NO_PARALLEL_TESTS=1` disables it. More than about three browsers per core
+`build-web/bin` on `PATH` to use it. It is a default and nothing more: an
+explicit `ctest -j N` wins, an already-exported `CTEST_PARALLEL_LEVEL` is left
+untouched, and `SDLOP_NO_PARALLEL_TESTS=1` disables it completely. More than about three browsers per core
 is counterproductive - they start missing their navigation timeouts and fail for
 reasons that have nothing to do with the code.
 
@@ -585,7 +586,12 @@ usual upstream `wgpuSurfaceConfigure`, `wgpuSurfaceGetCurrentTexture`, and
 `wgpuSurfacePresent` calls. The canvas format should normally come from
 `SDLop_WebGPUGetPreferredCanvasFormat()`; if a configure asks for any other
 format the bridge configures with the preferred one instead and logs a warning
-naming both, rather than present a channel-swapped image. Only the `opaque` and
+naming both, rather than present a channel-swapped image. Any `viewFormats` the
+caller supplied move with the base format - the sRGB twin follows it, since an
+sRGB view over a linear canvas is how a page gets gamma-correct drawing, and
+anything unrelated to the replaced format is left alone. A view format tied to
+the old base that cannot be mapped would otherwise dangle and make the whole
+`configure()` call fail, leaving the surface on its previous configuration. Only the `opaque` and
 `premultiplied` composite alpha modes exist on a canvas. `auto` (the value a
 caller gets from `WGPU_SURFACE_CONFIGURATION_INIT`) is resolved to `opaque`
 silently, because that is what the browser does with an absent alpha mode;
@@ -707,7 +713,9 @@ test, not by review.
 The runtime calls the module's `sdlop_web_frame` once per animation frame and
 measures how long **that call** took - the clock starts immediately before the
 call, not at the top of the tick, because the tick also does its own work and
-charging that to the app reports 4 ms frames as 18 ms ones. A frame over the 16 ms budget is logged with its
+charging that to the app reports 4 ms frames as 18 ms ones. A frame that throws
+or rejects is measured too: the start time outlives the call's scope, because
+the frame someone wants to hear about is often the one that died. A frame over the 16 ms budget is logged with its
 duration (the first one, then every sixtieth) because a missed frame budget does
 not crash - it turns into slow motion with no explanation. A module built with
 the web video driver must export `_initialize`, `sdlop_web_entry` and
