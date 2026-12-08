@@ -1,0 +1,95 @@
+name: Package SDLop libraries
+description: >-
+  Collect the static library, the shared library and the public headers into
+  $GITHUB_WORKSPACE/dist, next to a BUILD_INFO.txt that says which commit and
+  configuration the binaries came from. A job then uploads dist/ as one
+  artifact, so a download gives a drop-in directory rather than a pile of
+  build-tree paths to hunt through.
+
+inputs:
+  label:
+    description: >-
+      Configuration label, e.g. linux-Release-LTO. Written into BUILD_INFO.txt
+      and used by the caller as the artifact name.
+    required: true
+  build-dir:
+    description: CMake build directory, relative to the repository root.
+    required: false
+    default: build
+  extra:
+    description: >-
+      Extra lines appended to BUILD_INFO.txt (the configure flags that matter
+      for this row, so the artifact can be reproduced).
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Collect libraries, headers and a manifest
+      shell: bash
+      env:
+        SDLOP_LABEL: ${{ inputs.label }}
+        SDLOP_BUILD_DIR: ${{ inputs.build-dir }}
+        SDLOP_EXTRA: ${{ inputs.extra }}
+      run: |
+        set -euo pipefail
+        # Not under the build tree: that is what gets cached/cleaned, and the
+        # upload step is happier with one explicit directory.
+        dist="$GITHUB_WORKSPACE/dist"
+        rm -rf "$dist"
+        mkdir -p "$dist/lib" "$dist/include"
+        build="$GITHUB_WORKSPACE/$SDLOP_BUILD_DIR"
+
+        if [ ! -d "$build" ]; then
+          echo "::error title=no build directory::$build does not exist"
+          exit 1
+        fi
+
+        # Name the files by configuration: two artifacts from different rows
+        # (Debug and Release+LTO) otherwise unzip into identically-named
+        # libraries and the second one silently overwrites the first.
+        # Only the directory name is labelled, the file names stay what the
+        # loader and the linker expect.
+        libdir="$dist/lib"
+        n=0
+        shopt -s nullglob
+        for f in "$build"/libSDLop.so* "$build"/libSDLop*.dylib \
+                 "$build"/libsdlop.a "$build"/libSDLop*.a "$build"/libSDLop*.lib \
+                 "$build"/SDLop.dll "$build"/SDLop.lib "$build"/SDLop_import.lib \
+                 "$build"/sdlop.lib; do
+          [ -f "$f" ] || continue
+          cp -v "$f" "$libdir/"
+          n=$((n + 1))
+        done
+
+        if [ "$n" -eq 0 ]; then
+          echo "::error title=no libraries::$build produced no .a/.so/.dll/.lib file"
+          exit 1
+        fi
+
+        # A drop-in replacement is only usable with the headers that match it.
+        cp -r include/. "$dist/include/"
+
+        {
+          echo "SDLop ${SDLOP_LABEL}"
+          echo
+          echo "commit:    $(git rev-parse HEAD)"
+          echo "describe:  $(git describe --tags --always --dirty 2>/dev/null || echo 'n/a')"
+          echo "built:     $(date -u +%FT%TZ)"
+          echo "runner:    ${RUNNER_OS:-?} ${RUNNER_ARCH:-?}"
+          echo "workflow:  run ${GITHUB_RUN_ID:-?} (#${GITHUB_RUN_NUMBER:-?}), ${GITHUB_WORKFLOW:-CI}"
+          echo
+          echo "contents:"
+          ( cd "$dist" && find lib include -type f | sort | while read -r f; do
+              printf '  %9s B  %s  %s\n' "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -c1-16)" "$f"
+            done )
+          if [ -n "${SDLOP_EXTRA:-}" ]; then
+            echo
+            echo "configuration:"
+            printf '%s\n' "$SDLOP_EXTRA" | sed 's/^/  /'
+          fi
+        } > "$dist/BUILD_INFO.txt"
+
+        echo
+        cat "$dist/BUILD_INFO.txt"

@@ -23,6 +23,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # See the library-matrix job for the measurements behind this: apt-get
+      # update is the part that costs seconds (7-28 s normally, 138 s on one
+      # run against a slow mirror) and the packages themselves are already on
+      # the image. The cache keeps both the lists and the .debs.
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -38,7 +52,24 @@ jobs:
             xvfb xauth openbox \
             weston
 
+      # The reference library is a fixed upstream tag built with a fixed option
+      # list, so it is identical on every run - 43 s of clone+configure+build
+      # that used to be paid by every row. Keyed on the tag and on this file's
+      # hash (which holds the option list), so changing either rebuilds it.
+      # Restored to the same absolute paths the test step reads.
+      - name: Cache the SDL 3.4.20 reference build
+        id: sdl3ref
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/sdl3-ref
+            /tmp/sdl3-ref-build
+          key: sdl3-ref-${{ runner.os }}-3.4.20-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            sdl3-ref-${{ runner.os }}-3.4.20-
+
       - name: Build SDL 3.4.20 reference (abi_check, api_subset_check, surface_diff)
+        if: steps.sdl3ref.outputs.cache-hit != 'true'
         run: |
           git clone -q --depth 1 --branch release-3.4.20 https://github.com/libsdl-org/SDL /tmp/sdl3-ref
           # headless core library only: pixels/surfaces/blitters are what the
@@ -123,6 +154,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-
+
       - name: Install dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -139,7 +180,21 @@ jobs:
             cmake ninja-build gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
             wine64 xvfb xauth xkb-data libgl1-mesa-dri mesa-vulkan-drivers
 
+      # Same cache as the linux job, different key: this one is cross-compiled
+      # with MinGW and produces libSDL3.dll, so the two must not collide.
+      - name: Cache the SDL 3.4.20 reference build
+        id: sdl3ref
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/sdl3-ref-win
+            /tmp/sdl3-ref-win-build
+          key: sdl3-ref-win-3.4.20-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            sdl3-ref-win-3.4.20-
+
       - name: Build SDL 3.4.20 reference DLL (api_subset_check)
+        if: steps.sdl3ref.outputs.cache-hit != 'true'
         run: |
           echo "mingw toolchain present: $(x86_64-w64-mingw32-gcc --version | head -1)"
           echo "wine present: $(wine --version 2>/dev/null || echo MISSING)"
@@ -277,6 +332,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The wheel download dominates this step; pip's HTTP cache makes a
+      # rebuild of the same versions a local unpack. Keyed on the workflow, so
+      # changing the package list invalidates it.
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-
+
       - name: Install toolchain (cmake, ninja, zig)
         run: |
           python3 -m pip install --user cmake ninja ziglang
@@ -397,6 +463,31 @@ jobs:
             echo "::error::no LTO requested but /GL present"; exit 1
           fi
 
+      # The only row producing real MSVC-built .lib/.dll files: everything in
+      # library-matrix on the windows platform is MinGW, and an application
+      # built with cl.exe cannot link a MinGW import library. Same action as
+      # the matrix rows, so the artifact layout is identical.
+      - name: Package the libraries
+        uses: ./.github/actions/package-artifacts
+        with:
+          label: msvc-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          extra: |
+            build type: ${{ matrix.build_type }}
+            LTO:        ${{ matrix.lto }} (/GL + /LTCG)
+            toolchain:  MSVC (cl.exe from the runner's Visual Studio)
+            note:       SDLop.dll ships next to SDLop_import.lib; the static
+                        library is sdlop.lib. They cannot share a name, see
+                        CMakeLists.
+
+      - name: Upload the libraries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDLop-msvc-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Test
         shell: pwsh
         # No SDL_VIDEODRIVER here: the Win32 tests drive the real windows
@@ -459,12 +550,47 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # ---------------------------------------------------------------------
+      # Caches. Two profile-agnostic caches, neither of which changes what the
+      # job installs - they only stop it paying full price for the same bytes
+      # on every run:
+      #
+      #   apt-<runner-os>  the .deb files and the package lists under
+      #                    /var/cache/apt and /var/lib/apt/lists. apt-get update
+      #                    alone was measured at 7-28 s per job and 138 s on one
+      #                    run (a slow mirror); the install itself was 2 s
+      #                    because ubuntu-24.04 already has these packages.
+      #   zig-<lock-hash>  the ziglang wheel's toolchain. pip has to resolve
+      #                    and unpack a ~45 MB wheel per web row otherwise.
+      #
+      # Keyed on the package lists themselves, so editing the install line
+      # above invalidates the cache instead of restoring a stale list.
+      # ---------------------------------------------------------------------
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-
+
       - name: Install host tools
         run: |
           # Same reason as the platform toolchain below: an unresponsive mirror
           # should fail this step rather than hold the job open for hours.
           timeout 300 sudo apt-get update -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2
           timeout 300 sudo apt-get install -y --no-install-recommends cmake ninja-build pkgconf
+
+      - name: Cache the zig toolchain
+        if: matrix.platform == 'web'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            zig-${{ runner.os }}-
 
       - name: Install the platform toolchain
         run: |
@@ -540,6 +666,38 @@ jobs:
 
       - name: Build
         run: cmake --build build -j"$(nproc)"
+
+      # ---------------------------------------------------------------------
+      # Shippable libraries. Every row of this matrix is one (platform,
+      # build type, LTO) triple, which is exactly the set someone downloading
+      # a drop-in SDL3 replacement needs: the static and the shared library for
+      # that configuration, plus the headers, in one zip per row.
+      #
+      # Done BEFORE the Test step on purpose: a test failure is a reason to
+      # look at the binaries, not a reason to withhold them, and the artifact
+      # is the thing this job uniquely produces. (Upload itself is if: always()
+      # for the same reason.)
+      # ---------------------------------------------------------------------
+      - name: Package the libraries
+        uses: ./.github/actions/package-artifacts
+        with:
+          label: ${{ matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          extra: |
+            build type: ${{ matrix.build_type }}
+            LTO:        ${{ matrix.lto }}
+            platform:   ${{ matrix.platform }}
+            test link:  ${{ matrix.platform == 'web' && 'static (wasm has no shared library)' || 'both' }}
+
+      - name: Upload the libraries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDLop-${{ matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          path: dist/
+          # 30 days: long enough to fetch a binary for the commit a bug report
+          # names, short enough not to accumulate. The default is 90.
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Test
         run: |
