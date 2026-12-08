@@ -104,7 +104,9 @@ desktop.
   top of `getBufferSubData`/`bufferSubData` (with the ES state queries
   `GL_BUFFER_MAPPED`, `GL_BUFFER_ACCESS_FLAGS`, `GL_BUFFER_MAP_LENGTH`,
   `GL_BUFFER_MAP_OFFSET` answered from the emulation), and drawing from a mapped
-  buffer raises `GL_INVALID_OPERATION` as GL requires.
+  buffer raises `GL_INVALID_OPERATION` as GL requires. Deleting a mapped buffer
+  (`glDeleteBuffers`) implicitly unmaps it and frees its mapping block, so the
+  block can be reused by another buffer.
 * **Pixel transfers.** The typed array offered to WebGL is sized from the
   ES pixel-store layout (alignment, row length, row/pixel skips, and for 3D
   uploads image height/image skips) and uses the array class the type demands -

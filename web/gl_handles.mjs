@@ -119,14 +119,16 @@ export class GLHandles {
     /* Record (or correct) the class of an existing name. A name that came back
      * from a query has no creator to say what it is; the first call that hands
      * it to a method of that class is what tells the registry. Setting a kind
-     * also realizes a reserved glGen* name (first bind). */
+     * also realizes a reserved glGen* name (first bind). Only fills a null
+     * kind - never overwrites a kind the creator already set - and only for
+     * names the registry knows are reserved. */
     setKind(name, kind) {
         if (!name || !kind) {
             return;
         }
         const key = name >>> 0;
         const entry = this.byName.get(key);
-        if (entry) {
+        if (entry && !entry.kind && this.reserved.has(key)) {
             entry.kind = kind;
             this.reserved.delete(key);
         }
