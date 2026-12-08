@@ -44,7 +44,9 @@ void SDLOP_Desktop_Quit(void) {}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <unistd.h> /* portal/theme code below is POSIX-only */
+#endif
 
 #define PORTAL_DEST "org.freedesktop.portal.Desktop"
 #define PORTAL_PATH "/org/freedesktop/portal/desktop"
