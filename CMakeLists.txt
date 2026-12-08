@@ -28,7 +28,12 @@ macro(sdlop_enable_lto target)
   # returns from the *enclosing file*, not from the macro - it silently ended
   # cmake configure at the first call site, so everything after it (all the
   # test targets) vanished while configure still reported success.
-  if(SDLOP_LTO)
+  # Debug builds never get LTO. Link-time optimisation is a size and runtime
+  # optimisation of optimised code: at -O0 it buys nothing (there is no inlining
+  # to do cross-TU), and the flag makes the Debug build far more expensive -
+  # measured here, 6.3 s -> 54.8 s on 2 cores - which is the opposite of what a
+  # debug build is for. Debug is meant to be the fast one to iterate on.
+  if(SDLOP_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
   if(NOT SDLOP_LTO_CHECKED)
     set(SDLOP_LTO_CHECKED TRUE)
     # check_ipo_supported() links a probe executable, which the zig/wasm
@@ -74,6 +79,12 @@ macro(sdlop_enable_lto target)
     endif()
   endif()
   set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+  elseif(SDLOP_LTO AND NOT SDLOP_LTO_DEBUG_NOTED)
+    # Asked for LTO on a Debug build: say so once, rather than quietly building
+    # something other than what was requested.
+    set(SDLOP_LTO_DEBUG_NOTED TRUE)
+    message(STATUS "SDLop: SDLOP_LTO=ON ignored for a Debug build "
+                   "(Debug is unoptimised by definition and LTO only makes it slower)")
   endif()
 endmacro()
 

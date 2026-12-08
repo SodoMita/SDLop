@@ -296,9 +296,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux, windows, web]
-        build_type: [Debug, Release]
-        lto: ['OFF', 'ON']
+        # Enumerated rather than a product, because LTO is only meaningful on
+        # optimised builds: Debug ignores SDLOP_LTO=ON (it makes a debug build
+        # 9x slower for no benefit), so a Debug+LTO row would be a job that
+        # tests the same thing as Debug and takes longer getting there.
+        include:
+          - {platform: linux,   build_type: Debug,   lto: 'OFF'}
+          - {platform: linux,   build_type: Release, lto: 'OFF'}
+          - {platform: linux,   build_type: Release, lto: 'ON'}
+          - {platform: windows, build_type: Debug,   lto: 'OFF'}
+          - {platform: windows, build_type: Release, lto: 'OFF'}
+          - {platform: windows, build_type: Release, lto: 'ON'}
+          - {platform: web,     build_type: Debug,   lto: 'OFF'}
+          - {platform: web,     build_type: Release, lto: 'OFF'}
+          - {platform: web,     build_type: Release, lto: 'ON'}
     steps:
       - uses: actions/checkout@v5
 
@@ -368,6 +379,23 @@ jobs:
               ;;
             *)
               xvfb-run -a ctest --test-dir build --output-on-failure --timeout 180
+              ;;
+          esac
+
+      - name: LTO is on for Release, and absent from Debug
+        run: |
+          # Two silent regressions this catches: LTO quietly not applying to
+          # Release (it has to reach the test targets too, not just the
+          # library), and LTO sneaking into Debug, where it costs 9x the build
+          # time for no gain.
+          n=$(grep -c -- '-flto' build/build.ninja || true)
+          echo "LTO flag occurrences in build.ninja: $n"
+          case "${{ matrix.lto }}" in
+            ON)
+              [ "$n" -gt 0 ] || { echo "SDLOP_LTO=ON but no -flto anywhere"; exit 1; }
+              ;;
+            OFF)
+              [ "$n" -eq 0 ] || { echo "no LTO requested but $n -flto flags present"; exit 1; }
               ;;
           esac
 

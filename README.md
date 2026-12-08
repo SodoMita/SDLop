@@ -405,6 +405,11 @@ but the branch switch, the reconfigure and the "touched a core header" rebuild.
 Measured here after touching `src/internal/sdlop_internal.h`: **9.0 s**, which a
 warm cache turns into copies.
 
+**Debug builds are the fast ones.** A clean Debug build (`-O0 -g`, no LTO) is
+6.0 s against 12.9 s for the optimised one on 2 cores, because the optimiser is
+most of the work. That is the configuration to iterate in; the optimised builds
+are the ones that get measured.
+
 **The tests can be built against either library.** `SDLOP_TEST_LINK`
 (`static` default, `shared`, `both`) decides which one the suite links. `both`
 additionally builds a `_shared` twin of every test that uses only public API and
@@ -414,19 +419,27 @@ link statically. Before this, 0 of 43 test targets linked the shared library, so
 a symbol that compiled but was not exported was caught only by the export-list
 diff, never by running anything.
 
-**LTO is one switch and it is checked, not assumed.** `-DSDLOP_LTO=ON`:
+**LTO is one switch, it is for optimised builds only, and it is checked rather
+than assumed.** `-DSDLOP_LTO=ON`:
 
 | | gcc | clang / zig |
 |---|---|---|
 | flag | `-flto=auto` | `-flto=thin` |
 
-Three things had to be right before it worked, and each one failed silently
-first: `INTERPROCEDURAL_OPTIMIZATION` has to be set on the object library (the
-shared and static libraries compile nothing now), the LTO switch has to be
-enabled *before* the test targets are created because `add_link_options` only
-reaches targets made after it, and the zig toolchain has to name an archiver or
-`CMAKE_C_COMPILER_AR` stays `NOTFOUND`. Sizes on wasm, `snake.wasm`:
-Debug+LTO 2.78 MB vs 3.44 MB, Release+LTO 172 KB vs 178 KB.
+A Debug build ignores it, and says so. Link-time optimisation optimises
+optimised code; at `-O0` there is nothing cross-translation-unit to inline, and
+the flag took the Debug build from **6.0 s to 54.8 s** on 2 cores — nine times
+the cost for no benefit, in the configuration whose whole point is fast
+iteration. `-g` stays, since it is only 0.8 s of that 6.0 s and a debug build
+without debug info is not a debug build.
+
+Four things had to be right before LTO worked in Release, and each failed
+silently first: `INTERPROCEDURAL_OPTIMIZATION` has to be set on the object
+library (the shared and static libraries compile nothing now); the switch has to
+be enabled *before* the test targets are created, because `add_link_options`
+only reaches targets made after it; the zig toolchain has to name an archiver or
+`CMAKE_C_COMPILER_AR` stays `NOTFOUND`; and GCC has no `-flto=thin`. Sizes on
+wasm, `snake.wasm`: Release+LTO 172 KB vs 178 KB.
 
 **The browser test suite sizes itself to the machine's memory, not just its
 cores.** Each test launches a headless Chromium holding a WebGPU device on
