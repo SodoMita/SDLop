@@ -274,6 +274,67 @@ jobs:
           ctest --test-dir build-web --output-on-failure -R _browser --timeout 300
 
   # ---------------------------------------------------------------------------
+  # MSVC: the one toolchain nothing else here touches.
+  #
+  # The windows job builds with MinGW and runs under Wine, which is the right
+  # thing for the Win32 driver but is not MSVC. MSVC has its own whole-program
+  # optimisation (/GL + /LTCG) instead of -flto, its own export mechanism, and
+  # its own preprocessor; a drop-in SDL3 replacement that has never been
+  # compiled by MSVC has an untested hole exactly where applications are most
+  # likely to link against it.
+  #
+  # LTO is only exercised on optimised builds, same as the other platforms -
+  # Debug ignores SDLOP_LTO and says so.
+  # ---------------------------------------------------------------------------
+  msvc:
+    name: MSVC ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {build_type: Debug,   lto: 'OFF'}
+          - {build_type: Release, lto: 'OFF'}
+          - {build_type: Release, lto: 'ON'}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure
+        run: |
+          # MSVC is not a Unix-style compiler: no -D, no toolchain file, and the
+          # generator is the Visual Studio one rather than Ninja.
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
+            -DSDLOP_LTO=${{ matrix.lto }} `
+            -DSDLOP_TEST_LINK=both `
+            -DSDL_VIDEO=OFF -DSDL_WAYLAND=OFF -DSDL_OPENGL=OFF `
+            -DSDL_KMSDRM=OFF -DSDL_VULKAN=OFF -DSDL_X11=OFF `
+            -DSDLOP_BUILD_BENCHMARKS=OFF
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+
+      - name: LTO was applied (or not) as requested
+        shell: bash
+        run: |
+          # %(AdditionalOptions) lands in the .vcxproj; /GL is what MSVC emits
+          # for INTERPROCEDURAL_OPTIMIZATION, and its absence on a Release+LTO
+          # build means the switch silently did nothing.
+          n=$(grep -rl "AdditionalOptions.*\/GL" build/*.vcxproj 2>/dev/null | wc -l)
+          echo "projects carrying /GL: $n"
+          if [ "${{ matrix.lto }}" = "ON" ] && [ "$n" -eq 0 ]; then
+            echo "::error::SDLOP_LTO=ON but no /GL in any generated project"; exit 1
+          fi
+          if [ "${{ matrix.lto }}" = "OFF" ] && [ "$n" -ne 0 ]; then
+            echo "::error::no LTO requested but /GL present"; exit 1
+          fi
+
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --timeout 180
+        env:
+          SDL_VIDEODRIVER: dummy
+
+  # ---------------------------------------------------------------------------
   # Library matrix: every platform, Debug and Release, static and shared, with
   # and without LTO.
   #
