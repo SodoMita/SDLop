@@ -983,6 +983,30 @@ static void test_browser_driver(void)
                 CHECK(create_shader && shader_source && compile_shader && get_shaderiv &&
                           delete_shader,
                       "the shader entry points are reachable on WebGL 1");
+                /* The eager-enable state, read without touching it:
+                 * FRAGMENT_SHADER_DERIVATIVE_HINT_OES (0x8B8B) is queryable
+                 * exactly when OES_standard_derivatives is enabled on the
+                 * context (conformance: INVALID_ENUM while disabled, NO_ERROR
+                 * after getExtension). */
+                {
+                    typedef void (*PFN_w1Hint)(unsigned int, unsigned int);
+                    typedef unsigned int (*PFN_w1GetError)(void);
+                    PFN_w1Hint hint_fn = (PFN_w1Hint)SDL_GL_GetProcAddress("glHint");
+                    PFN_w1GetError get_error =
+                        (PFN_w1GetError)SDL_GL_GetProcAddress("glGetError");
+                    if (hint_fn && get_error) {
+                        while (get_error() != 0) {
+                            /* drain errors left by earlier checks */
+                        }
+                        hint_fn(0x8B8B /* FRAGMENT_SHADER_DERIVATIVE_HINT_OES */,
+                                0x1102 /* DONT_CARE */);
+                        unsigned int err = get_error();
+                        CHECK(err == 0,
+                              "creation-time enable: OES_standard_derivatives is %s "
+                              "on the context (glHint(0x8B8B) -> 0x%04X)",
+                              err == 0 ? "enabled" : "NOT enabled", err);
+                    }
+                }
                 if (create_shader && shader_source && compile_shader && get_shaderiv &&
                     delete_shader) {
                     const char *const source =
@@ -1000,6 +1024,20 @@ static void test_browser_driver(void)
                         int len = 0;
                         get_shader_log(sh, sizeof(log), &len, log);
                         LOGF("test_web: #extension shader log: %s", log);
+                    }
+                    if (!compiled) {
+                        /* Split the failure: is the extension even reported,
+                         * and does an explicit probe (which enables) fix the
+                         * compile? Two more FAIL lines, only on failure. */
+                        int reported = SDL_GL_ExtensionSupported(
+                            "GL_OES_standard_derivatives");
+                        compile_shader(sh);
+                        get_shaderiv(sh, 0x8B81 /* GL_COMPILE_STATUS */, &compiled);
+                        CHECK(reported && compiled,
+                              "diagnostic: reported=%d, compiles after an explicit "
+                              "probe=%d (1/1 = creation-time enablement was the gap)",
+                              reported, compiled);
+                        compiled = 0;
                     }
                     CHECK(compiled,
                           "a #extension shader compiles with no prior probe "
