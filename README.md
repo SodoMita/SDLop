@@ -50,7 +50,8 @@ int main(void) {
 | Vulkan WSI (`SDL_Vulkan_*`, lavapipe) | ✅ done, verified by swapchain read-back |
 | Pointer lock (`zwp_pointer_constraints` + `zwp_relative_pointer`) | ✅ done, tested against a mini compositor |
 | Linux / KMSDRM (dumb buffers, GBM/EGL, VK_KHR_display, hardware cursor) | ✅ done (no DRM device in CI; build-tested) |
-| `dummy` (offscreen) driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
+| `dummy` driver | ✅ done, used for headless CI (incl. RAM-framebuffer surfaces) |
+| `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, RAM-framebuffer surfaces, native OpenGL via EGL device + pbuffer (`test_offscreen`, `test_gl_offload_offscreen`), Vulkan via `VK_EXT_headless_surface` readback (`test_vk_offload_live_offscreen`), explicit GPU selection (`test_gpu_select`) |
 | Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
@@ -362,6 +363,73 @@ SDLop_SetWindowClearColor(w, 0x30, 0xA0, 0x40);  /* no renderer needed */
 `struct input_event` semantics. The standard SDL event queue keeps working in
 parallel; mix both models freely.
 
+## Prebuilt libraries
+
+Every CI run publishes the libraries it built as downloadable artifacts - no
+build required, no toolchain to install. Open the run (Actions -> CI -> the run
+for your commit), scroll to **Artifacts**, and download the one you want:
+
+| artifact | static library | shared library |
+|---|---|---|
+| `SDLop-linux-Release-LTO` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-linux-Release` / `-Debug` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-windows-Release-LTO` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
+| `SDLop-msvc-Release` / `-Debug` / `-Release-LTO` | `sdlop.lib` | `SDLop.dll` + `SDLop_import.lib` (MSVC) |
+| `SDLop-web-Release` / `-Debug` / `-Release-LTO` | `libsdlop.a` (wasm32-wasi) | - (wasm is static only) |
+
+Each zip is a drop-in tree:
+
+```
+include/SDL3/...        the public headers, matching these binaries
+include/webgpu/...
+lib/                    the libraries above
+BUILD_INFO.txt          commit, build time, runner, run id, and a
+                        size + sha256 table for every file
+```
+
+**Pick MSVC or MinGW by your compiler, not by your OS.** The `windows-*`
+artifacts are cross-compiled with `x86_64-w64-mingw32`; their import library
+(`.dll.a`) cannot be linked by `cl.exe`, and the `msvc-*` `.lib` files cannot be
+linked by MinGW. Both ship the same API.
+
+```sh
+Every command below was run against the unpacked artifacts before this
+section was written.
+
+```sh
+# Linux, shared
+gcc app.c -I include -L lib -lSDLop -Wl,-rpath,'$ORIGIN/lib' -o app
+
+# Linux, static
+gcc app.c -I include lib/libsdlop.a -lm -ldl -lpthread -o app
+
+# MinGW, shared. NOTE: -lSDLop_import, not -lSDLop - on Windows the shared
+# library's import archive carries the dll's name (see CMakeLists, where that
+# is forced by NTFS being case-insensitive and sdlop.lib being taken).
+x86_64-w64-mingw32-gcc app.c -I include -L lib -lSDLop_import -o app.exe
+
+# MinGW, static - Windows resolves imports at link time, so the system
+# libraries the code calls have to be named:
+x86_64-w64-mingw32-gcc app.c -I include lib/libsdlop.a -o app.exe \
+    -lwinpthread -lws2_32 -luuid -lole32 -loleaut32 -luser32 -lgdi32 \
+    -lshell32 -ladvapi32 -limm32 -lversion -lsetupapi -lopengl32
+
+# MSVC, shared
+cl app.c /I include /link lib\SDLop_import.lib
+```
+
+Independent of artifacts, the CI also **caches what it repeats**: the SDL 3.4.20
+reference build (43-58 s per job), the ccache object directory per
+(platform, build type, LTO) triple - measured 81 % hit rate and 52 s -> 43 s on
+a run where the key was restored - and apt's package lists. The Wine tests run
+as three shards, each with its own X display and Wine prefix, because 36 of the
+29 tests there are `RUN_SERIAL` by necessity and cannot overlap on one desktop.
+
+Artifacts are kept for 30 days and are tied to the commit in `BUILD_INFO.txt`.
+An artifact is uploaded even when the row's tests fail (`if: always()`), so a
+binary is always available for the commit a bug report names - check the
+`BUILD_INFO.txt` hash against your checkout before trusting one from a red run.
+
 ## Build
 
 ```sh
@@ -376,6 +444,78 @@ cmake -S . -B build-abi \
 cmake --build build-abi -j
 ctest --test-dir build-abi -R abi_check --output-on-failure
 ```
+
+### Build time
+
+Three things set the wall-clock cost of a build, all of them platform-neutral:
+
+**The library is compiled once, not twice.** `sdlop` (static) and
+`sdlop_shared` are built from the same sources through one `OBJECT` library, so
+51 files are compiled rather than 102. On a 2-core machine with everything but
+the dummy/fbdev/X11 drivers disabled, a clean `-j2` build went from **19.3 s to
+12.9 s** with identical symbol counts (1189 in the static library, 798 exported
+by the shared one), because half the build was two copies of the same work.
+Anything that changes code generation has to be set on `sdlop_objects`, not on
+the two libraries - they no longer compile anything. `DLL_EXPORT` and
+`SDLOP_THREADS_BACKEND` are the two that matter, and both are applied there.
+
+**A compiler cache is picked up automatically** when one is installed:
+
+```sh
+cmake -S . -B build              # uses ccache/sccache if present
+cmake -S . -B build -DSDLOP_COMPILER_CACHE=off   # or =ccache, =sccache
+```
+
+It works the same way for zig cc, gcc, clang and MSVC. The case it is for is
+not the first build - nothing can make 51 compiles faster than 51 compiles -
+but the branch switch, the reconfigure and the "touched a core header" rebuild.
+Measured here after touching `src/internal/sdlop_internal.h`: **9.0 s**, which a
+warm cache turns into copies.
+
+**Debug builds are the fast ones.** A clean Debug build (`-O0 -g`, no LTO) is
+6.0 s against 12.9 s for the optimised one on 2 cores, because the optimiser is
+most of the work. That is the configuration to iterate in; the optimised builds
+are the ones that get measured.
+
+**The tests can be built against either library.** `SDLOP_TEST_LINK`
+(`static` default, `shared`, `both`) decides which one the suite links. `both`
+additionally builds a `_shared` twin of every test that uses only public API and
+runs it - 95 of the 127 test sources qualify; the other 32 call internals like
+`SDLOP_SendKeyboardKey` that the version script hides, and those can only ever
+link statically. Before this, 0 of 43 test targets linked the shared library, so
+a symbol that compiled but was not exported was caught only by the export-list
+diff, never by running anything.
+
+**LTO is one switch, it is for optimised builds only, and it is checked rather
+than assumed.** `-DSDLOP_LTO=ON`:
+
+| | gcc | clang / zig |
+|---|---|---|
+| flag | `-flto=auto` | `-flto=thin` |
+
+A Debug build ignores it, and says so. Link-time optimisation optimises
+optimised code; at `-O0` there is nothing cross-translation-unit to inline, and
+the flag took the Debug build from **6.0 s to 54.8 s** on 2 cores — nine times
+the cost for no benefit, in the configuration whose whole point is fast
+iteration. `-g` stays, since it is only 0.8 s of that 6.0 s and a debug build
+without debug info is not a debug build.
+
+Four things had to be right before LTO worked in Release, and each failed
+silently first: `INTERPROCEDURAL_OPTIMIZATION` has to be set on the object
+library (the shared and static libraries compile nothing now); the switch has to
+be enabled *before* the test targets are created, because `add_link_options`
+only reaches targets made after it; the zig toolchain has to name an archiver or
+`CMAKE_C_COMPILER_AR` stays `NOTFOUND`; and GCC has no `-flto=thin`. Sizes on
+wasm, `snake.wasm`: Release+LTO 172 KB vs 178 KB.
+
+**The browser test suite sizes itself to the machine's memory, not just its
+cores.** Each test launches a headless Chromium holding a WebGPU device on
+SwiftShader. On 2 cores / 1982 MB the WebGPU batch at `-j4` peaks at 1880 MB -
+inside 5% of the machine - and at that margin an unrelated leak tips the run
+into swap, where tests miss their 180 s timeouts and look like code failures
+rather than a thrashing box. The default is now `min(2 x cores, 6, RAM / 600 MB)`,
+so that machine runs 3 at a time and the suite takes 17.6 s (36/36).
+`ctest -j N` still overrides it.
 
 Build switches: `SDLop_BUILD_TESTS`, `SDLop_BUILD_EXAMPLES`,
 `SDLop_BUILD_BENCHMARKS` (all ON by default) and `SDLop_BUILD_TOOLS` (default:
@@ -433,9 +573,62 @@ with `SDLOP_LIB_WAYLAND` / `SDLOP_LIB_XKB` / `SDLOP_LIB_EGL` /
 
 Driver order is wayland → x11 → kmsdrm → fbdev → dummy (X11 is used when
 `WAYLAND_DISPLAY` is unset or the compositor is unreachable);
+`offscreen` is explicit-only (`SDL_VIDEODRIVER=offscreen`) and never part of
+the automatic fallback, so headless auto-detection still ends at `dummy`;
 `SDL_VIDEODRIVER=x11` forces it, e.g. to run under XWayland. Building the X11
 driver needs only the xcb **headers** (`libxcb*-dev`, `libxkbcommon-x11-dev`);
 without them it is skipped (`-DSDLOP_VIDEO_X11=OFF` disables it explicitly).
+
+### Choosing a GPU
+
+On a machine with more than one GPU, or one with a software rasterizer and a
+real GPU, SDLop picks the hardware device first. To name a device explicitly:
+
+```sh
+SDLOP_VULKAN_GPU=NVIDIA      ./app    # Vulkan only, by name
+SDLOP_GL_GPU=1               ./app    # OpenGL/EGL only, by index
+SDLOP_GPU=software           ./app    # both APIs
+```
+
+Each accepts an index into the hardware-first device list, the words
+`hardware` / `software`, or a case-insensitive fragment of the device name
+(`AMD`, `NVIDIA`, `RADV`, `llvmpipe`). `SDLOP_VULKAN_GPU` / `SDLOP_VK_GPU` and
+`SDLOP_GL_GPU` beat the shared `SDLOP_GPU` / `SDLOP_GPU_DEVICE`.
+
+The same syntax works from code, because every `SDLOP_*` knob is a hint:
+
+```c
+SDL_SetHint(SDLOP_HINT_GPU, "NVIDIA");           /* SDLOP_GPU */
+SDL_SetHint(SDLOP_HINT_VULKAN_GPU, "software");   /* SDLOP_VULKAN_GPU */
+```
+
+A selector that matches nothing is an **error**, not a silent fallback: the GL
+path refuses to create a window (`SDL_GetError()` names the variable, the value
+and the devices that do exist) and the Vulkan path fails
+`vkEnumeratePhysicalDevices` with `VK_ERROR_INITIALIZATION_FAILED`. Rendering on
+the wrong GPU without saying so is the failure this exists to prevent.
+`SDLOP_GPU_STRICT=0` downgrades it to a warning for applications that would
+rather start anyway.
+
+The `offscreen` driver renders OpenGL the same way stock SDL3's offscreen
+driver does: it takes the first EGL device that initializes and gives each
+window a pbuffer of the window size, so `SDL_GL_SwapWindow` is
+`eglSwapBuffers` on that pbuffer. Nothing is read back and nothing is copied:
+there is no display to copy to. A GPU is not required — on a machine without
+one this is Mesa's `EGL_MESA_device_software` (llvmpipe), which is reported at
+`SDL_LOG_CATEGORY_VIDEO` level as `SDLop: offscreen OpenGL via EGL (llvmpipe
+… (software))` so it is never mistaken for hardware. This path is this
+driver's own, independent of `SDLOP_GL_OFFLOAD`, whose GPU-render-plus-copy
+mechanism has nothing to present to here. Vulkan is the opposite case: with no
+native `VK_EXT_headless_surface` implementation, requests fall through to the
+generic Vulkan offload, which renders on a device and reads back into this
+driver's RAM framebuffer — that readback is the only output, so it is
+meaningful.
+
+```sh
+SDL_VIDEODRIVER=offscreen ./build/test_offscreen        # software + GL
+SDL_VIDEODRIVER=offscreen ./build/test_gl_offload_offscreen
+```
 
 Tests that need privileges/compositor skip cleanly:
 
@@ -483,8 +676,21 @@ cmake -S . -B build-web -G Ninja \
 cmake --build build-web -j
 ctest --test-dir build-web -E _browser       # the .wasm modules under node
 CHROME_PATH=/usr/bin/chromium \
-  ctest --test-dir build-web -R _browser     # real DOM + WebGL runs
+  ctest --test-dir build-web -R _browser     # real DOM + WebGL/WebGPU runs
 ```
+
+Each browser test launches its own headless Chromium with a software Vulkan
+adapter and spends most of its life waiting for one to start, so the suite is
+CPU-idle when run one at a time: about 39 s here, against about 16 s with four
+running at once. Configure writes a small `bin/ctest` wrapper into the build
+directory that sets a default `CTEST_PARALLEL_LEVEL` (two browsers per core,
+capped at six) and otherwise passes everything through, so a plain `ctest` gets
+that scheduling without anyone having to remember `-j`. Put
+`build-web/bin` on `PATH` to use it. It is a default and nothing more: an
+explicit `ctest -j N` wins, an already-exported `CTEST_PARALLEL_LEVEL` is left
+untouched, and `SDLOP_NO_PARALLEL_TESTS=1` disables it completely. More than about three browsers per core
+is counterproductive - they start missing their navigation timeouts and fail for
+reasons that have nothing to do with the code.
 
 There is no Emscripten anywhere: no `emcc`, no `emscripten.h`, no JS glue
 generated by a toolchain. The library is compiled to a plain **wasm32-wasi
@@ -497,8 +703,214 @@ reactor** and talks to the page through a small, explicit ABI:
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
 | GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
-| JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL wiring and DOM input |
+| WebGPU C API | `include/webgpu/webgpu.h`, `src/video/web/sdlop_webgpu.c` | thin ownership/descriptor adapter for the vendored upstream API: all 202 exported entry points are present and proc-address tested; of those, 139 are written out and the other 63 are `DEFINE_OBJECT_REFS` / `DEFINE_LABEL` expansions. GPU work stays in the browser |
+| WebGPU host bridge | `web/webgpu.mjs`, `src/video/web/sdlop_webgpu_host.h` | the `wgpu` wasm import module forwards to `navigator.gpu` and translates descriptors through a little-endian binary ABI; it does not implement a GPU backend or pull in a native WebGPU runtime |
+| WebGPU tables | `src/video/web/webgpu.json`, `tools/gen_webgpu.py` | generates numeric enums, proc lookup names and the shared limit-field order from the pinned upstream spec |
+| JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL/WebGPU wiring and DOM input |
 | static keymap | `src/SDL_keyboard_web.c` | US layout table; no xkbcommon on the web |
+
+#### WebGPU
+
+Include `<SDL3/SDLop_webgpu.h>` for the browser integration helpers and
+`<webgpu/webgpu.h>` for the complete C API. `SDLop_webgpu.h` is intentionally
+separate from `<SDL3/SDLop.h>`: WebGPU is browser-only, the desktop SDLop
+library does not export the `wgpu*` API, and no Emscripten headers or loader
+are involved. The wasm runtime supplies the WebGPU imports automatically.
+
+A canvas is an exclusive graphics context: the same canvas cannot be used for
+both WebGL and WebGPU. Create a surface from an SDL window with
+`SDLop_WebGPUCreateSurface(window, instance)`, or from a page canvas selector
+with `SDLop_WebGPUCreateSurfaceForSelector(instance, "#canvas")`. Then use the
+usual upstream `wgpuSurfaceConfigure`, `wgpuSurfaceGetCurrentTexture`, and
+`wgpuSurfacePresent` calls. The canvas format should normally come from
+`SDLop_WebGPUGetPreferredCanvasFormat()`; if a configure asks for any other
+format the bridge configures with the preferred one instead and logs a warning
+naming both, rather than present a channel-swapped image. Any `viewFormats` the
+caller supplied move with the base format - the sRGB twin follows it, since an
+sRGB view over a linear canvas is how a page gets gamma-correct drawing, and
+anything unrelated to the replaced format is left alone. A view format tied to
+the old base that cannot be mapped would otherwise dangle and make the whole
+`configure()` call fail, leaving the surface on its previous configuration. Only the `opaque` and
+`premultiplied` composite alpha modes exist on a canvas. `auto` (the value a
+caller gets from `WGPU_SURFACE_CONFIGURATION_INIT`) is resolved to `opaque`
+silently, because that is what the browser does with an absent alpha mode;
+`unpremultiplied` and `inherit` are resolved to `opaque` with a warning, since
+they ask for different compositing than they get.
+
+The window layer owns the canvas backing store: it is sized from the logical
+window size times the device pixel ratio, and a surface configure does not
+resize it. A configure whose width/height disagrees with the canvas logs a
+warning and leaves the size alone - size the window, not the surface.
+
+`test_web_webgpu_surface_browser` configures a surface with each of these and
+reads the *configured* state back, so the coercion is asserted rather than
+logged: a request for `bgra8unorm` when the browser prefers `rgba8unorm` must
+land on `rgba8unorm`, `premultiplied` must survive as `premultiplied`, and the
+modes without a canvas equivalent must land on `opaque`. Reading the state back
+is the only version of this check that cannot pass by accident - a rejected
+configure keeps the previous, also-legal, configuration.
+
+`wgpuSurfaceGetCurrentTexture` returns `Error` when the surface is not
+configured, the canvas has no size, or the device is lost, and logs the reason
+the browser gave. A bare error status with no reason is the least useful thing
+a rendering stack can report, because the visible symptom is just a black
+canvas.
+
+Browser promise completions and frame pacing are described under
+[Async, frames and JSPI](#async-frames-and-jspi).
+
+Adapter/device requests, compilation/error-scope queries, queue completion and
+buffer mapping use the upstream callback-info and `WGPUFuture` API. Browser
+promise completions honor the callback modes: spontaneous callbacks dispatch
+immediately, process-events callbacks are drained by
+`wgpuInstanceProcessEvents()`, and wait-any callbacks are drained from
+`wgpuInstanceWaitAny()`. Applications using `SDL_MAIN_USE_CALLBACKS` can
+continue from these callbacks without blocking the page. `wgpuInstanceWaitAny()` with a nonzero
+timeout requires the `TimedWaitAny` instance feature and a JSPI-capable browser;
+without JSPI, use callbacks instead. See `examples/webgpu_triangle.c` for a
+callback-driven render loop; its browser CTest requires successful pipeline setup
+and at least one submitted frame. `tests/test_web_webgpu.c` plus
+`tests/web/run_webgpu_mock_test.mjs` provide a Node mock integration check, while
+`test_web_webgpu_compute_browser` runs an actual compute dispatch, storage binding,
+buffer copy, and asynchronous map readback in Chromium. The
+`test_webgpu_api_coverage` CTest verifies that the bridge still defines every
+upstream API symbol; the wasm integration test resolves every symbol through
+`wgpuGetProcAddress()` as well.
+
+"202/202 entry points" and "202/202 doing GPU work" are different claims, and the
+README should not let them blur: of the 202, 139 are written out and 63 are the
+`AddRef`/`Release` and `SetLabel` macros, which are object bookkeeping rather
+than GPU calls. The GPU work is the 112 `wgpu_*` imports declared in
+`src/video/web/sdlop_webgpu_host.h` and implemented in `web/webgpu.mjs` -
+112 declared, 112 implemented, none missing on either side.
+
+The mock is deliberately kept on the "does it draw a picture" side: it models
+the canvas texture's pixels, applies a pass's clear, paints the fragment colour
+its render pipeline declares, and fails unless the centre of the canvas holds
+that colour. That catches the blank-canvas class of bug - a pass that ran but
+put nothing on the target - which counting `draw()` calls does not. It is still
+a mock: descriptor *validity* is the browser's business, and
+`test_web_webgpu_depth_browser` is the check that answers to a real device (see
+below).
+
+##### Depth and stencil
+
+`test_web_webgpu_depth_browser` is the depth-tested pass test. It renders two
+triangles that cover exactly the same pixels, the red one at z = 0.25 and the
+green one at z = 0.75, reads the colour target back with
+`copyTextureToBuffer`, and requires the centre pixel to be red. If the depth
+attachment is not doing its job the green triangle wins and the test fails; if
+the pass is invalid the pixel comes back transparent and it fails differently.
+Both messages name what happened.
+
+The test exists because the bridge used to drop a depth/stencil load or store
+op that was left at its `WGPU*_INIT` value. `WGPULoadOp_Undefined` is `0`, and
+the enum-to-string table omits zero-valued names, so decoding produced
+`undefined` and the key was silently omitted - producing an attachment that the
+browser rejects, and a pass that draws nothing at all. Any attachment that sets
+only a store op (or only a clear value) was affected.
+
+The bridge now reads the raw op codes and describes each aspect in exactly one
+of two shapes: read-only aspects carry `depthReadOnly` / `stencilReadOnly` and no
+ops at all, writable ones carry a complete load/store pair. A lone op is
+completed from the caller's other fields rather than dropped - a load with no
+store is completed with `store`, a store with no load with `clear`, and an
+untouched writable aspect with `clear` then `store`.
+
+Which aspects are emitted at all is decided by the attachment's format, because
+the formats disagree: `depth24plus` rejects any stencil field, while
+`depth24plus-stencil8` rejects an attachment that does not describe both. The
+bridge remembers a texture's format at creation and carries it through
+`createView`, so it knows which aspects exist. Where it cannot honour what the
+caller asked for - a stencil op on a depth-only format, depth ops on a
+stencil-only one, or ops on an aspect marked read-only - it resolves the
+descriptor to something valid and logs what it dropped, rather than either
+forwarding an invalid pass or discarding the request silently.
+
+An op code is not the same thing as an unset op code. `WGPULoadOp` has a real
+zero, so `enumStr()` returning `undefined` can mean either "the caller left it
+at `_INIT`" or "the descriptor holds a number that is not in the enum". The two
+need opposite treatment: the first is completed with a default, the second
+refuses the pass, because guessing an operation for an unrecognised code turns a
+broken descriptor into a pass that runs and does something else. `enumCodec()`
+separates them, and both `test_web_webgpu_aspects` colour and depth/stencil cases
+check it - a colour attachment with a bogus code throws a `TypeError` out of
+`beginRenderPass` rather than raising a validation error, so a half-built
+descriptor cannot even be observed by the caller.
+
+A view may select a single aspect, and what happens then depends on whether the
+format has the aspect being left out - measured on Chromium 156:
+
+  - view selects an aspect the format does not have (`depth-only` of
+    `depth24plus`, `stencil-only` of `stencil8`) - refused when the *view* is
+    created, so there is no pass to record at all;
+  - view drops an aspect the format *does* have (`depth-only` of
+    `depth24plus-stencil8`) - a legal view and an illegal attachment, "must
+    encompass all aspects of its texture's format";
+  - view selects the only aspect the format has (`depth-only` of
+    `depth24plus`) - **valid**, and accepted.
+
+That third case used to be warned about as though it would be rejected: a
+diagnostic accusing a working pass. The bridge now separates them, and the test
+proves the absence of the false warning as well as the presence of the true one
+(`--forbid-log` / `--require-log` on the runner), because a C-side PASS cannot
+distinguish "the pass worked" from "the pass worked and the bridge complained
+about it anyway".
+
+That finding was one instance of a class, so the whole decode path was audited
+before merge (see `ENUM_AUDIT.md`). Every one of the 75 places that turns a
+`WGPU` enum code into a JavaScript value now declares which of three policies it
+follows:
+
+  - **required** — the device rejects the object with the field absent, so a code
+    that is not in the enum refuses the `create()` and names the field and the C
+    enum (`requiredEnum()`);
+  - **optional** — the field has a documented default, so `_Undefined` keeps its
+    meaning and only an unrecognised code is reported (`optionalEnum()`);
+  - **tri-state** — `WGPULoadOp` / `WGPUStoreOp` / `WGPUOptionalBool`, where the
+    zero member and an unknown code mean different things (`enumCodec()`).
+
+`test_web_webgpu_aspects_browser` covers those shapes by running each one as a
+real pass under a validation error scope and requiring no error. It ends with a
+control case - a buffer with an illegal usage, which the bridge forwards
+verbatim - that must be rejected, so the test proves its scopes are observing the
+device rather than merely staying quiet.
+
+One thing the tests earned: reverting the read-only handling makes four of those
+shapes fail, and reverting the lone-op completion makes two fail. Both of those
+regressions existed in an earlier draft of this work and were caught by this
+test, not by review.
+
+##### Async, frames and JSPI
+
+The runtime calls the module's `sdlop_web_frame` once per animation frame and
+measures how long **that call** took - the clock starts immediately before the
+call, not at the top of the tick, because the tick also does its own work and
+charging that to the app reports 4 ms frames as 18 ms ones. A frame that throws
+or rejects is measured too: the start time outlives the call's scope, because
+the frame someone wants to hear about is often the one that died. A frame over the 16 ms budget is logged with its
+duration (the first one, then every sixtieth) because a missed frame budget does
+not crash - it turns into slow motion with no explanation. A module built with
+the web video driver must export `_initialize`, `sdlop_web_entry` and
+`sdlop_web_frame`; a mismatch is reported at load time rather than as a
+`TypeError` thrown from inside a `requestAnimationFrame` callback.
+
+`SDL_Delay()` suspends properly when the browser has JSPI
+(`WebAssembly.Suspending`); without it, it busy-waits and blocks the page. The
+runtime logs both the fact and the browser's user agent when a build asked for
+JSPI and did not get it, since which browser is in use is the first question
+that answer raises. Rendering a frame and waiting for a GPU future are separate
+concerns: the synchronous `wgpu*Create*` calls do not spin waiting for the
+browser - they return immediately, and completion arrives through the
+`WGPUFuture` a caller already has.
+
+The public helper surface also covers `GPUCanvasContext.getConfiguration()`,
+`GPUDevice.importExternalTexture()`, and
+`GPUQueue.copyExternalImageToTexture()` (methods that are browser-WebGPU-specific
+rather than part of the portable C header). External DOM objects are held by
+opaque IDs; release handles obtained through
+`SDLop_WebGPUQuerySelectorExternal()` or `SDLop_WebGPUGetWindowCanvasHandle()`
+with `SDLop_WebGPUReleaseExternal()`.
 
 Notes:
 

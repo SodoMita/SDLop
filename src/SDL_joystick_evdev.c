@@ -374,15 +374,27 @@ static bool probe_device(const char *path, bool fd_writable, SDLop_JoystickDevic
      *
      *   accelerometer: ABS_X/Y/Z *and* INPUT_PROP_ACCELEROMETER. Without the
      *     kernel's own flag, ABS_X/Y/Z are simply the left stick.
-     *   gyroscope: ABS_RX/RY/RZ.
+     *   gyroscope: ABS_RX/RY/RZ *and* the same INPUT_PROP_ACCELEROMETER tag.
      *
-     * The gyro rule does mean a genuine right stick on ABS_RX/RY/RZ shows up
-     * as a sensor instead of an axis -- that is the same reading SDL3's evdev
-     * backend takes, since it also treats AXIS_RX/RY/RZ as gyro. A node whose
-     * ABS_X/Y are tagged as an accelerometer is unambiguous either way.
+     * The gyro needs the property tag for the same reason the accelerometer
+     * does, and an earlier version of this rule did not require it. "The node
+     * has ABS_RX/RY/RZ" means nothing on its own: xpad (drivers/input/
+     * joystick/xpad.c, xpad_abs + xpad_abs_triggers) exports exactly
+     * ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ for a wired Xbox 360 pad,
+     * where RX/RY are the right stick and RZ is the right trigger. Treating
+     * those as a gyro deleted the right stick of the single most common pad on
+     * Linux -- the camera axis in most games -- and additionally made
+     * SDL_GamepadHasSensor(GYRO) report true on a pad with no gyro at all.
      *
-     * Getting this wrong is expensive: an axis dropped here stops working
-     * entirely, whereas a sensor left unrecognised only stays unsupported. */
+     * SDL3 uses ABS_RX/RY/RZ for the gyro too, but it reads the *paired sensor
+     * node* (linux/SDL_sysjoystick.c:1417-1446), never the pad's own node,
+     * which is why the same rule is safe there and was not safe here. On stock
+     * Linux a DualShock's IMU is behind hidraw anyway, not on an evdev node.
+     *
+     * Getting this wrong is expensive in both directions, and not equally: an
+     * axis dropped here stops working entirely, whereas a sensor left
+     * unrecognised only stays unsupported. So when a node is ambiguous, keep
+     * the axis. */
     bool sensor_axis[ABS_CNT];
     SDL_zero(sensor_axis);
     {
@@ -402,7 +414,9 @@ static bool probe_device(const char *path, bool fd_writable, SDLop_JoystickDevic
         if (has_xyz && accel_prop) {
             sensor_axis[ABS_X] = sensor_axis[ABS_Y] = sensor_axis[ABS_Z] = true;
         }
-        if (has_rxyz) {
+        /* Same tag required. Without it these three codes are a right stick and
+         * a trigger far more often than they are a gyroscope. */
+        if (has_rxyz && accel_prop) {
             sensor_axis[ABS_RX] = sensor_axis[ABS_RY] = sensor_axis[ABS_RZ] = true;
         }
     }

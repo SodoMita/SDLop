@@ -41,6 +41,8 @@
 
 #define SENSOR_PAD "SDLop Test Motion Gamepad"
 #define PLAIN_PAD  "SDLop Test Plain Gamepad"
+/* Shaped like what xpad advertises for a wired Xbox 360 pad. */
+#define XPAD_PAD   "SDLop Test xpad-shaped Gamepad"
 
 static int failures;
 
@@ -172,6 +174,21 @@ int main(int argc, char **argv)
     static const uint16_t pad_buttons[] = { BTN_GAMEPAD, BTN_SOUTH, BTN_EAST, BTN_TL, BTN_START };
     /* An ordinary pad: ABS_X/Y are the left stick, nothing is tagged. */
     static const uint16_t plain_axes[] = { ABS_X, ABS_Y };
+    /* xpad's exact axis set for a wired Xbox 360 pad (drivers/input/joystick/
+     * xpad.c, xpad_abs + xpad_abs_triggers): the right stick is ABS_RX/RY and
+     * the right trigger is ABS_RZ, with no INPUT_PROP_ACCELEROMETER anywhere.
+     * This is the fixture that was missing -- the "plain" pad above declares
+     * only ABS_X/Y, so the case that matters, a pad whose right stick lives on
+     * the gyro codes, was never exercised, and a rule that ate that right
+     * stick passed the suite. */
+    static const uint16_t xpad_axes[] = { ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ };
+    static const uint16_t xpad_buttons[] = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR,
+                                             BTN_START, BTN_SELECT, BTN_MODE,
+                                             BTN_THUMBL, BTN_THUMBR };
+    UInputDevice *xpad = uinput_synth_create_joystick_props(XPAD_PAD, xpad_axes,
+                                                           (int)SDL_arraysize(xpad_axes),
+                                                           xpad_buttons, (int)SDL_arraysize(xpad_buttons),
+                                                           false);
 
     UInputDevice *pad = uinput_synth_create_joystick_props(SENSOR_PAD, motion_axes,
                                                            (int)SDL_arraysize(motion_axes),
@@ -197,9 +214,10 @@ int main(int argc, char **argv)
     }
     drain_events();
 
-    SDL_JoystickID pad_id = 0, plain_id = 0;
+    SDL_JoystickID pad_id = 0, plain_id = 0, xpad_id = 0;
     if (!wait_for_gamepad(SENSOR_PAD, &pad_id, 3000) ||
-        !wait_for_gamepad(PLAIN_PAD, &plain_id, 3000)) {
+        !wait_for_gamepad(PLAIN_PAD, &plain_id, 3000) ||
+        !wait_for_gamepad(XPAD_PAD, &xpad_id, 3000)) {
         printf("NOTE: device not enumerated; udev is not running here, so the "
                "/dev/input/eventN node is only reachable from a root process "
                "(pass the test through sudo to exercise this path)\n");
@@ -210,14 +228,18 @@ int main(int argc, char **argv)
      * briefly. */
     SDL_Gamepad *gp = NULL;
     SDL_Gamepad *plain_gp = NULL;
-    for (int attempt = 0; attempt < 100 && (!gp || !plain_gp); ++attempt) {
+    SDL_Gamepad *xpad_gp = NULL;
+    for (int attempt = 0; attempt < 100 && (!gp || !plain_gp || !xpad_gp); ++attempt) {
         if (!gp && find_id_by_name(SENSOR_PAD)) {
             gp = SDL_OpenGamepad(find_id_by_name(SENSOR_PAD));
         }
         if (!plain_gp && find_id_by_name(PLAIN_PAD)) {
             plain_gp = SDL_OpenGamepad(find_id_by_name(PLAIN_PAD));
         }
-        if (gp && plain_gp) {
+        if (!xpad_gp && find_id_by_name(XPAD_PAD)) {
+            xpad_gp = SDL_OpenGamepad(find_id_by_name(XPAD_PAD));
+        }
+        if (gp && plain_gp && xpad_gp) {
             break;
         }
         SDL_PumpEvents();
@@ -225,7 +247,7 @@ int main(int argc, char **argv)
     }
     pad_id = gp ? SDL_GetGamepadID(gp) : 0;
     plain_id = plain_gp ? SDL_GetGamepadID(plain_gp) : 0;
-    if (!gp || !plain_gp) {
+    if (!gp || !plain_gp || !xpad_gp) {
         /* Not a failure of the code under test: without udev the kernel leaves
          * /dev/input/eventN root-only, so an unprivileged run cannot open it.
          * Say so and skip, the same way the other evdev tests do. */
@@ -233,6 +255,7 @@ int main(int argc, char **argv)
                "to exercise this path without udev\n", SDL_GetError());
         SDL_CloseGamepad(gp);
         SDL_CloseGamepad(plain_gp);
+        SDL_CloseGamepad(xpad_gp);
         goto cleanup;
     }
 
@@ -250,6 +273,26 @@ int main(int argc, char **argv)
           "an untagged ABS_X/Y/Z pair is the left stick, not an accelerometer");
     CHECK(SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(plain_gp)) == 2,
           "an ordinary pad must keep both of its axes");
+
+    /* ---- the xpad-shaped pad: a right stick that must not become a gyro ----
+     *
+     * This is the regression the "plain" pad above cannot see. ABS_RX/RY/RZ
+     * appear on the most common pad on the platform and mean right stick X,
+     * right stick Y and right trigger. If they are read as a gyroscope, the
+     * camera axis disappears and the pad reports a sensor it does not have. */
+    CHECK(SDL_GamepadHasSensor(xpad_gp, SDL_SENSOR_GYRO) == false,
+          "ABS_RX/RY/RZ with no accelerometer property is a right stick, not a gyro");
+    CHECK(SDL_GamepadHasSensor(xpad_gp, SDL_SENSOR_ACCEL) == false,
+          "an untagged pad must not report an accelerometer either");
+    CHECK(SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(xpad_gp)) == 6,
+          "an xpad-shaped pad must keep all six of its axes, got %d",
+          SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(xpad_gp)));
+    CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTX) == true,
+          "the right stick X must survive -- without it the camera is unplayable");
+    CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHTY) == true,
+          "the right stick Y must survive");
+    CHECK(SDL_GamepadHasAxis(xpad_gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == true,
+          "ABS_RZ must stay the right trigger on an xpad-shaped pad");
 
     CHECK(SDL_GamepadSensorEnabled(gp, SDL_SENSOR_GYRO) == false,
           "sensors must start disabled");
@@ -383,6 +426,7 @@ int main(int argc, char **argv)
     SDL_CloseGamepad(plain_gp);
     CHECK(SDL_GamepadHasSensor(plain_gp, SDL_SENSOR_GYRO) == false,
           "a closed gamepad must not report sensors");
+    SDL_CloseGamepad(xpad_gp);
     SDL_CloseGamepad(gp);
 
 cleanup:
@@ -391,6 +435,9 @@ cleanup:
     }
     if (plain) {
         uinput_synth_destroy(plain);
+    }
+    if (xpad) {
+        uinput_synth_destroy(xpad);
     }
     SDL_Quit();
 
