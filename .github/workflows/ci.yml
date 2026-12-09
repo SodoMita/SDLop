@@ -302,10 +302,29 @@ jobs:
           # by every shard of the first sharded run and then swallowed by
           # `|| true`, so the prefix was never booted - exactly the kind of
           # silent no-op this file keeps warning about.
-          echo "$PATH" >> "$GITHUB_ENV"
+          # $GITHUB_ENV needs KEY=VALUE; appending a bare PATH string is
+          # rejected ("Invalid format") and, being a file-command error, does
+          # not stop the shell - it silently does nothing.
+          echo "PATH=$PATH" >> "$GITHUB_ENV"
+          # wineboot is NOT part of ubuntu-24.04's wine64 package (the image
+          # has wine64 and wineserver only; wineboot comes from the `wine`
+          # metapackage, which is deliberately avoided here because it drags
+          # in the wine32/WoW64 path that hangs non-interactive installs).
+          #
+          # It is not needed: `wine64 wineboot -i` runs the same tool as a PE
+          # builtin inside the prefix. That is also what a missing `wine` was
+          # silently degrading to all along - the old step printed
+          # "wineboot: command not found" and continued with `|| true`, so
+          # every run of this job since round 14 booted the prefix by accident
+          # inside the first test instead.
           WINEBOOT="$(command -v wineboot || true)"
-          echo "wineboot: ${WINEBOOT:-<not found>}"
-          [ -n "$WINEBOOT" ] || { echo "::error title=no wineboot::wineboot is not on PATH; the prefix would never be created"; exit 1; }
+          if [ -z "$WINEBOOT" ]; then
+            WINEBOOT="$( [ -x /usr/bin/wine64 ] && echo /usr/bin/wine64 || command -v wine64 ) wineboot"
+            echo "wineboot: not installed; using '$WINEBOOT -i' (PE builtin)"
+          else
+            echo "wineboot: $WINEBOOT"
+          fi
+          [ -n "$WINEBOOT" ] || { echo "::error title=no wine::neither wineboot nor wine64 is available"; exit 1; }
           # A fresh prefix: a poisoned one (a hung test holding the desktop
           # lock) makes every windowed test fail to create a window.
           #
@@ -326,7 +345,10 @@ jobs:
           # suppressed any more: if it is slow, the log must say what it is
           # doing rather than showing a 232 s gap.
           s=$(date +%s)
-          "$WINEBOOT" -i || true
+          # Deliberately unquoted: $WINEBOOT is either "wineboot" or
+          # "wine64 wineboot" and has to word-split.
+          # shellcheck disable=SC2086
+          $WINEBOOT -i || true
           echo "wineboot took $(( $(date +%s) - s ))s (shard $SDLOP_SHARD)"
           # Binaries are written flat into the build dir, and the PE loader
           # looks in the executable's own directory first. Copy the DLL next to
