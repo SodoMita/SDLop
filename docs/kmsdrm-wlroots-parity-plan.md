@@ -131,6 +131,14 @@ atomic off, and only a rejected legacy flip latches `no_flip`.
   immediately instead of waiting for the next 10 ms polling tick.
 - `KMSDRM_GL_MakeCurrent()` refuses windows whose display was detached by a
   hotplug and waits for a pending flip before recreating GBM surfaces.
+- Post-merge portability fix: the non-Linux VT stubs now match the
+  `bool kmsdrm_vt_init()` signature and provide the symbols used by the shared
+  event path; epoll wake setup is Linux-only.
+- Hotplug-detached windows (`windata->display == NULL`) no longer crash in
+  `kmsdrm_SetWindowClearColor()` or the cursor-move part of `PumpEvents()`.
+- A flip that already timed out is re-checked non-blocking on later waits,
+  so present paths report the pending flip instead of stalling for the full
+  timeout on every frame.
 
 ## Remaining gaps
 

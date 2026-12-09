@@ -873,10 +873,23 @@ static void kmsdrm_vt_check(void)
 
 #else /* !__linux__ */
 
+/* No VT subsystem: KMSDRM renders directly, so kmsdrm_Init() keeps
+ * vt_active = true. These stubs only need to satisfy the shared code. */
 static int kmsdrm_vt_signal_fd = -1;
+static int kmsdrm_vt_pipe[2] = { -1, -1 };
+static int kmsdrm_vt_num = 0;
+static int kmsdrm_vt_console_fd = -1;
+static bool kmsdrm_vt_refused = false;
 
-static void kmsdrm_vt_init(void)
+static int kmsdrm_vt_active_number(int fd)
 {
+    (void)fd;
+    return 0;
+}
+
+static bool kmsdrm_vt_init(void)
+{
+    return false;
 }
 
 static void kmsdrm_vt_shutdown(void)
@@ -885,6 +898,11 @@ static void kmsdrm_vt_shutdown(void)
 
 static void kmsdrm_vt_check(void)
 {
+}
+
+static void kmsdrm_vt_finish_acquire(KMSDRM_DeviceData *vid)
+{
+    (void)vid;
 }
 
 #endif /* __linux__ */
@@ -2061,6 +2079,19 @@ bool KMSDRM_WaitPageflip(KMSDRM_DeviceData *viddata, KMSDRM_WindowData *windata,
 
     pfd.fd = viddata->drm_fd;
     pfd.events = POLLIN;
+
+    /* A previous wait already timed out on this flip. Do not stall every
+     * subsequent frame for the full timeout: drain non-blocking and report
+     * the still-pending flip. The cookie stays alive for PumpEvents/quit. */
+    if (flip->timed_out && !flip->done) {
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+            SDLOP_DRM_drmHandleEvent(viddata->drm_fd, &ev);
+        }
+        if (!flip->done) {
+            return false;
+        }
+    }
 
     while (!flip->done) {
         pfd.revents = 0;
@@ -3413,7 +3444,7 @@ static void kmsdrm_SetWindowClearColor(SDLop_VideoDevice *device, SDL_Window *wi
     windata->clear_color = ((uint32_t)window->clear_r << 16) |
                            ((uint32_t)window->clear_g << 8) |
                            window->clear_b;
-    if (windata->sw_active) {
+    if (windata->sw_active && windata->display) {
         kmsdrm_fill_sw(windata, windata->display->mode.hdisplay,
                        windata->display->mode.vdisplay, windata->clear_color);
         /* if nothing has been shown yet, lighting up immediately is nice */
@@ -3451,6 +3482,7 @@ static bool kmsdrm_SetWindowRelativeMouseMode(SDLop_VideoDevice *device, SDL_Win
 static void kmsdrm_event_wake_init(KMSDRM_DeviceData *vid)
 {
     vid->event_fd = -1;
+#ifdef __linux__
     int ep = epoll_create1(EPOLL_CLOEXEC);
     if (ep < 0) {
         return;
@@ -3472,6 +3504,7 @@ static void kmsdrm_event_wake_init(KMSDRM_DeviceData *vid)
         return;
     }
     vid->event_fd = ep;
+#endif /* __linux__ */
 }
 
 static void kmsdrm_event_wake_quit(KMSDRM_DeviceData *vid)
@@ -3528,7 +3561,7 @@ static void kmsdrm_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
     if (focus && focus->driverdata) {
         KMSDRM_WindowData *windata = (KMSDRM_WindowData *)focus->driverdata;
         float mx = sdlop.mouse_x, my = sdlop.mouse_y;
-        if (!sdlop.relative_mode_window &&
+        if (!sdlop.relative_mode_window && windata->display &&
             (!windata->cursor_pos_valid ||
              windata->cursor_x != mx || windata->cursor_y != my)) {
             kmsdrm_move_cursor(windata->display, mx, my);
