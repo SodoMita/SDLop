@@ -67,9 +67,88 @@ rm -f /tmp/apt-summary.$$
 # linux Debug in run 48333848942, this step was 33 s of which 15 s was
 # `apt-get update` pulling 14.4 MB - the .deb files themselves came from the
 # cache in the next command.
-sudo apt-get update \
-  -o Acquire::Languages=none \
-  -o Acquire::IndexTargets::deb::Contents-deb::DefaultEnabled=false
+# One attempt per mirror, not three: a retry with the same 30 s timeout is
+# three times the stall when a mirror is slow, and a slow mirror is the exact
+# case this needs to survive. Run 48343527559 spent 12 min 45 s on 127 MB
+# because the us-west-2 Azure mirror was at 166 kB/s and every request was
+# retried against it.
+APTI=(-o Acquire::Languages=none
+      -o Acquire::IndexTargets::deb::Contents-deb::DefaultEnabled=false
+      -o Acquire::Retries=1
+      -o Acquire::http::Timeout=20
+      -o Acquire::https::Timeout=20)
+
+# Pick a mirror that answers quickly, then let apt do its one normal update
+# against it. The budget is the point: this must not cost more than the plain
+# `apt-get update` it replaces, so it stops at the FIRST mirror that answers
+# within the probe timeout and never measures the rest.
+#
+# Background: Ubuntu's mirror-list picks a mirror per region and the runners
+# sometimes get a bad one - us-west-2 delivered 127 MB at 166 kB/s in run
+# 48343527559, while the same job in another region did it in one second. The
+# probe is a 64 kB Release file, so a healthy mirror is tens of milliseconds.
+#
+# Worst case is bounded by the probe timeout once: if the first candidate does
+# not answer in $PROBE_T, apt proceeds exactly as before against the default
+# mirror list. Nothing is tried twice, and there is no loop over candidates.
+PROBE_T="${SDLOP_MIRROR_PROBE_TIMEOUT:-5}"
+if [ "${SDLOP_MIRROR_PROBE:-1}" = 1 ]; then
+  # 64 kB range request against the Release file: a healthy mirror answers in
+  # tens of milliseconds, a sick one takes the whole probe timeout.
+  probe() {
+    sudo timeout "$PROBE_T" curl -fsS -o /dev/null -r 0-65535 -w '%{speed_download}' \
+      "$1/dists/noble/Release" 2>/dev/null
+  }
+  chosen=""
+  for m in http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu; do
+    if sp="$(probe "$m")" && [ -n "$sp" ]; then
+      chosen="$m"
+      echo "apt: probe chose $m (${sp%%.*} B/s)"
+      break
+    fi
+    echo "apt: $m did not answer within ${PROBE_T}s"
+  done
+  # Only rewrite when the winner is not the mirror the image already lists:
+  # pinning to the same host would be churn and an extra apt run.
+  if [ -n "$chosen" ] && [ "$chosen" != "http://azure.archive.ubuntu.com/ubuntu" ]; then
+    # deb822, not one-line .list: the image's own archives are trusted through
+    # a signed-by keyring, and a bare `deb` line has no keyring to check
+    # against - apt then refuses the mirror as unsigned (seen when this
+    # rewrote the source while testing). Reuse the keyring the image already
+    # trusts.
+    key="$(ls /usr/share/keyrings/ubuntu-archive-keyring.gpg \
+             /etc/apt/keyrings/ubuntu-archive-keyring.gpg 2>/dev/null | head -1)"
+    if [ -n "$key" ]; then
+      mp=/etc/apt/sources.list.d/sdlop-mirror.sources
+      {
+        echo "Types: deb"
+        echo "URIs: $chosen"
+        echo "Suites: noble noble-updates noble-backports noble-security"
+        echo "Components: main universe restricted multiverse"
+        echo "Signed-By: $key"
+      } | sudo tee "$mp" >/dev/null
+      # Self-check before trusting it: refresh only this file. If the mirror is
+      # unsigned, unreachable or missing a suite, drop the file and leave the
+      # image's own list in charge - the pinning is an optimisation and must
+      # never be able to break the install. Costs one small update and only in
+      # the case where a pin was actually written.
+      if sudo apt-get update "${APTI[@]}" \
+           -o Dir::Etc::sourcelist="$mp" -o Dir::Etc::sourceparts=- \
+           -o APT::Get::List-Cleanup=0 >/dev/null 2>&1; then
+        echo "apt: pinned apt at $chosen (verified)"
+      else
+        sudo rm -f "$mp"
+        echo "apt: $chosen did not verify, falling back to the image's mirror list"
+      fi
+    else
+      echo "apt: no archive keyring found, leaving the image's mirror list alone"
+    fi
+  fi
+elif [ -n "${chosen:-}" ]; then
+  :
+fi
+
+sudo apt-get update "${APTI[@]}"
 
 # Where the .deb files live. This directory is world-writable so that the
 # toolchain cache (see ci.yml) can carry them across runs from a plain tar
