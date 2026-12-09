@@ -993,8 +993,23 @@ jobs:
       # look at the binaries, not a reason to withhold them, and the artifact
       # is the thing this job uniquely produces. (Upload itself is if: always()
       # for the same reason.)
+      #
+      # ONLY the first shard uploads. The build is not sharded - all three
+      # Windows shards compile the same binaries from the same ccache and then
+      # differ only in which tests they run - so uploading from every shard
+      # published three copies of one artifact. They were not even
+      # distinguishable: shard a and shard b of windows Debug came out as
+      # 2693947 and 2693944 bytes with the DLLs differing in three bytes, all
+      # of them the PE timestamp at offset 136. The `-shard-a/b/c` suffix was
+      # only ever there to keep those copies from colliding.
+      #
+      # `always()` was the wrong condition for the same reason: a shard that
+      # failed its tests - or failed at all - still published a full, valid
+      # copy, so the artifacts list showed three of everything and said nothing
+      # about which run was sound.
       # ---------------------------------------------------------------------
       - name: Package the libraries
+        if: ${{ !matrix.shard || matrix.shard == 'a' }}
         uses: ./.github/actions/package-artifacts
         with:
           label: ${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
@@ -1005,17 +1020,15 @@ jobs:
             test link:  ${{ matrix.platform == 'web' && 'static (wasm has no shared library)' || 'both' }}
 
       - name: Upload the libraries
-        if: always()
+        # `always()` so a failed test step does not withhold the binaries - but
+        # only where Package ran at all, which is the first shard.
+        if: always() && (!matrix.shard || matrix.shard == 'a')
         uses: actions/upload-artifact@v4
         with:
-          # Built once per shard (the build step is not sharded), so the
-          # artifact name has to be unique or two shards race for one name -
-          # upload-artifact fails the second one outright.
-          # Architecture, then configuration, then the shard. The shard stays
-          # last and stays in the name because all three shards build the same
-          # binaries and upload-artifact fails outright on a duplicate name -
-          # but it is now visibly a suffix, not part of the product.
-          name: SDLop-${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}${{ matrix.shard && format('-shard-{0}', matrix.shard) || '' }}
+          # One name per configuration: no shard suffix, because only one shard
+          # produces this artifact now. If that ever changes the duplicate-name
+          # failure from upload-artifact is the alarm, not a suffix nobody reads.
+          name: SDLop-${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           path: dist/
           # 30 days: long enough to fetch a binary for the commit a bug report
           # names, short enough not to accumulate. The default is 90.
