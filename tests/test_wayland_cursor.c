@@ -112,11 +112,39 @@ int main(int argc, char *argv[])
         execl(argv[1], "mini_compositor", (char *)NULL);
         _exit(127);
     }
-    for (int i = 0; i < 200 && access(sockpath, F_OK) != 0; i++) {
+    /* Wait for the compositor to be *connectable*, not merely for its socket
+     * file to exist. The old condition was `access(sockpath, F_OK) == 0`,
+     * which is satisfied the instant mini_compositor binds the socket - before
+     * it has accepted, dispatched or finished its own setup. On a loaded CI
+     * runner the gap between "file exists" and "server answers" is wide enough
+     * that SDL_Init() lost the race and reported
+     *   setup failed: Could not connect to Wayland display
+     * which is exactly what run 48312427701 hit (test_wayland_cursor_shape
+     * failed in 0.06 s while its neighbours passed).
+     *
+     * Retrying SDL_Init() is what distinguishes the two cases: a socket that
+     * appears and then works is the race; one that never works is a genuine
+     * setup failure and still fails the test. The failure path now also says
+     * whether the child died, because "setup failed" with no explanation cost
+     * a full round of guessing. */
+    bool inited = false;
+    for (int i = 0; i < 400; i++) {
+        if (access(sockpath, F_OK) == 0 && SDL_Init(SDL_INIT_VIDEO)) {
+            inited = true;
+            break;
+        }
         SDL_Delay(10);
     }
-    if (access(sockpath, F_OK) != 0 || !SDL_Init(SDL_INIT_VIDEO)) {
-        fprintf(stderr, "setup failed: %s\n", SDL_GetError());
+    if (!inited) {
+        int status = 0;
+        const bool child_gone = waitpid(server, &status, WNOHANG) == server;
+        fprintf(stderr,
+                "setup failed after 4 s: %s\n"
+                "  socket file: %s\n"
+                "  compositor: %s\n",
+                SDL_GetError(), sockpath,
+                child_gone ? "exited before the display was usable"
+                           : "still running, but not accepting connections");
         kill(server, SIGKILL);
         return 2;
     }
