@@ -103,9 +103,16 @@ jobs:
           # change it. Hash-of-ci.yml meant every workflow edit threw away 37 MB
           # and rebuilt SDL three times (+294 s across the run). Bump 3.4.20 ->
           # 3.4.21 here when the reference moves.
-          key: sdl3-ref-${{ runner.os }}-3.4.20-${{ github.run_id }}-${{ github.job }}
+          # No run_id here, deliberately: cache-hit is only true on an exact
+          # key match, and the step below is gated on it. A per-run key would
+          # therefore never hit and SDL would be rebuilt every run - which is
+          # what "ref 314 s" in run 48331839823 was, after I added run_id
+          # everywhere without thinking about this one. Concurrency is not an
+          # issue either: the three linux rows build identical content, so only
+          # the first saves and the other two simply skip the upload.
+          key: sdl3-ref-${{ runner.os }}-3.4.20
           restore-keys: |
-            sdl3-ref-${{ runner.os }}-3.4.20-
+            sdl3-ref-${{ runner.os }}-3.4.20
 
       - name: Build SDL 3.4.20 reference (abi_check, api_subset_check, surface_diff)
         if: steps.sdl3ref.outputs.cache-hit != 'true'
@@ -316,7 +323,8 @@ jobs:
             /tmp/sdl3-ref-win
             /tmp/sdl3-ref-win-build
           # Same reasoning as sdl3-ref above: the tag is the only input.
-          key: sdl3-ref-win-3.4.20-${{ github.run_id }}-${{ github.job }}-${{ matrix.shard || 'x' }}
+          # Same reasoning as sdl3-ref above: exact key, no run_id.
+          key: sdl3-ref-win-3.4.20
           restore-keys: |
             sdl3-ref-win-3.4.20-
 
