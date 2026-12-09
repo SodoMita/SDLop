@@ -76,6 +76,109 @@ const GL_METHOD_ALIASES = {
     glClearDepthf: "clearDepth",
     glDepthRangef: "depthRange",
 };
+/* WebGL extension names and the GLES names an app probes instead. The
+ * browser's name is the only string getExtension() accepts; the GLES name
+ * is the only string SDL_GL_ExtensionSupported() can answer for, because
+ * SDL compares probe strings exactly. So reporting translates forward
+ * (browser -> GLES) and probing translates back (GLES -> browser). Names
+ * with no GLES spelling are not reported at all - GL_WEBGL_* exists in no
+ * GLES header, so feeding it to an app was an answer to a question no GLES
+ * program asks. */
+const EXT_GLES_NAMES = {
+    WEBGL_draw_buffers: ["EXT_draw_buffers"],
+    WEBGL_compressed_texture_s3tc: ["EXT_texture_compression_s3tc"],
+    WEBGL_compressed_texture_s3tc_srgb: ["EXT_texture_compression_srgb"],
+    WEBGL_compressed_texture_etc: ["OES_compressed_ETC1_RGB8_texture"],
+    WEBGL_compressed_texture_etc1: ["OES_compressed_ETC1_RGB8_texture"],
+    WEBGL_compressed_texture_atc: ["EXT_texture_compression_atc"],
+    WEBGL_compressed_texture_astc: ["OES_texture_compression_astc",
+                                     "KHR_texture_compression_astc_ldr"],
+    WEBGL_compressed_texture_pvrtc: ["IMG_texture_compression_pvrtc"],
+    WEBGL_depth_texture: ["ANGLE_depth_texture"],
+    WEBGL_color_buffer_float: ["EXT_color_buffer_float"],
+    WEBGL_color_buffer_half_float: ["EXT_color_buffer_half_float"],
+    EXT_disjoint_timer_query_webgl2: ["EXT_disjoint_timer_query"],
+    WEBGL_multi_draw: ["ANGLE_multi_draw"],
+    WEBGL_polygon_mode: ["ANGLE_polygon_mode"],
+    WEBGL_provoking_vertex: ["ANGLE_provoking_vertex"],
+    WEBGL_shader_pixel_local_storage: ["ANGLE_shader_pixel_local_storage"],
+    WEBGL_blend_equation_advanced_coherent: ["KHR_blend_equation_advanced_coherent"],
+    WEBGL_blend_func_extended: ["EXT_blend_func_extended"],
+    WEBGL_clip_cull_distance: ["EXT_clip_cull_distance"],
+    WEBGL_render_shared_exponent: ["QCOM_render_shared_exponent"],
+    WEBGL_stencil_texturing: ["ANGLE_stencil_texturing"],
+    WEBGL_draw_instanced_base_vertex_base_instance: ["ANGLE_base_vertex_base_instance"],
+    WEBGL_multi_draw_instanced_base_vertex_base_instance: ["ANGLE_base_vertex_base_instance"],
+    /* no GLES spelling exists for these (method-only or debug extensions) */
+    WEBGL_debug_shaders: [],
+    WEBGL_lose_context: [],
+    WEBGL_debug_renderer_info: [],
+};
+/* These expose their API as methods on the extension object; this bridge
+ * dispatches core methods only, so "supported" for them would mean
+ * SDL_GL_ExtensionSupported() answers true and SDL_GL_GetProcAddress()
+ * answers NULL - the fail-open shape the name registry removed, one
+ * layer up. Not advertised. */
+const EXT_NO_ENTRY = new Set([
+    "EXT_clip_control", "EXT_polygon_offset_clamp", "OES_draw_buffers_indexed",
+    "OVR_multiview2", "WEBGL_multi_draw", "WEBGL_polygon_mode",
+    "WEBGL_provoking_vertex", "WEBGL_shader_pixel_local_storage",
+    "WEBGL_debug_shaders", "WEBGL_lose_context",
+    "WEBGL_draw_instanced_base_vertex_base_instance",
+    "WEBGL_multi_draw_instanced_base_vertex_base_instance",
+]);
+/* ...and on WebGL 1 even the core-named providers are unreachable: those
+ * entry points are gated to WebGL 2 (fail-closed, deliberately) and no
+ * suffixed spelling (glBindVertexArrayOES, glDrawArraysInstancedANGLE) is
+ * bridged. Emscripten rewrites to the extension object's methods; this
+ * bridge does not, so it must not claim them. */
+const EXT_NO_ENTRY_WEBGL1 = new Set([
+    "ANGLE_instanced_arrays", "OES_vertex_array_object", "WEBGL_draw_buffers",
+    "EXT_disjoint_timer_query",
+]);
+/* What to report to the app (GLES spellings) and what to enable on the
+ * context (browser names), given the context's supported list. */
+const extensionReport = (browserList, major) => {
+    const reported = [];
+    const enable = [];
+    const seen = new Set();
+    for (const browser of browserList) {
+        if (EXT_NO_ENTRY.has(browser)) continue;
+        if (major < 2 && EXT_NO_ENTRY_WEBGL1.has(browser)) continue;
+        let gles;
+        if (Object.prototype.hasOwnProperty.call(EXT_GLES_NAMES, browser)) {
+            gles = EXT_GLES_NAMES[browser];
+        } else if (browser.startsWith("WEBGL_")) {
+            continue; /* a WEBGL_ name with no known GLES spelling */
+        } else {
+            gles = [browser.replace(/^GL_/, "")];
+        }
+        if (!gles.length) continue;
+        enable.push(browser);
+        for (const name of gles) {
+            const reportedName = "GL_" + name;
+            if (!seen.has(reportedName)) {
+                seen.add(reportedName);
+                reported.push(reportedName);
+            }
+        }
+    }
+    return { reported, enable };
+};
+/* probing a reported GLES name enables the browser extension it stands
+ * for (identity unless remapped above) */
+let extBrowserForGles = null;
+const browserExtensionFor = (glesName) => {
+    if (!extBrowserForGles) {
+        extBrowserForGles = new Map();
+        for (const browser of Object.keys(EXT_GLES_NAMES)) {
+            for (const name of EXT_GLES_NAMES[browser]) {
+                if (!extBrowserForGles.has(name)) extBrowserForGles.set(name, browser);
+            }
+        }
+    }
+    return extBrowserForGles.get(glesName) || glesName;
+};
 /* Every marshalling kind the generated glue can name (tools/gen_webgl.py reads
  * the same list; webgl_api.def documents each one). A kind that is missing
  * here, or one the dispatcher forgot a case for, used to reach the `default:`
@@ -1332,6 +1435,18 @@ export class SDLopHost {
                 });
                 host.contexts.get(id).lifecycle =
                     new GLLifecycle(host.contexts.get(id).handles);
+                /* WebGL extensions are opt-in: an app that never probes gets
+                 * nothing (a shader with #extension GL_OES_standard_derivatives
+                 * fails to compile, a compressed upload is INVALID_ENUM), while
+                 * an app that enumerates currently ends up with everything
+                 * enabled as a side effect of reading the string. Enable what
+                 * this bridge reports as soon as the context exists - the way
+                 * Emscripten does - so both apps work and the probe stops
+                 * being a state change. */
+                if (ctx.getSupportedExtensions) {
+                    const sets = extensionReport(ctx.getSupportedExtensions() || [], major);
+                    for (const extension of sets.enable) ctx.getExtension(extension);
+                }
                 /* a fresh context becomes current, like emscripten/EGL do */
                 host.currentContext = id;
                 return id;
@@ -2331,8 +2446,9 @@ export class SDLopHost {
         }
         case "getstring":
         case "getstringi": {
-            const supportedExtensions = () => (ctx.getSupportedExtensions ? ctx.getSupportedExtensions() || [] : [])
-                .map((extension) => extension.startsWith("GL_") ? extension : "GL_" + extension);
+            const supportedExtensions = () => extensionReport(
+                ctx.getSupportedExtensions ? ctx.getSupportedExtensions() || [] : [],
+                rendering.webglMajor).reported;
             let value;
             let extensionIndex = -1;
             if (kindName === "getstringi") {
@@ -2354,9 +2470,9 @@ export class SDLopHost {
                 /* WebGL extensions are opt-in, while GL extension strings
                  * describe functionality available to the current context.
                  * SDL_GL_ExtensionSupported() probes the GL string, so enable
-                 * that WebGL extension as part of the probe. */
+                 * the browser extension the reported GLES name stands for. */
                 if (ctx.getExtension && value.startsWith("GL_")) {
-                    ctx.getExtension(value.slice(3));
+                    ctx.getExtension(browserExtensionFor(value.slice(3)));
                 }
             } else if (args[0] === GL_EXTENSIONS) {
                 if (rendering.webglMajor >= 2) {
@@ -2365,11 +2481,13 @@ export class SDLopHost {
                     rendering.error ||= GL_INVALID_ENUM;
                     return 0;
                 }
-                const extensions = supportedExtensions();
+                const sets = extensionReport(
+                    ctx.getSupportedExtensions ? ctx.getSupportedExtensions() || [] : [],
+                    rendering.webglMajor);
                 if (ctx.getExtension) {
-                    for (const extension of extensions) ctx.getExtension(extension.slice(3));
+                    for (const extension of sets.enable) ctx.getExtension(extension);
                 }
-                value = extensions.join(" ");
+                value = sets.reported.join(" ");
             } else {
                 value = call(...args);
             }

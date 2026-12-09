@@ -867,7 +867,10 @@ int main(void)
     gl.BindTexture(GL_TEXTURE_3D, tex3d);
     gl.TexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     CHECK(gl.GetError() == GL_NO_ERROR, "3D texture allocation produced a GL error");
-    const bool supports_etc = SDL_GL_ExtensionSupported("GL_WEBGL_compressed_texture_etc");
+    /* WEBGL_compressed_texture_etc is reported as its GLES spelling -
+     * GL_WEBGL_* exists in no GLES header, so probing it would validate a
+     * bridge artifact instead of the contract an app uses. */
+    const bool supports_etc = SDL_GL_ExtensionSupported("GL_OES_compressed_ETC1_RGB8_texture");
     LOGF("test_web_gl: ETC extension supported = %d", supports_etc ? 1 : 0);
     if (supports_etc) {
         typedef void (*PFNCompressedTexImage2D)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint,

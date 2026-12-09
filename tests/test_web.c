@@ -935,6 +935,78 @@ static void test_browser_driver(void)
             CHECK(SDL_GL_GetProcAddress("glGetString") != NULL &&
                       SDL_GL_GetProcAddress("glTexImage2D") != NULL,
                   "ES 2.0 entry points stay available on the WebGL1 context");
+            /* ...and the eight ES 2.0 getters that sit after the level-3
+             * marker in webgl_api.def are ES 2.0 too: engines call them
+             * right after linking, on the default WebGL 1 context. */
+            {
+                static const char *es2_getters[] = {
+                    "glGetActiveAttrib", "glGetActiveUniform", "glGetTexParameterfv",
+                    "glGetTexParameteriv", "glGetUniformfv", "glGetUniformiv",
+                    "glTexParameterfv", "glTexParameteriv",
+                };
+                for (size_t i = 0; i < SDL_arraysize(es2_getters); ++i) {
+                    CHECK(SDL_GL_GetProcAddress(es2_getters[i]) != NULL,
+                          "ES 2.0 entry point %s stays reachable on WebGL 1",
+                          es2_getters[i]);
+                }
+                /* the marker split is exact: the ES 3.0 uniform getter that
+                 * sits between them stays gated */
+                CHECK(SDL_GL_GetProcAddress("glGetUniformuiv") == NULL,
+                      "the ES 3.0 glGetUniformuiv stays gated on WebGL 1");
+            }
+            /* Eager extension enablement: the runtime enables what it reports
+             * when the context is created, so a #extension directive compiles
+             * without the app probing SDL_GL_ExtensionSupported() first. WebGL
+             * extensions are opt-in - the conformance suite pins that this
+             * shader fails to compile while OES_standard_derivatives is
+             * disabled - and native GLES gives an app no reason to probe. */
+            {
+                typedef unsigned int (*PFN_w1CreateShader)(unsigned int);
+                typedef void (*PFN_w1ShaderSource)(unsigned int, int,
+                                                   const char *const *, const int *);
+                typedef void (*PFN_w1CompileShader)(unsigned int);
+                typedef void (*PFN_w1GetShaderiv)(unsigned int, unsigned int, int *);
+                typedef void (*PFN_w1GetShaderInfoLog)(unsigned int, int, int *, char *);
+                typedef void (*PFN_w1DeleteShader)(unsigned int);
+                PFN_w1CreateShader create_shader =
+                    (PFN_w1CreateShader)SDL_GL_GetProcAddress("glCreateShader");
+                PFN_w1ShaderSource shader_source =
+                    (PFN_w1ShaderSource)SDL_GL_GetProcAddress("glShaderSource");
+                PFN_w1CompileShader compile_shader =
+                    (PFN_w1CompileShader)SDL_GL_GetProcAddress("glCompileShader");
+                PFN_w1GetShaderiv get_shaderiv =
+                    (PFN_w1GetShaderiv)SDL_GL_GetProcAddress("glGetShaderiv");
+                PFN_w1GetShaderInfoLog get_shader_log =
+                    (PFN_w1GetShaderInfoLog)SDL_GL_GetProcAddress("glGetShaderInfoLog");
+                PFN_w1DeleteShader delete_shader =
+                    (PFN_w1DeleteShader)SDL_GL_GetProcAddress("glDeleteShader");
+                CHECK(create_shader && shader_source && compile_shader && get_shaderiv &&
+                          delete_shader,
+                      "the shader entry points are reachable on WebGL 1");
+                if (create_shader && shader_source && compile_shader && get_shaderiv &&
+                    delete_shader) {
+                    const char *const source =
+                        "#extension GL_OES_standard_derivatives : enable\n"
+                        "precision mediump float;\n"
+                        "void main() { gl_FragColor = vec4(dFdx(1.0)); }\n";
+                    unsigned int sh = create_shader(0x8B31 /* GL_FRAGMENT_SHADER */);
+                    CHECK(sh != 0, "glCreateShader answers a name");
+                    shader_source(sh, 1, &source, NULL);
+                    compile_shader(sh);
+                    int compiled = 0;
+                    get_shaderiv(sh, 0x8B81 /* GL_COMPILE_STATUS */, &compiled);
+                    if (!compiled && get_shader_log) {
+                        char log[512];
+                        int len = 0;
+                        get_shader_log(sh, sizeof(log), &len, log);
+                        LOGF("test_web: #extension shader log: %s", log);
+                    }
+                    CHECK(compiled,
+                          "a #extension shader compiles with no prior probe "
+                          "(the context was created with its extensions enabled)");
+                    delete_shader(sh);
+                }
+            }
         }
         /* one draw through the generated glue: clear + read back a pixel */
         typedef void (*PFN_glClearColor)(float, float, float, float);
@@ -1033,6 +1105,35 @@ static void test_browser_driver(void)
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         SDL_DestroyWindow(gw);
+    }
+
+    /* Present first, then ask for a GL context: the software presenter may
+     * already own this canvas' WebGL context (sw_ensure_gl() creates one on
+     * the first surface present while d->gl_context is still 0). Minting a
+     * second host id over that same canvas object would split the object
+     * registry and error state across two contexts - the exact hazard the
+     * duplicate-context guard exists for - so the request must be refused
+     * and the presenter must keep working. */
+    {
+        SDL_Window *pw = SDL_CreateWindow("present first", 96, 96, 0);
+        SDL_Surface *ps = pw ? SDL_GetWindowSurface(pw) : NULL;
+        CHECK(pw != NULL && ps != NULL, "a plain window with a surface: %s",
+              SDL_GetError());
+        CHECK(SDL_UpdateWindowSurface(pw),
+              "presenting before any GL context creates the presenter's context: %s",
+              SDL_GetError());
+        SDL_GLContext refused = pw ? SDL_GL_CreateContext(pw) : NULL;
+        CHECK(refused == NULL,
+              "CreateContext after a software present is refused (%s)",
+              refused ? "it was created" : SDL_GetError());
+        if (refused) {
+            SDL_GL_DestroyContext(refused);
+        }
+        CHECK(SDL_UpdateWindowSurface(pw),
+              "the software presenter survives the refusal: %s", SDL_GetError());
+        if (pw) {
+            SDL_DestroyWindow(pw);
+        }
     }
 
     /* More than 8 live contexts: the old fixed-size ring evicted the first

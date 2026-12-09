@@ -3330,6 +3330,112 @@ async function main() {
               "a reserved texture name survives a sampler delete too");
     }
 
+    /* ---------- 4v. extension reporting speaks GLES, not WebGL ---------- */
+    /* The browser's names translate both ways: the app sees the GLES
+     * spelling (GL_WEBGL_* exists in no GLES header), probing it enables the
+     * WebGL extension it stands for, and extensions whose methods this
+     * bridge cannot dispatch are not advertised at all - "supported" must
+     * not mean "SDL_GL_GetProcAddress will answer NULL". */
+    {
+        const makeExtHost = (major, extensions) => {
+            const extMock = new MockContext();
+            extMock.extensions = extensions;
+            const extMemory = new WebAssembly.Memory({ initial: 2 });
+            const extContext = {
+                id: 1, ctx: extMock, canvas: {}, webglMajor: major,
+                handles: new handlesModule.GLHandles(),
+                unpack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0, imageHeight: 0, skipImages: 0 },
+                pack: { alignment: 4, rowLength: 0, skipRows: 0, skipPixels: 0 },
+                mappedBuffers: new Map(), boundBuffers: new Map(), error: 0,
+            };
+            extContext.lifecycle = new handlesModule.GLLifecycle(extContext.handles);
+            const extHost = new runtime.SDLopHost({});
+            extHost.memory = new runtime.Memory(() => extMemory);
+            let scratch = 65536;
+            extHost.exports = {
+                sdlop_web_gl_string: (context, name, len) => {
+                    const ptr = scratch;
+                    scratch += Math.max(0, len | 0) + 64;
+                    return scratch <= extMemory.buffer.byteLength ? ptr : 0;
+                },
+            };
+            extHost.contexts.set(1, extContext);
+            extHost.currentContext = 1;
+            const call = (n, a) => extHost.dispatchGL(
+                glEntryPoints.find((entry) => entry.name === n), a);
+            const readStr = (p) => {
+                const bytes = new Uint8Array(extMemory.buffer, p, 512);
+                const end = bytes.indexOf(0);
+                return new TextDecoder().decode(bytes.subarray(0, end < 0 ? 512 : end));
+            };
+            return { extMock, extContext, call, readStr };
+        };
+        const browser = [
+            "WEBGL_draw_buffers", "WEBGL_compressed_texture_s3tc",
+            "WEBGL_lose_context", "OES_element_index_uint",
+            "EXT_disjoint_timer_query_webgl2", "EXT_clip_control",
+            "ANGLE_instanced_arrays",
+        ];
+        const enabledExtensions = (extMock) => extMock.calls
+            .filter((c) => c.name === "getExtension").map((c) => c.args[0]);
+
+        /* WebGL 1: the full GL_EXTENSIONS string */
+        {
+            const { extMock, call, readStr } = makeExtHost(1, browser);
+            const str = readStr(call("glGetString", [0x1F03]));
+            check(!str.includes("GL_EXT_draw_buffers"),
+                  "on WebGL 1 the uncallable draw-buffers extension is not advertised",
+                  str);
+            check(str.includes("GL_EXT_texture_compression_s3tc"),
+                  "WEBGL_compressed_texture_s3tc gets its GLES spelling", str);
+            check(str.includes("GL_OES_element_index_uint"),
+                  "names that are already GLES names keep their spelling", str);
+            check(str.includes("GL_EXT_disjoint_timer_query"),
+                  "EXT_disjoint_timer_query_webgl2 is reported as GL_EXT_disjoint_timer_query",
+                  str);
+            check(!str.includes("GL_WEBGL"),
+                  "no invented GL_WEBGL_* name reaches the app", str);
+            check(!str.includes("lose_context") && !str.includes("clip_control"),
+                  "extensions with no callable entry point are not advertised", str);
+            check(!str.includes("ANGLE_instanced_arrays"),
+                  "on WebGL 1 the uncallable instancing extension is not advertised",
+                  str);
+            extMock.calls.length = 0;
+            call("glGetString", [0x1F03]);
+            const enabled = enabledExtensions(extMock);
+            check(enabled.includes("WEBGL_compressed_texture_s3tc") &&
+                  !enabled.includes("EXT_texture_compression_s3tc"),
+                  "the enable path uses the browser's own name",
+                  JSON.stringify(enabled));
+        }
+
+        /* WebGL 2: glGetStringi indexes, and the per-index probe */
+        {
+            const { extMock, extContext, call, readStr } = makeExtHost(2, browser);
+            const names = [];
+            for (let i = 0; i < 8; ++i) {
+                const p = call("glGetStringi", [0x1F03, i]);
+                if (!p) break;
+                names.push(readStr(p));
+            }
+            check(names.includes("GL_EXT_draw_buffers"),
+                  "glGetStringi reports the GLES spelling too", names.join(" "));
+            check(!names.some((n) => n.includes("GL_WEBGL")),
+                  "and no GL_WEBGL_* name", names.join(" "));
+            check(!names.includes("GL_EXT_clip_control"),
+                  "EXT_clip_control is not advertised on WebGL 2 either",
+                  names.join(" "));
+            const index = names.indexOf("GL_EXT_draw_buffers");
+            extMock.calls.length = 0;
+            extContext.error = 0;
+            call("glGetStringi", [0x1F03, index]);
+            const enabled = enabledExtensions(extMock);
+            check(enabled.includes("WEBGL_draw_buffers"),
+                  "probing GL_EXT_draw_buffers enables WEBGL_draw_buffers",
+                  JSON.stringify(enabled));
+        }
+    }
+
     console.log(`\n${checks - failures}/${checks} checks passed`);
     return failures === 0 ? 0 : 1;
 }

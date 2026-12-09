@@ -138,9 +138,23 @@ desktop.
   `getParameter()`; a result that is an object (a binding, an attachment) comes
   back as the GL name the app knows.
 * **Extensions.** `glGetStringi(GL_EXTENSIONS, i)` + `GL_NUM_EXTENSIONS` on
-  WebGL 2, the `GL_EXTENSIONS` string on WebGL 1, names with the GLES `GL_`
-  prefix, and probing one through `SDL_GL_ExtensionSupported()` enables it in
-  the context (WebGL extensions are opt-in).
+  WebGL 2, the `GL_EXTENSIONS` string on WebGL 1. Names are reported in
+  their GLES spelling through a WebGL-to-GLES mirror (`WEBGL_draw_buffers`
+  appears as `GL_EXT_draw_buffers`, `WEBGL_compressed_texture_etc` as
+  `GL_OES_compressed_ETC1_RGB8_texture`). Names with no GLES spelling, and
+  extensions whose methods this bridge cannot dispatch (they live on the
+  extension object, which SDL has no API to reach), are not reported at
+  all: "supported" never means `SDL_GL_GetProcAddress()` answers NULL.
+  Every reported extension is enabled when the context is created, so
+  `#extension` directives, extension enums and compressed formats work
+  without probing; probing through `SDL_GL_ExtensionSupported()` still
+  works and still enables (WebGL extensions are opt-in). The extension
+  methods themselves - suffixed entry points like `glBindVertexArrayOES`,
+  `glDrawBuffersEXT`, `glQueryCounterEXT` - are not bridged, so timestamp
+  queries are out of scope too: WebGL has no core `queryCounter` (neither
+  the WebGL 2 IDL nor `gl3.h` declares one). On WebGL 1 the core-named
+  ES 3 parity functions (instancing, VAOs, draw buffers) are gated to
+  WebGL 2 as before, so those three extensions are not advertised there.
 * **A lost context is not an exception.** The runtime keeps answering the calls
   WebGL still serves and turns the rest into no-ops, so the app's loop keeps
   running until it hears about the loss.
@@ -150,7 +164,12 @@ functions WebGL 2 deliberately lacks (`glGetProgramBinary`, `glProgramBinary`,
 `glProgramParameteri`, `glShaderBinary`) are not bridged - `GetProcAddress`
 returns NULL - and nothing from GLES 3.1/3.2 is (no SSBOs, atomics, compute,
 `glMemoryBarrier`, no `glGetBooleani_v`, which is 3.1 and not 3.0). GLES 2.0 is
-complete: 141 of 142 functions; the only gap is `glShaderBinary`, which WebGL 1 does not provide.
+complete by name: 141 of 142 functions, the only gap `glShaderBinary`, which
+WebGL 1 does not provide - and every one of those names is reachable on the
+context version that needs it (the eight ES 2.0 getters that sit after the
+ES 3 marker in `webgl_api.def` are level 2 like the rest). "Complete" is
+name coverage, not a claim about the extension-provided ES 3 parity
+functions on WebGL 1; see Extensions above.
 
 `SDL_GL_GetProcAddress()` fails closed: an ES 3 entry point answers NULL unless
 a WebGL 2 context this driver created is current, so an app that probes before
@@ -184,7 +203,11 @@ returned, also as in ES.
 A canvas has exactly one WebGL context. Calling `SDL_GL_CreateContext()`
 again on a window that already has one returns `NULL` with the error
 `This window already has a WebGL context`; each window keeps its own
-context. `SDL_GetWindowSurface()` on a window
+context. The software presenter counts as that context: presenting a
+window's surface before any app context exists makes the presenter create
+one, and a later `SDL_GL_CreateContext()` on the same window is refused
+the same way - create the GL context first and the presenter reuses it,
+which is the order the blit path itself prefers. `SDL_GetWindowSurface()` on a window
 that also has an `SDL_GLContext` therefore blits through the app's context: the
 runtime snapshots the app's state before the blit (program, viewport, the
 texture bindings of the active unit and unit 0, the array-buffer binding, the

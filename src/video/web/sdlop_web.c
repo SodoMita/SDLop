@@ -1190,11 +1190,15 @@ static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
         SDL_SetError("The web video driver supports OpenGL ES 3.0 at most");
         return NULL;
     }
-    if (d->gl_context) {
+    if (d->gl_context || (d->sw_context && !d->sw_context_is_app)) {
         /* One canvas holds one WebGL context. A second CreateContext on this
          * window would mint a new host id over the same canvas object - its
          * own registry and error state over shared GL state - and destroying
-         * either context would loseContext() the canvas for both. Refuse. */
+         * either context would loseContext() the canvas for both. Refuse.
+         * The software presenter counts: presenting a surface before any app
+         * context exists makes sw_ensure_gl() create one (sw_context with
+         * sw_context_is_app false), and that context is already bound to the
+         * same canvas. */
         SDL_SetError("This window already has a WebGL context");
         return NULL;
     }

@@ -269,16 +269,23 @@ glGetUniformIndices|void|GLuint program, GLsizei uniformCount, const GLchar *con
 glGetActiveUniformsiv|void|GLuint program, GLsizei uniformCount, const GLuint *uniformIndices, GLenum pname, GLint *params|getactiveuniforms
 
 # --- Additional WebGL 2 / GLES 3 entry points ---------------------------
-# WebGL2-only helpers with no GLES3 C entry point are labelled separately.
+# Mostly WebGL 2 / GLES 3 helpers. A few ES 2.0 getters sit here because
+# they were added to this file later; the gate reads the level marker, not
+# this prose, so the marker flips back to 2 around them - an ES 2.0 app on
+# a WebGL 1 context must still get glGetActiveAttrib/glGetUniformfv/etc.
+# webgl-level: 2
 glGetActiveAttrib|void|GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name|getactiveinfo
 glGetActiveUniform|void|GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name|getactiveinfo
 glGetTexParameterfv|void|GLenum target, GLenum pname, GLfloat *params|gettexparam:f
 glGetTexParameteriv|void|GLenum target, GLenum pname, GLint *params|gettexparam:i
 glGetUniformfv|void|GLuint program, GLint location, GLfloat *params|getuniform:f
 glGetUniformiv|void|GLuint program, GLint location, GLint *params|getuniform:i
+# webgl-level: 3
 glGetUniformuiv|void|GLuint program, GLint location, GLuint *params|getuniform:u
+# webgl-level: 2
 glTexParameterfv|void|GLenum target, GLenum pname, const GLfloat *params|texparam:f
 glTexParameteriv|void|GLenum target, GLenum pname, const GLint *params|texparam:i
+# webgl-level: 3
 glDrawRangeElements|void|GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices|drawrangeelements
 glCompressedTexImage3D|void|GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const void *data|cteximage3d
 glCompressedTexSubImage3D|void|GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void *data|ctexsubimage3d

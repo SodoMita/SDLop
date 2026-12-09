@@ -714,7 +714,9 @@ ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
 request fails rather than silently becoming WebGL 1 when the browser cannot
 create it, and `SDL_GL_GetAttribute()` then reports the version that really is
 current rather than the attributes the request left behind. The bridge covers
-**every function operation in the Khronos WebGL 1 and WebGL 2 IDL**, plus the
+**every function operation in the core Khronos WebGL 1 and WebGL 2 IDL** (the
+extension IDL's methods live on extension objects and are not bridged - see
+`docs/web.md`), plus the
 GLES C spellings WebGL names differently (`glClearDepthf` -> `clearDepth`,
 `glDepthRangef` -> `depthRange`, `glGetString`/`glGetStringi` ->
 `getParameter`, the `glGen*`/`glDelete*` pairs -> `createX`/`deleteX`) and three
@@ -723,7 +725,11 @@ WebGL-only operations without a GLES C entry point: `glGetBufferSubData`,
 
 On the GLES side the table is:
 
-* **GLES 2.0: 141 of 142 functions.** The only gap is `glShaderBinary`, which WebGL 1 does not provide.
+* **GLES 2.0: 141 of 142 functions.** The only gap is `glShaderBinary`, which
+  WebGL 1 does not provide. The count is name coverage: every listed entry
+  point is reachable on the context version that needs it, while the
+  extension-provided ES 3 parity functions (instancing, VAOs, draw buffers)
+  are not offered on WebGL 1 - those extensions are not advertised there.
 * **GLES 3.0: 242 of the 246 functions in `gl3.h`.** The four that WebGL 2
   deliberately does not provide are `glGetProgramBinary`, `glProgramBinary`,
   `glProgramParameteri` and `glShaderBinary` - and `SDL_GL_GetProcAddress()`
@@ -738,9 +744,10 @@ On the GLES side the table is:
 
 `glGetString`/`glGetStringi` follow the GLES 3 rules: `GL_EXTENSIONS` is a
 `GL_INVALID_ENUM` from `glGetString` on a WebGL 2 context, the extensions come
-from `glGetStringi(GL_EXTENSIONS, i)` with `GL_NUM_EXTENSIONS`, the names keep
-their GLES `GL_` prefix and probing one through `SDL_GL_ExtensionSupported()`
-enables it in the WebGL context. The generated table has 245 entries, and
+from `glGetStringi(GL_EXTENSIONS, i)` with `GL_NUM_EXTENSIONS`, the names are
+reported in their GLES spelling through a WebGL-to-GLES mirror table, every
+reported extension is enabled when the context is created, and probing one
+through `SDL_GL_ExtensionSupported()` enables it in the WebGL context too. The generated table has 245 entries, and
 `tests/web/test_gl_dispatch.mjs` checks it against the IDL list (every method
 has an entry point, every entry point names a method that exists) on every
 build, in node, against a mock context.
