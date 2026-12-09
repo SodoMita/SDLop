@@ -369,15 +369,17 @@ Every CI run publishes the libraries it built as downloadable artifacts - no
 build required, no toolchain to install. Open the run (Actions -> CI -> the run
 for your commit), scroll to **Artifacts**, and download the one you want:
 
-Every name starts with the platform and its architecture, then the
-configuration. One artifact per configuration: the Windows rows are split into
+Every name starts with the platform and its architecture (`linux-x86_64`,
+`windows-x86_64`, `web-wasm32`), then the configuration. Only these builds are
+produced and that is what the names say; nothing else is built or claimed.
+One artifact per configuration: the Windows rows are split into
 three shards to run the tests in parallel, but the build is not split, so only
 the first shard publishes and there is nothing to tell apart.
 
 | artifact | static library | shared library |
 |---|---|---|
-| `SDLop-linux-Release-LTO` | `libsdlop.a` | `libSDLop.so` |
-| `SDLop-linux-Release` / `-Debug` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-linux-x86_64-Release-LTO` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-linux-x86_64-Release` / `-Debug` | `libsdlop.a` | `libSDLop.so` |
 | `SDLop-windows-x86_64-Release-LTO` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
 | `SDLop-windows-x86_64-Debug` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
 | `SDLop-windows-x86_64-msvc-Release` / `-Debug` / `-Release-LTO` | `sdlop.lib` | `SDLop.dll` + `SDLop_import.lib` (MSVC) |

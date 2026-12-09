@@ -8,7 +8,7 @@ on:
 
 jobs:
   linux:
-    name: Linux (${{ matrix.wm }}${{ matrix.sanitizers == 'ON' && ', ASan+UBSan' || '' }})
+    name: linux-x86_64 (${{ matrix.wm }}${{ matrix.sanitizers == 'ON' && ', ASan+UBSan' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # apt-ensure keeps downloaded .deb files here so the toolchain cache can
@@ -267,7 +267,7 @@ jobs:
     # The Win32 driver is only ever exercised here: without this job the
     # 28 Windows tests and the PE export/subset gates run nowhere, which is
     # how three filesystem bugs and a clipboard bug survived a full audit.
-    name: Windows (MinGW-w64 + Wine, shard ${{ matrix.shard }}/3)
+    name: windows-x86_64 (MinGW-w64 + Wine, tests ${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # ---------------------------------------------------------------------
@@ -576,7 +576,7 @@ jobs:
     # DOM input, WebGL). Both halves are needed - the node run is the only
     # place the dummy driver path is exercised, the browser run is the only
     # place the DOM/WebGL ABI is.
-    name: Web (wasm32-wasi + headless Chromium)
+    name: web-wasm32 (wasm32-wasi + headless Chromium)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -791,10 +791,11 @@ jobs:
       # zero jobs because of exactly this. $RUNNER_TEMP is /tmp on Linux
       # runners, so this is the same directory.
       SDLOP_DEB_DIR: /tmp/sdlop-debs
-    # The arch comes first and the shard last, because the shard is a test
-    # split, not a variant of the product: "windows Debug [shard a]" read as if
-    # a/b/c were builds. They are not - all three run the same binaries.
-    name: ${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(', tests {0}/3', matrix.shard) || '' }}
+    # Platform and its architecture, then the configuration, then the shard -
+    # the same rule for every job in this file. The shard goes last because it
+    # is a split of the test run, not a variant of the product: a/b/c build the
+    # same binaries.
+    name: ${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || 'x86_64' }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(', tests {0}/3', matrix.shard) || '' }}
     runs-on: ubuntu-24.04
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
     # not hypothetical: `windows Release` hung in the apt step on three separate
@@ -1012,7 +1013,7 @@ jobs:
         if: ${{ !matrix.shard || matrix.shard == 'a' }}
         uses: ./.github/actions/package-artifacts
         with:
-          label: ${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          label: ${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || 'x86_64' }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           extra: |
             build type: ${{ matrix.build_type }}
             LTO:        ${{ matrix.lto }}
@@ -1028,7 +1029,7 @@ jobs:
           # One name per configuration: no shard suffix, because only one shard
           # produces this artifact now. If that ever changes the duplicate-name
           # failure from upload-artifact is the alarm, not a suffix nobody reads.
-          name: SDLop-${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          name: SDLop-${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || 'x86_64' }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           path: dist/
           # 30 days: long enough to fetch a binary for the commit a bug report
           # names, short enough not to accumulate. The default is 90.
