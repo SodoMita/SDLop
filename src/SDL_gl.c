@@ -188,9 +188,14 @@ bool SDL_GL_ExtensionSupported(const char *extension)
         return false;
     }
     const char *version = (const char *)get_string(SDLOP_GL_VERSION);
-    /* "OpenGL ES 3.2 Mesa..." has no leading digit: stock's atoi reads 0,
-     * so GLES always takes the GL_EXTENSIONS string path, as here */
-    if (version && SDL_atoi(version) >= 3) {
+    /* GLES and the WebGL bridge identify the API as "OpenGL ES 3.x ...";
+     * skip the prefix before parsing so GLES 3 uses indexed extension strings
+     * instead of the removed glGetString(GL_EXTENSIONS) query. */
+    const char *version_number = version;
+    if (version && SDL_strncmp(version, "OpenGL ES ", 10) == 0) {
+        version_number = version + 10;
+    }
+    if (version_number && SDL_atoi(version_number) >= 3) {
         PFN_glGetStringi get_stringi = (PFN_glGetStringi)SDL_GL_GetProcAddress("glGetStringi");
         PFN_glGetIntegerv get_integerv = (PFN_glGetIntegerv)SDL_GL_GetProcAddress("glGetIntegerv");
         if (!get_stringi || !get_integerv) {
@@ -272,6 +277,14 @@ bool SDL_GL_GetAttribute(SDL_GLAttr attr, int *value)
     init_glattrs();
     if (!value) {
         return SDL_SetError("NULL value pointer");
+    }
+    /* A driver that knows what its live context really is answers for the
+     * version/profile it created: the attributes the app requested are not the
+     * same thing, because they stay behind after a context is destroyed or
+     * replaced. Every other driver leaves this to the requested attributes. */
+    if (sdlop.video && sdlop.video->GL_GetAttribute &&
+        sdlop.video->GL_GetAttribute(sdlop.video, attr, value)) {
+        return true;
     }
     /* framebuffer properties come from the current context, as in stock */
     if (query_realised_attribute(attr, value)) {

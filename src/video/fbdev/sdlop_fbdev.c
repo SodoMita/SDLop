@@ -1925,6 +1925,7 @@ SDLop_VideoDevice SDLop_fbdev_device = {
     NULL, /* GL_GetProcAddress */
     NULL, /* GL_SetSwapInterval */
     NULL, /* GL_GetSwapInterval */
+    NULL, /* GL_GetAttribute */
     NULL, /* Vulkan_CreateSurface */
     NULL, /* Vulkan_GetInstanceExtensions: not supported */
     /* optional hooks */
