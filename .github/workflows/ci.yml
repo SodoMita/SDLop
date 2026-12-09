@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# apt-ensure keeps downloaded .deb files here so the toolchain cache can carry
+# them between runs. Must be writable by `runner` without sudo: that is exactly
+# what the old /var/cache/apt cache got wrong.
+env:
+  SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
+
 jobs:
   linux:
     name: Linux (${{ matrix.wm }}${{ matrix.sanitizers == 'ON' && ', ASan+UBSan' || '' }})
@@ -27,18 +33,27 @@ jobs:
       # update is the part that costs seconds (7-28 s normally, 138 s on one
       # run against a slow mirror) and the packages themselves are already on
       # the image. The cache keeps both the lists and the .debs.
-      - name: Cache apt packages
+      # Was actions/cache over /var/cache/apt: that never worked. Every hit
+      # was followed by 39 lines of
+      #   tar: .../var/cache/apt/archives/....deb: Cannot open: Permission denied
+      # because /var/cache/apt is root-owned and tar restores as `runner`, so
+      # the 287 MB archive was downloaded on all 25 jobs and unpacked on none.
+      # Nothing was ever restored, and the Windows rows still fetched 253 MB
+      # (libwine alone is 105 MB) from the mirror every run - 2 min 6 s of
+      # download on windows Debug [shard b], 139 s of that job's 212 s.
+      #
+      # So cache the *end state* instead: the baseline set of packages these
+      # rows install, as a key-addressed archive that does not need root to
+      # restore. Restore is an ordinary tar; on a hit apt has nothing to do.
+      - name: Restore the toolchain cache
         uses: actions/cache@v4
         with:
-          path: |
-            /var/cache/apt/archives/*.deb
-            /var/lib/apt/lists/*_Packages
-            /var/lib/apt/lists/*_InRelease
-            /var/lib/apt/lists/*_Release
-            /var/lib/apt/lists/*Packages.gz
-          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            apt-${{ runner.os }}-
+          path: ${{ runner.temp }}/sdlop-debs
+          # The payload is the .deb files apt-ensure kept, not the dpkg database:
+          # restoring that would fight the runner image. Key includes the platform
+          # because the sets differ (mingw+wine vs wayland vs zig) and the script
+          # because a change there changes what is fetched.
+          key: debs-${{ matrix.platform || 'linux' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
 
       - name: Install dependencies
         uses: ./.github/actions/apt-ensure
@@ -214,18 +229,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Cache apt packages
+      # See the note on the first of these: caching /var/cache/apt never
+      # restored anything (tar runs as `runner`, the directory is root's), so
+      # the archive was downloaded and discarded on every job.
+      - name: Restore the toolchain cache
         uses: actions/cache@v4
         with:
-          path: |
-            /var/cache/apt/archives/*.deb
-            /var/lib/apt/lists/*_Packages
-            /var/lib/apt/lists/*_InRelease
-            /var/lib/apt/lists/*_Release
-            /var/lib/apt/lists/*Packages.gz
-          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            apt-${{ runner.os }}-
+          path: ${{ runner.temp }}/sdlop-debs
+          # The payload is the .deb files apt-ensure kept, not the dpkg database:
+          # restoring that would fight the runner image. Key includes the platform
+          # because the sets differ (mingw+wine vs wayland vs zig) and the script
+          # because a change there changes what is fetched.
+          key: debs-${{ matrix.platform || 'linux' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
 
       # `wine` (the metapackage) pulls in the wine32/WoW64 path, whose package
       # configuration prompts interactively and hangs a non-interactive
@@ -731,18 +746,18 @@ jobs:
       # Keyed on the package lists themselves, so editing the install line
       # above invalidates the cache instead of restoring a stale list.
       # ---------------------------------------------------------------------
-      - name: Cache apt packages
+      # See the note on the first of these: caching /var/cache/apt never
+      # restored anything (tar runs as `runner`, the directory is root's), so
+      # the archive was downloaded and discarded on every job.
+      - name: Restore the toolchain cache
         uses: actions/cache@v4
         with:
-          path: |
-            /var/cache/apt/archives/*.deb
-            /var/lib/apt/lists/*_Packages
-            /var/lib/apt/lists/*_InRelease
-            /var/lib/apt/lists/*_Release
-            /var/lib/apt/lists/*Packages.gz
-          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            apt-${{ runner.os }}-
+          path: ${{ runner.temp }}/sdlop-debs
+          # The payload is the .deb files apt-ensure kept, not the dpkg database:
+          # restoring that would fight the runner image. Key includes the platform
+          # because the sets differ (mingw+wine vs wayland vs zig) and the script
+          # because a change there changes what is fetched.
+          key: debs-${{ matrix.platform || 'linux' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
 
       - name: Install host tools
         uses: ./.github/actions/apt-ensure

@@ -62,5 +62,62 @@ rm -f /tmp/apt-summary.$$
 # Only reached when something is genuinely absent: a stale package list is
 # only worth refreshing if we are about to install from it.
 sudo apt-get update
-# shellcheck disable=SC2086
-sudo -E apt-get install -y $APT_ARGS $missing
+
+# Where the .deb files live. This directory is world-writable so that the
+# toolchain cache (see ci.yml) can carry them across runs from a plain tar
+# restore - the whole reason the old /var/cache/apt cache never worked is that
+# tar runs as `runner` and /var/cache/apt is root's.
+DEB_DIR="${SDLOP_DEB_DIR:-}"
+if [ -n "$DEB_DIR" ] && [ -d "$DEB_DIR" ]; then
+  # A --print-uris pass costs a second and turns "download 253 MB from the
+  # mirror" into "download what the cache does not already have".
+  want="$(mktemp)"
+  # shellcheck disable=SC2086
+  apt-get install -y $APT_ARGS --print-uris --reinstall $missing 2>/dev/null \
+    | sed -n "s/^'\(.*\.deb\)'.*/\1/p" > "$want" || true
+  have=0
+  total=0
+  while IFS= read -r url; do
+    [ -n "$url" ] || continue
+    total=$((total + 1))
+    base="${url##*/}"
+    if [ -f "$DEB_DIR/$base" ]; then
+      have=$((have + 1))
+    fi
+  done < "$want"
+  echo "apt: $have of $total .deb files already in the toolchain cache"
+  rm -f "$want"
+  if [ "$have" -gt 0 ]; then
+    # Point apt at the local files first. An index over the directory is what
+    # lets apt resolve a dependency on a package name rather than a bare path.
+    ( cd "$DEB_DIR" && dpkg-scanpackages . /dev/null 2>/dev/null \
+        | gzip -9c > Packages.gz ) || true
+    if [ -s "$DEB_DIR/Packages.gz" ]; then
+      echo "deb [trusted=yes] file://$DEB_DIR ./" | sudo tee /etc/apt/sources.list.d/sdlop-cache.list >/dev/null
+      sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/sdlop-cache.list \
+        -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+# Keep the downloads for the next run's cache. Two things decide this:
+#   * this image sets Binary::apt::APT::Keep-Downloaded-Packages "0", so apt
+#     deletes each .deb the moment it is installed - pointing apt at the cache
+#     directory is what keeps them (a post-install `cp` out of /var/cache/apt
+#     finds nothing, which is what the first version of this did);
+#   * apt refuses to write into a directory it considers insecure unless the
+#     config says so, and the cache directory has to stay world-writable or the
+#     `runner`-owned cache step cannot archive it.
+if [ -n "$DEB_DIR" ] && [ -d "$DEB_DIR" ]; then
+  # shellcheck disable=SC2086
+  sudo -E apt-get install -y $APT_ARGS \
+    -o Dir::Cache::archives="$DEB_DIR" \
+    -o APT::Sandbox::User=root \
+    $missing
+  sudo chown -R "$(id -u):$(id -g)" "$DEB_DIR" 2>/dev/null || true
+  saved="$(find "$DEB_DIR" -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l)"
+  echo "apt: kept $saved .deb files for the toolchain cache ($(du -sh "$DEB_DIR" 2>/dev/null | cut -f1))"
+else
+  # shellcheck disable=SC2086
+  sudo -E apt-get install -y $APT_ARGS $missing
+fi
