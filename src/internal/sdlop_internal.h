@@ -151,6 +151,12 @@ struct SDLop_VideoDevice
     SDL_FunctionPointer (*GL_GetProcAddress)(SDLop_VideoDevice *device, const char *proc);
     bool (*GL_SetSwapInterval)(SDLop_VideoDevice *device, int interval);
     bool (*GL_GetSwapInterval)(SDLop_VideoDevice *device, int *interval);
+    /* The version/profile that a context of this driver really is, for
+     * SDL_GL_GetAttribute(). Optional: returning false leaves the answer to the
+     * attributes the application set (every driver but the web one, where a
+     * WebGL context is versioned by what the browser created rather than by
+     * the request). */
+    bool (*GL_GetAttribute)(SDLop_VideoDevice *device, SDL_GLAttr attr, int *value);
 
     /* Vulkan WSI */
     bool (*Vulkan_CreateSurface)(SDLop_VideoDevice *device, SDL_Window *window, void *instance, const void *allocator, Uint64 *surface);

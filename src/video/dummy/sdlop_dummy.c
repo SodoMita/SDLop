@@ -309,6 +309,7 @@ SDLop_VideoDevice SDLop_dummy_device = {
     NULL, /* GL_GetProcAddress */
     NULL, /* GL_SetSwapInterval */
     NULL, /* GL_GetSwapInterval */
+    NULL, /* GL_GetAttribute */
     NULL, /* Vulkan_CreateSurface: generic VK_EXT_headless_surface offload in SDL_vulkan.c */
     NULL, /* Vulkan_GetInstanceExtensions */
     /* optional hooks */
