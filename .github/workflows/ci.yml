@@ -296,6 +296,16 @@ jobs:
             [ -d "$d" ] && export PATH="$d:$PATH"
           done
           command -v wine64 >/dev/null || { echo "no wine64" >&2; exit 1; }
+          # Export the augmented PATH for the wineboot call below, which is
+          # spawned as a child and does not inherit a plain `export` from a
+          # different step's shell. `wineboot: command not found` was printed
+          # by every shard of the first sharded run and then swallowed by
+          # `|| true`, so the prefix was never booted - exactly the kind of
+          # silent no-op this file keeps warning about.
+          echo "$PATH" >> "$GITHUB_ENV"
+          WINEBOOT="$(command -v wineboot || true)"
+          echo "wineboot: ${WINEBOOT:-<not found>}"
+          [ -n "$WINEBOOT" ] || { echo "::error title=no wineboot::wineboot is not on PATH; the prefix would never be created"; exit 1; }
           # A fresh prefix: a poisoned one (a hung test holding the desktop
           # lock) makes every windowed test fail to create a window.
           #
@@ -316,7 +326,7 @@ jobs:
           # suppressed any more: if it is slow, the log must say what it is
           # doing rather than showing a 232 s gap.
           s=$(date +%s)
-          wineboot -i || true
+          "$WINEBOOT" -i || true
           echo "wineboot took $(( $(date +%s) - s ))s (shard $SDLOP_SHARD)"
           # Binaries are written flat into the build dir, and the PE loader
           # looks in the executable's own directory first. Copy the DLL next to
@@ -356,27 +366,27 @@ jobs:
           # and gave a 110/82/61 split. A name that no longer exists is fatal
           # here rather than silently skipped - a renamed test would otherwise
           # quietly stop running, which is how coverage disappears.
+          # Balanced by measured time from the previous run of THIS job
+          # (135 s of tests across 29 names, greedy longest-first -> 45/45/45).
+          # Not the library-matrix set: that job builds with
+          # SDLOP_TEST_LINK=both and has 42 tests including _shared twins,
+          # while this one links statically and has 29. Using the wrong job's
+          # list here is how the first attempt failed - four _shared names that
+          # do not exist in this build.
           case "$SDLOP_SHARD" in
-            1) TESTS="test_main_callbacks test_win32_clipboard test_win32_close
-                      test_win32_cursor test_win32_gl test_win32_gl_shared
-                      test_win32_icc test_win32_keycodes test_win32_raw_input
-                      test_win32_raw_input_events
-                      test_win32_raw_keyboard_e2e_shared
-                      test_win32_raw_keyboard_once test_win32_shape_shared
-                      test_win32_windowsize_shared" ;;
-            2) TESTS="api_exports_check test_core test_core_shared
-                      test_win32_attention_shared test_win32_cursor_shared
-                      test_win32_dnd_exposed test_win32_fileops
-                      test_win32_hittest_shared test_win32_raw_coexist
-                      test_win32_raw_keyboard_e2e test_win32_raw_mouse_e2e
-                      test_win32_windowmgmt test_win32_windowsize" ;;
-            3) TESTS="options_check test_hidraw_ps test_main_callbacks_shared
-                      test_quick_suite test_win32_attention
-                      test_win32_clipboard_shared test_win32_close_shared
-                      test_win32_dnd_exposed_shared test_win32_fileops_shared
-                      test_win32_hittest test_win32_raw_keyboard
-                      test_win32_raw_mouse_e2e_shared test_win32_scancodes
-                      test_win32_shape test_win32_windowmgmt_shared" ;;
+            1) TESTS="test_win32_clipboard test_win32_dnd_exposed
+                      test_win32_fileops test_win32_gl test_win32_raw_coexist
+                      test_win32_raw_input_events test_win32_raw_keyboard
+                      test_win32_shape" ;;
+            2) TESTS="api_subset_check options_check test_hidraw_ps
+                      test_quick_suite test_win32_cursor test_win32_hittest
+                      test_win32_raw_keyboard_e2e test_win32_scancodes
+                      test_win32_vulkan test_win32_windowmgmt
+                      test_win32_windowsize" ;;
+            3) TESTS="api_exports_check test_core test_main_callbacks
+                      test_win32_attention test_win32_close test_win32_icc
+                      test_win32_keycodes test_win32_raw_input
+                      test_win32_raw_keyboard_once test_win32_raw_mouse_e2e" ;;
           esac
           echo "shard $SDLOP_SHARD: $(echo $TESTS | wc -w) tests"
           # Every test in the list must exist in this build, and every test in
