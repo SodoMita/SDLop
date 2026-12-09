@@ -183,6 +183,17 @@ SDLOP_WEB_EXPORT(sdlop_web_gl_string)
 char *SDLOP_WebGLString(int context, int name, int len);
 /* Drop the slots of one (destroyed) context. */
 void SDLOP_WebGLStringRelease(int context);
+/* Temporary wasm-memory blocks for emulated GLES buffer mappings. The blocks
+ * are tracked per context: one the runtime forgot to free (a context destroyed
+ * with a mapping still live) goes away with that context, and never takes
+ * another context's live mapping with it. */
+SDLOP_WEB_EXPORT(sdlop_web_gl_map_alloc)
+void *SDLOP_WebGLMapAlloc(int context, int size);
+SDLOP_WEB_EXPORT(sdlop_web_gl_map_free)
+void SDLOP_WebGLMapFree(void *ptr);
+/* free the mapping blocks of one (destroyed) context */
+SDLOP_WEB_EXPORT(sdlop_web_gl_map_release)
+void SDLOP_WebGLMapReleaseAll(int context);
 
 /* ------------------------------------------------------------------ */
 /* helpers shared with the rest of the library                         */
@@ -195,6 +206,7 @@ SDL_Window *SDLOP_WebWindowFromHost(int host);
 
 /* webgl_glue.c (generated) */
 void *SDLOP_WebGLGetProcAddress(const char *name);
+int SDLOP_WebGLProcMajor(const char *name);
 int SDLOP_WebGLProcCount(void);
 const char *SDLOP_WebGLProcName(int index);
 

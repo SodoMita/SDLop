@@ -648,6 +648,22 @@ exec env CTEST_PARALLEL_LEVEL=${SDLOP_TEST_JOBS} \"${SDLOP_REAL_CTEST}\" \"\$@\"
     add_test(NAME test_canvas_size
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_canvas_size.mjs .)
+    # The WebGL bridge itself, against a mock context: every Khronos WebGL 1/2
+    # IDL method has an entry point, every entry point reaches a WebGL method
+    # that exists, the marshalling kinds forward the right arguments, and no
+    # call - hostile arguments, a lost context, a bad pointer - throws out of
+    # the wasm import (which would abort the module). Runs in node: the mock is
+    # the context.
+    add_test(NAME test_gl_dispatch
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_gl_dispatch.mjs .)
+    # WebGL extension reporting: the app must see GLES spellings (GL_EXT_sRGB,
+    # not GL_WEBGL_*), GL_NUM_EXTENSIONS must agree with the list, and the
+    # context must be created with what it reports enabled - WebGL extensions
+    # are opt-in, while a GL extension string describes what already works.
+    add_test(NAME test_web_extensions
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/test_web_extensions.mjs .)
     # the SDL_MAIN_USE_CALLBACKS loop needs the host's requestAnimationFrame,
     # which only a browser has: run that one there as well
     add_test(NAME test_web_frames_browser

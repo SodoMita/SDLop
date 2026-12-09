@@ -698,16 +698,69 @@ reactor** and talks to the page through a small, explicit ABI:
 
 | piece | file | what it is |
 |---|---|---|
-| toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` |
-| C <-> JS contract | `src/video/web/sdlop_web_host.h` | 27 host imports (`sdlop_host_*`) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`); only i32/f64 cross the boundary, strings go through a scratch arena |
+| toolchain | `cmake/wasm32-wasi.cmake` | picks zig / wasi-sdk / clang-with-sysroot, sets `SDLOP_WEB_BUILD` (see `docs/web.md`) |
+| C <-> JS contract | `src/video/web/sdlop_web_host.h` | the `sdlop_host_*` imports (canvas/DOM/GL/sensors/battery) plus the three that implement sleeping - `sdlop_host_can_suspend`, `sdlop_host_sleep_ns`, `sdlop_host_sleep_spin_ns`, declared in `src/internal/sdlop_platform.h` next to the macros that choose between them - and the exports the page calls (`sdlop_web_entry`, `sdlop_web_frame`, `sdlop_web_on_*`, the GL string/mapping allocators); only i32/f64 cross the boundary, strings go through a scratch arena. The full description is `docs/web.md` |
 | video driver | `src/video/web/sdlop_web.c` | `SDL_CreateWindow` -> `<canvas>`, resize/fullscreen/pointer lock/title, pixel density from `devicePixelRatio` (`SDL_WINDOW_HIGH_PIXEL_DENSITY` sizes the backing store), software-framebuffer presenter |
-| GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | the GL entry points are wasm imports from module `gl`; the generator emits the C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
+| GL | `src/video/web/webgl_api.def` + `tools/gen_webgl.py` | WebGL 1 / GLES 2 and WebGL 2 / GLES 3 context selection plus the declared GL entry points are wasm imports from module `gl`; the generator emits C trampolines (so `SDL_GL_GetProcAddress` works), the import table and the JS dispatcher |
 | GL object names | `web/gl_handles.mjs` | WebGL returns and takes JavaScript objects where GL uses `GLuint`s: a per-context registry maps one to the other, so `glCreateShader`/`glGenBuffers`/... hand the app a name and `glBindTexture`/`glUseProgram`/... get it back (0 means "no object", like GL) |
 | WebGPU C API | `include/webgpu/webgpu.h`, `src/video/web/sdlop_webgpu.c` | thin ownership/descriptor adapter for the vendored upstream API: all 202 exported entry points are present and proc-address tested; of those, 139 are written out and the other 63 are `DEFINE_OBJECT_REFS` / `DEFINE_LABEL` expansions. GPU work stays in the browser |
 | WebGPU host bridge | `web/webgpu.mjs`, `src/video/web/sdlop_webgpu_host.h` | the `wgpu` wasm import module forwards to `navigator.gpu` and translates descriptors through a little-endian binary ABI; it does not implement a GPU backend or pull in a native WebGPU runtime |
 | WebGPU tables | `src/video/web/webgpu.json`, `tools/gen_webgpu.py` | generates numeric enums, proc lookup names and the shared limit-field order from the pinned upstream spec |
 | JS runtime | `web/sdlop.mjs` | instantiates the module, implements WASI (`clock_time_get`, `random_get`, `fd_write`, ...), WebGL/WebGPU wiring and DOM input |
 | static keymap | `src/SDL_keyboard_web.c` | US layout table; no xkbcommon on the web |
+
+The browser driver selects WebGL 1 for the GLES 2 baseline and WebGL 2 when an
+ES context with `SDL_GL_CONTEXT_MAJOR_VERSION >= 3` is requested. A WebGL 2
+request fails rather than silently becoming WebGL 1 when the browser cannot
+create it, and `SDL_GL_GetAttribute()` then reports the version that really is
+current rather than the attributes the request left behind. The bridge covers
+**every function operation in the core Khronos WebGL 1 and WebGL 2 IDL** (the
+extension IDL's methods live on extension objects and are not bridged - see
+`docs/web.md`), plus the
+GLES C spellings WebGL names differently (`glClearDepthf` -> `clearDepth`,
+`glDepthRangef` -> `depthRange`, `glGetString`/`glGetStringi` ->
+`getParameter`, the `glGen*`/`glDelete*` pairs -> `createX`/`deleteX`) and three
+WebGL-only operations without a GLES C entry point: `glGetBufferSubData`,
+`glDrawingBufferStorage`, `glIsContextLost`.
+
+On the GLES side the table is:
+
+* **GLES 2.0: 141 of 142 functions.** The only gap is `glShaderBinary`, which
+  WebGL 1 does not provide. The count is name coverage: every listed entry
+  point is reachable on the context version that needs it, while the
+  extension-provided ES 3 parity functions (instancing, VAOs, draw buffers)
+  are not offered on WebGL 1 - those extensions are not advertised there.
+* **GLES 3.0: 242 of the 246 functions in `gl3.h`.** The four that WebGL 2
+  deliberately does not provide are `glGetProgramBinary`, `glProgramBinary`,
+  `glProgramParameteri` and `glShaderBinary` - and `SDL_GL_GetProcAddress()`
+  returns NULL for them, as the IDL says it must.
+* **GLES 3.1/3.2:** not provided, and `SDL_GL_GetProcAddress()` returns NULL
+  for every one of them. WebGL 2 is ES 3.0: there is no WebGL call behind
+  `glMemoryBarrier`, the `glDispatchCompute` family, SSBOs, atomic counters,
+  `glGetBooleani_v` (an ES 3.1 entry point - it is not part of ES 3.0, so it is
+  not in the table) or the other 3.1 additions. ES contexts above 3.0 are
+  refused at creation rather than downgraded, and with no current context the
+  ES 3 entry points are refused too.
+
+`glGetString`/`glGetStringi` follow the GLES 3 rules: `GL_EXTENSIONS` is a
+`GL_INVALID_ENUM` from `glGetString` on a WebGL 2 context, the extensions come
+from `glGetStringi(GL_EXTENSIONS, i)` with `GL_NUM_EXTENSIONS`, the names are
+reported in their GLES spelling through a WebGL-to-GLES mirror table, every
+reported extension is enabled when the context is created, and probing one
+through `SDL_GL_ExtensionSupported()` enables it in the WebGL context too. The generated table has 245 entries, and
+`tests/web/test_gl_dispatch.mjs` checks it against the IDL list (every method
+has an entry point, every entry point names a method that exists) on every
+build, in node, against a mock context.
+
+Extension-only features remain conditional on the browser supporting them;
+probing an extension through `SDL_GL_ExtensionSupported()` activates it in the
+WebGL context. The bridge handles pixel-transfer packing/unpacking, PBO offsets,
+integer and non-square uniforms/attributes, object/query/sampler/sync lifetimes,
+transform feedback, emulated buffer mapping/readback, compressed texture data,
+instanced/range drawing, uniform-block queries, invalidation, and 64-bit state.
+The software-surface presenter uses GLES 2-compatible shaders, reusing an
+existing app context on a GL window or creating a WebGL 1 context for a
+software-only window.
 
 #### WebGPU
 
@@ -1107,11 +1160,14 @@ Notes:
 * WebGL has no client-side vertex/index arrays: bind a buffer with
   `glBufferData` and pass byte offsets to `glVertexAttribPointer` /
   `glDrawElements` (the software-framebuffer presenter does exactly that);
-* pixel transfers honour `GL_UNPACK_ALIGNMENT` / `GL_PACK_ALIGNMENT` like GL:
-  rows are padded to 4 bytes by default, so a 1x2 RGB image is 8 bytes of
-  memory, and `glPixelStorei(..., 1)` means tightly packed rows. The transfer
-  view is the one the type asks for, because WebGL checks the array class and
-  not the bytes: `GL_UNSIGNED_SHORT_5_6_5` goes in as a `Uint16Array`,
+* pixel transfers honour GLES pixel-store layout: alignment, row length and
+  row/pixel skips for pack and unpack, plus image height/image skips for WebGL 2
+  unpack. Rows are padded to 4 bytes by default, so a 1x2 RGB image spans 8
+  bytes; `glPixelStorei(..., 1)` means tightly packed rows. The marshalled span
+  ends at the last transferred pixel (not padding after the final row), and is
+  bounded to available wasm memory so malformed sizes become GL validation
+  errors rather than JavaScript typed-array exceptions. Transfer views use the
+  type WebGL requires: `GL_UNSIGNED_SHORT_5_6_5` goes in as a `Uint16Array`,
   `GL_FLOAT` as a `Float32Array`, `GL_UNSIGNED_INT_24_8` as a `Uint32Array` -
   a `Uint8Array` of the same memory is rejected with `GL_INVALID_OPERATION`;
 * the state queries (`glGetIntegerv`/`glGetFloatv`/`glGetBooleanv`) go through
@@ -1125,6 +1181,31 @@ Notes:
   the context goes - `SDL_GL_DestroyContext` *and* the window that owned it
   being destroyed without that call - so creating and dropping windows does not
   accumulate them;
+* `glGetString(GL_EXTENSIONS)` reports **GLES** names, which is not what a
+  WebGL context says. `WEBGL_compressed_texture_s3tc` is reported as
+  `GL_EXT_texture_compression_s3tc`, and a name with no GLES spelling -
+  `GL_WEBGL_*` exists in no GLES header, and the debug/lose-context extensions
+  are browser-only - is not reported at all. `GL_NUM_EXTENSIONS` counts the list
+  an app can actually read, rather than the browser's own list, so indexing it
+  with `glGetStringi` stays in bounds. This matters because a renderer written
+  against GLES asks for `GL_EXT_draw_buffers` and friends, and
+  `SDL_GL_ExtensionSupported()` compares the string exactly;
+* an extension is only reported if its entry points work. On WebGL 2
+  `WEBGL_draw_buffers` reports as `GL_EXT_draw_buffers`; on WebGL 1 it is
+  dropped along with `ANGLE_instanced_arrays`, `OES_vertex_array_object` and
+  `EXT_disjoint_timer_query`, because those expose their API through the
+  extension object (`glDrawBuffersWEBGL`, `glBindVertexArrayOES`,
+  `glDrawArraysInstancedANGLE`, ...) and this bridge dispatches core methods
+  only. Answering `true` there would mean `SDL_GL_GetProcAddress()` returns
+  NULL for the function the app just asked about. An extension whose methods
+  arrive in core ES 3.0 is reported, and its core entry points are reachable
+  through the ES 3 gate;
+* every extension that is reported is also enabled when the context is created.
+  WebGL extensions are opt-in, so without this a shader with `#extension
+  GL_OES_standard_derivatives : enable` fails to compile on a context that
+  reports `GL_OES_standard_derivatives` - a state no native ES 2.0/3.0 driver
+  produces, because there an advertised extension already works. Probing an
+  extension still enables it, so the answer never depends on which came first.
 * a window surface and a GL context can be used on the same window, as in stock
   SDL: the canvas has exactly one WebGL context, so the software presenter
   blits through the one the app draws with. It saves the app's state before the
@@ -1139,11 +1220,37 @@ Notes:
   by every setter - the scalar `glUniform1f/2f/3f/4f` and `glUniform1i/2i/3i/4i`
   as well as the `*v` and matrix ones - without raising a GL error, as GL says,
   so the app's next real error is reported on the very next `glGetError()`;
-* a zero or stale object name is `GL_INVALID_VALUE` and the call does nothing,
-  as GL says - it is not handed to WebGL, where passing `null` for a program or
-  shader throws a `TypeError` that would take the whole module (the page) down.
-  `glIs*` answers false, `glDelete*` ignores the name and `glBind*(.., 0)` /
-  `glUseProgram(0)` still unbind;
+* an object name that names nothing is never handed to WebGL, where passing
+  `null` for a program or shader throws a `TypeError` that would take the whole
+  module (the page) down. The error follows GL: `0` is not an error at all
+  (`glBind*(.., 0)` and `glUseProgram(0)` unbind, `glDelete*(0)` does nothing),
+  a name that was issued and then deleted is silently ignored by the deleters
+  and answered `false` by `glIs*`, and a name that was never issued - or is a
+  live object of another class - is `GL_INVALID_VALUE`;
+* every pointer and count the C side passes is checked against wasm memory
+  before it becomes a typed-array view, and every view is clamped. A bad
+  pointer, an overflowed size, a NaN or negative count, a string without a
+  terminator and a pointer past the end of the heap all become an empty or
+  clamped view (and so a GL error or a no-op), never a JavaScript `RangeError`:
+  an exception thrown out of a wasm import aborts the module, which on the web
+  is the whole page. `tests/web/test_gl_dispatch.mjs` drives every entry point
+  with hostile arguments to keep that true;
+* a lost context is not an exception either: the runtime answers the calls
+  WebGL refuses after `WEBGL_lose_context` (`getParameter`, `getError`,
+  `isContextLost`) and everything else stays a no-op, so an app's event loop
+  keeps running until it hears about the loss;
+* GLboolean arguments reach WebGL as real booleans: a C `GLboolean` is "any
+  non-zero", and the four such arguments (`glVertexAttribPointer`'s
+  `normalized`, `glColorMask`, `glDepthMask`, `glSampleCoverage`'s `invert`)
+  are explicitly coerced (`!!value`) before they cross the import. WebIDL
+  would coerce a number via `ToBoolean` anyway, so this is defense in depth,
+  not something WebGL itself rejects. `glIsBuffer()` and the
+  other identity queries answer from the object-name registry with the class
+  the name was created as: a `glGen*` name is reserved but not an object until
+  its first *successful* bind (ES: names "acquire state and type only when they
+  are first bound"), a `glCreate*` name is an object immediately, and a name
+  handed to a call of another class is `GL_INVALID_OPERATION` instead of a
+  WebIDL `TypeError` through the wasm import;
 * `glActiveTexture` selects the unit it is given. The generated table used to
   translate its parameter as an object name (the parameter is *called*
   `texture`), so every unit but 0 became `glActiveTexture(0)`: multitexturing
@@ -1159,11 +1266,9 @@ Notes:
   object alive: an attached shader and the current program stay valid (and keep
   rendering) until they are detached / no longer current, exactly as in
   Chromium. Buffers, textures, framebuffers and renderbuffers die on the spot;
-* an ES 3 request fails. The generated entry-point table is OpenGL ES 2.0, so
-  a WebGL 2 context would report a version whose API (`glGenVertexArrays`,
-  `glTexImage3D`, ...) the build does not have: the driver says so and never
-  asks the page for a `webgl2` context, rather than advertising a level it
-  cannot serve;
+* ES 3.0 requests select WebGL 2 and the generated entry-point table includes
+  the exposed ES 3.0 APIs; unsupported profiles or versions above ES 3.0 fail
+  explicitly instead of silently creating a lower-level WebGL context;
 * strings the library hands the page - window titles, `SDL_OpenURL` - are
   copied into the runtime's fixed 4096-byte arena with a bound, so a long title
   is truncated instead of running off the end of it;

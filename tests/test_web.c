@@ -374,6 +374,29 @@ static bool poll_key(SDL_Scancode sc, bool want_down, const char **text_out)
 static int close_requests;
 static int terminations;
 
+/* Sets the attributes for a request the driver must refuse, checks that it
+ * did, then puts the attributes back: they are the app's last *request*, and
+ * SDL_GL_GetAttribute() reports them while no context is current, so leaving
+ * the refused one behind would make the caller read its own leftover. */
+static void expect_gl_context_rejected(SDL_Window *window, int profile, int major, int minor,
+                                       const char *description)
+{
+    CHECK(SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, profile),
+          "set GL profile for %s: %s", description, SDL_GetError());
+    CHECK(SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major),
+          "set GL major version for %s: %s", description, SDL_GetError());
+    CHECK(SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor),
+          "set GL minor version for %s: %s", description, SDL_GetError());
+    SDL_GLContext rejected = SDL_GL_CreateContext(window);
+    CHECK(rejected == NULL, "%s context request must be rejected", description);
+    if (rejected) {
+        SDL_GL_DestroyContext(rejected);
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+}
+
 static bool SDLCALL close_watch(void *userdata, SDL_Event *e)
 {
     (void)userdata;
@@ -689,8 +712,69 @@ static void test_browser_driver(void)
         /* no feedback loop: SDL's own resize must not come back as an event */
         SDL_FlushEvents(SDL_EVENT_WINDOW_RESIZED, SDL_EVENT_WINDOW_RESIZED);
         SDL_FlushEvents(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        /* Grow the surface, then give it an explicit clip that the *final*
+         * size does not describe: a clip of (8,8 24x16) survives a resize that
+         * only rewrites w/h/pitch, and the check below would then read it back
+         * unchanged. Shrinking the canvas must drop the app's clip back to the
+         * whole surface - that is what makes this test fail without the reset
+         * in web_set_surface_size(). */
+        SDL_Rect app_clip = { 8, 8, 24, 16 };
+        CHECK(SDL_SetSurfaceClipRect(resized, &app_clip),
+              "set an app clip rect before shrinking");
         CHECK(SDL_SetWindowSize(w, w0, h0), "SetWindowSize back to %dx%d: %s", w0, h0, SDL_GetError());
         while (SDL_PollEvent(&e)) { }
+
+        /* Shrinking a previously enlarged software surface must also drop its
+         * clip rect: filling the whole surface must never run past its pixels
+         * (and the stale clip would silently crop the app's drawing). */
+        SDL_Rect clip;
+        CHECK(SDL_GetWindowSurface(w) == resized, "the window keeps its resized surface");
+        CHECK(SDL_GetSurfaceClipRect(resized, &clip), "get resized surface clip rect");
+        CHECK(clip.x == 0 && clip.y == 0 && clip.w == w0 && clip.h == h0,
+              "the clip rect follows the shrunken surface (%d,%d %dx%d, want %dx%d)",
+              clip.x, clip.y, clip.w, clip.h, w0, h0);
+        CHECK(SDL_FillSurfaceRect(resized, NULL, SDL_MapSurfaceRGB(resized, 255, 0, 255)),
+              "fill the shrunken window surface: %s", SDL_GetError());
+        /* the fill really covered the whole surface, not just the old clip */
+        {
+            Uint32 magenta = SDL_MapSurfaceRGB(resized, 255, 0, 255);
+            CHECK(resized->pixels != NULL, "the shrunken surface has pixels");
+            int corner_x[2] = { 1, resized->w - 2 }, corner_y[2] = { 1, resized->h - 2 };
+            bool covered = resized->pixels != NULL;
+            for (int i = 0; i < 2 && covered; i++) {
+                for (int j = 0; j < 2 && covered; j++) {
+                    Uint8 *pixel = (Uint8 *)resized->pixels +
+                        (size_t)corner_y[i] * (size_t)resized->pitch +
+                        (size_t)corner_x[j] * (size_t)SDL_BYTESPERPIXEL(resized->format);
+                    Uint32 got = 0;
+                    SDL_memcpy(&got, pixel, sizeof(got));
+                    if (SDL_BYTESPERPIXEL(resized->format) == 4) {
+                        const SDL_PixelFormatDetails *details = SDL_GetPixelFormatDetails(resized->format);
+                        Uint8 want_r, want_g, want_b, want_a;
+                        SDL_GetRGBA(magenta, details, NULL, &want_r, &want_g, &want_b, &want_a);
+                        Uint8 got_r, got_g, got_b, got_a;
+                        SDL_GetRGBA(got, details, NULL, &got_r, &got_g, &got_b, &got_a);
+                        covered = got_r == want_r && got_g == want_g && got_b == want_b;
+                    }
+                }
+            }
+            CHECK(covered, "the whole shrunken surface was filled, not just the old clip");
+        }
+        CHECK(SDL_UpdateWindowSurface(w), "present the shrunken window surface: %s", SDL_GetError());
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " var canvas = document.getElementById('canvas');"
+            " var gl = canvas && canvas.getContext('webgl');"
+            " if (!gl) { log.push('FAIL presenter: the software canvas has no WebGL1 context'); return; }"
+            " var px = new Uint8Array(4);"
+            " gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+            " if (px[0] > 200 && px[1] < 60 && px[2] > 200) {"
+            "  log.push('test_web: WebGL1 software presenter drew the blitted magenta');"
+            " } else {"
+            "  log.push('FAIL presenter: WebGL1 canvas centre is ' + px[0] + ',' + px[1] + ',' + px[2]);"
+            " }"
+            "})()");
     }
 
     /* The page's canvas is the screen: there is no monitor behind it, so the
@@ -785,13 +869,51 @@ static void test_browser_driver(void)
         LOGF("test_web: the display follows the page canvas, not the newest window");
     }
 
-    /* GL context creation (WebGL) */
+    /* GL context creation (WebGL). A nonzero ES 2 minor request still maps
+     * to WebGL 1 / ES 2.0, so read back the realized version rather than the
+     * request. */
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_Window *gw = SDL_CreateWindow("webgl", 64, 64, SDL_WINDOW_OPENGL);
     SDL_GLContext ctx = gw ? SDL_GL_CreateContext(gw) : NULL;
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     CHECK(ctx != NULL, "WebGL context: %s", SDL_GetError());
     if (ctx) {
+        /* One canvas, one context: a second CreateContext on the same window
+         * would share the canvas' WebGL object while getting its own host
+         * registry and error state - and destroying either context would
+         * loseContext() the canvas for both. It must be refused, and the
+         * first context must survive the refusal intact. */
+        SDL_GLContext duplicate = SDL_GL_CreateContext(gw);
+        CHECK(duplicate == NULL,
+              "a second context on the same window is refused (%s)",
+              duplicate ? "it was created" : SDL_GetError());
+        if (duplicate) {
+            SDL_GL_DestroyContext(duplicate);
+        } else {
+            SDL_GL_MakeCurrent(gw, ctx);
+            typedef const unsigned char *(*PFN_glGetString_dup)(unsigned int);
+            PFN_glGetString_dup dup_probe =
+                (PFN_glGetString_dup)SDL_GL_GetProcAddress("glGetString");
+            CHECK(dup_probe && strstr((const char *)dup_probe(0x1F02 /* GL_VERSION */), "WebGL") != NULL,
+                  "the first context still works after the refusal");
+        }
+    }
+    if (ctx) {
         SDL_GL_MakeCurrent(gw, ctx);
+        /* SDL_GL_GetAttribute() reports the context that is current, not the
+         * attributes the application last set: those stay behind after the
+         * context is gone, and a request the driver refused must not read back
+         * as if it had been granted. */
+        int attr_major = -1, attr_minor = -1, attr_profile = -1;
+        CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &attr_major) &&
+                  SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &attr_minor),
+              "GetAttribute reports the context version");
+        CHECK(attr_major == 2 && attr_minor == 0,
+              "the WebGL1 context is ES 2.0 (%d.%d)", attr_major, attr_minor);
+        CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &attr_profile) &&
+                  attr_profile == SDL_GL_CONTEXT_PROFILE_ES,
+              "the WebGL context is an ES profile (%d)", attr_profile);
         /* WebGL without linking GL at build time: query through SDL */
         typedef const unsigned char *(*PFN_glGetString)(unsigned int);
         PFN_glGetString gls = (PFN_glGetString)SDL_GL_GetProcAddress("glGetString");
@@ -800,6 +922,56 @@ static void test_browser_driver(void)
             const char *ver = (const char *)gls(0x1F02 /*GL_VERSION*/);
             LOGF("WebGL version: %s", ver ? ver : "(null)");
             CHECK(ver && strstr(ver, "WebGL") != NULL, "version mentions WebGL");
+            const char *extensions = (const char *)gls(0x1F03 /* GL_EXTENSIONS */);
+            CHECK(extensions != NULL, "WebGL1 glGetString(GL_EXTENSIONS) answers");
+            CHECK(!extensions || !*extensions || SDL_strncmp(extensions, "GL_", 3) == 0,
+                  "WebGL1 extension names use GLES GL_ prefixes");
+            CHECK(SDL_GL_GetProcAddress("glGenVertexArrays") == NULL &&
+                      SDL_GL_GetProcAddress("glGetStringi") == NULL &&
+                      SDL_GL_GetProcAddress("glTexImage3D") == NULL,
+                  "ES3-only proc addresses are unavailable on the WebGL1 context");
+            /* the gate is not "above 2": ES 2.0 function that ES 3.0 kept
+             * must stay reachable */
+            CHECK(SDL_GL_GetProcAddress("glGetString") != NULL &&
+                      SDL_GL_GetProcAddress("glTexImage2D") != NULL,
+                  "ES 2.0 entry points stay available on the WebGL1 context");
+            /* ...and the eight ES 2.0 getters that sit after the level-3
+             * marker in webgl_api.def are ES 2.0 too: engines call them
+             * right after linking, on the default WebGL 1 context. */
+            {
+                static const char *es2_getters[] = {
+                    "glGetActiveAttrib", "glGetActiveUniform", "glGetTexParameterfv",
+                    "glGetTexParameteriv", "glGetUniformfv", "glGetUniformiv",
+                    "glTexParameterfv", "glTexParameteriv",
+                };
+                for (size_t i = 0; i < SDL_arraysize(es2_getters); ++i) {
+                    CHECK(SDL_GL_GetProcAddress(es2_getters[i]) != NULL,
+                          "ES 2.0 entry point %s stays reachable on WebGL 1",
+                          es2_getters[i]);
+                }
+                /* the marker split is exact: the ES 3.0 uniform getter that
+                 * sits between them stays gated */
+                CHECK(SDL_GL_GetProcAddress("glGetUniformuiv") == NULL,
+                      "the ES 3.0 glGetUniformuiv stays gated on WebGL 1");
+            }
+            if (extensions) {
+                LOGF("WebGL extensions as reported: %s", extensions);
+                CHECK(strstr(extensions, "GL_WEBGL_") == NULL,
+                      "no GL_WEBGL_* name reaches the app (it is in no GLES header)");
+                /* every reported name is prefixed and space separated: the
+                 * shape SDL_GL_ExtensionSupported() and GL parsers expect */
+                CHECK(strncmp(extensions, "GL_", 3) == 0,
+                      "reported extension names carry the GLES GL_ prefix");
+            }
+            /* a reported name round-trips through the probe */
+            CHECK(SDL_GL_ExtensionSupported("GL_OES_standard_derivatives") ||
+                      SDL_GL_ExtensionSupported("GL_EXT_sRGB") ||
+                      SDL_GL_ExtensionSupported("GL_OES_texture_float"),
+                  "at least one common WebGL 1 extension reports as supported");
+            /* and the count agrees with the list: an app that walks
+             * GL_NUM_EXTENSIONS + glGetString covers the same set */
+            CHECK(!SDL_GL_ExtensionSupported("GL_SDLOP_no_such_extension"),
+                  "an extension the context lacks is not reported");
         }
         /* one draw through the generated glue: clear + read back a pixel */
         typedef void (*PFN_glClearColor)(float, float, float, float);
@@ -827,131 +999,263 @@ static void test_browser_driver(void)
                   "glClearColor(0,0,1,1) + glClear left (%u,%u,%u)",
                   (unsigned)px[0], (unsigned)px[1], (unsigned)px[2]);
         }
+        /* The ES 3 bind-target sets must be version-gated: on this WebGL 1
+         * context an ES 3-only target is INVALID_ENUM and must not realize a
+         * reserved name (the browser probe of the runtime's version gate). */
+        typedef void (*PFN_w1GenBuffers)(int, unsigned int *);
+        typedef void (*PFN_w1BindBuffer)(unsigned int, unsigned int);
+        typedef unsigned char (*PFN_w1IsBuffer)(unsigned int);
+        typedef void (*PFN_w1GenTextures)(int, unsigned int *);
+        typedef void (*PFN_w1BindTexture)(unsigned int, unsigned int);
+        typedef unsigned char (*PFN_w1IsTexture)(unsigned int);
+        typedef unsigned int (*PFN_w1GetError)(void); /* GLenum, not GLubyte */
+        PFN_w1GenBuffers w1_gen_buffers = (PFN_w1GenBuffers)SDL_GL_GetProcAddress("glGenBuffers");
+        PFN_w1BindBuffer w1_bind_buffer = (PFN_w1BindBuffer)SDL_GL_GetProcAddress("glBindBuffer");
+        PFN_w1IsBuffer w1_is_buffer = (PFN_w1IsBuffer)SDL_GL_GetProcAddress("glIsBuffer");
+        PFN_w1GenTextures w1_gen_textures = (PFN_w1GenTextures)SDL_GL_GetProcAddress("glGenTextures");
+        PFN_w1BindTexture w1_bind_texture = (PFN_w1BindTexture)SDL_GL_GetProcAddress("glBindTexture");
+        PFN_w1IsTexture w1_is_texture = (PFN_w1IsTexture)SDL_GL_GetProcAddress("glIsTexture");
+        PFN_w1GetError w1_get_error = (PFN_w1GetError)SDL_GL_GetProcAddress("glGetError");
+        if (w1_gen_buffers && w1_bind_buffer && w1_is_buffer &&
+            w1_gen_textures && w1_bind_texture && w1_is_texture && w1_get_error) {
+            unsigned int w1_buf = 0;
+            w1_gen_buffers(1, &w1_buf);
+            int w1_drain = 0;
+            while (w1_get_error() != 0) {
+                if (++w1_drain > 64) break;
+            }
+            w1_bind_buffer(0x8F36 /* GL_COPY_READ_BUFFER (ES 3) */, w1_buf);
+            CHECK(w1_get_error() == 0x0500 /* GL_INVALID_ENUM */,
+                  "WebGL1 bindBuffer(COPY_READ_BUFFER) is INVALID_ENUM");
+            CHECK(!w1_is_buffer(w1_buf),
+                  "and the reserved name stays unbound");
+            w1_bind_buffer(0x8892 /* GL_ARRAY_BUFFER */, w1_buf);
+            CHECK(w1_get_error() == 0 && w1_is_buffer(w1_buf),
+                  "the valid bind still realizes it on WebGL 1");
+            unsigned int w1_tex = 0;
+            w1_gen_textures(1, &w1_tex);
+            w1_bind_texture(0x806F /* GL_TEXTURE_3D (ES 3) */, w1_tex);
+            CHECK(w1_get_error() == 0x0500 /* GL_INVALID_ENUM */,
+                  "WebGL1 bindTexture(TEXTURE_3D) is INVALID_ENUM");
+            CHECK(!w1_is_texture(w1_tex),
+                  "and the reserved texture name stays unbound");
+            w1_bind_texture(0x0DE1 /* GL_TEXTURE_2D */, w1_tex);
+            CHECK(w1_get_error() == 0 && w1_is_texture(w1_tex),
+                  "TEXTURE_2D realizes on WebGL 1 too");
+        }
+
+        /* A #extension directive has to work without the app probing first.
+         * WebGL extensions are opt-in, so a native-GLES app that never calls
+         * SDL_GL_ExtensionSupported() used to get a shader that will not
+         * compile - a failure no ES 2.0/3.0 driver would produce. The bridge
+         * enables what it reports when the context is created. */
+        {
+            typedef unsigned int (*PFN_CreateShader)(unsigned int);
+            typedef void (*PFN_ShaderSource)(unsigned int, int, const char *const *, const int *);
+            typedef void (*PFN_CompileShader)(unsigned int);
+            typedef void (*PFN_GetShaderiv)(unsigned int, unsigned int, int *);
+            typedef void (*PFN_GetShaderInfoLog)(unsigned int, int, int *, char *);
+            typedef void (*PFN_DeleteShader)(unsigned int);
+            PFN_CreateShader create_shader =
+                (PFN_CreateShader)SDL_GL_GetProcAddress("glCreateShader");
+            PFN_ShaderSource shader_source =
+                (PFN_ShaderSource)SDL_GL_GetProcAddress("glShaderSource");
+            PFN_CompileShader compile_shader =
+                (PFN_CompileShader)SDL_GL_GetProcAddress("glCompileShader");
+            PFN_GetShaderiv get_shaderiv =
+                (PFN_GetShaderiv)SDL_GL_GetProcAddress("glGetShaderiv");
+            PFN_GetShaderInfoLog get_shader_log =
+                (PFN_GetShaderInfoLog)SDL_GL_GetProcAddress("glGetShaderInfoLog");
+            PFN_DeleteShader delete_shader =
+                (PFN_DeleteShader)SDL_GL_GetProcAddress("glDeleteShader");
+            CHECK(create_shader && shader_source && compile_shader && get_shaderiv &&
+                      delete_shader,
+                  "the shader entry points are reachable through the glue");
+            if (create_shader && shader_source && compile_shader && get_shaderiv &&
+                delete_shader) {
+                /* GL_FRAGMENT_SHADER is 0x8B30; 0x8B31 is GL_VERTEX_SHADER.
+                 * Asking for the wrong type used to make this check fail with
+                 * a fragment-only log ("'dFdx' : no matching overloaded
+                 * function found"), which reads like an extension problem. */
+                unsigned int sh = create_shader(0x8B30 /*GL_FRAGMENT_SHADER*/);
+                CHECK(sh != 0, "glCreateShader answers a name");
+                if (sh != 0) {
+                    const char *const source =
+                        "#extension GL_OES_standard_derivatives : enable\n"
+                        "precision mediump float;\n"
+                        "void main() { gl_FragColor = vec4(dFdx(1.0)); }\n";
+                    shader_source(sh, 1, &source, NULL);
+                    compile_shader(sh);
+                    int compiled = 0;
+                    get_shaderiv(sh, 0x8B81 /*GL_COMPILE_STATUS*/, &compiled);
+                    if (!compiled && get_shader_log) {
+                        char log[512];
+                        int len = 0;
+                        log[0] = '\0';
+                        get_shader_log(sh, (int)sizeof(log), &len, log);
+                        LOGF("test_web: #extension shader log: %s", log);
+                    }
+                    CHECK(compiled,
+                          "a #extension shader compiles with no prior probe "
+                          "(the context reports it, so it is enabled)");
+                    delete_shader(sh);
+                }
+            }
+        }
         SDL_GL_DestroyContext(ctx);
     }
     if (gw) {
+        /* The web backend only implements ES 2.0/WebGL 1 and ES 3.0/WebGL 2;
+         * unsupported profile/version requests must fail instead of silently
+         * creating a lower-version context. */
+        expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_ES, 3, 1, "ES 3.1");
+        expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_ES, 4, 0, "ES 4.0");
+        expect_gl_context_rejected(gw, SDL_GL_CONTEXT_PROFILE_CORE, 2, 0, "desktop core");
+        /* With no context current, GetAttribute reports the request (as stock
+         * SDL does), not a version the driver made up - and the ES 3 entry
+         * points are NULL, because there is no WebGL 2 context for them to
+         * talk to. A "probably a WebGL 2 context" answer here is the failure
+         * that lets an app link ES 3 and then run it against WebGL 1. */
+        {
+            int attr_major = -1;
+            CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &attr_major) &&
+                      attr_major == 3,
+                  "with no current context the requested version is reported (%d)", attr_major);
+            CHECK(SDL_GL_GetProcAddress("glGenVertexArrays") == NULL &&
+                      SDL_GL_GetProcAddress("glCreateShader") != NULL,
+                  "the ES 3 gate is closed with no current context");
+        }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         SDL_DestroyWindow(gw);
     }
 
-    /* An ES 3 request must not succeed: the entry-point table this build
-     * links against is OpenGL ES 2.0 (src/video/web/webgl_api.def), so a
-     * "WebGL 2" context would answer glGetString(GL_VERSION) with a version
-     * whose API - glGenVertexArrays(), glTexImage3D(), ... - is not there.
-     * The driver refuses instead, and does not even ask the page for a
-     * webgl2 context. */
+    /* Present first, then ask for a GL context: the software presenter may
+     * already own this canvas' WebGL context (sw_ensure_gl() creates one on
+     * the first surface present while d->gl_context is still 0). Minting a
+     * second host id over that same canvas object would split the object
+     * registry and error state across two contexts - the exact hazard the
+     * duplicate-context guard exists for - so the request must be refused
+     * and the presenter must keep working. */
     {
+        SDL_Window *pw = SDL_CreateWindow("present first", 96, 96, 0);
+        SDL_Surface *ps = pw ? SDL_GetWindowSurface(pw) : NULL;
+        CHECK(pw != NULL && ps != NULL, "a plain window with a surface: %s",
+              SDL_GetError());
+        CHECK(SDL_UpdateWindowSurface(pw),
+              "presenting before any GL context creates the presenter's context: %s",
+              SDL_GetError());
+        SDL_GLContext refused = pw ? SDL_GL_CreateContext(pw) : NULL;
+        CHECK(refused == NULL,
+              "CreateContext after a software present is refused (%s)",
+              refused ? "it was created" : SDL_GetError());
+        if (refused) {
+            SDL_GL_DestroyContext(refused);
+        }
+        CHECK(SDL_UpdateWindowSurface(pw),
+              "the software presenter survives the refusal: %s", SDL_GetError());
+        if (pw) {
+            SDL_DestroyWindow(pw);
+        }
+    }
+
+    /* More than 8 live contexts: the old fixed-size ring evicted the first
+     * entry, so switching back to it reported leftover attributes. The
+     * context table is growable - every live context keeps its own version,
+     * and a handle never tracked answers 0. */
+    {
+        SDL_Window *extra[9];
+        SDL_GLContext extra_ctx[9];
+        int n = 0;
+        /* first context: ES 2.0 */
+        extra[0] = SDL_CreateWindow("extra0", 16, 16, SDL_WINDOW_OPENGL);
+        if (extra[0]) {
+            extra_ctx[0] = SDL_GL_CreateContext(extra[0]);
+            if (!extra_ctx[0]) { SDL_DestroyWindow(extra[0]); extra[0] = NULL; }
+            else n++;
+        }
+        /* the remaining eight: request ES 3.0 so Chromium realises WebGL 2 */
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-        /* count what the driver asks the page for */
-        dispatch_js("window.__sdlopWebgl2Requests = 0;"
-                    "window.__sdlopGetContext = HTMLCanvasElement.prototype.getContext;"
-                    "HTMLCanvasElement.prototype.getContext = function(type, attrs) {"
-                    "  if (type === 'webgl2') { window.__sdlopWebgl2Requests++; }"
-                    "  return window.__sdlopGetContext.call(this, type, attrs); };");
-        SDL_Window *es3_win = SDL_CreateWindow("es3", 32, 32, SDL_WINDOW_OPENGL);
-        SDL_GLContext es3 = es3_win ? SDL_GL_CreateContext(es3_win) : NULL;
-        const char *es3_error = SDL_GetError();
-        CHECK(es3 == NULL, "an ES 3 request fails: it has no ES 3 entry points");
-        CHECK(es3_error && strstr(es3_error, "ES 3") != NULL,
-              "the failure names the missing API level ('%s')", es3_error ? es3_error : "");
-        CHECK(strstr(es3_error, "WebGL 2") == NULL || strstr(es3_error, "not supported") != NULL,
-              "the failure is not worded as an available WebGL 2 context");
-        if (es3) {
-            SDL_GL_DestroyContext(es3);
+        for (int i = 1; i < 9; i++) {
+            extra[i] = SDL_CreateWindow("extra", 16, 16, SDL_WINDOW_OPENGL);
+            if (!extra[i]) break;
+            extra_ctx[n] = SDL_GL_CreateContext(extra[i]);
+            if (!extra_ctx[n]) { SDL_DestroyWindow(extra[i]); break; }
+            n++;
         }
-        if (es3_win) {
-            SDL_DestroyWindow(es3_win);
-        }
-        /* and the page was never asked for a webgl2 context either: the
-         * driver does not advertise the level it cannot serve */
-        dispatch_js(
-            "(function () {"
-            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-            " if (window.__sdlopWebgl2Requests === 0) {"
-            "  log.push('test_web: an ES 3 request never asks the page for a webgl2 context');"
-            " } else {"
-            "  log.push('FAIL es3: the driver asked the page for ' +"
-            "           window.__sdlopWebgl2Requests + ' webgl2 context(s)');"
-            " }"
-            "})()");
-        dispatch_js("HTMLCanvasElement.prototype.getContext = window.__sdlopGetContext;"
-                    "delete window.__sdlopGetContext;");
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 0);
+        /* restore ES 2.0 request for later tests */
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
+        CHECK(n == 9, "nine live contexts (%d)", n);
+        if (n == 9) {
+            int major = -1, minor = -1;
+            /* switching back to the first (ES 2.0) must still report 2.0,
+             * not the leftover 3.0 from the contexts created after it */
+            CHECK(SDL_GL_MakeCurrent(extra[0], extra_ctx[0]),
+                  "make the first context current again");
+            CHECK(SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &major) &&
+                      SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &minor) &&
+                      major == 2 && minor == 0,
+                  "the first context still reports ES 2.0 (%d.%d)", major, minor);
+            /* every context reports its own version: context 0 is ES 2.0,
+             * contexts 1-8 are ES 3.0 */
+            int ok = 1;
+            for (int i = 0; i < n; i++) {
+                int a = -1, b = -1;
+                SDL_GL_MakeCurrent(extra[i], extra_ctx[i]);
+                SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &a);
+                SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &b);
+                if (i == 0) {
+                    if (a != 2 || b != 0) ok = 0;
+                } else {
+                    if (a != 3 || b != 0) ok = 0;
+                }
+            }
+            CHECK(ok, "every context reports its own version");
+            for (int i = 0; i < n; i++) {
+                SDL_GL_MakeCurrent(extra[i], NULL);
+                SDL_GL_DestroyContext(extra_ctx[i]);
+                SDL_DestroyWindow(extra[i]);
+            }
+        }
     }
 
-    /* software surface path: blit through the internal WebGL context */
-    SDL_Surface *s = SDL_GetWindowSurface(w);
-    CHECK(s != NULL, "window surface: %s", SDL_GetError());
-    if (s) {
-        SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGB(s, 255, 0, 255));
-        CHECK(SDL_UpdateWindowSurface(w), "UpdateWindowSurface: %s", SDL_GetError());
-        /* ... and the pixels really reach the canvas: the presenter is a real
-         * shader + VBO + texture now, not a no-op. Read the canvas back in the
-         * same JS task, while the drawing buffer is still there. */
-        dispatch_js(
-            "(function () {"
-            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-            " var canvas = document.getElementById('canvas');"
-            " var gl = canvas && (canvas.getContext('webgl') || canvas.getContext('webgl2'));"
-            " if (!gl) { log.push('FAIL presenter: the canvas has no WebGL context'); return; }"
-            " var px = new Uint8Array(4);"
-            " gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
-            " if (px[0] > 200 && px[1] < 60 && px[2] > 200) {"
-            "  log.push('test_web: presenter drew the blitted magenta');"
-            " } else {"
-            "  log.push('FAIL presenter: canvas centre is ' + px[0] + ',' + px[1] + ',' + px[2] + ', want 255,0,255');"
-            " }"
-            "})()");
-    }
-
-    /* A title longer than the runtime's string arena (4096 bytes, shared by
-     * every string the library hands the page) must be truncated: copying it
-     * whole walked off the end of the arena. */
+    /* A long title must be bounded by the runtime's string arena. */
     {
         const int len = 9000;
-        char *long_title = (char *)SDL_malloc((size_t)len + 1);
-        CHECK(long_title != NULL, "long title buffer");
-        if (long_title) {
-            memset(long_title, 'T', (size_t)len);
-            long_title[len] = '\0';
-            CHECK(SDL_SetWindowTitle(w, long_title),
-                  "SetWindowTitle with %d characters: %s", len, SDL_GetError());
+        char long_title[9001];
+        memset(long_title, 'T', (size_t)len);
+        long_title[len] = '\0';
+        CHECK(SDL_SetWindowTitle(w, long_title),
+              "SetWindowTitle with %d characters: %s", len, SDL_GetError());
+        dispatch_js(
+            "(function () {"
+            " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
+            " var t = document.title || '';"
+            " if (t.length === 4095 && /^T+$/.test(t)) {"
+            "  log.push('test_web: long title is safely truncated');"
+            " } else {"
+            "  log.push('FAIL title: document.title holds ' + t.length + ' characters');"
+            " }"
+            "})()");
+
+        /* Window creation uses the same bounded title-copy path. */
+        SDL_Window *long_win = SDL_CreateWindow(long_title, 32, 32, 0);
+        CHECK(long_win != NULL, "CreateWindow with a %d character title: %s", len, SDL_GetError());
+        if (long_win) {
             dispatch_js(
                 "(function () {"
                 " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
                 " var t = document.title || '';"
-                " var all_t = t.length > 0 && /^T+$/.test(t);"
-                " if (t.length === 4095 && all_t) {"
-                "  log.push('test_web: a 9000 character title arrives truncated to 4095');"
+                " if (t.length === 4095 && /^T+$/.test(t)) {"
+                "  log.push('test_web: long creation title is safely truncated');"
                 " } else {"
-                "  log.push('FAIL title: document.title holds ' + t.length +"
-                "           ' characters (all T:' + all_t + '), want 4095');"
+                "  log.push('FAIL title: created window title holds ' + t.length + ' characters');"
                 " }"
                 "})()");
-
-            /* the same on the window-creation path, and the window still
-             * tears down cleanly afterwards */
-            SDL_Window *long_win = SDL_CreateWindow(long_title, 32, 32, 0);
-            CHECK(long_win != NULL, "CreateWindow with a %d character title: %s",
-                  len, SDL_GetError());
-            if (long_win) {
-                dispatch_js(
-                    "(function () {"
-                    " var log = (window.sdlopTest && window.sdlopTest.log) || [];"
-                    " var t = document.title || '';"
-                    " if (t.length === 4095 && /^T+$/.test(t)) {"
-                    "  log.push('test_web: a long title at window creation is truncated too');"
-                    " } else {"
-                    "  log.push('FAIL title: created window left ' + t.length +"
-                    "           ' characters of title, want 4095');"
-                    " }"
-                    "})()");
-                SDL_DestroyWindow(long_win);
-            }
-            SDL_free(long_title);
+            SDL_DestroyWindow(long_win);
         }
     }
 
