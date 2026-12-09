@@ -66,12 +66,13 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/apt-ensure
         with:
+          # ccache is not a build dependency, it is what makes the object
+          # cache below worth having: without it CMake logs "Compiler cache:
+          # none found", every job recompiles from zero and the cache step
+          # finds no ~/.cache/ccache to save. Kept outside the `packages: >-`
+          # block: a comment inside it is folded into the package list and apt
+          # is asked to install the words (run 48322034275 did exactly that).
           packages: >-
-            # ccache is not a build dependency, it is what makes the object
-            # cache below worth having: without it CMake logs
-            # "Compiler cache: none found" and every job recompiles from zero,
-            # while the cache step warns that ~/.cache/ccache does not exist
-            # and saves nothing.
             cmake ninja-build pkgconf ccache
             libwayland-dev libwayland-bin wayland-protocols
             libxkbcommon-dev libxkbcommon-x11-dev
