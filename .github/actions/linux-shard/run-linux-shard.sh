@@ -104,10 +104,11 @@ cd "$BUILD_DIR" || exit 1
 # that need a particular server, and a rename should be seen in the diff. The
 # rest is derived, so nothing can fall between the shards.
 if [ "$SHARD" = other ]; then
-  ctest --show-only=json-v1 > /tmp/all-linux.json
-  TESTS=$(python3 - <<'PYEOF'
-import json, re
-names = sorted(t['name'] for t in json.load(open('/tmp/all-linux.json'))['tests'])
+  REGISTRY="/tmp/ctest-$SHARD.json"
+  ctest --show-only=json-v1 > "$REGISTRY"
+  TESTS=$(python3 - "$REGISTRY" <<'PYEOF'
+import json, re, sys
+names = sorted(t['name'] for t in json.load(open(sys.argv[1]))['tests'])
 keep = [n for n in names
         if not re.match(r'^(test_x11|test_window_api_x11|test_glx)', n)
         and not n.startswith('test_wayland')]
@@ -119,10 +120,11 @@ fi
 # Both directions, like the Windows shards: a name the build does not have must
 # fail loudly (a typo would silently drop a test), and the shard's own count is
 # printed so a shrinking suite is visible in the log.
-ctest --show-only=json-v1 > /tmp/all-linux.json
-python3 - "$TESTS" "$SHARD" <<'PYEOF'
+REGISTRY="/tmp/ctest-$SHARD.json"
+ctest --show-only=json-v1 > "$REGISTRY"
+python3 - "$TESTS" "$SHARD" "$REGISTRY" <<'PYEOF'
 import json, sys
-names = {t['name'] for t in json.load(open('/tmp/all-linux.json'))['tests']}
+names = {t['name'] for t in json.load(open(sys.argv[3]))['tests']}
 mine = set(sys.argv[1].split())
 unknown = sorted(mine - names)
 if unknown:
