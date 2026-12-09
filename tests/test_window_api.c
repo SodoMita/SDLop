@@ -48,6 +48,24 @@ static bool is_wayland = false;
         }                                                                            \
     } while (0)
 
+/* Same idea, but the split is by what the compositor advertises rather than by
+ * platform. Client-side decoration, alpha-modifier and tablet protocols are
+ * optional under Wayland: whether a request is supported depends on which of
+ * them the running compositor implements, so asserting one fixed answer makes
+ * the test a statement about the compositor, not about SDLop. It accepted
+ * either answer before only because no run ever had a Wayland display (both
+ * Wayland runs skipped on every CI row); with a real compositor under them,
+ * sway supports alpha-modifier and weston does not, so both cases must pass. */
+#define CHECK_UNSUPPORTED_OR_OK(expr, readback_ok, ...)                              \
+    do {                                                                             \
+        bool r_ = (expr);                                                            \
+        if (!r_) {                                                                   \
+            CHECK(strstr(SDL_GetError(), "not supported"), __VA_ARGS__);             \
+        } else {                                                                     \
+            CHECK(readback_ok, __VA_ARGS__);                                         \
+        }                                                                            \
+    } while (0)
+
 /* ------------------------------------------------------------------ */
 /* X11 observer                                                        */
 /* ------------------------------------------------------------------ */
@@ -266,8 +284,16 @@ static void test_state(SDL_Window *w)
         CHECK(SDL_GetWindowFlags(w) & SDL_WINDOW_ALWAYS_ON_TOP, "on-top flag");
     }
 
-    CHECK_OR_UNSUPPORTED(SDL_SetWindowOpacity(w, 0.5f), "opacity: %s", SDL_GetError());
-    if (!is_wayland) {
+    /* With alpha-modifier the compositor can fade the surface and the set
+     * succeeds; without it SDL must say so and must NOT have changed the
+     * value. Either outcome is correct, half-applying it is not. */
+    if (is_wayland) {
+        CHECK_UNSUPPORTED_OR_OK(SDL_SetWindowOpacity(w, 0.5f),
+                                SDL_fabsf(SDL_GetWindowOpacity(w) - 0.5f) < 0.01f,
+                                "opacity: %s (opacity is %f)", SDL_GetError(),
+                                SDL_GetWindowOpacity(w));
+    } else {
+        CHECK(SDL_SetWindowOpacity(w, 0.5f), "opacity: %s", SDL_GetError());
         CHECK(SDL_fabsf(SDL_GetWindowOpacity(w) - 0.5f) < 0.01f, "opacity readback %f", SDL_GetWindowOpacity(w));
     }
 

@@ -14,7 +14,7 @@
 #   x11     28 tests,  27.3 s  -> its own Xvfb (and openbox when the row asks
 #                                for a window manager), nothing else running on
 #                                it, so input injection and focus are stable
-#   wayland 31 tests,  26.9 s  -> its own weston; no X server at all, so a
+#   wayland 33 tests,  27.3 s  -> its own sway; no X server at all, so a
 #                                test that unexpectedly falls back to X11 fails
 #                                instead of quietly passing on the wrong driver
 #   other   52 tests,   9.4 s  -> no server needed: export/layout/ABI gates,
@@ -74,21 +74,52 @@ case "$SHARD" in
            test_wayland_pinch_off test_wayland_pinch_v1 test_wayland_pinch_v3
            test_wayland_resize test_wayland_textinput test_wayland_toplevel_all
            test_wayland_toplevel_none test_wayland_warp_hint test_wayland_warp_warp
-           test_wayland_wheel_v4 test_wayland_wheel_v7 test_wayland_wheel_v9"
+           test_wayland_wheel_v4 test_wayland_wheel_v7 test_wayland_wheel_v9
+           test_window_api_wayland test_egl_api_wayland"
     SOCKET="${SDLOP_WAYLAND_SOCKET:-ci-wayland}"
-    # headless backend: renders with pixman, no GPU, no X.
-    weston --backend=headless-backend.so --socket="$SOCKET" \
-           --width=1280 --height=720 --idle-time=0 &
+    # sway, not weston, and the reason is package weight rather than speed.
+    #
+    # Only ONE test in this shard needs a compositor at all: test_wayland.
+    # The other 30 spawn their own mini_compositor (checked, not assumed -
+    # tests/test_wayland.c is the only source in the set with no
+    # mini_compositor in it), so the server here exists for that one test.
+    #
+    # weston costs 116 packages, 44 of them a media stack that wayland testing
+    # never touches: libavcodec/libavfilter/libavformat, gstreamer,
+    # pipewire, x264/x265, flite, libplacebo. sway costs 25 packages and none
+    # of that. Round 18 measured the two on these tests: weston median
+    # 13447 ms, sway 13452 ms - a tie, so switching costs nothing in time and
+    # removes ~90 packages from the install.
+    #
+    # sway is headless here: WLR_BACKENDS=headless, pixman renderer, no GPU,
+    # no X, no Xwayland. The config is generated rather than shipped because
+    # it is two lines.
+    SWAY_CONF="$(mktemp)"
+    printf 'output HEADLESS-1 resolution 1280x720\n' > "$SWAY_CONF"
+    # sway has no --socket flag and ignores WAYLAND_DISPLAY for the name: it
+    # always creates wayland-<n> in XDG_RUNTIME_DIR, picking the first free n.
+    # So take the name from what actually appeared instead of asking for one -
+    # XDG_RUNTIME_DIR is this shard's own (mktemp'd per run by ci.yml), so the
+    # only sockets in it are sway's own.
+    WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+      sway --config "$SWAY_CONF" >/dev/null 2>&1 &
+    SOCKET=""
+    for _ in $(seq 200); do
+      SOCKET="$(cd "$XDG_RUNTIME_DIR" 2>/dev/null && ls wayland-* 2>/dev/null | grep -v '\.lock$' | head -1)"
+      [ -n "$SOCKET" ] && [ -S "$XDG_RUNTIME_DIR/$SOCKET" ] && break
+      sleep 0.1
+    done
+    [ -n "$SOCKET" ] && [ -S "$XDG_RUNTIME_DIR/$SOCKET" ] \
+      || { echo "::error::sway did not start"; exit 1; }
     export WAYLAND_DISPLAY="$SOCKET"
-    for _ in $(seq 200); do [ -S "$XDG_RUNTIME_DIR/$SOCKET" ] && break; sleep 0.1; done
-    [ -S "$XDG_RUNTIME_DIR/$SOCKET" ] || { echo "::error::weston did not start"; exit 1; }
+    echo "wayland: sway is up on $SOCKET"
     ;;
   other)
     # No hard-coded list here: "everything that is not X11 or Wayland" is
     # computed from ctest's own registry below. A new portable test therefore
     # lands in this shard automatically instead of running in no shard at all -
     # which is what a static list quietly does.
-    # Deliberately no X server and no weston here: these tests must not need
+    # Deliberately no X server and no compositor here: these tests must not need
     # one. If one of them starts requiring a display, that is a regression this
     # shard is well placed to catch.
     ;;
@@ -109,9 +140,12 @@ if [ "$SHARD" = other ]; then
   TESTS=$(python3 - "$REGISTRY" <<'PYEOF'
 import json, re, sys
 names = sorted(t['name'] for t in json.load(open(sys.argv[1]))['tests'])
+# Test names that belong to the wayland shard, which owns the compositor:
+# the wayland_* set plus the two *_wayland runs that need a live display.
 keep = [n for n in names
         if not re.match(r'^(test_x11|test_window_api_x11|test_glx)', n)
-        and not n.startswith('test_wayland')]
+        and not n.startswith('test_wayland')
+        and n not in ('test_window_api_wayland', 'test_egl_api_wayland')]
 print(' '.join(keep))
 PYEOF
 )

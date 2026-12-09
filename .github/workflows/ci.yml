@@ -65,6 +65,15 @@ jobs:
           restore-keys: |
             debs-${{ matrix.wm }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-
 
+      # Only the rows that start a window manager install one. `no WM` is a
+      # bare Xvfb on purpose; giving it openbox would install 26 packages,
+      # ghostscript and fonts among them, to start nothing.
+      - name: Install window manager (${{ matrix.wm }})
+        if: matrix.wm != 'no WM'
+        uses: ./.github/actions/apt-ensure
+        with:
+          packages: openbox
+
       - name: Install dependencies
         uses: ./.github/actions/apt-ensure
         with:
@@ -74,6 +83,11 @@ jobs:
           # finds no ~/.cache/ccache to save. Kept outside the `packages: >-`
           # block: a comment inside it is folded into the package list and apt
           # is asked to install the words (run 48322034275 did exactly that).
+          #
+          # xauth is gone: Xvfb is started without -auth and nothing in the
+          # tree calls xauth, so it was pure weight. openbox is no longer here
+          # at all - it is installed by the rows whose matrix.wm asks for it,
+          # see the step below, because only those two rows start it.
           packages: >-
             cmake ninja-build pkgconf ccache
             libwayland-dev libwayland-bin wayland-protocols
@@ -83,8 +97,8 @@ jobs:
             libxcb1-dev libxcb-shm0-dev libxcb-xkb-dev libxcb-xinput-dev
             libxcb-randr0-dev libxcb-render0-dev libxcb-xfixes0-dev libxcb-sync-dev libxcb-shape0-dev libxcb-xtest0-dev libx11-6 libxcb-imdkit-dev
             xkb-data libx11-data x11-xkb-utils
-            xvfb xauth openbox
-            weston
+            xvfb
+            sway
 
       # The reference library is a fixed upstream tag built with a fixed option
       # list, so it is identical on every run - 43 s of clone+configure+build
@@ -168,14 +182,14 @@ jobs:
           fi
 
       # Three shards, each with the display server its tests actually need.
-      # The old single step ran everything on one Xvfb + one headless weston,
+      # The old single step ran everything on one Xvfb + one headless compositor,
       # so the 22 RUN_SERIAL X11 tests (they inject input and own EWMH state)
       # had to run one at a time: 63.6 s of test time took 37 s of wall clock.
       #
       #   x11     its own Xvfb, plus openbox only on the row that asks for a
       #           window manager - input injection and focus are stable there
       #           because nothing else shares the display
-      #   wayland its own weston and NO X server, so a test that falls back to
+      #   wayland its own sway and NO X server, so a test that falls back to
       #           X11 by mistake fails instead of passing on the wrong driver
       #   other   no server at all: the export/layout/ABI gates, fbdev, kmsdrm
       #           and the dummy driver. 60 of the 119 tests, 3.7 s.
@@ -186,7 +200,7 @@ jobs:
       # running CONCURRENTLY. Sequencing them in one shell was the first
       # attempt and gained nothing: 32.7 + 7.6 + 2.4 s back to back is the same
       # wall clock as before. Started together they overlap, because each has
-      # its own Xvfb/weston and its own XDG_RUNTIME_DIR.
+      # its own Xvfb/compositor and its own XDG_RUNTIME_DIR.
       #
       # Measured on this tree, SDLOP_TEST_STRICT=1, two cores:
       #   sequential 46 s -> parallel 28 s, all three green
@@ -195,7 +209,7 @@ jobs:
       #   x11     its own Xvfb, plus openbox only on the row that asks for a
       #           window manager: input injection and EWMH state are stable
       #           because nothing else shares that display
-      #   wayland its own weston and NO X server, so a test that falls back to
+      #   wayland its own sway and NO X server, so a test that falls back to
       #           X11 by mistake fails instead of passing on the wrong driver
       #   other   no server: export/layout/ABI gates, fbdev, kmsdrm, dummy
       - name: Test (Xvfb, ${{ matrix.wm }})
