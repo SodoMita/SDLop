@@ -396,15 +396,24 @@ jobs:
           # list here is how the first attempt failed - four _shared names that
           # do not exist in this build.
           case "$SDLOP_SHARD" in
+            # gl and vulkan must stay in the same shard, gl first: Wine
+            # initialises its Vulkan (winevulkan) on the back of a live GL
+            # context in the prefix. In every green run they ran back to back
+            # (Start 22 gl, Start 23 vulkan) and vulkan passed in 3.3 s; the
+            # first sharded run put them in different jobs and vulkan died with
+            # "Subprocess killed" after 5.2 s - a Wine-side sync/crash, not an
+            # assertion, which is why the log shows no output from the test.
+            # ctest -j does not reorder inside a shard, so listing gl before
+            # vulkan is what preserves the working order.
             1) TESTS="test_win32_clipboard test_win32_dnd_exposed
-                      test_win32_fileops test_win32_gl test_win32_raw_coexist
+                      test_win32_fileops test_win32_gl test_win32_vulkan
+                      test_win32_raw_coexist
                       test_win32_raw_input_events test_win32_raw_keyboard
                       test_win32_shape" ;;
             2) TESTS="api_subset_check options_check test_hidraw_ps
                       test_quick_suite test_win32_cursor test_win32_hittest
                       test_win32_raw_keyboard_e2e test_win32_scancodes
-                      test_win32_vulkan test_win32_windowmgmt
-                      test_win32_windowsize" ;;
+                      test_win32_windowmgmt test_win32_windowsize" ;;
             3) TESTS="api_exports_check test_core test_main_callbacks
                       test_win32_attention test_win32_close test_win32_icc
                       test_win32_keycodes test_win32_raw_input
