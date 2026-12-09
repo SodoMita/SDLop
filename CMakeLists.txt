@@ -1699,6 +1699,40 @@ if(NOT MSVC AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
   add_link_options(-fno-lto)
 endif()
 
+# The same hole existed for MSVC and was missed for a whole round: /GL and
+# /LTCG are added directory-wide by sdlop_enable_lto(), so every test compiled
+# with /GL and linked with /LTCG too. /LTCG reads the library's IL and
+# re-optimises it in every one of the 49 test links - measured on the CI runner,
+# 93 s of a 106 s MSVC Release+LTO build was linking, 21.4 s of it just
+# SDLop.dll and 11.6 s the static archive; the tests themselves were 1-3 s each
+# and one was 11.9 s.
+#
+# /GL- and /LTCG- on the test side is the MSVC equivalent of -fno-lto: compile
+# the test plainly and tell the linker not to run whole-program optimisation
+# for that link. The library still gets its own /GL + /LTCG at its link step, so
+# what ships is unchanged - only the test links stop re-optimising it.
+#
+# Removed per-directory with the "remove" form rather than adding a negative
+# flag: MSVC has no /GL- , and removing the option is what CMake documents for
+# exactly this.
+if(MSVC AND SDLOP_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+  # Only /GL and /LTCG are removed - not the whole list. Clearing the directory
+  # properties outright would also drop anything else a parent or a toolchain
+  # file put there, which is the sort of silent loss this file keeps having to
+  # be fixed for.
+  get_directory_property(_sdlop_compile_opts COMPILE_OPTIONS)
+  if(_sdlop_compile_opts)
+    list(REMOVE_ITEM _sdlop_compile_opts /GL)
+    set_property(DIRECTORY PROPERTY COMPILE_OPTIONS "${_sdlop_compile_opts}")
+  endif()
+  get_directory_property(_sdlop_link_opts LINK_OPTIONS)
+  if(_sdlop_link_opts)
+    list(REMOVE_ITEM _sdlop_link_opts /LTCG)
+    set_property(DIRECTORY PROPERTY LINK_OPTIONS "${_sdlop_link_opts}")
+  endif()
+  message(STATUS "SDLop: tests and examples built without /GL + /LTCG")
+endif()
+
 if(SDLop_BUILD_TESTS)
   enable_testing()
   # Portable tests build and pass on every platform SDLop targets. The rest
