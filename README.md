@@ -369,13 +369,20 @@ Every CI run publishes the libraries it built as downloadable artifacts - no
 build required, no toolchain to install. Open the run (Actions -> CI -> the run
 for your commit), scroll to **Artifacts**, and download the one you want:
 
+Every name starts with the platform and its architecture, then the
+configuration. The windows artifacts end in `-shard-a`, `-shard-b` or
+`-shard-c`: that is a split of the *test run*, not a different build - all
+three shards produce identical binaries, and the suffix exists only so three
+artifacts can coexist.
+
 | artifact | static library | shared library |
 |---|---|---|
 | `SDLop-linux-Release-LTO` | `libsdlop.a` | `libSDLop.so` |
 | `SDLop-linux-Release` / `-Debug` | `libsdlop.a` | `libSDLop.so` |
-| `SDLop-windows-Release-LTO` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
-| `SDLop-msvc-Release` / `-Debug` / `-Release-LTO` | `sdlop.lib` | `SDLop.dll` + `SDLop_import.lib` (MSVC) |
-| `SDLop-web-Release` / `-Debug` / `-Release-LTO` | `libsdlop.a` (wasm32-wasi) | - (wasm is static only) |
+| `SDLop-windows-x86_64-Release-LTO-shard-{a,b,c}` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
+| `SDLop-windows-x86_64-Debug-shard-{a,b,c}` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
+| `SDLop-windows-x86_64-msvc-Release` / `-Debug` / `-Release-LTO` | `sdlop.lib` | `SDLop.dll` + `SDLop_import.lib` (MSVC) |
+| `SDLop-web-wasm32-Release` / `-Debug` / `-Release-LTO` | `libsdlop.a` (wasm32-wasi) | - (wasm is static only) |
 
 Each zip is a drop-in tree:
 

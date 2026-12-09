@@ -654,7 +654,7 @@ jobs:
   # Debug ignores SDLOP_LTO and says so.
   # ---------------------------------------------------------------------------
   msvc:
-    name: MSVC ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
+    name: windows-x86_64 MSVC ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
@@ -730,10 +730,11 @@ jobs:
       - name: Package the libraries
         uses: ./.github/actions/package-artifacts
         with:
-          label: msvc-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          label: windows-x86_64-msvc-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           extra: |
             build type: ${{ matrix.build_type }}
             LTO:        ${{ matrix.lto }} (/GL + /LTCG)
+            platform:   windows (x86_64)
             toolchain:  MSVC (cl.exe from the runner's Visual Studio)
             note:       SDLop.dll ships next to SDLop_import.lib; the static
                         library is sdlop.lib. They cannot share a name, see
@@ -743,7 +744,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SDLop-msvc-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          name: SDLop-windows-x86_64-msvc-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           path: dist/
           retention-days: 30
           if-no-files-found: error
@@ -790,7 +791,10 @@ jobs:
       # zero jobs because of exactly this. $RUNNER_TEMP is /tmp on Linux
       # runners, so this is the same directory.
       SDLOP_DEB_DIR: /tmp/sdlop-debs
-    name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(' [shard {0}]', matrix.shard) || '' }}
+    # The arch comes first and the shard last, because the shard is a test
+    # split, not a variant of the product: "windows Debug [shard a]" read as if
+    # a/b/c were builds. They are not - all three run the same binaries.
+    name: ${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(', tests {0}/3', matrix.shard) || '' }}
     runs-on: ubuntu-24.04
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
     # not hypothetical: `windows Release` hung in the apt step on three separate
@@ -993,11 +997,11 @@ jobs:
       - name: Package the libraries
         uses: ./.github/actions/package-artifacts
         with:
-          label: ${{ matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          label: ${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           extra: |
             build type: ${{ matrix.build_type }}
             LTO:        ${{ matrix.lto }}
-            platform:   ${{ matrix.platform }}
+            platform:   ${{ matrix.platform == 'windows' && 'windows x86_64 (MinGW-w64)' || matrix.platform == 'web' && 'web wasm32' || 'linux x86_64' }}
             test link:  ${{ matrix.platform == 'web' && 'static (wasm has no shared library)' || 'both' }}
 
       - name: Upload the libraries
@@ -1007,7 +1011,11 @@ jobs:
           # Built once per shard (the build step is not sharded), so the
           # artifact name has to be unique or two shards race for one name -
           # upload-artifact fails the second one outright.
-          name: SDLop-${{ matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
+          # Architecture, then configuration, then the shard. The shard stays
+          # last and stays in the name because all three shards build the same
+          # binaries and upload-artifact fails outright on a duplicate name -
+          # but it is now visibly a suffix, not part of the product.
+          name: SDLop-${{ matrix.platform == 'windows' && 'windows-x86_64' || matrix.platform == 'web' && 'web-wasm32' || matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}${{ matrix.shard && format('-shard-{0}', matrix.shard) || '' }}
           path: dist/
           # 30 days: long enough to fetch a binary for the commit a bug report
           # names, short enough not to accumulate. The default is 90.
