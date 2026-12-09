@@ -103,7 +103,7 @@ jobs:
           # change it. Hash-of-ci.yml meant every workflow edit threw away 37 MB
           # and rebuilt SDL three times (+294 s across the run). Bump 3.4.20 ->
           # 3.4.21 here when the reference moves.
-          key: sdl3-ref-${{ runner.os }}-3.4.20
+          key: sdl3-ref-${{ runner.os }}-3.4.20-${{ github.run_id }}-${{ github.job }}
           restore-keys: |
             sdl3-ref-${{ runner.os }}-3.4.20-
 
@@ -137,7 +137,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.wm }}-${{ matrix.sanitizers }}-${{ github.sha }}
+          key: ccache-${{ matrix.wm }}-${{ matrix.sanitizers }}-${{ github.run_id }}
           restore-keys: |
             ccache-${{ matrix.wm }}-${{ matrix.sanitizers }}-
 
@@ -316,7 +316,7 @@ jobs:
             /tmp/sdl3-ref-win
             /tmp/sdl3-ref-win-build
           # Same reasoning as sdl3-ref above: the tag is the only input.
-          key: sdl3-ref-win-3.4.20
+          key: sdl3-ref-win-3.4.20-${{ github.run_id }}-${{ github.job }}-${{ matrix.shard || 'x' }}
           restore-keys: |
             sdl3-ref-win-3.4.20-
 
@@ -346,7 +346,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-wine-${{ matrix.shard }}-${{ github.sha }}
+          key: ccache-wine-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: |
             ccache-wine-${{ matrix.shard }}-
 
@@ -901,7 +901,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.platform }}-${{ matrix.build_type }}-${{ matrix.lto }}-${{ github.sha }}
+          key: ccache-${{ matrix.platform }}-${{ matrix.build_type }}-${{ matrix.lto }}-${{ github.run_id }}-${{ matrix.shard || 'x' }}
           restore-keys: |
             ccache-${{ matrix.platform }}-${{ matrix.build_type }}-${{ matrix.lto }}-
 
