@@ -674,7 +674,7 @@ jobs:
   # NOTFOUND and only an LTO build noticed.
   # ---------------------------------------------------------------------------
   library-matrix:
-    name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}
+    name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(' [shard {0}]', matrix.shard) || '' }}
     runs-on: ubuntu-24.04
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
     # not hypothetical: `windows Release` hung in the apt step on three separate
@@ -694,9 +694,21 @@ jobs:
           - {platform: linux,   build_type: Debug,   lto: 'OFF'}
           - {platform: linux,   build_type: Release, lto: 'OFF'}
           - {platform: linux,   build_type: Release, lto: 'ON'}
-          - {platform: windows, build_type: Debug,   lto: 'OFF'}
-          - {platform: windows, build_type: Release, lto: 'OFF'}
-          - {platform: windows, build_type: Release, lto: 'ON'}
+          # The three Windows rows carry a shard number; linux and web do not.
+          # Only the Windows test step is sharded, because only it spends 172 s
+          # in ctest with 36 of its 42 tests RUN_SERIAL (see the Test step).
+          # Sharding linux here would be pointless - that job is already
+          # sharded by protocol in the `linux` job - and sharding web would
+          # triple a 4 s test step.
+          - {platform: windows, build_type: Debug,   lto: 'OFF', shard: 'a'}
+          - {platform: windows, build_type: Debug,   lto: 'OFF', shard: 'b'}
+          - {platform: windows, build_type: Debug,   lto: 'OFF', shard: 'c'}
+          - {platform: windows, build_type: Release, lto: 'OFF', shard: 'a'}
+          - {platform: windows, build_type: Release, lto: 'OFF', shard: 'b'}
+          - {platform: windows, build_type: Release, lto: 'OFF', shard: 'c'}
+          - {platform: windows, build_type: Release, lto: 'ON',  shard: 'a'}
+          - {platform: windows, build_type: Release, lto: 'ON',  shard: 'b'}
+          - {platform: windows, build_type: Release, lto: 'ON',  shard: 'c'}
           - {platform: web,     build_type: Debug,   lto: 'OFF'}
           - {platform: web,     build_type: Release, lto: 'OFF'}
           - {platform: web,     build_type: Release, lto: 'ON'}
@@ -874,7 +886,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SDLop-${{ matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          # Built once per shard (the build step is not sharded), so the
+          # artifact name has to be unique or two shards race for one name -
+          # upload-artifact fails the second one outright.
+          name: SDLop-${{ matrix.platform }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
           path: dist/
           # 30 days: long enough to fetch a binary for the commit a bug report
           # names, short enough not to accumulate. The default is 90.
@@ -885,47 +900,20 @@ jobs:
         run: |
           case "${{ matrix.platform }}" in
             windows)
-              # Mirrors the windows job step for step; each of these was a
-              # separate failure when rediscovered here.
-              export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
-              # Server-side synchronisation; see the windows job for why these
-              # are environment variables and not wine flags.
-              export WINEESYNC=1 WINEFSYNC=1
-              # Not under /tmp: root-owned on the runner and wine refuses a
-              # prefix whose parent it does not own.
-              export WINEPREFIX="$RUNNER_TEMP/wineprefix"
-              export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdgrt"
-              mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-              for d in /usr/lib/wine /usr/lib/x86_64-linux-gnu/wine /usr/libexec/wine; do
-                [ -d "$d" ] && export PATH="$d:$PATH"
-              done
-              # Display first, then the prefix - see the windows job for the
-              # 232 s that `wineserver -w` used to cost here.
-              Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp &
-              export DISPLAY=:99
-              for i in $(seq 100); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
-              s=$(date +%s)
-              wineboot -i || true
-              echo "wineboot took $(( $(date +%s) - s ))s"
-              # The PE loader looks in the executable's own directory first, so
-              # SDLop.dll and the MinGW runtime have to sit next to the tests.
-              # Without this every *_shared test fails with a loader error.
-              cp -v build/libSDLop.dll build/ 2>/dev/null || true
-              for dll in "$(x86_64-w64-mingw32-gcc -print-file-name=libgcc_s_seh-1.dll)" \
-                         /usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll \
-                         /usr/lib/gcc/x86_64-w64-mingw32/*/libwinpthread-1.dll; do
-                [ -f "$dll" ] && cp -v "$dll" build/ || true
-              done
-              export PATH="$PWD/build:$PATH"
-              # If configure did not pick up wine, ctest executes the .exe
-              # directly and every test reports a failure unrelated to the code.
-              if ! grep -q wine build/CTestTestfile.cmake; then
-                echo "::error title=no wine emulator::CTestTestfile.cmake has no wine command"
-                exit 1
-              fi
-              # Not serial: RUN_SERIAL keeps the input-injecting tests
-              # exclusive, and the rest were queuing behind them for nothing.
-              ctest --test-dir build --output-on-failure --timeout 180 -j"$(nproc)"
+              # One of three shards, each on its own X display and its own Wine
+              # prefix. This row spent 172 s of its 264 s in ctest with -j
+              # already on, because 36 of the 42 tests are RUN_SERIAL: they
+              # inject input or own global OS state, so on one desktop they can
+              # only run one at a time. Separate displays remove the shared
+              # desktop and the shards overlap instead.
+              #
+              # The build is NOT sharded - each shard builds the same tree (the
+              # ccache makes that cheap) and runs a third of the tests. The
+              # alternative, one build plus three test jobs, would need artifact
+              # upload/download between jobs and break SDLOP_TEST_LINK=both's
+              # rpath to the build directory.
+              WM=openbox SHARD_DIR=build DISPLAY_NUM=99 \
+                ./.github/actions/wine-shard/run-wine-shard.sh "${{ matrix.shard }}"
               ;;
             web)
               ctest --test-dir build --output-on-failure -E _browser --timeout 180
