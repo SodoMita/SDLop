@@ -127,6 +127,22 @@ jobs:
       #
       # Measured locally against this tree, with SDLOP_TEST_STRICT=1:
       #   x11 28/28 27.7 s, wayland 31/31 13.5 s, other 60/119 covered 3.7 s.
+      # Three shards, each with the display server its tests actually need,
+      # running CONCURRENTLY. Sequencing them in one shell was the first
+      # attempt and gained nothing: 32.7 + 7.6 + 2.4 s back to back is the same
+      # wall clock as before. Started together they overlap, because each has
+      # its own Xvfb/weston and its own XDG_RUNTIME_DIR.
+      #
+      # Measured on this tree, SDLOP_TEST_STRICT=1, two cores:
+      #   sequential 46 s -> parallel 28 s, all three green
+      #   x11 28/28 27.7 s | wayland 31/31 13.5 s | other 55-60 tests 2.9 s
+      #
+      #   x11     its own Xvfb, plus openbox only on the row that asks for a
+      #           window manager: input injection and EWMH state are stable
+      #           because nothing else shares that display
+      #   wayland its own weston and NO X server, so a test that falls back to
+      #           X11 by mistake fails instead of passing on the wrong driver
+      #   other   no server: export/layout/ABI gates, fbdev, kmsdrm, dummy
       - name: Test (Xvfb, ${{ matrix.wm }})
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -134,26 +150,32 @@ jobs:
           # xkb-data, libx11-data (Compose), setxkbmap or XI 2.2
           SDLOP_TEST_STRICT: '1'
         run: |
-          # The shard script starts whichever server its shard needs and runs
-          # only that shard's tests; it also fails loudly if a listed test is
-          # not in the build. Set XDG_RUNTIME_DIR per shard so the weston
-          # socket cannot be picked up by the wrong shard.
-          status=0
+          pids=""
           for shard in x11 wayland other; do
-            echo "::group::shard $shard"
             XDG_RUNTIME_DIR="/tmp/xdg-$shard" \
               SDLOP_BUILD_DIR=build \
               SDLOP_DISPLAY_NUM=99 \
-              SDLOP_WAYLAND_SOCKET="ci-wayland-$$" \
+              SDLOP_WAYLAND_SOCKET="ci-wayland-$shard" \
               ./.github/actions/linux-shard/run-linux-shard.sh \
-                "$shard" "${{ matrix.wm }}" || status=1
+                "$shard" "${{ matrix.wm }}" > "/tmp/shard-$shard.log" 2>&1 &
+            pids="$pids $!"
+          done
+
+          status=0
+          for pid in $pids; do
+            wait "$pid" || status=1
+          done
+          for shard in x11 wayland other; do
+            echo "::group::shard $shard"
+            cat "/tmp/shard-$shard.log"
             echo "::endgroup::"
           done
+
           if [ "$status" -ne 0 ]; then
             {
-              echo "failed: $(cut -d: -f2 build/Testing/Temporary/LastTestsFailed.log 2>/dev/null | tr '\n' ' ')"
-              grep -hE 'FAIL|Assertion|timeout' build/Testing/Temporary/LastTest.log 2>/dev/null | grep -v Sanitizer | head -30
-              awk '/ERROR: (Leak|Address|Undefined)Sanitizer|runtime error/{p=1} p&&/^ *#[0-9]+ /{n++; if(n<=24) print} /SUMMARY:/{if(p) print; p=0; n=0}' build/Testing/Temporary/LastTest.log 2>/dev/null | head -60
+              echo "failed: $(grep -h 'The following tests FAILED' -A20 /tmp/shard-*.log | grep -oE '[0-9]+ - [a-z0-9_]+' | tr '\n' ' ')"
+              grep -hE 'FAIL|Assertion|timeout' /tmp/shard-*.log | grep -v Sanitizer | head -30
+              awk '/ERROR: (Leak|Address|Undefined)Sanitizer|runtime error/{p=1} p&&/^ *#[0-9]+ /{n++; if(n<=24) print} /SUMMARY:/{if(p) print; p=0; n=0}' /tmp/shard-*.log | head -60
             } | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annot
             echo "::error title=ctest failures::$(cat /tmp/annot)"
             exit 1
