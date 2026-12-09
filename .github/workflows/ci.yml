@@ -306,7 +306,7 @@ jobs:
           # to be ready. Booting a prefix that has no display is also the case
           # Wine is slowest at, since every GUI piece it creates fails and is
           # retried.
-          Xvfb "$DISPLAY_NUM" -screen 0 1280x1024x24 -nolisten tcp &
+          Xvfb ":$DISPLAY_NUM" -screen 0 1280x1024x24 -nolisten tcp &
           export DISPLAY=:$DISPLAY_NUM
           for i in $(seq 100); do [ -S "/tmp/.X11-unix/X$DISPLAY_NUM" ] && break; sleep 0.1; done
           [ -S "/tmp/.X11-unix/X$DISPLAY_NUM" ] || { echo "::error::Xvfb did not start"; exit 1; }
