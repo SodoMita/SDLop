@@ -67,7 +67,12 @@ jobs:
         uses: ./.github/actions/apt-ensure
         with:
           packages: >-
-            cmake ninja-build pkgconf
+            # ccache is not a build dependency, it is what makes the object
+            # cache below worth having: without it CMake logs
+            # "Compiler cache: none found" and every job recompiles from zero,
+            # while the cache step warns that ~/.cache/ccache does not exist
+            # and saves nothing.
+            cmake ninja-build pkgconf ccache
             libwayland-dev libwayland-bin wayland-protocols
             libxkbcommon-dev libxkbcommon-x11-dev
             libegl-dev libgbm-dev libdrm-dev libgles-dev
@@ -274,7 +279,8 @@ jobs:
         uses: ./.github/actions/apt-ensure
         with:
           packages: >-
-            cmake ninja-build gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+            cmake ninja-build ccache
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
             wine64 xvfb xauth xkb-data libgl1-mesa-dri mesa-vulkan-drivers
           extra-args: --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2
 
