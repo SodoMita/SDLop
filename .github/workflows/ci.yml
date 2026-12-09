@@ -18,7 +18,12 @@ jobs:
     # a permitted context there, and a workflow that uses it is rejected whole
     # (GitHub reported the file name instead of "CI" on run 48319906544).
     env:
-      SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
+      # A literal path, not ${{ runner.temp }}: the runner context does not
+      # exist in a job-level env block at all (step level only), and using it
+      # makes GitHub reject the entire workflow file - run 48320160665 started
+      # zero jobs because of exactly this. $RUNNER_TEMP is /tmp on Linux
+      # runners, so this is the same directory.
+      SDLOP_DEB_DIR: /tmp/sdlop-debs
     strategy:
       fail-fast: false
       matrix:
@@ -51,12 +56,12 @@ jobs:
       - name: Restore the toolchain cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/sdlop-debs
+          path: /tmp/sdlop-debs
           # The payload is the .deb files apt-ensure kept, not the dpkg database:
           # restoring that would fight the runner image. Key includes the platform
           # because the sets differ (mingw+wine vs wayland vs zig) and the script
           # because a change there changes what is fetched.
-          key: debs-${{ matrix.platform || 'linux' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
+          key: debs-${{ matrix.wm }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
 
       - name: Install dependencies
         uses: ./.github/actions/apt-ensure
@@ -207,7 +212,12 @@ jobs:
     # a permitted context there, and a workflow that uses it is rejected whole
     # (GitHub reported the file name instead of "CI" on run 48319906544).
     env:
-      SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
+      # A literal path, not ${{ runner.temp }}: the runner context does not
+      # exist in a job-level env block at all (step level only), and using it
+      # makes GitHub reject the entire workflow file - run 48320160665 started
+      # zero jobs because of exactly this. $RUNNER_TEMP is /tmp on Linux
+      # runners, so this is the same directory.
+      SDLOP_DEB_DIR: /tmp/sdlop-debs
     # The Win32 driver is only ever exercised here: without this job the
     # 28 Windows tests and the PE export/subset gates run nowhere, which is
     # how three filesystem bugs and a clipboard bug survived a full audit.
@@ -246,12 +256,12 @@ jobs:
       - name: Restore the toolchain cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/sdlop-debs
+          path: /tmp/sdlop-debs
           # The payload is the .deb files apt-ensure kept, not the dpkg database:
           # restoring that would fight the runner image. Key includes the platform
           # because the sets differ (mingw+wine vs wayland vs zig) and the script
           # because a change there changes what is fetched.
-          key: debs-${{ matrix.platform || 'linux' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
+          key: debs-windows-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
 
       # `wine` (the metapackage) pulls in the wine32/WoW64 path, whose package
       # configuration prompts interactively and hangs a non-interactive
@@ -703,7 +713,12 @@ jobs:
     # See the note on the linux job: apt-ensure's .deb cache, per job because
     # runner.temp is not usable at workflow level.
     env:
-      SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
+      # A literal path, not ${{ runner.temp }}: the runner context does not
+      # exist in a job-level env block at all (step level only), and using it
+      # makes GitHub reject the entire workflow file - run 48320160665 started
+      # zero jobs because of exactly this. $RUNNER_TEMP is /tmp on Linux
+      # runners, so this is the same directory.
+      SDLOP_DEB_DIR: /tmp/sdlop-debs
     name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(' [shard {0}]', matrix.shard) || '' }}
     runs-on: ubuntu-24.04
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
@@ -767,12 +782,12 @@ jobs:
       - name: Restore the toolchain cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/sdlop-debs
+          path: /tmp/sdlop-debs
           # The payload is the .deb files apt-ensure kept, not the dpkg database:
           # restoring that would fight the runner image. Key includes the platform
           # because the sets differ (mingw+wine vs wayland vs zig) and the script
           # because a change there changes what is fetched.
-          key: debs-${{ matrix.platform || 'linux' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
+          key: debs-${{ matrix.platform }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-v1
 
       - name: Install host tools
         uses: ./.github/actions/apt-ensure
