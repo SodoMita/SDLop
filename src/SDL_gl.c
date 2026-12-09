@@ -8,7 +8,7 @@
 
 #include "internal/sdlop_internal.h"
 
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
 #include "video/sdlop_gl_offload.h"
 #endif
 
@@ -324,7 +324,7 @@ void SDL_GL_UnloadLibrary(void)
 static SDL_GLContext current_context;
 static SDL_Window *current_window;
 
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
 /* ------------------------------------------------------------------ */
 /* Platform-agnostic headless GPU GL offload (any framebuffer driver) */
 /* ------------------------------------------------------------------ */
@@ -457,7 +457,7 @@ static SDL_GLContext create_generic_offload_context(SDL_Window *window)
                 desc ? desc : "hardware GPU");
     return (SDL_GLContext)gctx;
 }
-#endif /* !__EMSCRIPTEN__ */
+#endif /* !SDLOP_WEB */
 
 /* Stock SDL3 answers the framebuffer attributes from the current context
  * (glGetIntegerv, or glGetFramebufferAttachmentParameteriv on the default
@@ -511,7 +511,7 @@ static bool query_realised_attribute(SDL_GLAttr attr, int *value)
     if (!current_context || !sdlop.video) {
         return false;
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (find_generic_ctx(current_context)) {
         return false;
     }
@@ -646,7 +646,7 @@ SDL_FunctionPointer SDL_GL_GetProcAddress(const char *proc)
         SDL_SetError("NULL proc name");
         return NULL;
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (current_context && find_generic_ctx(current_context)) {
         return SDLOP_GLOffload_GetProcAddress(proc);
     }
@@ -667,7 +667,7 @@ SDL_GLContext SDLOP_GL_CurrentContext(void)
 
 void SDLOP_GL_NotifyWindowResized(SDL_Window *window)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (!window) {
         return;
     }
@@ -700,7 +700,7 @@ void SDLOP_GL_NotifyWindowResized(SDL_Window *window)
 
 void SDLOP_GL_NotifyWindowDestroyed(SDL_Window *window)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (!window) {
         return;
     }
@@ -727,7 +727,7 @@ void SDLOP_GL_NotifyWindowDestroyed(SDL_Window *window)
 
 void SDLOP_GL_Quit(void)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     while (generic_wins) {
         SDLOP_GenericGLWin *gw = generic_wins;
         generic_wins = gw->next;
@@ -761,7 +761,17 @@ bool SDLOP_GL_CanCreateWindow(void)
     if (sdlop.video->GL_CreateContext) {
         return true;
     }
-#ifndef __EMSCRIPTEN__
+    /* A driver that refused for a specific reason (an explicit GPU selector
+     * that matched nothing) should have that reason reported, not the generic
+     * "not configured in SDL" text. Setting the error here does not change the
+     * answer, only what the caller prints. */
+    if (sdlop.video == &SDLop_offscreen_device) {
+        const char *why = SDLOP_Offscreen_GL_InitError();
+        if (why) {
+            SDL_SetError("%s", why);
+        }
+    }
+#ifndef SDLOP_WEB
     if (sdlop.video->CreateWindowFramebuffer &&
         SDLOP_GLOffload_GetPolicy() != SDLOP_GL_OFFLOAD_NEVER &&
         SDLOP_GLOffload_HasHardwareGPU()) {
@@ -794,14 +804,22 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *window)
         }
     }
 
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (can_use_generic_gl_offload()) {
         return create_generic_offload_context(window);
     }
 #endif
 
     if (!sdlop.video->GL_CreateContext) {
-        SDL_SetError("Video driver '%s' does not support OpenGL", sdlop.video->name);
+        /* A driver that refused for a specific reason (an explicit GPU
+         * selector that matched nothing) already set it at init time; report
+         * that instead of burying it under "does not support OpenGL". */
+        const char *why = (sdlop.video == &SDLop_offscreen_device) ? SDLOP_Offscreen_GL_InitError() : NULL;
+        if (why) {
+            SDL_SetError("Video driver '%s': %s", sdlop.video->name, why);
+        } else {
+            SDL_SetError("Video driver '%s' does not support OpenGL", sdlop.video->name);
+        }
     }
     return NULL;
 }
@@ -811,7 +829,7 @@ bool SDL_GL_MakeCurrent(SDL_Window *window, SDL_GLContext context)
     if (!sdlop.video) {
         return SDL_SetError("Video subsystem not initialized");
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (!context) {
         if (current_context && find_generic_ctx(current_context)) {
             SDLOP_GLOffload_MakeCurrent(NULL, NULL);
@@ -865,7 +883,7 @@ bool SDL_GL_SetSwapInterval(int interval)
     if (!sdlop.video) {
         return SDL_SetError("Video subsystem not initialized");
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_GenericGLCtx *gctx = current_context ? find_generic_ctx(current_context) : NULL;
     if (gctx) {
         gctx->swap_interval = interval;
@@ -890,7 +908,7 @@ bool SDL_GL_GetSwapInterval(int *interval)
     if (!sdlop.video) {
         return SDL_SetError("Video subsystem not initialized");
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_GenericGLCtx *gctx = current_context ? find_generic_ctx(current_context) : NULL;
     if (gctx) {
         *interval = gctx->swap_interval;
@@ -915,7 +933,7 @@ bool SDL_GL_SwapWindow(SDL_Window *window)
     if (!sdlop.video) {
         return SDL_SetError("Video subsystem not initialized");
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_GenericGLWin *gw = find_generic_win(window);
     SDLOP_GenericGLCtx *gctx = current_context ? find_generic_ctx(current_context) : NULL;
     if (!gctx && gw) {
@@ -960,7 +978,13 @@ bool SDL_GL_SwapWindow(SDL_Window *window)
                 return false;
             }
         }
-        SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
+        /* No EXPOSED here. Stock SDL3 does not treat a swap as an expose
+         * source (SDL_GL_SwapWindow / SDL_video.c's expose handling), and
+         * announcing one per frame is actively harmful: an application that
+         * presents from inside its EXPOSED handler -- a common pattern -- then
+         * presents again from the event it just queued, and never returns.
+         * That is not hypothetical: it made an engine's X11 capture run for 15
+         * minutes and never finish. */
         return true;
     }
 #endif
@@ -971,8 +995,9 @@ bool SDL_GL_SwapWindow(SDL_Window *window)
     if (!sdlop.video->GL_SwapBuffers(sdlop.video, window)) {
         return false;
     }
-    /* stock SDL3 announces presented content with an expose event */
-    SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
+    /* No EXPOSED here either: see the offload branch above. The drivers send it
+     * themselves when the platform really exposes the window (an X Expose with
+     * count 0, an applied Wayland resize, WM_PAINT on Windows). */
     return true;
 }
 
@@ -984,7 +1009,7 @@ bool SDL_GL_DestroyContext(SDL_GLContext context)
     if (!context) {
         return SDL_InvalidParamError("context");
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_GenericGLCtx *gctx = find_generic_ctx(context);
     if (gctx) {
         if (current_context == context) {

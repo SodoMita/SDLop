@@ -21,7 +21,10 @@
 #define JOY_NAME "SDLop Test Joystick"
 #define PAD_NAME "SDLop Test Gamepad"
 
+#define SDLOP_TEST_SKIP 77
+
 static int failures;
+static bool skipped;
 
 #define CHECK(cond, ...)                                         \
     do {                                                         \
@@ -127,13 +130,13 @@ int main(int argc, char **argv)
     UInputDevice *joy_dev = uinput_synth_create_joystick(JOY_NAME, joy_axes, 2, joy_buttons, 2);
     if (!joy_dev) {
         printf("SKIP: /dev/uinput unavailable\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
     UInputDevice *pad_dev = uinput_synth_create_joystick(PAD_NAME, pad_axes, 5, pad_buttons, 11);
     if (!pad_dev) {
         uinput_synth_destroy(joy_dev);
         printf("SKIP: /dev/uinput gamepad creation failed\n");
-        return 0;
+        return SDLOP_TEST_SKIP;
     }
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
@@ -147,6 +150,7 @@ int main(int argc, char **argv)
     if (!wait_for_device(JOY_NAME, false, &joy_id, 2000) ||
         !wait_for_device(PAD_NAME, true, &pad_id, 2000)) {
         printf("SKIP: /dev/input/event* not accessible to this process\n");
+        skipped = true;
         goto cleanup;
     }
 
@@ -227,6 +231,12 @@ cleanup:
     if (failures) {
         fprintf(stderr, "test_evdev_joystick: FAIL (%d checks)\n", failures);
         return 1;
+    }
+    if (skipped) {
+        /* Visible as a skip. Exiting 0 here made ctest report a pass for a run
+         * that never touched an evdev node. */
+        printf("test_evdev_joystick: SKIPPED\n");
+        return SDLOP_TEST_SKIP;
     }
     printf("test_evdev_joystick: OK\n");
     return 0;

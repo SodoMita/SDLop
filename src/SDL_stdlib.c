@@ -22,7 +22,22 @@
 
 #include <ctype.h>
 #include <errno.h>
-#ifndef _WIN32
+#ifndef SDLOP_HAVE_ICONV
+#  if !defined(_WIN32) && defined(__has_include)
+#    if __has_include(<iconv.h>)
+#      define SDLOP_HAVE_ICONV 1
+#    else
+#      define SDLOP_HAVE_ICONV 0
+#    endif
+#  else
+#    define SDLOP_HAVE_ICONV 0
+#  endif
+#endif
+#if !defined(_WIN32) && SDLOP_HAVE_ICONV
+#ifndef SDL_USE_LIBICONV
+/* FreeBSD: use base iconv rather than ports libiconv unless requested */
+#define LIBICONV_PLUG 1
+#endif
 #include <iconv.h>
 #endif
 #include <math.h>
@@ -157,11 +172,31 @@ void *SDL_aligned_alloc(size_t alignment, size_t size)
         padding = 0;
     }
     size_t total;
+#ifdef _MSC_VER
+    /* MSVC has no __builtin_add_overflow; <intsafe.h> equivalents are not
+       usable from C. Both operands are size_t, so the sum wrapped exactly
+       when it came out smaller than either addend. */
+    total = size + padding;
+    if (total < size) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    {
+        const size_t extra = alignment + sizeof(void *);
+        const size_t prev = total;
+        total += extra;
+        if (total < prev) {
+            SDL_OutOfMemory();
+            return NULL;
+        }
+    }
+#else
     if (__builtin_add_overflow(size, padding, &total) ||
         __builtin_add_overflow(total, alignment + sizeof(void *), &total)) {
         SDL_OutOfMemory();
         return NULL;
     }
+#endif
     Uint8 *original = (Uint8 *)SDL_malloc(total);
     if (!original) {
         return NULL;
@@ -292,7 +327,13 @@ char * SDL_strcasestr(const char *haystack, const char *needle)
 
 char * SDL_strtok_r(char *str, const char *delim, char **saveptr)
 {
+#ifdef _MSC_VER
+    /* strtok_r is POSIX; the MSVC spelling is strtok_s with the same
+       signature (str, delim, context). */
+    return strtok_s(str, delim, saveptr);
+#else
     return strtok_r(str, delim, saveptr);
+#endif
 }
 
 int SDL_atoi(const char *str)
@@ -1025,6 +1066,7 @@ void SDL_qsort(void *base, size_t nmemb, size_t size, SDL_CompareCallback compar
     }
 }
 
+#if !defined(SDLOP_WEB)
 typedef struct
 {
     SDL_CompareCallback_r compare;
@@ -1036,12 +1078,119 @@ static int qsort_r_tramp(const void *a, const void *b, void *arg)
     QsortCtx *ctx = (QsortCtx *)arg;
     return ctx->compare(ctx->userdata, a, b);
 }
+#else
+/* wasi-libc has no qsort_r(): an in-place quicksort does the same job (SDL3
+ * carries a fallback for the same reason).
+ *
+ * The partition is three-way - smaller than, equal to and greater than the
+ * pivot - and the pivot is a copy of an element rather than one of the
+ * elements being moved. A two-way partition cannot get past a run of equal
+ * keys: every element lands on the same side of the pivot and the recursion
+ * shrinks by one element per pass, so sorting 10k copies of the same int does
+ * ~50M comparisons instead of ~10k. */
+static void web_qsort_swap(char *a, char *b, size_t size)
+{
+    size_t i;
+    for (i = 0; i < size; i++) {
+        const char t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+    }
+}
+
+static void web_qsort_r_rec(char *a, size_t nmemb, size_t size,
+                            SDL_CompareCallback_r compare, void *userdata, char *pivot)
+{
+    while (nmemb > 1) {
+        char *lo = a;
+        char *mid = a + (nmemb / 2) * size;
+        char *hi = a + (nmemb - 1) * size;
+        /* median of three, so a sorted or reversed run does not hand the
+         * extreme element to the partition */
+        if (compare(userdata, lo, mid) > 0) {
+            web_qsort_swap(lo, mid, size);
+        }
+        if (compare(userdata, mid, hi) > 0) {
+            web_qsort_swap(mid, hi, size);
+            if (compare(userdata, lo, mid) > 0) {
+                web_qsort_swap(lo, mid, size);
+            }
+        }
+        SDL_memcpy(pivot, mid, size);
+
+        size_t lt = 0;      /* [0, lt)   smaller than the pivot */
+        size_t i = 0;       /* [lt, i)   equal to the pivot */
+        size_t gt = nmemb;  /* [gt, n)   greater than the pivot */
+        while (i < gt) {
+            char *elem = a + i * size;
+            const int c = compare(userdata, elem, pivot);
+            if (c < 0) {
+                if (i != lt) {
+                    web_qsort_swap(elem, a + lt * size, size);
+                }
+                lt++;
+                i++;
+            } else if (c > 0) {
+                gt--;
+                if (i != gt) {
+                    web_qsort_swap(elem, a + gt * size, size);
+                }
+            } else {
+                i++;
+            }
+        }
+        /* [lt, gt) are all equal to the pivot and are in place already */
+        const size_t left_count = lt;
+        const size_t right_count = nmemb - gt;
+        if (left_count < right_count) {
+            web_qsort_r_rec(a, left_count, size, compare, userdata, pivot);
+            a += gt * size;
+            nmemb = right_count;
+        } else {
+            web_qsort_r_rec(a + gt * size, right_count, size, compare, userdata, pivot);
+            nmemb = left_count;
+        }
+    }
+}
+
+static void web_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
+{
+    char stack_pivot[64];
+    char *pivot = stack_pivot;
+
+    if (nmemb < 2) {
+        return;
+    }
+    if (size > sizeof(stack_pivot)) {
+        pivot = (char *)SDL_malloc(size);
+        if (!pivot) {
+            /* no room for a pivot copy: an insertion sort is still correct,
+             * just slow, and it only happens when memory is gone */
+            char *a = (char *)base;
+            for (size_t i = 1; i < nmemb; i++) {
+                for (size_t j = i; j > 0 && compare(userdata, a + (j - 1) * size, a + j * size) > 0; j--) {
+                    web_qsort_swap(a + (j - 1) * size, a + j * size, size);
+                }
+            }
+            return;
+        }
+    }
+    web_qsort_r_rec((char *)base, nmemb, size, compare, userdata, pivot);
+    if (pivot != stack_pivot) {
+        SDL_free(pivot);
+    }
+}
+#endif
 
 void SDL_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
 {
     if (base && compare && size) {
+#if defined(SDLOP_WEB)
+        web_qsort_r(base, nmemb, size, compare, userdata);
+#else
         QsortCtx ctx = { compare, userdata };
         qsort_r(base, nmemb, size, qsort_r_tramp, &ctx);
+#endif
     }
 }
 
@@ -1229,7 +1378,7 @@ Uint32 SDL_murmur3_32(const void *data, size_t len, Uint32 seed)
 /* from the Win32 Unicode entry points (WideCharToMultiByte).          */
 /* ------------------------------------------------------------------ */
 
-#ifdef _WIN32
+#if defined(_WIN32) || !SDLOP_HAVE_ICONV
 
 /* Which of the handful of encodings SDL names is in play. Everything SDL's
  * own helpers use - UTF-8, UTF-16/32 and the ANSI/wide code pages - has a
@@ -1292,12 +1441,14 @@ static SDLOP_IconvKind iconv_kind(const char *name)
          * right when the ANSI code page is 1252, so handle these directly */
         return SDLOP_ICONV_8859_1;
     }
+#ifdef _WIN32
     /* the Windows ANSI code page: SDL3 spells it "ACP", and an empty or
      * "ANSI" name means the same in the Win32 iconv world */
     if (SDL_strcasecmp(name, "ACP") == 0 || SDL_strcasecmp(name, "ANSI") == 0 ||
         SDL_strcasecmp(name, "CP_ACP") == 0) {
         return SDLOP_ICONV_ACP;
     }
+#endif
     return SDLOP_ICONV_UNSUPPORTED;
 }
 
@@ -1423,6 +1574,7 @@ static bool iconv_next(const SDLOP_IconvKind from, const char **in, size_t *left
         *cp = v;
         return true;
     }
+#ifdef _WIN32
     case SDLOP_ICONV_ACP: {
         if (*left < 1) {
             return false;
@@ -1452,6 +1604,7 @@ static bool iconv_next(const SDLOP_IconvKind from, const char **in, size_t *left
         *left -= (size_t)used;
         return true;
     }
+#endif /* _WIN32 */
     default:
         return false;
     }
@@ -1480,6 +1633,7 @@ size_t SDL_iconv(SDL_iconv_t cd, const char **inbuf, size_t *inbytesleft, char *
         if (!iconv_next(ctx->from, inbuf, inbytesleft, &cp)) {
             return (*inbytesleft < (size_t)(ctx->from == SDLOP_ICONV_UTF8 ? 1 : 4)) ? SDL_ICONV_EINVAL : SDL_ICONV_EILSEQ;
         }
+#ifdef _WIN32
         if (ctx->to == SDLOP_ICONV_ACP) {
             /* code point -> the system ANSI code page, via UTF-16 */
             wchar_t wbuf[2];
@@ -1519,6 +1673,7 @@ size_t SDL_iconv(SDL_iconv_t cd, const char **inbuf, size_t *inbytesleft, char *
             *outbytesleft -= (size_t)n;
             continue;
         }
+#endif /* _WIN32 */
         /* encode */
         unsigned char enc[4];
         size_t n = 0;
@@ -1605,7 +1760,7 @@ size_t SDL_iconv(SDL_iconv_t cd, const char **inbuf, size_t *inbytesleft, char *
     return 0;
 }
 
-#else /* !_WIN32 */
+#else /* !_WIN32 && SDLOP_HAVE_ICONV */
 
 SDL_iconv_t SDL_iconv_open(const char *tocode, const char *fromcode)
 {
@@ -1630,7 +1785,11 @@ size_t SDL_iconv(SDL_iconv_t cd, const char **inbuf, size_t *inbytesleft, char *
     if (cd == (SDL_iconv_t)-1) {
         return SDL_ICONV_ERROR;
     }
+#if defined(SDLOP_ICONV_CONST_INBUF) || defined(__NetBSD__)
+    size_t r = iconv((iconv_t)cd, inbuf, inbytesleft, outbuf, outbytesleft);
+#else
     size_t r = iconv((iconv_t)cd, (char **)inbuf, inbytesleft, outbuf, outbytesleft);
+#endif
     if (r == (size_t)-1) {
         switch (errno) {
         case E2BIG:
@@ -1646,7 +1805,7 @@ size_t SDL_iconv(SDL_iconv_t cd, const char **inbuf, size_t *inbytesleft, char *
     return r;
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 || !SDLOP_HAVE_ICONV */
 
 /* SDL_iconv_string is written against SDL_iconv_open/iconv/iconv_close only,
  * so one implementation serves the native-iconv branch and the Windows one. */

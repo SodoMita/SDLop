@@ -68,11 +68,11 @@ int main(void)
     bool kmsdrm = vdrv && strcasecmp(vdrv, "kmsdrm") == 0;
     if (kmsdrm && !kmsdrm_has_dri()) {
         printf("test_vulkan: SKIP (no /dev/dri cards for SDL_VIDEODRIVER=kmsdrm)\n");
-        return 0;
+        return 77;
     }
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY") && !kmsdrm) {
         printf("test_vulkan: SKIP (neither WAYLAND_DISPLAY nor DISPLAY set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 

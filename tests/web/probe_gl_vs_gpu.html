@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<!-- Side-by-side control: a WebGL2 canvas and a WebGPU canvas in the SAME page,
+     so one compositor capture shows whether GPU canvases composite at all.
+       left  = WebGL2, clears GREEN  (0,255,0)
+       right = WebGPU, clears MAGENTA (255,0,255)
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>GL vs WebGPU</title>
+<style>body{margin:0;background:#101014;color:#ddd;font:12px monospace}
+canvas{display:inline-block;vertical-align:top}</style></head>
+<body>
+<canvas id="gl" width="240" height="240"></canvas><canvas id="gpu" width="240" height="240"></canvas>
+<pre id="out"></pre>
+<script type="module">
+const log = [];
+const out = document.getElementById("out");
+const say = (m) => { log.push(m); out.textContent = log.join("\n"); };
+window.__probe = { steps: log, done: false };
+
+/* ---- WebGL2 ---- */
+try {
+  const gl = document.getElementById("gl").getContext("webgl2");
+  if (gl) {
+    gl.clearColor(0, 1, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    say("webgl2: cleared green");
+    window.__probe.gl = "ok";
+  } else { say("webgl2: NO CONTEXT"); window.__probe.gl = "null"; }
+} catch (e) { say(`webgl2: ${e.message}`); }
+
+/* ---- WebGPU ---- */
+(async () => {
+  try {
+    if (!navigator.gpu) { say("webgpu: no navigator.gpu"); window.__probe.done = true; return; }
+    const a = await navigator.gpu.requestAdapter();
+    if (!a) { say("webgpu: no adapter"); window.__probe.done = true; return; }
+    const d = await a.requestDevice();
+    d.lost.then((i) => { say(`webgpu DEVICE LOST: ${i.reason} / ${i.message}`); });
+    const c = document.getElementById("gpu");
+    const ctx = c.getContext("webgpu");
+    const fmt = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device: d, format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT, alphaMode: "opaque" });
+    let n = 0;
+    const frame = () => {
+      const cur = ctx.getCurrentTexture();
+      const e = d.createCommandEncoder();
+      const p = e.beginRenderPass({ colorAttachments: [{ view: cur.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 1, g: 0, b: 1, a: 1 } }] });
+      p.end();
+      d.queue.submit([e.finish()]);
+      if (++n < 180) requestAnimationFrame(frame);
+      else { say(`webgpu: ${n} frames submitted`); window.__probe.done = true; }
+    };
+    requestAnimationFrame(frame);
+  } catch (e) { say(`webgpu: ${e.message}`); window.__probe.done = true; }
+})();
+</script>
+</body></html>

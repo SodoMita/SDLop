@@ -1,0 +1,12 @@
+{
+  "name": "sdlop-web-tests",
+  "private": true,
+  "description": "Browser/node runners for the SDLop WebAssembly build. Only the test harness needs these; the library itself has no runtime dependency.",
+  "type": "module",
+  "scripts": {
+    "test:browser": "node run_browser_test.mjs ."
+  },
+  "devDependencies": {
+    "puppeteer-core": "^25.0.0"
+  }
+}

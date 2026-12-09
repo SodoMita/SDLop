@@ -1,0 +1,29 @@
+name: Ensure apt packages
+description: >-
+  Install the named packages only if any of them is actually missing.
+  ubuntu-24.04 already carries most of what this pipeline needs, so the usual
+  case is "nothing to do" - and skipping apt-get update is where the time
+  comes back. See run.sh for the measurements.
+
+inputs:
+  packages:
+    description: Space-separated package names.
+    required: true
+  extra-args:
+    description: Extra apt-get install arguments.
+    required: false
+    default: --no-install-recommends
+
+runs:
+  using: composite
+  steps:
+    - name: Install only what is missing
+      shell: bash
+      env:
+        SDLOP_PACKAGES: ${{ inputs.packages }}
+        SDLOP_APT_ARGS: ${{ inputs.extra-args }}
+      # Block scalar, not a quoted scalar: a bare value containing ": " is
+      # parsed as a nested mapping and the whole action manifest fails to load
+      # ("did not find expected key", every job using it red at once).
+      run: |
+        "${{ github.action_path }}/run.sh" "$SDLOP_PACKAGES" "$SDLOP_APT_ARGS"

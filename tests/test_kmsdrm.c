@@ -64,7 +64,7 @@ int main(void)
 
     if (!kms_present()) {
         printf("test_kmsdrm: SKIP (no /dev/dri/cardN)\n");
-        return 0;
+        return 77;
     }
 
     setenv("SDL_VIDEODRIVER", "kmsdrm", 1);

@@ -6,18 +6,27 @@
 */
 
 #include "internal/sdlop_internal.h"
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
+#endif
+#endif
+#endif
 #include <math.h>
 
 static SDLop_Display *display_by_id(SDL_DisplayID displayID);
 static void finalize_display_mode(SDL_DisplayMode *mode);
 
 static SDLop_VideoDevice *const video_drivers[] = {
+#if SDLop_VIDEO_ANDROID
+    &SDLop_android_device,
+#endif
 #if SDLop_VIDEO_WINDOWS
     &SDLop_windows_device,
 #endif
-#if SDLop_VIDEO_EMSCRIPTEN
-    &SDLop_emscripten_device,
+#if SDLop_VIDEO_WEB
+    &SDLop_web_device,
 #endif
 #if SDLop_VIDEO_WAYLAND
     &SDLop_wayland_device,
@@ -28,10 +37,13 @@ static SDLop_VideoDevice *const video_drivers[] = {
 #if SDLop_VIDEO_KMSDRM
     &SDLop_kmsdrm_device,
 #endif
-#if SDLop_VIDEO_FBDEV
+#if SDLop_VIDEO_FBDEV && defined(__linux__)
     &SDLop_fbdev_device,
 #endif
     &SDLop_dummy_device,
+    /* Explicit-only (SDL_VIDEODRIVER=offscreen): listed after dummy so the
+     * automatic fallback still ends at dummy, as before. */
+    &SDLop_offscreen_device,
 };
 
 #define SDLOP_NUM_VIDEO_DRIVERS ((int)SDL_arraysize(video_drivers))
@@ -387,6 +399,117 @@ void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density)
     }
 }
 
+/* Update a display's natural/current orientation after AddDisplay. Backends
+ * whose orientation is dynamic (Android: the Activity reports the display
+ * rotation) call this; a current-orientation change fires
+ * SDL_EVENT_DISPLAY_ORIENTATION with the new value in data1, like SDL3. */
+void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
+                                 SDL_DisplayOrientation current)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    d->natural_orientation = natural;
+    if (d->current_orientation != current) {
+        d->current_orientation = current;
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_ORIENTATION, current, 0);
+    }
+}
+
+/* A backend whose "screen" is not a real monitor - the web canvas is the
+ * obvious one - reports its size here when it changes: the bounds, the desktop
+ * mode and the fullscreen list all follow it, and the app hears about it.
+ *
+ * This is the size-only sibling of SDLOP_SetDisplayDesktopMode() below, which
+ * is the same bookkeeping plus a refresh rate and a content scale, and its own
+ * event set (DESKTOP+CURRENT_MODE and CONTENT_SCALE_CHANGED, where this one
+ * sends DESKTOP+USABLE_BOUNDS). They are deliberately separate rather than one
+ * helper with flags: the canvas has no refresh rate to report and the Android
+ * panel has no usable-bounds notion. */
+void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0 || w <= 0 || h <= 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    if (d->bounds.w == w && d->bounds.h == h) {
+        return;
+    }
+    const int old_w = d->bounds.w;
+    const int old_h = d->bounds.h;
+    d->bounds.w = w;
+    d->bounds.h = h;
+    SDLOP_ReflowDisplayBounds();
+    d->desktop_mode.w = w;
+    d->desktop_mode.h = h;
+    /* the desktop mode was added to the fullscreen list as a copy */
+    for (int m = 0; m < d->num_fullscreen_modes; m++) {
+        if (d->fullscreen_modes[m].w == old_w && d->fullscreen_modes[m].h == old_h) {
+            d->fullscreen_modes[m].w = w;
+            d->fullscreen_modes[m].h = h;
+        }
+    }
+    SDLOP_SendDisplayEvent(d->id, SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED, 0, 0);
+    SDLOP_SendDisplayEvent(d->id, SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED, 0, 0);
+}
+
+/* Update a display's desktop mode (size/refresh) and content scale after
+ * AddDisplay - SDLOP_SetDisplayDesktopSize() above does the same for a backend
+ * whose screen has no refresh rate of its own. Dynamic-display backends
+ * (Android: the Activity reports the
+ * surface size, panel refresh rate and densityDpi/160 on every surfaceChanged)
+ * call this so SDL_GetDisplayBounds / SDL_GetCurrentDisplayMode /
+ * SDL_GetDisplayContentScale stay truthful across rotation and density changes.
+ * Like SDL3, size/refresh changes are signalled via DESKTOP_MODE_CHANGED +
+ * CURRENT_MODE_CHANGED (there is no DISPLAY_RESIZED event); a content-scale
+ * change fires CONTENT_SCALE_CHANGED. Only the main thread calls this. */
+void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refresh_mhz,
+                                 float content_scale)
+{
+    const int i = SDLOP_GetDisplayIndexById(displayID);
+    if (i < 0 || w <= 0 || h <= 0) {
+        return;
+    }
+    SDLop_Display *d = &sdlop.displays[i];
+    SDL_DisplayMode next = d->desktop_mode;
+    next.w = w;
+    next.h = h;
+    if (refresh_mhz > 0) {
+        next.refresh_rate = refresh_mhz / 1000.0f;
+        next.refresh_rate_numerator = refresh_mhz;
+        next.refresh_rate_denominator = 1000;
+    }
+    const bool mode_changed =
+        d->desktop_mode.w != w || d->desktop_mode.h != h ||
+        fabsf(d->desktop_mode.refresh_rate - next.refresh_rate) >= 0.01f;
+    const bool scale_changed = content_scale > 0.0f && d->content_scale != content_scale;
+
+    d->desktop_mode = next;
+    d->bounds.w = w;
+    d->bounds.h = h;
+    /* Android exposes a single mode; keep the lone fullscreen entry in sync. */
+    if (d->num_fullscreen_modes == 1) {
+        d->fullscreen_modes[0] = next;
+    }
+    SDLOP_ReflowDisplayBounds();
+    if (scale_changed) {
+        d->content_scale = content_scale;
+    }
+
+    if (mode_changed) {
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED, 0, 0);
+        if (d->current_mode.w == 0) {
+            SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED, 0, 0);
+        }
+    }
+    if (scale_changed) {
+        SDLOP_SendDisplayEvent(displayID, SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED, 0, 0);
+    }
+}
+
 void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event)
 {
     int i = SDLOP_GetDisplayIndexById(displayID);
@@ -508,6 +631,17 @@ SDL_DisplayOrientation SDL_GetCurrentDisplayOrientation(SDL_DisplayID displayID)
 {
     SDLop_Display *d = display_by_id(displayID);
     return d ? d->current_orientation : SDL_ORIENTATION_UNKNOWN;
+}
+
+/* Set a display's content scale without an event: for a backend that knows the
+ * scale when it registers the display (the web canvas: the page's
+ * devicePixelRatio), before any app could have asked. */
+void SDLOP_SetDisplayContentScale(SDL_DisplayID displayID, float content_scale)
+{
+    SDLop_Display *d = display_by_id(displayID);
+    if (d && content_scale > 0.0f) {
+        d->content_scale = content_scale;
+    }
 }
 
 float SDL_GetDisplayContentScale(SDL_DisplayID displayID)
@@ -911,7 +1045,12 @@ SDL_Window *SDL_CreateWindowWithProperties(SDL_PropertiesID props)
         return NULL;
     }
     if ((flags & SDL_WINDOW_OPENGL) && !SDLOP_GL_CanCreateWindow()) {
-        SDL_SetError("OpenGL support is either not configured in SDL or not available in current SDL video driver (%s) or platform", sdlop.video->name);
+        /* Keep a specific reason if the driver gave one (e.g. an explicit GPU
+         * selector that matched nothing); otherwise say what stock SDL says. */
+        const char *why = SDL_GetError();
+        if (!why || !*why) {
+            SDL_SetError("OpenGL support is either not configured in SDL or not available in current SDL video driver (%s) or platform", sdlop.video->name);
+        }
         return NULL;
     }
     if ((flags & SDL_WINDOW_VULKAN) && !SDLOP_Vulkan_CanCreateWindow()) {
@@ -1839,6 +1978,9 @@ bool SDL_SetWindowParent(SDL_Window *window, SDL_Window *parent)
     }
     const bool ret = sdlop.video->SetWindowParent(sdlop.video, window, parent);
     window->parent = ret ? parent : NULL;
+    if (ret) {
+        SDL_ClearError();
+    }
     return ret;
 }
 
@@ -1860,9 +2002,20 @@ bool SDL_SetWindowModal(SDL_Window *window, bool modal)
         return true;
     }
     if (window->flags & SDL_WINDOW_HIDDEN) {
+        /* A success path leaves SDL_GetError() alone in SDL, but a hidden
+         * window returning true while a previous failure is still readable is
+         * what made test_window_api believe this call had failed: the test
+         * calls SDL_SetWindowParent(child, child) above, which sets
+         * "Cannot set the parent of a window to itself.", then reads the error
+         * string here. Clear it so a successful call reports no error. */
+        SDL_ClearError();
         return true;
     }
-    return sdlop.video->SetWindowModal(sdlop.video, window, modal);
+    const bool ret = sdlop.video->SetWindowModal(sdlop.video, window, modal);
+    if (ret) {
+        SDL_ClearError();
+    }
+    return ret;
 }
 
 bool SDL_SetWindowFocusable(SDL_Window *window, bool focusable)
@@ -1881,7 +2034,7 @@ bool SDL_SetWindowFocusable(SDL_Window *window, bool focusable)
 bool SDL_SetWindowFillDocument(SDL_Window *window, bool fill)
 {
     CHECK_WINDOW(window, false);
-    /* emscripten-only in stock SDL3; a no-op everywhere else */
+    /* browser-only in stock SDL3 (SDL_GL_SwapWindow pacing); no-op here */
     (void)fill;
     return true;
 }
@@ -2150,3 +2303,13 @@ SDL_SystemTheme SDL_GetSystemTheme(void)
     }
     return SDL_SYSTEM_THEME_UNKNOWN;
 }
+
+#ifndef SDLop_VIDEO_ANDROID
+/* Public SDLop extension (SDL3/SDLop.h). The Android surface-destruction
+ * handshake is meaningless off Android (no Java SurfaceHolder), so this is a
+ * no-op. The real implementation lives in src/video/android/sdlop_android.c. */
+void SDLop_AndroidSetRenderingActive(bool active)
+{
+    (void)active;
+}
+#endif

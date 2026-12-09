@@ -8,6 +8,8 @@
 #include "internal/sdlop_internal.h"
 #include "sdlop_egl_dyn.h"
 
+#if SDLOP_HAVE_EGL
+
 #include <dlfcn.h>
 #include <stdlib.h>
 
@@ -29,7 +31,14 @@ bool SDLOP_EGL_LoadSymbols(void)
     if (!libname || !libname[0]) {
         libname = "libEGL.so.1";
     }
-    egl_lib = dlopen(libname, RTLD_NOW | RTLD_LOCAL);
+    /* RTLD_NODELETE: unloading libEGL at shutdown tears Mesa's loader state
+     * down before its own atexit/descriptor data is finished with, which shows
+     * up as a leak of Mesa's internal per-device block (2696 bytes on Mesa
+     * 25.0.7) reported through an unsymbolizable frame -- the library is gone
+     * by the time LeakSanitizer walks the stack. Keeping the pages mapped
+     * costs a few hundred KB at exit and makes shutdown well-defined; upstream
+     * SDL3 likewise never unloads the EGL library. */
+    egl_lib = dlopen(libname, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     if (!egl_lib) {
         const char *err = dlerror();
         return SDL_SetError("Could not load %s: %s", libname, err ? err : "unknown error");
@@ -69,6 +78,8 @@ void SDLOP_EGL_UnloadSymbols(void)
 #define SDLOP_EGL_SYM(rc, fn, params) SDLOP_EGL_##fn = NULL;
 #include "sdlop_egl_sym.h"
 #undef SDLOP_EGL_SYM
+    /* Drop the entry points but keep the library mapped: it was opened with
+     * RTLD_NODELETE, so Mesa's loader state stays coherent until exit. */
     dlclose(egl_lib);
     egl_lib = NULL;
 }
@@ -206,3 +217,16 @@ int SDLOP_EGL_AppendESVersion(EGLDisplay display, EGLint *attribs, int n)
     }
     return n;
 }
+
+#else /* !SDLOP_HAVE_EGL */
+
+bool SDLOP_EGL_LoadSymbols(void)
+{
+    return SDL_SetError("EGL support was not built in");
+}
+
+void SDLOP_EGL_UnloadSymbols(void)
+{
+}
+
+#endif /* SDLOP_HAVE_EGL */

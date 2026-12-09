@@ -7,7 +7,13 @@
 
 #include "internal/sdlop_internal.h"
 
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
+#endif
+#endif
+#endif
 
 static SDL_WindowID mouse_window_id(void)
 {
@@ -645,7 +651,14 @@ SDL_Cursor *SDLOP_GetCurrentCursor(void)
 {
     ensure_cursors();
     SDL_Cursor *cursor = sdlop.mouse_focus ? cur_cursor : def_cursor;
-    if (sdlop.mouse_focus && (cursor_hidden || sdlop.relative_mode_window)) {
+    /* cursor_hidden is not conditional on the pointer being over one of our
+     * windows: SDL_HideCursor() hides the cursor for the application, and
+     * win32_ShowCursor() installs whatever this returns. Leaving it out of the
+     * mouse_focus == NULL branch meant the driver switched the system arrow
+     * back on after SDL_HideCursor() whenever the pointer sat outside the
+     * window - so the cursor visibly reappeared while the core still reported
+     * it hidden. relative_mode_window stays conditional: it is per-window. */
+    if (cursor_hidden || (sdlop.mouse_focus && sdlop.relative_mode_window)) {
         cursor = NULL;
     }
     if (cursor && cursor->num_frames > 0) {

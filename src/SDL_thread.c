@@ -26,15 +26,34 @@
 #include "internal/sdlop_internal.h"
 #include <errno.h>
 #include <stdatomic.h>
+#if defined(_MSC_VER)
+#include <intrin.h> /* YieldProcessor */
+#endif
 #include <time.h>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SDLOP_WEB)
 #include <pthread.h>
+#if defined(SDLOP_HAVE_PTHREAD_NP_H) && SDLOP_HAVE_PTHREAD_NP_H
+#include <pthread_np.h>
+#endif
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+#include <dlfcn.h>
+#ifndef RTLD_DEFAULT
+#define RTLD_DEFAULT NULL
+#endif
+#endif
+#ifdef __HAIKU__
+#include <kernel/OS.h>
+#endif
 #include <sched.h>
 #include <semaphore.h>
+#if !defined(SDLOP_WEB)
 #include <signal.h>
 #include <sys/resource.h>
+#endif
+#ifdef __linux__
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -42,77 +61,90 @@
 /* Atomics                                                             */
 /* ------------------------------------------------------------------ */
 
-/* SDL_AtomicInt/U32 are { int value; } / { Uint32 value; }: operate on
- * the member through the GCC/Clang __atomic builtins (seq_cst, like SDL3) */
+/* SDL_AtomicInt/U32 are { int value; } / { Uint32 value; }. Operated on with
+ * C11 <stdatomic.h> rather than the GCC/Clang __atomic builtins: the builtins
+ * are GNU-only (MSVC has no __atomic_compare_exchange_n and no __ATOMIC_SEQ_CST,
+ * so every one of these failed to compile there), while _Atomic is C11, which
+ * this project already requires and already uses elsewhere (SDL_pixels.c,
+ * SDL_events.c). MSVC needs /experimental:c11atomics for it - see CMakeLists.
+ *
+ * The cast is because the public structs hold a plain int/Uint32 (they must,
+ * to match SDL3's layout); pointing an _Atomic type at that storage is the
+ * standard way to say "this is accessed atomically" without changing the ABI.
+ * It is what the atomic_load/atomic_store/... helpers exist for, and is
+ * seq_cst by default, which is the memory order SDL3 documents. */
 
 bool SDL_CompareAndSwapAtomicInt(SDL_AtomicInt *a, int oldval, int newval)
 {
-    return __atomic_compare_exchange_n(&a->value, &oldval, newval, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    int expected = oldval;
+    return atomic_compare_exchange_strong((_Atomic int *)&a->value, &expected, newval);
 }
 
 int SDL_SetAtomicInt(SDL_AtomicInt *a, int v)
 {
-    return __atomic_exchange_n(&a->value, v, __ATOMIC_SEQ_CST);
+    return atomic_exchange((_Atomic int *)&a->value, v);
 }
 
 int SDL_GetAtomicInt(SDL_AtomicInt *a)
 {
-    return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+    return atomic_load((_Atomic int *)&a->value);
 }
 
 int SDL_AddAtomicInt(SDL_AtomicInt *a, int v)
 {
-    return __atomic_fetch_add(&a->value, v, __ATOMIC_SEQ_CST);
+    return atomic_fetch_add((_Atomic int *)&a->value, v);
 }
 
 bool SDL_CompareAndSwapAtomicU32(SDL_AtomicU32 *a, Uint32 oldval, Uint32 newval)
 {
-    return __atomic_compare_exchange_n(&a->value, &oldval, newval, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    Uint32 expected = oldval;
+    return atomic_compare_exchange_strong((_Atomic Uint32 *)&a->value, &expected, newval);
 }
 
 Uint32 SDL_SetAtomicU32(SDL_AtomicU32 *a, Uint32 v)
 {
-    return __atomic_exchange_n(&a->value, v, __ATOMIC_SEQ_CST);
+    return atomic_exchange((_Atomic Uint32 *)&a->value, v);
 }
 
 Uint32 SDL_GetAtomicU32(SDL_AtomicU32 *a)
 {
-    return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+    return atomic_load((_Atomic Uint32 *)&a->value);
 }
 
 Uint32 SDL_AddAtomicU32(SDL_AtomicU32 *a, int v)
 {
-    return __atomic_fetch_add(&a->value, (Uint32)v, __ATOMIC_SEQ_CST);
+    return atomic_fetch_add((_Atomic Uint32 *)&a->value, (Uint32)v);
 }
 
 bool SDL_CompareAndSwapAtomicPointer(void **a, void *oldval, void *newval)
 {
-    return __atomic_compare_exchange_n(a, &oldval, newval, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    void *expected = oldval;
+    return atomic_compare_exchange_strong((_Atomic(void *)*)a, &expected, newval);
 }
 
 void *SDL_SetAtomicPointer(void **a, void *v)
 {
-    return __atomic_exchange_n(a, v, __ATOMIC_SEQ_CST);
+    return atomic_exchange((_Atomic(void *)*)a, v);
 }
 
 void *SDL_GetAtomicPointer(void **a)
 {
-    return __atomic_load_n(a, __ATOMIC_SEQ_CST);
+    return atomic_load((_Atomic(void *)*)a);
 }
 
 void SDL_MemoryBarrierReleaseFunction(void)
 {
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    atomic_thread_fence(memory_order_release);
 }
 
 void SDL_MemoryBarrierAcquireFunction(void)
 {
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    atomic_thread_fence(memory_order_acquire);
 }
 
 bool SDL_TryLockSpinlock(SDL_SpinLock *lock)
 {
-    return __atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0;
+    return atomic_exchange_explicit((_Atomic int *)lock, 1, memory_order_acquire) == 0;
 }
 
 void SDL_LockSpinlock(SDL_SpinLock *lock)
@@ -121,7 +153,9 @@ void SDL_LockSpinlock(SDL_SpinLock *lock)
     while (!SDL_TryLockSpinlock(lock)) {
         if (iterations < 32) {
             iterations++;
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(_MSC_VER)
+            YieldProcessor(); /* <intrin.h>, the Microsoft spelling */
+#elif defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
 #endif
         } else {
@@ -132,7 +166,7 @@ void SDL_LockSpinlock(SDL_SpinLock *lock)
 
 void SDL_UnlockSpinlock(SDL_SpinLock *lock)
 {
-    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+    atomic_store_explicit((_Atomic int *)lock, 0, memory_order_release);
 }
 
 /* ------------------------------------------------------------------ */
@@ -204,7 +238,7 @@ bool SDL_TryLockMutex(SDL_Mutex *mutex)
 #ifdef _WIN32
     return TryEnterCriticalSection(&mutex->id) != 0;
 #else
-    return pthread_mutex_trylock(&mutex->id) == 0;
+    return SDLOP_MUTEX_TRYLOCK(&mutex->id) == 0;
 #endif
 }
 
@@ -325,9 +359,29 @@ void SDL_DestroySemaphore(SDL_Semaphore *sem)
 /* Absolute deadline `timeout_ns` from now, expressed on the platform's
  * monotonic clock (clock_gettime on POSIX, QueryPerformanceCounter on
  * Windows, which is why it goes through SDLOP_MonotonicNowNS()). */
-static void abs_timeout(Sint64 timeout_ns, struct timespec *ts)
+#ifdef _WIN32
+typedef int SDLop_ClockID;
+#else
+typedef clockid_t SDLop_ClockID;
+#endif
+
+static void abs_timeout_clock(Sint64 timeout_ns, struct timespec *ts, SDLop_ClockID clk)
 {
+#if defined(_WIN32) || defined(SDLOP_WEB)
+    /* wasi has only CLOCK_MONOTONIC/CLOCK_REALTIME and no process clocks */
+    (void)clk;
     SDLOP_DeadlineFromNS(ts, SDLOP_MonotonicNowNS() + timeout_ns);
+#else
+    if (clk == CLOCK_MONOTONIC) {
+        SDLOP_DeadlineFromNS(ts, SDLOP_MonotonicNowNS() + timeout_ns);
+        return;
+    }
+    struct timespec now;
+    clock_gettime(clk, &now);
+    Sint64 nsec = (Sint64)now.tv_nsec + (timeout_ns % 1000000000ll);
+    ts->tv_sec = now.tv_sec + (time_t)(timeout_ns / 1000000000ll) + (time_t)(nsec / 1000000000ll);
+    ts->tv_nsec = (long)(nsec % 1000000000ll);
+#endif
 }
 
 bool SDL_WaitSemaphoreTimeout(SDL_Semaphore *sem, Sint32 timeoutMS)
@@ -338,13 +392,11 @@ bool SDL_WaitSemaphoreTimeout(SDL_Semaphore *sem, Sint32 timeoutMS)
     if (timeoutMS == 0) {
         return SDLOP_SEM_TRYWAIT(&sem->sem);
     }
-    /* Absolute CLOCK_MONOTONIC deadline; a negative timeout is still an
-     * infinite wait, exactly like SDL3. */
-    const Sint64 deadline_ns = timeoutMS < 0
-                                   ? (Sint64)0x7fffffffffffffffull / 2
-                                   : SDLOP_MonotonicNowNS() + (Sint64)timeoutMS * 1000000ll;
+    if (timeoutMS < 0) {
+        return SDLOP_SEM_WAIT(&sem->sem);
+    }
     struct timespec ts;
-    SDLOP_DeadlineFromNS(&ts, deadline_ns);
+    abs_timeout_clock((Sint64)timeoutMS * 1000000ll, &ts, SDLOP_SEM_CLOCK);
     return SDLOP_SemWaitUntil(&sem->sem, &ts);
 }
 
@@ -411,7 +463,7 @@ bool SDL_WaitConditionTimeout(SDL_Condition *cond, SDL_Mutex *mutex, Sint32 time
         return SDLOP_COND_WAIT(&cond->cond, &mutex->id) == 0;
     }
     struct timespec ts;
-    abs_timeout((Sint64)timeoutMS * 1000000, &ts);
+    abs_timeout_clock((Sint64)timeoutMS * 1000000ll, &ts, SDLOP_COND_CLOCK);
     int rc;
     do {
         rc = SDLOP_COND_WAIT_UNTIL(&cond->cond, &mutex->id, &ts);
@@ -489,6 +541,24 @@ static void tls_init(void)
 {
     tls_key = FlsAlloc(tls_thread_exit);
 }
+#elif defined(SDLOP_WEB)
+/* One thread, so thread-local storage is a single slot. This also keeps
+ * pthread_key_create()/pthread_once() out of the link, exactly like the
+ * primitives in sdlop_platform.h. */
+typedef int sdlop_tls_key;
+static void *tls_slot;
+static void tls_ensure_init(void)
+{
+}
+static void *tls_get(void)
+{
+    return tls_slot;
+}
+static int tls_set(void *value)
+{
+    tls_slot = value;
+    return 0;
+}
 #else
 typedef pthread_key_t sdlop_tls_key;
 static sdlop_tls_key tls_key;
@@ -500,6 +570,7 @@ static void tls_init(void)
 }
 #endif
 
+#if !defined(SDLOP_WEB)
 static void tls_ensure_init(void)
 {
 #ifdef _WIN32
@@ -526,6 +597,7 @@ static int tls_set(void *value)
     return pthread_setspecific(tls_key, value);
 #endif
 }
+#endif /* !SDLOP_WEB */
 
 static void tls_run_destructors(TLSData *storage)
 {
@@ -550,6 +622,9 @@ static void tls_run_destructors(TLSData *storage)
     }
 }
 
+#if !defined(SDLOP_WEB)
+/* Only pthread_key_create() calls this: on the web the single slot lives until
+ * SDLOP_ThreadsQuit() drops it. */
 static void tls_thread_exit(void *ptr)
 {
     TLSData *storage = (TLSData *)ptr;
@@ -562,6 +637,7 @@ static void tls_thread_exit(void *ptr)
     tls_set(NULL);
     SDL_free(storage);
 }
+#endif /* !SDLOP_WEB */
 
 void *SDL_GetTLS(SDL_TLSID *id)
 {
@@ -723,6 +799,9 @@ struct SDL_Thread
 #ifdef _WIN32
     HANDLE handle;
     unsigned handle_id;
+#elif defined(SDLOP_WEB)
+    int handle; /* nothing is ever created, but the field stays for the
+                   join/detach paths to have something to carry */
 #else
     pthread_t handle;
 #endif
@@ -801,6 +880,9 @@ SDL_ThreadID SDL_GetCurrentThreadID(void)
 {
 #ifdef _WIN32
     return (SDL_ThreadID)GetCurrentThreadId();
+#elif defined(SDLOP_WEB)
+    /* one thread, one id (SDL3 says the value is opaque, only != is defined) */
+    return (SDL_ThreadID)1;
 #else
     return (SDL_ThreadID)pthread_self();
 #endif
@@ -813,7 +895,49 @@ static void free_thread(SDL_Thread *thread)
     SDL_free(thread);
 }
 
-#ifdef _WIN32
+#if !defined(_WIN32) && !defined(SDLOP_WEB)
+static void set_current_thread_name(const char *name)
+{
+    if (!name) {
+        return;
+    }
+#if defined(__APPLE__)
+    typedef int (*pfn_setname_apple)(const char *);
+    pfn_setname_apple fn = (pfn_setname_apple)dlsym(RTLD_DEFAULT, "pthread_setname_np");
+    if (fn) {
+        fn(name);
+    }
+#elif defined(__linux__) || defined(__ANDROID__)
+    typedef int (*pfn_setname_linux)(pthread_t, const char *);
+    pfn_setname_linux fn = (pfn_setname_linux)dlsym(RTLD_DEFAULT, "pthread_setname_np");
+    if (fn) {
+        if (fn(pthread_self(), name) == ERANGE) {
+            char namebuf[16];
+            SDL_strlcpy(namebuf, name, sizeof(namebuf));
+            fn(pthread_self(), namebuf);
+        }
+    }
+#elif defined(SDLOP_HAVE_PTHREAD_SETNAME_NP) && SDLOP_HAVE_PTHREAD_SETNAME_NP
+#if defined(__NetBSD__)
+    pthread_setname_np(pthread_self(), "%s", (void *)name);
+#else
+    if (pthread_setname_np(pthread_self(), name) == ERANGE) {
+        char namebuf[16];
+        SDL_strlcpy(namebuf, name, sizeof(namebuf));
+        pthread_setname_np(pthread_self(), namebuf);
+    }
+#endif
+#elif defined(SDLOP_HAVE_PTHREAD_SET_NAME_NP) && SDLOP_HAVE_PTHREAD_SET_NAME_NP
+    pthread_set_name_np(pthread_self(), name);
+#elif defined(__HAIKU__)
+    char namebuf[B_OS_NAME_LENGTH];
+    SDL_strlcpy(namebuf, name, sizeof(namebuf));
+    rename_thread(find_thread(NULL), namebuf);
+#else
+    (void)name;
+#endif
+}
+#elif defined(_WIN32)
 /* The CRT's _beginthreadex, as passed in by <SDL3/SDL_thread.h>. SDL3 keeps
  * this typedef private to its Windows thread code; so does this file. */
 typedef uintptr_t (__cdecl * SDLop_BeginThreadEx)(void *security, unsigned stacksize,
@@ -821,6 +945,7 @@ typedef uintptr_t (__cdecl * SDLop_BeginThreadEx)(void *security, unsigned stack
                                                   void *arglist, unsigned initflag, unsigned *threadaddr);
 #endif
 
+#if !defined(SDLOP_WEB) /* only pthread_create() ever starts it */
 static
 #ifdef _WIN32
 unsigned __stdcall
@@ -832,12 +957,7 @@ run_thread(void *arg)
     SDL_Thread *thread = (SDL_Thread *)arg;
 
 #ifndef _WIN32
-    /* Linux limits names to 15 chars + NUL; SDL3 truncates likewise */
-    if (thread->name) {
-        char name[16];
-        SDL_strlcpy(name, thread->name, sizeof(name));
-        pthread_setname_np(pthread_self(), name);
-    }
+    set_current_thread_name(thread->name);
     /* SDL3: SDL threads don't receive asynchronous signals */
     sigset_t mask;
     sigemptyset(&mask);
@@ -852,7 +972,12 @@ run_thread(void *arg)
     sigaddset(&mask, SIGVTALRM);
     sigaddset(&mask, SIGPROF);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
+#ifndef __ANDROID__
+    /* bionic has no pthread cancellation support at all (no pthread_cancel,
+     * no PTHREAD_CANCEL_*); SDLop never calls pthread_cancel() either way,
+     * this only ever affected a thread's own response to being canceled. */
     pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+#endif
 #else
     /* Windows has no signal mask to inherit; SDL3 sets the thread
      * description so debuggers and the debugger's thread list show it. */
@@ -897,10 +1022,20 @@ run_thread(void *arg)
 #endif
 }
 
+#endif /* !SDLOP_WEB */
+
 SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_FunctionPointer pfnBeginThread,
                                                   SDL_FunctionPointer pfnEndThread)
 {
-#ifndef _WIN32
+#if defined(SDLOP_WEB)
+    /* A wasm module runs on the host's single thread; there is no worker to run
+     * this function on, so report it the way stock SDL does on a platform
+     * without threads instead of pretending. */
+    (void)pfnBeginThread;
+    (void)pfnEndThread;
+    SDL_SetError("SDL threads are not supported on the web");
+    return NULL;
+#elif !defined(_WIN32)
     /* The POSIX side creates threads with pthread_create, so the C runtime
      * hooks SDL3 passes on Windows have nothing to do. */
     if (pfnBeginThread || pfnEndThread) {
@@ -978,7 +1113,7 @@ SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_Fu
         return NULL;
     }
     ResumeThread(thread->handle);
-#else
+#elif !defined(SDLOP_WEB)
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
@@ -1046,7 +1181,7 @@ void SDL_WaitThread(SDL_Thread *thread, int *status)
 #ifdef _WIN32
     WaitForSingleObject(thread->handle, INFINITE);
     CloseHandle(thread->handle);
-#else
+#elif !defined(SDLOP_WEB)
     pthread_join(thread->handle, NULL);
 #endif
     if (status) {
@@ -1067,6 +1202,9 @@ void SDL_DetachThread(SDL_Thread *thread)
        so reading it before the CAS is race-free. (utils b0e7d28) */
 #ifdef _WIN32
     const HANDLE handle = thread->handle;
+#elif defined(SDLOP_WEB)
+    const int handle = thread->handle;
+    (void)handle; /* no thread to join or detach */
 #else
     const pthread_t handle = thread->handle;
 #endif
@@ -1081,7 +1219,7 @@ void SDL_DetachThread(SDL_Thread *thread)
         /* After this point the thread may self-free; don't touch `thread`. */
 #ifdef _WIN32
         CloseHandle(handle); /* Win32 has no detach: closing the handle is it */
-#else
+#elif !defined(SDLOP_WEB)
         pthread_detach(handle);
 #endif
     } else if (SDL_GetAtomicInt(&thread->state) == SDL_THREAD_DETACHED) {
@@ -1093,7 +1231,7 @@ void SDL_DetachThread(SDL_Thread *thread)
 #ifdef _WIN32
         WaitForSingleObject(handle, INFINITE);
         CloseHandle(handle);
-#else
+#elif !defined(SDLOP_WEB)
         pthread_join(handle, NULL);
 #endif
         free_thread(thread);
@@ -1102,7 +1240,13 @@ void SDL_DetachThread(SDL_Thread *thread)
 
 bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
 {
-#ifdef _WIN32
+#ifdef SDLOP_WEB
+    /* The browser schedules the one thread; there is nothing to ask for. The
+     * other non-Linux POSIX branch below would call sched_get_priority_min()/
+     * pthread_setschedparam(), neither of which wasi has. */
+    (void)priority;
+    return true;
+#elif defined(_WIN32)
     /* SDL3's Windows mapping: the hint asks for REALTIME_PRIORITY_CLASS-like
      * behaviour, which needs a privilege SDL3 does not take either; it maps
      * the four levels onto the Win32 thread priorities directly. */
@@ -1125,7 +1269,7 @@ bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
         return true;
     }
     return SDL_SetError("SetThreadPriority() failed: %lu", (unsigned long)GetLastError());
-#else
+#elif defined(__linux__)
     const bool realtime = SDL_GetHintBoolean(SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL, false);
     if (realtime && priority == SDL_THREAD_PRIORITY_TIME_CRITICAL) {
         struct sched_param sp;
@@ -1156,6 +1300,77 @@ bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
         return true;
     }
     return SDL_SetError("setpriority() failed");
+#else
+    /* Non-Linux POSIX (BSDs / Solaris / Haiku / QNX / macOS): match SDL3's
+     * SDL_systhread.c using pthread_setschedparam(). */
+    int policy = SCHED_OTHER;
+    int pri_policy;
+    struct sched_param sched;
+    SDL_zero(sched);
+    if (pthread_getschedparam(pthread_self(), &policy, &sched) != 0) {
+        return SDL_SetError("pthread_getschedparam() failed");
+    }
+    switch (priority) {
+    case SDL_THREAD_PRIORITY_LOW:
+    case SDL_THREAD_PRIORITY_NORMAL:
+        pri_policy = SCHED_OTHER;
+        break;
+    case SDL_THREAD_PRIORITY_HIGH:
+    case SDL_THREAD_PRIORITY_TIME_CRITICAL:
+#if defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_IOS) || defined(SDL_PLATFORM_TVOS)
+        pri_policy = SCHED_RR;
+        break;
+#else
+        pri_policy = SCHED_OTHER;
+        break;
+#endif
+    default:
+        pri_policy = policy;
+        break;
+    }
+    const bool realtime = SDL_GetHintBoolean(SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL, false);
+    if (realtime && priority == SDL_THREAD_PRIORITY_TIME_CRITICAL) {
+        pri_policy = SCHED_RR;
+    }
+    const char *policyhint = SDL_GetHint(SDL_HINT_THREAD_PRIORITY_POLICY);
+    if (policyhint) {
+        if (SDL_strcmp(policyhint, "current") == 0) {
+            /* keep current policy */
+        } else if (SDL_strcmp(policyhint, "other") == 0) {
+            policy = SCHED_OTHER;
+        } else if (SDL_strcmp(policyhint, "rr") == 0) {
+            policy = SCHED_RR;
+        } else if (SDL_strcmp(policyhint, "fifo") == 0) {
+            policy = SCHED_FIFO;
+        } else {
+            policy = pri_policy;
+        }
+    } else {
+        policy = pri_policy;
+    }
+    const int min_priority = sched_get_priority_min(policy);
+    const int max_priority = sched_get_priority_max(policy);
+    if (min_priority < 0 || max_priority < 0) {
+        return (priority == SDL_THREAD_PRIORITY_NORMAL) ? true : SDL_SetError("sched_get_priority_min/max() failed");
+    }
+    if (priority == SDL_THREAD_PRIORITY_LOW) {
+        sched.sched_priority = min_priority;
+    } else if (priority == SDL_THREAD_PRIORITY_TIME_CRITICAL) {
+        sched.sched_priority = max_priority;
+#if defined(SDL_PLATFORM_MACOS) || defined(SDL_PLATFORM_IOS) || defined(SDL_PLATFORM_TVOS)
+    } else if (min_priority == 15 && max_priority == 47) {
+        sched.sched_priority = (priority == SDL_THREAD_PRIORITY_HIGH) ? 45 : 37;
+#endif
+    } else {
+        sched.sched_priority = min_priority + (max_priority - min_priority) / 2;
+        if (priority == SDL_THREAD_PRIORITY_HIGH) {
+            sched.sched_priority += (max_priority - min_priority) / 4;
+        }
+    }
+    if (pthread_setschedparam(pthread_self(), policy, &sched) == 0) {
+        return true;
+    }
+    return SDL_SetError("pthread_setschedparam() failed");
 #endif
 }
 
@@ -1168,11 +1383,11 @@ bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority)
  * latter through RealtimeKit over D-Bus; SDLop has no D-Bus dependency,
  * so apply the policy directly with sched_setscheduler() (a Linux thread
  * ID is also a schedulable task ID). */
-#ifdef _WIN32
+#ifndef __linux__
 /* Stock SDL3 declares these only under SDL_PLATFORM_LINUX. SDLop's export
  * gate scans the headers textually and cannot see that #ifdef, so the symbols
- * must exist in the Windows DLL as well - as the honest "not this platform"
- * answer rather than a setpriority() call that cannot work here. */
+ * must exist on non-Linux platforms as well - as the honest "not this
+ * platform" answer rather than a setpriority() call that cannot work there. */
 bool SDL_SetLinuxThreadPriority(Sint64 threadID, int priority)
 {
     (void)threadID;
@@ -1247,4 +1462,4 @@ bool SDL_SetLinuxThreadPriorityAndPolicy(Sint64 threadID, int sdlPriority, int s
     }
     return SDL_SetError("setpriority() failed");
 }
-#endif /* !_WIN32 */
+#endif /* __linux__ */

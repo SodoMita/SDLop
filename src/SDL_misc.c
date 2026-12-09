@@ -39,12 +39,21 @@
 #include <unistd.h>
 #endif
 
-#if defined(__EMSCRIPTEN__)
-#include <emscripten.h>
+#if defined(SDLOP_WEB)
+#include "video/web/sdlop_web_host.h"
 #elif !defined(_WIN32)
 #include <spawn.h>
 #include <sys/wait.h>
+#ifdef __HAIKU__
+#include <drivers/Drivers.h>
+#include <sys/ioctl.h>
+#endif
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define environ (*_NSGetEnviron())
+#else
 extern char **environ;
+#endif
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -98,7 +107,7 @@ SDL_GUID SDL_StringToGUID(const char *pchGUID)
 /* Child processes (message boxes, URLs)                               */
 /* ------------------------------------------------------------------ */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 /* is `prog` an executable in $PATH? (posix_spawnp would tell us too,
  * but glibc reports a missing program only through the exit status) */
 bool SDLOP_ProgramInPath(const char *prog)
@@ -171,7 +180,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
     posix_spawn_file_actions_init(&fa);
     if (output) {
         *output = NULL;
-        if (pipe2(pipefd, O_CLOEXEC) != 0) {
+        if (SDLOP_PipeCreate(pipefd, true, false) != 0) {
             posix_spawn_file_actions_destroy(&fa);
             SDL_SetError("pipe() failed: %s", strerror(errno));
             return -1;
@@ -244,7 +253,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
     }
     return -1;
 }
-#endif /* !__EMSCRIPTEN__ && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 */
 
 /* ------------------------------------------------------------------ */
 /* Message boxes (zenity, as stock SDL3 does on Wayland)               */
@@ -254,7 +263,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
 
 static SDL_AtomicInt sdlop_messagebox_count; /* stock tracks open boxes too */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 bool SDLOP_ZenityVersion(int *major, int *minor)
 {
     const char *argv[] = { "zenity", "--version", NULL };
@@ -349,7 +358,7 @@ static bool zenity_show(const SDL_MessageBoxData *data, int *buttonID)
     free(out);
     return !(code < 0 || code == 255);
 }
-#endif /* !__EMSCRIPTEN__ && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 */
 
 #ifdef _WIN32
 static wchar_t *utf8_to_wide(const char *text)
@@ -474,7 +483,8 @@ bool SDL_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonID)
     SDL_ResetKeyboard();
     SDL_ClearError();
 
-#if defined(__EMSCRIPTEN__)
+#if defined(SDLOP_WEB)
+    /* a browser modal cannot block the page, so there is no message box */
     bool result = SDL_Unsupported();
 #elif defined(_WIN32)
     bool result = win32_show_messagebox(&mb, buttonID);
@@ -527,8 +537,13 @@ bool SDL_OpenURL(const char *url)
     if (!url) {
         return SDL_SetError("Parameter '%s' is invalid", "url");
     }
-#if defined(__EMSCRIPTEN__)
-    EM_ASM({ window.open(UTF8ToString($0), "_blank"); }, url);
+#if defined(SDLOP_WEB)
+    /* an over-long URL is truncated rather than allowed to run off the end
+     * of the shared scratch arena. The runtime only opens http(s) URLs: a page
+     * that embeds the module must not be talked into javascript: or data: */
+    if (!sdlop_host_open_url(SDLOP_WebCopyString(url))) {
+        return SDL_SetError("Unsupported URL scheme (only http: and https: are opened)");
+    }
     return true;
 #elif defined(_WIN32)
     wchar_t wurl[2048];
@@ -541,8 +556,13 @@ bool SDL_OpenURL(const char *url)
     }
     return true;
 #else
-    if (!SDLOP_ProgramInPath("xdg-open")) {
-        return SDL_SetError("xdg-open is not installed");
+#ifdef __APPLE__
+    const char *opener = "open";
+#else
+    const char *opener = "xdg-open";
+#endif
+    if (!SDLOP_ProgramInPath(opener)) {
+        return SDL_SetError("%s is not installed", opener);
     }
     /* background process (stock: SDL_PROP_PROCESS_CREATE_BACKGROUND):
      * double fork so the browser is not our child and leaves no zombie */
@@ -559,8 +579,11 @@ bool SDL_OpenURL(const char *url)
                 close(devnull);
             }
             char **env = child_environment(NULL);
-            const char *argv[] = { "xdg-open", url, NULL };
-            execvpe(argv[0], (char *const *)argv, env ? env : environ);
+            const char *argv[] = { opener, url, NULL };
+            if (env) {
+                environ = env;
+            }
+            execvp(argv[0], (char *const *)argv);
             _exit(127);
         }
         _exit(0);
@@ -576,12 +599,12 @@ bool SDL_OpenURL(const char *url)
 /* Power                                                                */
 /* ------------------------------------------------------------------ */
 
-#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32)
 static bool read_power_file(const char *base, const char *node, const char *key, char *buf, size_t buflen)
 {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s/%s", base, node, key);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | SDLOP_O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
@@ -594,12 +617,17 @@ static bool read_power_file(const char *base, const char *node, const char *key,
     return true;
 }
 
-/* /sys/class/power_supply, exactly like SDL3's Linux backend */
+/* /sys/class/power_supply, exactly like SDL3's Linux backend (and
+ * SDLOP_POWER_SUPPLY_PATH hint for tests on any POSIX target). */
 static bool power_sys_class(SDL_PowerState *state, int *seconds, int *percent)
 {
     const char *base = SDL_GetHint("SDLOP_POWER_SUPPLY_PATH"); /* tests */
     if (!base) {
+#ifdef __linux__
         base = "/sys/class/power_supply";
+#else
+        return false;
+#endif
     }
     DIR *dirp = opendir(base);
     if (!dirp) {
@@ -674,6 +702,77 @@ static bool power_sys_class(SDL_PowerState *state, int *seconds, int *percent)
     closedir(dirp);
     return true;
 }
+#ifdef __HAIKU__
+/* Ported from SDL 3.4.20 (src/power/haiku/SDL_syspower.c), zlib license. */
+static bool power_haiku(SDL_PowerState *state, int *seconds, int *percent)
+{
+    const int fd = open("/dev/misc/apm", O_RDONLY | SDLOP_O_CLOEXEC);
+    bool need_details = false;
+    uint16_t regs[6];
+    uint8_t ac_status;
+    uint8_t battery_status;
+    uint8_t battery_flags;
+    uint8_t battery_life;
+    uint32_t battery_time;
+
+    if (fd == -1) {
+        return false;
+    }
+    SDLOP_EnsureCloexec(fd);
+
+    SDL_zeroa(regs);
+    regs[0] = 0x5300 + 10; /* APM_FUNC_OFFSET + APM_FUNC_GET_POWER_STATUS */
+    regs[1] = 1;           /* APM_DEVICE_ALL */
+    int rc = ioctl(fd, B_DEVICE_OP_CODES_END + 3, regs);
+    close(fd);
+    if (rc < 0) {
+        return false;
+    }
+
+    ac_status = (uint8_t)(regs[1] >> 8);
+    battery_status = (uint8_t)(regs[1] & 0xFF);
+    battery_flags = (uint8_t)(regs[2] >> 8);
+    battery_life = (uint8_t)(regs[2] & 0xFF);
+    battery_time = (uint32_t)regs[3];
+
+    if (battery_flags == 0x00) {
+        battery_time = 0xFFFF;
+        battery_flags = (battery_status == 0xFF) ? 0xFF : (uint8_t)(1u << battery_status);
+    }
+    if ((battery_time != 0xFFFF) && (battery_time & (1u << 15))) {
+        battery_time = (battery_time & 0x7FFF) * 60;
+    }
+
+    if (battery_flags == 0xFF) {
+        *state = SDL_POWERSTATE_UNKNOWN;
+    } else if (battery_flags & (1u << 7)) {
+        *state = SDL_POWERSTATE_NO_BATTERY;
+    } else if (battery_flags & (1u << 3)) {
+        *state = SDL_POWERSTATE_CHARGING;
+        need_details = true;
+    } else if (ac_status == 1) {
+        *state = SDL_POWERSTATE_CHARGED;
+        need_details = true;
+    } else {
+        *state = SDL_POWERSTATE_ON_BATTERY;
+        need_details = true;
+    }
+
+    *percent = -1;
+    *seconds = -1;
+    if (need_details) {
+        const int pct = (int)battery_life;
+        const int secs = (int)battery_time;
+        if (pct != 255) {
+            *percent = (pct > 100) ? 100 : pct;
+        }
+        if (secs != 0xFFFF) {
+            *seconds = secs;
+        }
+    }
+    return true;
+}
+#endif /* __HAIKU__ */
 #endif
 
 SDL_PowerState SDL_GetPowerInfo(int *seconds, int *percent)
@@ -709,11 +808,28 @@ SDL_PowerState SDL_GetPowerInfo(int *seconds, int *percent)
         }
         return SDL_POWERSTATE_ON_BATTERY;
     }
-#elif !defined(__EMSCRIPTEN__)
+#elif defined(SDLOP_WEB)
+    /* the runtime caches navigator.getBattery() at start-up; level < 0 means
+     * the browser does not expose battery state (most desktops do not) */
+    const double level = sdlop_host_battery_level();
+    if (level >= 0.0) {
+        *seconds = -1;
+        *percent = (int)(level * 100.0);
+        if (sdlop_host_battery_charging()) {
+            return level >= 1.0 ? SDL_POWERSTATE_CHARGED : SDL_POWERSTATE_CHARGING;
+        }
+        return SDL_POWERSTATE_ON_BATTERY;
+    }
+#else
     SDL_PowerState state;
     if (power_sys_class(&state, seconds, percent)) {
         return state;
     }
+#ifdef __HAIKU__
+    if (power_haiku(&state, seconds, percent)) {
+        return state;
+    }
+#endif
 #endif
     *seconds = -1;
     *percent = -1;

@@ -225,7 +225,7 @@ static void *offer_receive(Offer *o, const char *mime, size_t *length)
      * file status flags: it must stay blocking (a source with a plain write
      * loop would hit EAGAIN and truncate). The ends are separate open file
      * descriptions, so only our read end becomes nonblocking. */
-    if (pipe2(fds, O_CLOEXEC) < 0) {
+    if (SDLOP_PipeCreate(fds, true, false) < 0) {
         SDL_SetError("Clipboard pipe: %s", strerror(errno));
         return NULL;
     }
@@ -538,10 +538,19 @@ static void device_drop(void *data, struct wl_data_device *device)
     if (wc.dnd && wc.dnd_mime && window) {
         size_t len = 0;
         char *payload = (char *)offer_receive(wc.dnd, wc.dnd_mime, &len);
+        /* Take everything finish() depends on *before* handing the payload to the
+         * application: SDLOP_SendDropPayload() ends the drag itself (it calls
+         * SDLOP_SendDropComplete, which clears window->is_dropping), and a
+         * device_leave arriving in the same batch does the same. Reading
+         * wc.dnd_action or the window state afterwards is a race that drops the
+         * finish event on a loaded machine -- the bigtext test caught it as
+         * "finished=0" roughly one run in sixteen. */
+        const uint32_t action = wc.dnd_action;
+        const bool want_finish = payload && wc.manager_version >= 3 && action != 0;
         SDLOP_SendDropPayload(window, strcmp(wc.dnd_mime, "text/uri-list") == 0, payload);
         SDL_free(payload);
         /* finish is only valid with a negotiated action (v3) */
-        if (payload && wc.manager_version >= 3 && wc.dnd_action != 0) {
+        if (want_finish && wc.dnd && wc.dnd->proxy) {
             wl_data_offer_finish((struct wl_data_offer *)wc.dnd->proxy);
         }
     } else if (window && window->is_dropping) {

@@ -22,6 +22,17 @@
 /* mutex / rwlock / condition / semaphore / clock primitives */
 #include "sdlop_platform.h"
 
+#ifdef __ANDROID__
+/* Bionic exposes no qsort_r() prototype at the API levels this port targets.
+ * sdlop_android_compat.c supplies a GNU-signature implementation (void return,
+ * comparator takes userdata last); declare it here so SDL_stdlib.c's call is
+ * properly prototyped and the Android build does not need to suppress
+ * -Wimplicit-function-declaration library-wide. The signature matches glibc's
+ * exactly, so this also stays compatible where glibc declares it. */
+void qsort_r(void *base, size_t nmemb, size_t size,
+             int (*compare)(const void *, const void *, void *), void *userdata);
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Window internal                                                     */
 /* ------------------------------------------------------------------ */
@@ -224,6 +235,9 @@ struct SDLop_VideoDevice
     bool (*StartTextInput)(SDLop_VideoDevice *device, SDL_Window *window, SDL_PropertiesID props);
     bool (*StopTextInput)(SDLop_VideoDevice *device, SDL_Window *window);
     bool (*ClearComposition)(SDLop_VideoDevice *device, SDL_Window *window);
+    /* On-screen keyboard queries (NULL = no screen keyboard, e.g. desktop). */
+    bool (*HasScreenKeyboardSupport)(SDLop_VideoDevice *device);
+    bool (*ScreenKeyboardShown)(SDLop_VideoDevice *device, SDL_Window *window);
 
     /* software rendering: bring an existing window surface to the window's
      * current size, in place (SDLop keeps the SDL_Surface pointer valid
@@ -281,13 +295,26 @@ int SDLOP_URIToLocal(const char *src, char *dst); /* file: URI -> path (in place
 const void *SDLCALL SDLOP_ClipboardTextCallback(void *userdata, const char *mime_type, size_t *size);
 
 /* Provided by backends */
+extern SDLop_VideoDevice SDLop_android_device;
 extern SDLop_VideoDevice SDLop_windows_device;
-extern SDLop_VideoDevice SDLop_emscripten_device;
+extern SDLop_VideoDevice SDLop_web_device;
 extern SDLop_VideoDevice SDLop_wayland_device;
 extern SDLop_VideoDevice SDLop_x11_device;
 extern SDLop_VideoDevice SDLop_kmsdrm_device;
 extern SDLop_VideoDevice SDLop_fbdev_device;
 extern SDLop_VideoDevice SDLop_dummy_device;
+extern SDLop_VideoDevice SDLop_offscreen_device;
+
+/* offscreen OpenGL (sdlop_offscreen_gl.c): EGL device + a pbuffer per window,
+ * no readback and no copy -- SDL_GL_SwapWindow is eglSwapBuffers on the
+ * pbuffer, which is what stock SDL3's offscreen driver does. */
+void SDLOP_Offscreen_GL_Init(SDLop_VideoDevice *device);
+void SDLOP_Offscreen_GL_Quit(void);
+void SDLOP_Offscreen_GL_ResizeWindow(SDL_Window *window);
+void SDLOP_Offscreen_GL_DestroyWindow(SDL_Window *window);
+/* non-NULL when OpenGL was refused for a reason worth reporting to the app
+ * (an explicit GPU selector that matched nothing); NULL for plain "no EGL" */
+const char *SDLOP_Offscreen_GL_InitError(void);
 
 /* ------------------------------------------------------------------ */
 /* Global state                                                        */
@@ -313,6 +340,10 @@ typedef struct SDLop_Globals
     /* keyboard state (SDL_GetKeyboardState) */
     bool keystate[SDL_SCANCODE_COUNT];
     SDL_Keymod modstate;
+    /* the driver reports the absolute lock state (Caps Lock, Num Lock, ...)
+     * with every key event, so SDLop must not toggle the locks itself: doing
+     * both flips Caps Lock twice on the press that changes it (web driver) */
+    bool locks_from_driver;
 
     /* focus */
     SDL_Window *keyboard_focus;
@@ -535,6 +566,23 @@ void SDLOP_DelDisplay(SDL_DisplayID displayID, bool send_event);
  * from the logical size, so a backend on a scaled desktop reports density
  * here rather than growing AddDisplay's signature for every backend). */
 void SDLOP_SetDisplayPixelDensity(SDL_DisplayID displayID, float pixel_density);
+/* content scale of a display, set without an event (backends that know it at
+ * AddDisplay time: the web canvas and the page's devicePixelRatio). */
+void SDLOP_SetDisplayContentScale(SDL_DisplayID displayID, float content_scale);
+/* Update natural/current orientation after AddDisplay (dynamic-orientation
+ * backends, e.g. Android). A current-orientation change sends
+ * SDL_EVENT_DISPLAY_ORIENTATION. */
+void SDLOP_SetDisplayOrientation(SDL_DisplayID displayID, SDL_DisplayOrientation natural,
+                                 SDL_DisplayOrientation current);
+/* A backend whose screen has no monitor of its own (the web canvas): the
+ * display bounds, desktop mode and fullscreen list follow this size, and
+ * SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED / USABLE_BOUNDS_CHANGED are sent. */
+void SDLOP_SetDisplayDesktopSize(SDL_DisplayID displayID, int w, int h);
+/* Update desktop-mode size/refresh (mHz) and content scale after AddDisplay
+ * (dynamic-display backends, e.g. Android on rotation/density change). Fires
+ * DESKTOP/CURRENT_MODE_CHANGED and CONTENT_SCALE_CHANGED as appropriate. */
+void SDLOP_SetDisplayDesktopMode(SDL_DisplayID displayID, int w, int h, int refresh_mhz,
+                                 float content_scale);
 void SDLOP_SendDisplayEvent(SDL_DisplayID displayID, SDL_EventType type, Sint32 data1, Sint32 data2);
 bool SDLOP_GetDisplayBoundsById(SDL_DisplayID displayID, SDL_Rect *rect);
 int SDLOP_GetDisplayIndexById(SDL_DisplayID displayID); /* -1 when absent */
@@ -619,6 +667,8 @@ bool SDLOP_HintFlag(const char *name, bool default_value);
  * global one */
 const char *SDLOP_HintFirst(const char *const *names);
 void SDLOP_SendSimpleEvent(SDL_EventType type);  /* type + timestamp only */
+/* web build: run due SDL_AddTimer() callbacks (there is no timer thread) */
+void SDLOP_WebPumpTimers(void);
 const char *SDLOP_GetExeName(void);  /* basename of /proc/self/exe or NULL */
 const char *SDLOP_GetAppID(void);    /* SDL3 SDL_GetAppID() for WM_CLASS / xdg app_id */
 
@@ -733,7 +783,7 @@ void SDLOP_IME_DBus_WindowDestroyed(SDL_Window *window);
 void SDLOP_IME_DBus_Quit(void);
 void SDLOP_Dialog_Quit(void); /* SDL_dialog.c: drops pending portal requests */
 
-/* child processes (SDL_misc.c; not on Emscripten) */
+/* child processes (SDL_misc.c; not in the web build) */
 bool SDLOP_ProgramInPath(const char *prog);
 /* run argv (extra_env: NULL-terminated "NAME=value" overrides); with
  * output, capture stdout (malloc'ed). Exit status, or -1 */
@@ -761,7 +811,19 @@ bool SDLOP_SensorEventsEnabled(void);
  * evdev worker/sensor source is unavailable). Declared in SDL3/SDLop.h. */
 SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
 SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
-#ifdef __linux__
+#if defined(__linux__)
+/* Android is Linux-kernel and the same /dev/input evdev nodes exist there;
+ * whether a given process can open them is a DAC/SELinux permission question
+ * (root, the 'input' group, or a permissive SELinux policy - all routinely
+ * true on an eng/userdebug emulator image used for development, false on an
+ * unrooted production device/Play Store install), not a kernel-interface
+ * difference. sdlop_evdev.c's scanner already treats "no readable /dev/input
+ * devices" as a normal, handled outcome (see its "need root or the 'input'
+ * group" fallback message) and reports zero sensors/joysticks rather than
+ * failing, so Android takes the same real evdev branch as desktop Linux
+ * instead of a separate stub. A JNI-based NDK ASensorManager/InputDevice
+ * backend is still the right long-term answer for an unrooted, Play
+ * Store-distributed APK, but is not required for emulator-based testing. */
 SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index);
 void SDLOP_RemoveSensor(SDL_SensorID instance_id);
 void SDLOP_RemoveAllSensors(void);
@@ -774,6 +836,11 @@ int SDLOP_EvdevSensorDeviceIndex(int device_index);
 void SDLOP_EvdevSensorsInit(void);
 void SDLOP_EvdevSensorsQuit(void);
 void SDLOP_RawInputAddSensors(void);
+#ifdef __ANDROID__
+/* Used by SDL_ANDROID_SensorDriver (sensor/SDL_sensor.c) to prefer a real
+ * root-readable evdev accelerometer over the SensorManager JNI bridge. */
+bool SDLOP_EvdevHasAccelerometer(void);
+#endif
 #else
 static inline SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index) { (void)name; (void)type; (void)non_portable_type; (void)device_index; return 0; }
 static inline void SDLOP_RemoveSensor(SDL_SensorID instance_id) { (void)instance_id; }

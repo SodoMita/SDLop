@@ -335,6 +335,27 @@ static void test_filesystem(void)
 
 static void test_haptic(void)
 {
+#ifdef SDL_HAPTIC_DISABLED
+    /* -DSDL_HAPTIC=OFF compiles the subsystem out, and SDL_Init says so
+     * instead of pretending. The rest of this function asks for a live
+     * subsystem, so only the refusal is checkable here. */
+    SDL_ClearError();
+    CHECK(!SDL_Init(SDL_INIT_HAPTIC), "SDL_Init(HAPTIC) must fail when HAPTIC is off");
+    CHECK(strstr(SDL_GetError(), "disabled") != NULL,
+          "the error must say the subsystem is disabled, got '%s'", SDL_GetError());
+    CHECK(SDL_WasInit(SDL_INIT_HAPTIC) == 0, "HAPTIC must not be flagged as up");
+    /* The API stays callable, reporting no devices, so a drop-in app that
+     * only queries haptics still links and runs. */
+    int none = -1;
+    SDL_HapticID *empty = SDL_GetHaptics(&none);
+    CHECK(empty != NULL && none == 0 && empty[0] == 0,
+          "SDL_GetHaptics must report an empty list, count %d", none);
+    SDL_free(empty);
+    CHECK(!SDL_IsMouseHaptic(), "no haptic mouse in a haptic-less build");
+    CHECK(!SDL_IsJoystickHaptic(NULL), "no haptic joystick without joysticks");
+    SDL_Quit();
+    return;
+#endif
     CHECK(SDL_Init(SDL_INIT_HAPTIC), "SDL_Init(HAPTIC)");
     CHECK(SDL_WasInit(SDL_INIT_HAPTIC) != 0, "HAPTIC flag is set");
 

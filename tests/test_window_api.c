@@ -347,10 +347,20 @@ static void test_parent_popup(SDL_Window *w)
     CHECK(!SDL_SetWindowParent(child, child), "self parent rejected");
     CHECK(SDL_SetWindowParent(child, w), "set parent: %s", SDL_GetError());
     CHECK(SDL_GetWindowParent(child) == w, "parent readback");
-    CHECK_OR_UNSUPPORTED(SDL_SetWindowModal(child, true), "modal: %s", SDL_GetError()); /* xdg-dialog */
-    if (!is_wayland) {
-        CHECK(SDL_GetWindowFlags(child) & SDL_WINDOW_MODAL, "modal flag");
-    }
+    /* X11 implements modal natively, so a soft "unsupported" is not an
+     * acceptable answer here -- only Wayland may report it (no xdg-dialog).
+     * This used to need CHECK_OR_UNSUPPORTED even on X11 because a preceding
+     * SDL_SetWindowParent(child, child) left its error string behind and a
+     * successful SDL_SetWindowModal did not clear it; see the note in
+     * SDL_SetWindowModal. */
+    /* Modal must succeed everywhere. It used to be wrapped in
+     * CHECK_OR_UNSUPPORTED for Wayland, which asserts the *opposite*: that the
+     * call fails with "not supported". That was wrong twice over -- xdg-dialog
+     * is optional and the driver already falls back to a transient-for parent,
+     * and stock SDL3 returns true here. The macro only fits requests Wayland
+     * genuinely cannot honour. */
+    CHECK(SDL_SetWindowModal(child, true), "modal: %s", SDL_GetError());
+    CHECK(SDL_GetWindowFlags(child) & SDL_WINDOW_MODAL, "modal flag");
 #ifdef SDLOP_TEST_HAVE_XCB
     if (is_x11) {
         SDL_ShowWindow(child);
@@ -505,7 +515,17 @@ static void test_warp(SDL_Window *w)
     }
 #endif
     if (!is_x11) {
-        CHECK(!SDL_WarpMouseGlobal(1.0f, 1.0f), "global warp unsupported");
+        /* Global warp is compositor-dependent on Wayland: it works when
+         * wp_pointer_warp_v1 or zwp_pointer_confinement_v1 is offered, and
+         * stock SDL3 reports SDL_Unsupported() otherwise. The dummy/offscreen
+         * drivers never support it, so the answer cannot be hard-coded either
+         * way -- assert that success and failure are both reported honestly,
+         * i.e. a failure must say "not supported" rather than something else.
+         * (The old unconditional CHECK(!SDL_WarpMouseGlobal(...)) pinned this
+         * to one compositor's capability set.) */
+        const bool warped = SDL_WarpMouseGlobal(1.0f, 1.0f);
+        CHECK(warped || strstr(SDL_GetError(), "not supported"),
+              "global warp failed for a reason other than unsupported: %s", SDL_GetError());
         CHECK(!SDL_CaptureMouse(true), "capture unsupported");
     }
 }
@@ -588,23 +608,23 @@ int main(int argc, char **argv)
 #ifdef SDLOP_TEST_HAVE_XCB
         if (!getenv("DISPLAY")) {
             printf("test_window_api: SKIP (DISPLAY not set)\n");
-            return 0;
+            return 77;
         }
         obs = xcb_connect(NULL, NULL);
         if (xcb_connection_has_error(obs)) {
             printf("test_window_api: SKIP (cannot connect to %s)\n", getenv("DISPLAY"));
-            return 0;
+            return 77;
         }
         SDL_setenv_unsafe("SDLOP_DISABLE_RAW_INPUT", "1", 1);
 #else
         printf("test_window_api: SKIP (built without xcb)\n");
-        return 0;
+        return 77;
 #endif
     }
     is_wayland = strcmp(driver, "wayland") == 0;
     if (is_wayland && !getenv("WAYLAND_DISPLAY")) {
         printf("test_window_api: SKIP (WAYLAND_DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     SDL_setenv_unsafe("SDL_VIDEODRIVER", driver, 1);
     if (!SDL_Init(SDL_INIT_VIDEO)) {

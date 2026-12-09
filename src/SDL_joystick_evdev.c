@@ -38,15 +38,36 @@
  * it is a safety net for missed notifications. */
 #define SDLOP_RESCAN_NS (3000ull * 1000000ull)
 
+extern bool (*sdlop_joystick_rumble_impl)(SDL_Joystick *, Uint16, Uint16, Uint32);
+extern bool (*sdlop_joystick_rumble_triggers_impl)(SDL_Joystick *, Uint16, Uint16, Uint32);
+
 typedef struct SDLOP_EvdevJoystick
 {
     int fd;
     char path[PATH_MAX];
     dev_t rdev;
+    /* EVIOCGUNIQ (the pad's MAC on Bluetooth, empty on USB) and EVIOCGPHYS.
+     * Two controllers of the same model share vendor, product and bus, so
+     * those three alone cannot say which evdev node belongs to which physical
+     * pad. These can. Empty when the kernel does not provide them. */
+    char uniq[64];
+    char phys[96];
     SDL_Joystick *joystick;
     int hat_raw[SDLOP_MAX_HATS][2];
     int hat_min[SDLOP_MAX_HATS][2];
     int hat_max[SDLOP_MAX_HATS][2];
+    /* One frame of sensor axes, accumulated between SYN_REPORTs. Index 0 is
+     * the accelerometer (ABS_X/Y/Z), 1 the gyroscope (ABS_RX/RY/RZ). */
+    float sensor_value[2][3];
+    bool sensor_pending[2];
+    /* absinfo.resolution per sensor axis: converts a raw code to m/s^2 or
+     * deg/s. Filled from the kernel at add time. */
+    float sensor_res[2][3];
+    /* Force feedback: kernel effect id (-1 until one is uploaded), plus the
+     * last values so a "stop" can be recognised without an upload. */
+    int ff_effect_id;
+    Uint16 ff_low;
+    Uint16 ff_high;
     struct SDLOP_EvdevJoystick *next;
 } SDLOP_EvdevJoystick;
 
@@ -55,6 +76,157 @@ static bool initialized;
 static Uint64 last_scan_ns;
 static time_t last_input_dir_mtime;
 static int inotify_fd = -1;
+
+/* Pads the hidraw backend has taken over. A DS4/DualSense appears on both
+ * transports, and reporting both would give the application two controllers
+ * and doubled input, so the evdev node for a pad that hidraw accepted is
+ * closed here and skipped by the scanner. Keyed by the node path, which is
+ * what the hidraw backend gets back and what it hands to us again if it has
+ * to give the pad up. */
+/* Defined further down; the suppression helper calls it. */
+static void remove_device(SDLOP_EvdevJoystick *dev);
+
+typedef struct SDLOP_SuppressedDevice
+{
+    char path[PATH_MAX];
+    Uint16 vendor;
+    Uint16 product;
+    Uint16 bus;
+    char uniq[64];   /* for a diagnostic: which pad this node belonged to */
+    struct SDLOP_SuppressedDevice *next;
+} SDLOP_SuppressedDevice;
+
+static SDLOP_SuppressedDevice *suppressed_devices;
+
+static bool suppressed_known(const char *path)
+{
+    for (SDLOP_SuppressedDevice *s = suppressed_devices; s; s = s->next) {
+        if (SDL_strcmp(s->path, path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Called by the hidraw backend once it owns a pad. Finds the evdev node for the
+ * same physical device (same vendor, product and bus), closes it, and returns
+ * its path so the caller can hand it back later. Returns false when no such
+ * node was found, which is not an error: a pad with no evdev node at all is
+ * exactly what a hidraw-only device looks like. */
+bool SDLOP_EvdevSuppressDevice(Uint16 vendor, Uint16 product, Uint16 bus,
+                               const char *uniq, const char *phys,
+                               char *path_out, size_t path_len)
+{
+    SDLOP_EvdevJoystick *match = NULL;
+    SDLOP_EvdevJoystick *fallback = NULL;
+
+    if (path_out && path_len) {
+        path_out[0] = '\0';
+    }
+
+    SDL_LockJoysticks();
+    for (SDLOP_EvdevJoystick *d = devices; d; d = d->next) {
+        bool same_model;
+
+        if (!d->joystick) {
+            continue;
+        }
+        same_model = (d->joystick->vendor == vendor &&
+                      d->joystick->product == product &&
+                      (bus == 0 || d->joystick->bus == bus));
+        if (!same_model) {
+            continue;
+        }
+
+        /* Two pads of the same model must not take each other's node, so when
+         * both sides carry an identity, it has to agree. HID_UNIQ is the MAC
+         * address on Bluetooth; on USB it is usually empty, and HID_PHYS is
+         * then the only thing that tells two identical wired pads apart. */
+        if (uniq && uniq[0] && d->uniq[0]) {
+            if (SDL_strcmp(uniq, d->uniq) == 0) {
+                match = d;
+                break;
+            }
+            continue; /* same model, demonstrably a different pad */
+        }
+        if (phys && phys[0] && d->phys[0]) {
+            if (SDL_strcmp(phys, d->phys) == 0) {
+                match = d;
+                break;
+            }
+            continue;
+        }
+
+        /* No identity to compare: remember the first candidate, but only use
+         * it if no pad matched by identity. */
+        if (!fallback) {
+            fallback = d;
+        }
+    }
+    if (!match) {
+        match = fallback;
+    }
+    if (match && suppressed_known(match->path)) {
+        /* Already taken by an earlier node of the same pad. Suppressing it
+         * twice would leave two entries, and the first release would hand the
+         * node back while the pad is still owned by hidraw. */
+        match = NULL;
+    }
+    if (match) {
+        SDLOP_SuppressedDevice *s = (SDLOP_SuppressedDevice *)SDL_calloc(1, sizeof(*s));
+        if (!s) {
+            /* No room to remember the node. Do not close it: an evdev node
+             * that was closed with no record of it is a pad the user cannot
+             * get back, and a duplicate controller is the lesser fault. */
+            match = NULL;
+        } else {
+            SDL_strlcpy(s->path, match->path, sizeof(s->path));
+            s->vendor = vendor;
+            s->product = product;
+            s->bus = bus;
+            SDL_strlcpy(s->uniq, uniq ? uniq : "", sizeof(s->uniq));
+            s->next = suppressed_devices;
+            suppressed_devices = s;
+            if (path_out && path_len) {
+                SDL_strlcpy(path_out, match->path, path_len);
+            }
+        }
+    }
+    SDL_UnlockJoysticks();
+
+    if (match) {
+        /* remove_device() announces a removal to the application and frees the
+         * node; the joystick object survives while a handle to it is open,
+         * which SDL allows. */
+        remove_device(match);
+        return true;
+    }
+    return false;
+}
+
+/* The hidraw backend gave up on a pad: let evdev claim it again. */
+void SDLOP_EvdevReleaseSuppressed(const char *path)
+{
+    SDLOP_SuppressedDevice **link;
+
+    if (!path) {
+        return;
+    }
+    SDL_LockJoysticks();
+    link = &suppressed_devices;
+    while (*link && SDL_strcmp((*link)->path, path) != 0) {
+        link = &(*link)->next;
+    }
+    if (*link) {
+        SDLOP_SuppressedDevice *gone = *link;
+        *link = gone->next;
+        SDL_free(gone);
+    }
+    SDL_UnlockJoysticks();
+
+    /* Force a rescan so the node is picked up again on the next pump. */
+    last_scan_ns = 0;
+}
 
 /* Non-joystick event nodes are expensive to probe: on this system opening and
  * closing all of the keyboard/mouse nodes takes ~140 ms. Remember devices that
@@ -71,6 +243,32 @@ typedef struct SDLOP_RejectedDevice
 } SDLOP_RejectedDevice;
 
 static SDLOP_RejectedDevice *rejected;
+
+/* The kernel's own unit, as SDL3's evdev backend uses it
+ * (src/joystick/linux/SDL_sysjoystick.c: values are scaled by
+ * absinfo.resolution, gravity being 9.80665 m/s^2 and a degree pi/180 rad).
+ *
+ * absinfo.resolution is counts per unit: counts per g for an accelerometer,
+ * counts per deg/s for a gyro. A real sensor node *does* report it --
+ * hid-playstation follows input_set_abs_params() with
+ * input_abs_set_res(sensors, ABS_X, DS_ACC_RES_PER_G) and the gyro equivalent
+ * (drivers/hid/hid-playstation.c:928-938) -- so a DualShock/DualSense pad gets
+ * its resolution from the device and never touches the default below.
+ *
+ * The default therefore only covers nodes that leave resolution at 0, which a
+ * raw uinput device does. It is set to the same numbers those pads report, so
+ * that a node which cannot say still lands in the right units rather than
+ * being off by orders of magnitude: 8192 counts per g and 1024 counts per
+ * deg/s (DS_ACC_RES_PER_G / DS_GYRO_RES_PER_DEG_S), over the +-32768 counts
+ * the driver declares, i.e. 4g and 2048 deg/s full scale.
+ * tests/test_gamepad_sensors.c checks both halves: the default path, and a
+ * fixture that reports 8192 explicitly and must convert identically. */
+#define SDLOP_EVDEV_STANDARD_GRAVITY 9.80665f
+#define SDLOP_EVDEV_DEG2RAD          0.017453292519943295f
+/* The divisor below is counts per unit, matching the units absinfo carries
+ * (which the drivers above leave at 0, hence these). */
+#define SDLOP_EVDEV_ACCEL_RES_DEFAULT 8192.0f  /* counts per g */
+#define SDLOP_EVDEV_GYRO_RES_DEFAULT  1024.0f  /* counts per deg/s */
 
 static bool bit_set(const Uint8 *bits, size_t bytes, unsigned int bit)
 {
@@ -134,7 +332,7 @@ static bool duplicate_button(Uint16 *buttons, int count, Uint16 code)
 /* Open one event node and describe it. Returns true only for devices that
    look like joysticks or gamepads; keyboards, mice and touch devices are
    deliberately left to SDLop's keyboard/mouse backends. */
-static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char *name_out,
+static bool probe_device(const char *path, bool fd_writable, SDLop_JoystickDeviceDesc *desc, char *name_out,
                          SDLop_JoystickAxisInfo *axes, Sint16 *axes_initial, int *num_axes,
                          Uint16 *buttons, bool *buttons_initial, int *num_buttons,
                          SDLop_JoystickHatInfo *hats, Uint8 *hats_initial,
@@ -181,6 +379,82 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
         return false;
     }
 
+    /* Motion sensors on a joystick node.
+     *
+     * worth knowing: on stock Linux, a DualShock/DualSense accelerometer and
+     * gyroscope are not on the evdev node at all -- hid-playstation keeps them
+     * behind hidraw, which is where SDL3's hidapi backends read them. So this
+     * only ever fires for a node that really does carry motion axes, and the
+     * rules must never eat an ordinary pad's sticks. Both are therefore
+     * conservative:
+     *
+     *   accelerometer: ABS_X/Y/Z *and* INPUT_PROP_ACCELEROMETER. Without the
+     *     kernel's own flag, ABS_X/Y/Z are simply the left stick.
+     *   gyroscope: ABS_RX/RY/RZ *and* the same INPUT_PROP_ACCELEROMETER tag.
+     *
+     * The gyro needs the property tag for the same reason the accelerometer
+     * does, and an earlier version of this rule did not require it. "The node
+     * has ABS_RX/RY/RZ" means nothing on its own: xpad (drivers/input/
+     * joystick/xpad.c, xpad_abs + xpad_abs_triggers) exports exactly
+     * ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ for a wired Xbox 360 pad,
+     * where RX/RY are the right stick and RZ is the right trigger. Treating
+     * those as a gyro deleted the right stick of the single most common pad on
+     * Linux -- the camera axis in most games -- and additionally made
+     * SDL_GamepadHasSensor(GYRO) report true on a pad with no gyro at all.
+     *
+     * SDL3 uses ABS_RX/RY/RZ for the gyro too, but it reads the *paired sensor
+     * node* (linux/SDL_sysjoystick.c:1417-1446), never the pad's own node,
+     * which is why the same rule is safe there and was not safe here. On stock
+     * Linux a DualShock's IMU is behind hidraw anyway, not on an evdev node.
+     *
+     * Getting this wrong is expensive in both directions, and not equally: an
+     * axis dropped here stops working entirely, whereas a sensor left
+     * unrecognised only stays unsupported. So when a node is ambiguous, keep
+     * the axis. */
+    bool sensor_axis[ABS_CNT];
+    SDL_zero(sensor_axis);
+    {
+        const bool has_xyz = bit_set(abs_bits, sizeof(abs_bits), ABS_X) &&
+                             bit_set(abs_bits, sizeof(abs_bits), ABS_Y) &&
+                             bit_set(abs_bits, sizeof(abs_bits), ABS_Z);
+        const bool has_rxyz = bit_set(abs_bits, sizeof(abs_bits), ABS_RX) &&
+                              bit_set(abs_bits, sizeof(abs_bits), ABS_RY) &&
+                              bit_set(abs_bits, sizeof(abs_bits), ABS_RZ);
+        Uint8 prop_bits[(INPUT_PROP_MAX + 8) / 8];
+        bool accel_prop = false;
+
+        SDL_zero(prop_bits);
+        if (ioctl(fd, EVIOCGPROP(sizeof(prop_bits)), prop_bits) >= 0) {
+            accel_prop = bit_set(prop_bits, sizeof(prop_bits), INPUT_PROP_ACCELEROMETER);
+        }
+        if (has_xyz && accel_prop) {
+            sensor_axis[ABS_X] = sensor_axis[ABS_Y] = sensor_axis[ABS_Z] = true;
+        }
+        /* Same tag required. Without it these three codes are a right stick and
+         * a trigger far more often than they are a gyroscope. */
+        if (has_rxyz && accel_prop) {
+            sensor_axis[ABS_RX] = sensor_axis[ABS_RY] = sensor_axis[ABS_RZ] = true;
+        }
+    }
+
+    /* Does the kernel expose a rumble effect on this device? FF_RUMBLE is the
+     * standard one for gamepads with two motors (strong/weak); FF_SINE is the
+     * fallback SDL3 also accepts (linux/SDL_sysjoystick.c:1466-1471). */
+    bool has_rumble = false;
+    {
+        Uint8 ff_bits[(FF_MAX + 8) / 8];
+        SDL_zero(ff_bits);
+        if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
+            has_rumble = bit_set(ff_bits, sizeof(ff_bits), FF_RUMBLE) ||
+                         bit_set(ff_bits, sizeof(ff_bits), FF_SINE);
+        }
+        /* Claiming rumble on a descriptor that cannot be written would turn a
+         * working API into a guaranteed EBADF. */
+        if (!fd_writable) {
+            has_rumble = false;
+        }
+    }
+
     bool has_gamepad_button = bit_set(key_bits, sizeof(key_bits), BTN_GAMEPAD) ||
                               bit_set(key_bits, sizeof(key_bits), BTN_SOUTH) ||
                               bit_set(key_bits, sizeof(key_bits), BTN_A) ||
@@ -196,7 +470,8 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
     *num_axes = 0;
     for (size_t i = 0; i < SDL_arraysize(axis_codes); ++i) {
         Uint16 code = axis_codes[i];
-        if (*num_axes >= SDLOP_MAX_AXES || !bit_set(abs_bits, sizeof(abs_bits), code)) {
+        if (*num_axes >= SDLOP_MAX_AXES || !bit_set(abs_bits, sizeof(abs_bits), code) ||
+            sensor_axis[code]) {
             continue;
         }
         struct input_absinfo info;
@@ -250,14 +525,23 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
         ++*num_buttons;
     }
 
-    if (*num_axes < 2 && *num_hats == 0) {
+    /* A device whose only absolute axes are motion sensors still is a gamepad
+     * if it has gamepad buttons. Requiring two axes here unconditionally
+     * dropped exactly that device: a pad with ABS_X/Y/Z tagged as an
+     * accelerometer and ABS_RX/RY/RZ as a gyro has *no* axes left once the
+     * sensors are taken out, and it never reached SDL at all. */
+    const bool has_motion_sensor = sensor_axis[ABS_X] || sensor_axis[ABS_RX];
+    if (*num_axes < 2 && *num_hats == 0 && !(has_motion_sensor && *num_buttons > 0)) {
         return false; /* not a joystick-like absolute device */
     }
     if (*num_buttons == 0) {
         return false;
     }
 
-    bool is_gamepad = has_gamepad_button && (*num_axes >= 2 || *num_hats > 0);
+    /* Same exception as the gate above: gamepad buttons make it a gamepad even
+     * when the only axes it had turned out to be motion sensors. */
+    bool is_gamepad = has_gamepad_button &&
+                      (*num_axes >= 2 || *num_hats > 0 || has_motion_sensor);
     SDL_zero(*desc);
     /* desc is consumed after probe_device returns; copy the kernel name into
        caller-owned storage instead of leaving a dangling stack pointer. */
@@ -280,6 +564,35 @@ static bool probe_device(const char *path, SDLop_JoystickDeviceDesc *desc, char 
     desc->hats = hats;
     desc->num_hats = *num_hats;
     desc->hats_initial = hats_initial;
+    desc->has_rumble = has_rumble;
+    /* Triggers rumble only where the kernel gives them their own motors, which
+     * this backend has no way to tell apart from the main ones, so it does not
+     * claim it. SDL3's evdev backend answers SDL_Unsupported() here too
+     * (LINUX_JoystickRumbleTriggers). */
+    desc->has_trigger_rumble = false;
+    desc->num_sensors = 0;
+    desc->sensor_rate = 0.0f;
+    if (sensor_axis[ABS_X]) {
+        desc->sensor_types[desc->num_sensors++] = SDL_SENSOR_ACCEL;
+        /* Remember which ABS code carries each sample value: the accelerometer
+         * is not always on ABS_X/Y/Z. Reading the codes back from the axis
+         * list would not work, because sensor axes are deliberately kept out
+         * of it -- that is exactly what made every gyro sample read as 0. */
+        desc->sensor_codes[desc->num_sensors - 1][0] = ABS_X;
+        desc->sensor_codes[desc->num_sensors - 1][1] = ABS_Y;
+        desc->sensor_codes[desc->num_sensors - 1][2] = ABS_Z;
+    }
+    if (sensor_axis[ABS_RX]) {
+        desc->sensor_types[desc->num_sensors++] = SDL_SENSOR_GYRO;
+        desc->sensor_codes[desc->num_sensors - 1][0] = ABS_RX;
+        desc->sensor_codes[desc->num_sensors - 1][1] = ABS_RY;
+        desc->sensor_codes[desc->num_sensors - 1][2] = ABS_RZ;
+    }
+    /* evdev does not report a sample rate. SDL3 passes 0.0f for its Linux
+     * sensors (SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, 0.0f),
+     * src/joystick/linux/SDL_sysjoystick.c:1628), so match that rather than
+     * inventing a number an application might scale its timings by. */
+    desc->sensor_rate = 0.0f;
     return true;
 }
 
@@ -392,7 +705,22 @@ static void remove_device(SDLOP_EvdevJoystick *dev)
     if (joystick) {
         joystick->driverdata = NULL;
     }
+    /* Stop and free any uploaded rumble effect before the descriptor goes.
+     * Without this the kernel keeps the effect allocated for as long as the
+     * device exists, and a rumble still playing when the joystick is closed
+     * carries on. EVIOCRMFF is best effort: a dead node is the usual reason it
+     * fails here, and there is nothing to report at teardown. */
     if (dev->fd >= 0) {
+        if (dev->ff_effect_id >= 0) {
+            struct input_event stop;
+            SDL_zero(stop);
+            stop.type = EV_FF;
+            stop.code = (Uint16)dev->ff_effect_id;
+            stop.value = 0;
+            (void)write(dev->fd, &stop, sizeof(stop));
+            (void)ioctl(dev->fd, EVIOCRMFF, (int)dev->ff_effect_id);
+            dev->ff_effect_id = -1;
+        }
         close(dev->fd);
     }
     SDL_free(dev);
@@ -419,6 +747,9 @@ static void add_device(const char *path)
     if (have_stat) {
         rdev = st.st_rdev;
     }
+    if (suppressed_known(path)) {
+        return; /* the hidraw backend owns this pad */
+    }
     if (device_known(path, rdev)) {
         return;
     }
@@ -426,7 +757,20 @@ static void add_device(const char *path)
         return;
     }
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    /* Read *and* write. Force feedback needs both: EVIOCSFF uploads an effect
+     * and the EV_FF write starts or stops it, and the kernel rejects both on a
+     * read-only descriptor with EBADF. Opening read-only was invisible until
+     * rumble was implemented -- every rumble call failed at the write with
+     * "Bad file descriptor", which reads like a device problem rather than a
+     * descriptor one. Falls back to read-only for a node that cannot be
+     * written (a device whose permissions are stricter than its parent), and
+     * then reports no rumble instead of claiming it. */
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    bool fd_writable = true;
+    if (fd < 0) {
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        fd_writable = false;
+    }
     if (fd < 0) {
         return;
     }
@@ -441,9 +785,10 @@ static void add_device(const char *path)
     Uint8 hats_initial[SDLOP_MAX_HATS];
     int hat_min[SDLOP_MAX_HATS][2], hat_max[SDLOP_MAX_HATS][2];
     int num_axes = 0, num_buttons = 0, num_hats = 0;
-    if (!probe_device(path, &desc, name, axes, axes_initial, &num_axes,
-                      buttons, buttons_initial, &num_buttons,
-                      hats, hats_initial, hat_min, hat_max, &num_hats, fd)) {
+    bool probed = probe_device(path, fd_writable, &desc, name, axes, axes_initial, &num_axes,
+                               buttons, buttons_initial, &num_buttons,
+                               hats, hats_initial, hat_min, hat_max, &num_hats, fd);
+    if (!probed) {
         if (have_stat) {
             reject_device(path, &st);
         }
@@ -458,7 +803,34 @@ static void add_device(const char *path)
     }
     dev->fd = fd;
     dev->rdev = rdev;
+    dev->ff_effect_id = -1;
     SDL_snprintf(dev->path, sizeof(dev->path), "%s", path);
+    /* Per-pad identity, best effort: not every driver provides uniq or phys,
+     * and an empty string is not an error. */
+    if (ioctl(fd, EVIOCGUNIQ(sizeof(dev->uniq) - 1), dev->uniq) < 0) {
+        dev->uniq[0] = '\0';
+    }
+    if (ioctl(fd, EVIOCGPHYS(sizeof(dev->phys) - 1), dev->phys) < 0) {
+        dev->phys[0] = '\0';
+    }
+    for (int slot = 0; slot < 2; ++slot) {
+        for (int a = 0; a < 3; ++a) {
+            dev->sensor_res[slot][a] = slot == 0 ? SDLOP_EVDEV_ACCEL_RES_DEFAULT
+                                                 : SDLOP_EVDEV_GYRO_RES_DEFAULT;
+        }
+    }
+    for (int s2 = 0; s2 < desc.num_sensors; ++s2) {
+        const int slot = desc.sensor_types[s2] == SDL_SENSOR_ACCEL ? 0 : 1;
+        for (int a = 0; a < 3; ++a) {
+            struct input_absinfo info;
+            SDL_zero(info);
+            /* ABS_X is 0, so there is no "unset" value to test against: all
+             * three codes are always valid for a sensor we announced. */
+            if (ioctl(fd, EVIOCGABS(desc.sensor_codes[s2][a]), &info) >= 0 && info.resolution > 0) {
+                dev->sensor_res[slot][a] = (float)info.resolution;
+            }
+        }
+    }
     for (int i = 0; i < num_hats; ++i) {
         dev->hat_min[i][0] = hat_min[i][0];
         dev->hat_max[i][0] = hat_max[i][0];
@@ -607,6 +979,34 @@ static void drain_inotify(void)
     }
 }
 
+/* Map an evdev ABS code onto its index inside the 3-value sensor frame. The
+ * accelerometer lives on ABS_X/Y/Z and the gyroscope on ABS_RX/RY/RZ, in that
+ * order, so both start at data[0]. Returns NULL when the code is not one of
+ * this device's sensor axes. */
+static SDL_SensorType sensor_type_for_code(SDL_Joystick *joystick, Uint16 code,
+                                          int *index, int *slot)
+{
+    static const SDL_SensorType types[] = { SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO };
+
+    /* Ask each announced sensor which of its three input codes this is. The
+     * accelerometer is not always on ABS_X/Y/Z, so matching on code ranges
+     * would silently drop a sensor sitting anywhere else. */
+    for (size_t t = 0; t < SDL_arraysize(types); ++t) {
+        SDLop_JoystickSensorInfo *sensor = SDLOP_JoystickSensor(joystick, types[t]);
+        if (!sensor) {
+            continue;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (sensor->codes[i] == code) {
+                *index = i;
+                *slot = (int)t;
+                return types[t];
+            }
+        }
+    }
+    return SDL_SENSOR_UNKNOWN;
+}
+
 static bool read_events(SDLOP_EvdevJoystick *dev)
 {
     struct input_event events[64];
@@ -624,7 +1024,37 @@ static bool read_events(SDLOP_EvdevJoystick *dev)
         const struct input_event *ev = &events[i];
         if (ev->type == EV_ABS) {
             bool is_x = false;
-            int hat = SDLOP_JoystickHatIndex(joystick, ev->code, &is_x);
+            int hat;
+            int sensor_index = 0;
+            int sensor_slot = 0;
+            SDL_SensorType sensor_type = sensor_type_for_code(joystick, ev->code, &sensor_index, &sensor_slot);
+            /* Sensor axes are consumed here and never reach the axis list: the
+             * kernel reports them already in SI-ish units (g scaled to
+             * -32768..32767 for an accelerometer is what hidapi receivers
+             * produce, but evdev gamepads report m/s^2 * 1000). Scale to the
+             * SDL_Sensor units of m/s^2 and rad/s, then hand the whole frame
+             * over once the EV_SYN arrives, so the three axes of one sample
+             * are never seen half-updated. */
+            if (sensor_type != SDL_SENSOR_UNKNOWN) {
+                {
+                    /* Scale to the units SDL_Sensor.h documents: m/s^2 for an
+                     * accelerometer, rad/s for a gyroscope. This is the same
+                     * conversion SDL3's own evdev joystick backend uses
+                     * (src/joystick/linux/SDL_sysjoystick.c, accel and gyro
+                     * branches: 2G / 1000 and 2000DPS / 1000 respectively). */
+                    if (sensor_type == SDL_SENSOR_ACCEL) {
+                        dev->sensor_value[sensor_slot][sensor_index] =
+                            (float)ev->value * SDLOP_EVDEV_STANDARD_GRAVITY / dev->sensor_res[sensor_slot][sensor_index];
+                    } else {
+                        dev->sensor_value[sensor_slot][sensor_index] =
+                            (float)ev->value * SDLOP_EVDEV_DEG2RAD / dev->sensor_res[sensor_slot][sensor_index];
+                    }
+                    dev->sensor_pending[sensor_slot] = true;
+                    changed = true;
+                }
+                continue;
+            }
+            hat = SDLOP_JoystickHatIndex(joystick, ev->code, &is_x);
             if (hat >= 0 && hat < SDLOP_MAX_HATS) {
                 dev->hat_raw[hat][is_x ? 0 : 1] = ev->value;
                 Uint8 value = hat_from_raw(dev->hat_raw[hat][0], dev->hat_raw[hat][1],
@@ -646,9 +1076,81 @@ static bool read_events(SDLOP_EvdevJoystick *dev)
                 SDLOP_JoystickSendButton(joystick, (Uint8)button, ev->value != 0);
                 changed = true;
             }
+        } else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+            for (int s = 0; s < 2; ++s) {
+                if (dev->sensor_pending[s]) {
+                    SDLOP_JoystickSendSensor(joystick,
+                                             s == 0 ? SDL_SENSOR_ACCEL : SDL_SENSOR_GYRO,
+                                             SDL_GetTicksNS(),
+                                             dev->sensor_value[s], 3);
+                    dev->sensor_pending[s] = false;
+                }
+            }
         }
     }
     return changed;
+}
+
+/* Upload (or update) the rumble effect and start or stop it. This is SDL3's
+ * LINUX_JoystickRumble (src/joystick/linux/SDL_sysjoystick.c:1642-1687) with
+ * the duration the caller asked for instead of SDL's maximum:
+ *
+ *   - the effect is a single FF_RUMBLE holding strong/weak magnitudes
+ *   - EVIOCSFF uploads it; a failure means the kernel dropped the handle
+ *     (device reset, effect stolen), so it is uploaded again from scratch
+ *   - the effect is started by writing EV_FF with value 1
+ *   - a duration of 0 means "until stopped", which for evdev is an effect
+ *     with no replay length; otherwise the length is the duration and the
+ *     kernel stops it by itself, so no timer is needed here
+ *   - zero magnitudes with a zero duration is the documented stop
+ */
+static bool evdev_rumble(SDL_Joystick *joystick, Uint16 low_frequency,
+                         Uint16 high_frequency, Uint32 duration_ms)
+{
+    SDLOP_EvdevJoystick *dev = (SDLOP_EvdevJoystick *)joystick->driverdata;
+    struct ff_effect effect;
+    struct input_event event;
+
+    if (!dev || dev->fd < 0) {
+        return SDL_Unsupported();
+    }
+
+    SDL_zero(effect);
+    effect.type = FF_RUMBLE;
+    effect.id = dev->ff_effect_id;
+    effect.replay.length = (Uint16)(duration_ms > 0xFFFF ? 0xFFFF : duration_ms);
+    effect.u.rumble.strong_magnitude = low_frequency;
+    effect.u.rumble.weak_magnitude = high_frequency;
+
+    if (ioctl(dev->fd, EVIOCSFF, &effect) < 0) {
+        /* The kernel may have lost the effect; allocate a fresh one. */
+        effect.id = -1;
+        if (ioctl(dev->fd, EVIOCSFF, &effect) < 0) {
+            return SDL_SetError("Couldn't update rumble effect: %s", strerror(errno));
+        }
+    }
+    dev->ff_effect_id = effect.id;
+    dev->ff_low = low_frequency;
+    dev->ff_high = high_frequency;
+
+    SDL_zero(event);
+    event.type = EV_FF;
+    event.code = (Uint16)effect.id;
+    event.value = (low_frequency == 0 && high_frequency == 0) ? 0 : 1;
+    if (write(dev->fd, &event, sizeof(event)) < 0) {
+        return SDL_SetError("Couldn't start rumble effect: %s", strerror(errno));
+    }
+    return true;
+}
+
+static bool evdev_rumble_triggers(SDL_Joystick *joystick, Uint16 left, Uint16 right,
+                                  Uint32 duration_ms)
+{
+    (void)joystick;
+    (void)left;
+    (void)right;
+    (void)duration_ms;
+    return SDL_Unsupported();
 }
 
 bool SDLOP_InitJoysticks(void)
@@ -657,8 +1159,14 @@ bool SDLOP_InitJoysticks(void)
         return true;
     }
     initialized = true;
+    sdlop_joystick_rumble_impl = evdev_rumble;
+    sdlop_joystick_rumble_triggers_impl = evdev_rumble_triggers;
     last_scan_ns = 0;
     init_inotify();
+    /* Start the hidraw backend first: it takes pads away from evdev as it
+     * claims them, so scanning evdev first would briefly announce every Sony
+     * pad twice -- an ADDED the application can see and act on. */
+    SDLOP_HidrawInit();
     scan_devices();
     return true;
 }
@@ -671,6 +1179,7 @@ void SDLOP_QuitJoysticks(void)
     while (devices) {
         remove_device(devices);
     }
+    SDLOP_HidrawQuit();
     clear_rejected_devices();
     quit_inotify();
     SDLOP_JoystickQuitAllDevices();
@@ -691,6 +1200,11 @@ int SDLOP_JoystickGetEventFDs(int *fds, int max_fds)
     for (SDLOP_EvdevJoystick *d = devices; d && count < max_fds; d = d->next) {
         fds[count++] = d->fd;
     }
+    /* hidraw nodes too, so SDL_WaitEventTimeout() wakes on a HID report as
+     * well as on an evdev packet. */
+    if (count < max_fds) {
+        count += SDLOP_HidrawGetEventFDs(fds + count, max_fds - count);
+    }
     return count;
 }
 
@@ -699,6 +1213,7 @@ void SDLOP_JoystickPump(void)
     if (!initialized) {
         return;
     }
+    SDLOP_HidrawPump();
     drain_inotify();
     maybe_scan_devices();
 

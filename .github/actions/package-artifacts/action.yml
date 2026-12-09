@@ -1,0 +1,129 @@
+name: Package SDLop libraries
+description: >-
+  Collect the static library, the shared library and the public headers into
+  $GITHUB_WORKSPACE/dist, next to a BUILD_INFO.txt that says which commit and
+  configuration the binaries came from. A job then uploads dist/ as one
+  artifact, so a download gives a drop-in directory rather than a pile of
+  build-tree paths to hunt through.
+
+inputs:
+  label:
+    description: >-
+      Configuration label, e.g. linux-Release-LTO. Written into BUILD_INFO.txt
+      and used by the caller as the artifact name.
+    required: true
+  build-dir:
+    description: CMake build directory, relative to the repository root.
+    required: false
+    default: build
+  extra:
+    description: >-
+      Extra lines appended to BUILD_INFO.txt (the configure flags that matter
+      for this row, so the artifact can be reproduced).
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Collect libraries, headers and a manifest
+      shell: bash
+      env:
+        SDLOP_LABEL: ${{ inputs.label }}
+        SDLOP_BUILD_DIR: ${{ inputs.build-dir }}
+        SDLOP_EXTRA: ${{ inputs.extra }}
+      run: |
+        set -euo pipefail
+        # Not under the build tree: that is what gets cached/cleaned, and the
+        # upload step is happier with one explicit directory.
+        dist="$GITHUB_WORKSPACE/dist"
+        rm -rf "$dist"
+        mkdir -p "$dist/lib" "$dist/include"
+        build="$GITHUB_WORKSPACE/$SDLOP_BUILD_DIR"
+
+        if [ ! -d "$build" ]; then
+          echo "::error title=no build directory::$build does not exist"
+          exit 1
+        fi
+
+        # Name the files by configuration: two artifacts from different rows
+        # (Debug and Release+LTO) otherwise unzip into identically-named
+        # libraries and the second one silently overwrites the first.
+        # Only the directory name is labelled, the file names stay what the
+        # loader and the linker expect.
+        libdir="$dist/lib"
+        n=0
+        # The two targets, by every name a generator gives them - and only
+        # those. Both halves of this matter and both were learned the hard way:
+        #
+        #  * A list of "common" names misses the ones that differ per platform.
+        #    MinGW emits the DLL as libSDLop.dll with an import library called
+        #    libSDLop_import.dll.a, while MSVC emits SDLop.dll with
+        #    SDLop_import.lib; the first version of this action matched neither
+        #    and produced a Windows artifact containing no DLL at all.
+        #  * A by-extension sweep is worse in the other direction: it also
+        #    picks up the import library every *test executable* gets on MinGW
+        #    (libtest_win32_*.dll.a, 30 files, 16 MB) and the MinGW runtime
+        #    DLLs the test step copies in. None of that is the library this
+        #    artifact is supposed to be.
+        #
+        # The names below are the OUTPUT_NAMEs set in CMakeLists.txt: the
+        # static target is `sdlop`, the shared one is `SDLop` with
+        # ARCHIVE_OUTPUT_NAME `SDLop_import` on Windows, and `SDL3` when
+        # SDLOP_SDL3_SONAME is on. If a target is ever renamed, the empty
+        # check below fails the step loudly instead of shipping nothing.
+        shopt -s nullglob
+        for f in "$build"/libsdlop.a "$build"/sdlop.lib \
+                 "$build"/libSDLop.so "$build"/libSDLop.so.* \
+                 "$build"/libSDL3.so "$build"/libSDL3.so.* \
+                 "$build"/libSDLop.dylib \
+                 "$build"/SDLop.dll "$build"/libSDLop.dll \
+                 "$build"/SDLop_import.lib "$build"/libSDLop_import.dll.a; do
+          [ -f "$f" ] || continue
+          # libSDL3.so.0.2.0 is a symlink to libSDL3.so.0.2.0? No: the versioned
+          # file is real and the bare name is the symlink. Copy both, follow
+          # nothing - the artifact keeps the SONAME layout the loader expects.
+          cp -v "$f" "$libdir/"
+          n=$((n + 1))
+        done
+
+        # Say plainly whether a shared library is in there: a "libraries"
+        # artifact with only a static archive is a confusing thing to
+        # download, and for wasm it is the honest answer rather than a bug.
+        if ls "$libdir"/*.so "$libdir"/*.so.* "$libdir"/*.dylib "$libdir"/*.dll \
+              >/dev/null 2>&1; then
+          echo "shared library: yes"
+        else
+          echo "shared library: no (static only)"
+        fi
+
+        if [ "$n" -eq 0 ]; then
+          echo "::error title=no libraries::$build produced no .a/.so/.dll/.lib file"
+          exit 1
+        fi
+
+        # A drop-in replacement is only usable with the headers that match it.
+        cp -r include/. "$dist/include/"
+
+        {
+          echo "SDLop ${SDLOP_LABEL}"
+          echo
+          echo "commit:    $(git rev-parse HEAD)"
+          echo "describe:  $(git describe --tags --always --dirty 2>/dev/null || echo 'n/a')"
+          echo "built:     $(date -u +%FT%TZ)"
+          echo "runner:    ${RUNNER_OS:-?} ${RUNNER_ARCH:-?}"
+          echo "workflow:  run ${GITHUB_RUN_ID:-?} (#${GITHUB_RUN_NUMBER:-?}), ${GITHUB_WORKFLOW:-CI}"
+          echo
+          echo "contents:"
+          ( cd "$dist" && find lib include -type f | sort | while read -r f; do
+              printf '  %9s B  %s  %s\n' "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -c1-16)" "$f"
+            done )
+          if [ -n "${SDLOP_EXTRA:-}" ]; then
+            echo
+            echo "configuration:"
+            printf '%s\n' "$SDLOP_EXTRA" | sed 's/^/  /'
+          fi
+        } > "$dist/BUILD_INFO.txt"
+
+        echo
+        cat "$dist/BUILD_INFO.txt"

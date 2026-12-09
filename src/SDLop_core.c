@@ -7,7 +7,7 @@
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_joystick_internal.h"
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
 #ifndef _WIN32
 #include <sys/eventfd.h>
 #endif
@@ -73,8 +73,8 @@ const char *SDL_GetPlatform(void)
 {
 #if defined(_WIN32)
     return "Windows";
-#elif defined(__EMSCRIPTEN__)
-    return "Emscripten";
+#elif defined(SDLOP_WEB)
+    return "Web";
 #else
     return "Linux";
 #endif
@@ -126,7 +126,7 @@ const char *SDLOP_GetExeName(void)
             const char *base = strrchr(path, '\\');
             SDL_strlcpy(name, base ? base + 1 : path, sizeof(name));
         }
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(SDLOP_WEB)
         char path[1024];
         ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
         if (n > 0) {
@@ -184,21 +184,32 @@ Uint64 SDLOP_MonotonicNS(void)
 
 static bool subsystem_init(SDL_InitFlags flags)
 {
+#ifdef SDL_HAPTIC_DISABLED
+    if (flags & SDL_INIT_HAPTIC) {
+        SDL_SetError("The haptic subsystem is disabled in this build");
+        return false;
+    }
+#else
     if (flags & SDL_INIT_HAPTIC) {
         if (!SDLOP_InitHaptics()) {
             return false;
         }
     }
+#endif
+#ifndef SDL_SENSOR_DISABLED
     if (flags & SDL_INIT_SENSOR) {
         /* never fails for lack of /dev/input: that just means no sensors,
            like SDL3's dummy backend on Linux */
         SDLOP_InitSensors();
     }
+#endif
+#ifndef SDL_JOYSTICK_DISABLED
     if (flags & (SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
         if (!SDLOP_InitJoysticks()) {
             return false;
         }
     }
+#endif
     if (flags & SDL_INIT_VIDEO) {
 #ifndef _WIN32
         if (!SDLOP_VideoInit()) {
@@ -239,12 +250,15 @@ static void subsystem_quit(SDL_InitFlags flags)
     if (flags & SDL_INIT_HAPTIC) {
         SDLOP_QuitHaptics();
     }
-    const bool quit_sensors = (flags & SDL_INIT_SENSOR) != 0;
+    bool quit_sensors = false;
+#ifndef SDL_SENSOR_DISABLED
+    quit_sensors = (flags & SDL_INIT_SENSOR) != 0;
     if (quit_sensors) {
         /* Disables callbacks and clears the sensor list. Retired callback
          * snapshots are reclaimed below, only after the worker is joined. */
         SDLOP_QuitSensors();
     }
+#endif
     bool worker_stopped = false;
     if (flags & SDL_INIT_VIDEO) {
         /* the evdev worker on Linux, the Raw Input worker on Windows; a no-op
@@ -278,7 +292,7 @@ bool SDL_Init(SDL_InitFlags flags)
         sdlop.next_user_event = SDL_EVENT_USER;
         sdlop.repeat_delay_ms = 500;
         sdlop.repeat_interval_ms = 33;
-#if defined(__EMSCRIPTEN__) || defined(_WIN32)
+#if defined(SDLOP_WEB) || defined(_WIN32)
         /* No fd to wake on the web; Windows waits on an auto-reset event
          * instead, so SDL_WaitEvent can block rather than poll. */
         sdlop.wake_fd = -1;

@@ -348,7 +348,7 @@ int main(int argc, char *argv[])
     const bool composition = argc >= 2 && strcmp(argv[1], "composition") == 0;
     if (!getenv("DISPLAY")) {
         printf("test_x11_xim: SKIP (no DISPLAY)\n");
-        return 0;
+        return 77;
     }
     char dir[] = "/tmp/sdlop-xim-XXXXXX";
     if (!mkdtemp(dir)) {
@@ -361,7 +361,8 @@ int main(int argc, char *argv[])
 
     pid_t server = fork();
     if (server == 0) {
-        execl("/proc/self/exe", argv[0], "--server", logpath, (char *)NULL);
+        char *const server_argv[] = { argv[0], "--server", (char *)logpath, NULL };
+        execvp(argv[0], server_argv);
         _exit(127);
     }
     const Uint64 ready_end = SDL_GetTicks() + 5000;

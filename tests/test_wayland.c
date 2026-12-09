@@ -28,7 +28,7 @@ int main(void)
 
     if (!getenv("WAYLAND_DISPLAY")) {
         printf("test_wayland: SKIP (WAYLAND_DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     /* keep the test deterministic: window-system input only */
     setenv("SDLOP_DISABLE_RAW_INPUT", "1", 1);

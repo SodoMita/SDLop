@@ -196,7 +196,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_layout: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     if (system("command -v setxkbmap >/dev/null 2>&1") != 0) {
         printf("test_x11_layout: SKIP (setxkbmap not installed)\n");
@@ -210,7 +210,7 @@ int main(void)
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("test_x11_layout: SKIP (cannot connect)\n");
-        return 0;
+        return 77;
     }
     xcb_xkb_use_extension_reply_t *ue =
         xcb_xkb_use_extension_reply(obs, xcb_xkb_use_extension(obs, 1, 0), NULL);
@@ -218,7 +218,7 @@ int main(void)
     free(ue);
     if (!have_xkb) {
         printf("test_x11_layout: SKIP (no XKB)\n");
-        return 0;
+        return 77;
     }
     save_layout();
     printf("test_x11_layout: %s, server layout '%s'\n", getenv("DISPLAY"), saved_layout);

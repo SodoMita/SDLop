@@ -466,14 +466,14 @@ int main(void)
     const char *disp = getenv("DISPLAY");
     if (!disp || !*disp) {
         printf("test_x11_touch: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     snprintf(real_display, sizeof(real_display), "%s", disp);
 
     obs = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(obs)) {
         printf("test_x11_touch: SKIP (cannot connect)\n");
-        return 0;
+        return 77;
     }
     root_win = xcb_setup_roots_iterator(xcb_get_setup(obs)).data->root;
     const xcb_query_extension_reply_t *ext = xcb_get_extension_data(obs, &xcb_input_id);

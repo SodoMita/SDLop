@@ -13,9 +13,11 @@
     there is nothing to lock. The upstream SDL_LockSensors/SDL_GUARDED_BY
     machinery is gone.
   - The driver table is evdev (Linux, a thin read-only view of the raw input
-    worker's already-open sensor devices) + the stock dummy backend
-    (everywhere, including Linux when /dev/input is not readable). Stock SDL3
-    ships no Linux sensor driver at all, so this is strictly more.
+    worker's already-open sensor devices) + the web backend (the page's
+    DeviceMotionEvent, via the sdlop_web host ABI) + the stock dummy backend
+    (everywhere, including Linux when /dev/input is not readable, and the web
+    when the browser has no motion API). Stock SDL3 ships no Linux sensor
+    driver at all, so this is strictly more.
   - SDL_GetSensorDataRate does not exist in SDL 3.4.20; not implemented.
 
   This software is provided 'as-is', without any express or implied
@@ -142,6 +144,93 @@ static SDL_SensorDriver SDL_EVDEV_SensorDriver = {
 };
 
 #endif /* __linux__ */
+
+/* ------------------------------------------------------------------ */
+/* The Android backend: a thin read-only view of the one accelerometer    */
+/* android_PumpEvents() keeps latched in sdlop_android.accel[] (that file  */
+/* owns receiving SensorEvent samples bridged over JNI from Java's        */
+/* SensorEventListener - see sdlop_android_jni.c:nativeAccel() and         */
+/* SDLOPActivity.java). This JNI bridge is the only path on a stock,       */
+/* unrooted device: phone accelerometers normally aren't exposed to apps   */
+/* as /dev/input (evdev) nodes the way touchscreens/keyboards/gamepads     */
+/* are, only through android.hardware.SensorManager. On a rooted device    */
+/* where /dev/input is actually readable, though, the real evdev node       */
+/* (when present) IS preferred over this bridge - see                      */
+/* SDL_ANDROID_SensorGetCount()'s SDLOP_EvdevHasAccelerometer() check and   */
+/* raw_input_wanted()'s sensors_on carve-out in sdlop_evdev.c - since real  */
+/* evdev data skips the JNI hop and avoids reporting the same physical      */
+/* sensor twice. GetCount()/Open() otherwise only report real presence     */
+/* (SDLOP_AndroidState.has_accel, set once from Java before this subsystem */
+/* can even be queried - see nativeInit()), so an Android device/emulator  */
+/* with no accelerometer at all still correctly reports zero sensors       */
+/* instead of a fake always-present one.                                   */
+/* ------------------------------------------------------------------ */
+
+#ifdef __ANDROID__
+
+#include "../video/android/sdlop_android_internal.h"
+
+#define SDLOP_ANDROID_ACCEL_INSTANCE_ID 900001u
+
+static bool SDL_ANDROID_SensorInit(void) { return true; }
+static int SDL_ANDROID_SensorGetCount(void)
+{
+    /* Prefer a real evdev accelerometer when the device is rooted enough to
+     * make /dev/input readable (SDLOP_EvdevSensorsInit always attempts this,
+     * including on Android - see raw_input_wanted()'s sensors_on carve-out
+     * in sdlop_evdev.c - and silently finds nothing without root, the same
+     * as every other Linux evdev consumer). Real evdev data skips the
+     * SensorManager JNI hop entirely, and suppressing this driver's count
+     * avoids reporting the same physical accelerometer twice when both
+     * paths can see it. Re-checked on every call, so this tracks evdev
+     * live, not just at startup. */
+    if (SDLOP_EvdevHasAccelerometer()) {
+        return 0;
+    }
+    return sdlop_android.has_accel ? 1 : 0;
+}
+static void SDL_ANDROID_SensorDetect(void) {}
+static const char *SDL_ANDROID_SensorGetDeviceName(int device_index) { (void)device_index; return "Android Accelerometer"; }
+static SDL_SensorType SDL_ANDROID_SensorGetDeviceType(int device_index) { (void)device_index; return SDL_SENSOR_ACCEL; }
+static int SDL_ANDROID_SensorGetDeviceNonPortableType(int device_index) { (void)device_index; return -1; }
+static SDL_SensorID SDL_ANDROID_SensorGetDeviceInstanceID(int device_index) { (void)device_index; return SDLOP_ANDROID_ACCEL_INSTANCE_ID; }
+
+static bool SDL_ANDROID_SensorOpen(struct SDL_Sensor *sensor, int device_index)
+{
+    (void)device_index;
+    if (sensor) {
+        /* Matched by android_PumpEvents()'s SDLOP_FindSensorByDeviceIndex()
+         * call when a fresh SDLOP_ANDROID_EVENT_ACCEL sample is drained. */
+        sensor->device_index = SDLOP_ANDROID_ACCEL_DEVICE_INDEX;
+        /* Seed with whatever the last-known reading is (zero before the
+         * first SensorEvent has arrived) so a caller that reads data right
+         * after SDL_OpenSensor doesn't see uninitialized memory. */
+        sensor->data[0] = sdlop_android.accel[0];
+        sensor->data[1] = sdlop_android.accel[1];
+        sensor->data[2] = sdlop_android.accel[2];
+    }
+    return true;
+}
+
+static void SDL_ANDROID_SensorUpdate(struct SDL_Sensor *sensor) { (void)sensor; }
+static void SDL_ANDROID_SensorClose(struct SDL_Sensor *sensor) { (void)sensor; }
+static void SDL_ANDROID_SensorQuit(void) {}
+
+static SDL_SensorDriver SDL_ANDROID_SensorDriver = {
+    SDL_ANDROID_SensorInit,
+    SDL_ANDROID_SensorGetCount,
+    SDL_ANDROID_SensorDetect,
+    SDL_ANDROID_SensorGetDeviceName,
+    SDL_ANDROID_SensorGetDeviceType,
+    SDL_ANDROID_SensorGetDeviceNonPortableType,
+    SDL_ANDROID_SensorGetDeviceInstanceID,
+    SDL_ANDROID_SensorOpen,
+    SDL_ANDROID_SensorUpdate,
+    SDL_ANDROID_SensorClose,
+    SDL_ANDROID_SensorQuit,
+};
+
+#endif /* __ANDROID__ */
 
 /* ------------------------------------------------------------------ */
 /* The Windows backend (adapted from SDL 3.4.20                       */
@@ -608,6 +697,197 @@ static SDL_SensorDriver SDL_WINDOWS_SensorDriver = {
 #endif /* _WIN32 */
 
 /* ------------------------------------------------------------------ */
+/* The web backend: the page's DeviceMotionEvent, shaped like SDL3's    */
+/* emscripten backend (src/sensor/emscripten/SDL_emscriptensensor.c):   */
+/* two devices always present, "Accelerometer" and "Gyroscope", the     */
+/* non-portable type is the sensor type, readings are collected in      */
+/* SDLOP_WebOnSensor() and delivered by Update() - which the event      */
+/* pump calls through SDL_UpdateSensors(), exactly as SDL3 does.        */
+/*                                                                      */
+/* A wasm module has no device access of its own, so the numbers come   */
+/* from the runtime (web/sdlop.mjs), already converted the way SDL3     */
+/* converts them: accelerationIncludingGravity re-normalized so its     */
+/* gravity part is SDL_STANDARD_GRAVITY, rotationRate in rad/s with the */
+/* DOM's (alpha, beta, gamma) mapped to SDL's (x, y, z).                */
+/*                                                                      */
+/* Instance ids are tagged (0x5745 = "WE") instead of being handed out  */
+/* by a global object-id counter (SDLop has none): the value is opaque, */
+/* and the tag keeps a page sensor from ever looking like an evdev slot */
+/* index, which is what the Linux backend keys on.                      */
+/* ------------------------------------------------------------------ */
+
+#ifdef SDLOP_WEB
+
+#include "video/web/sdlop_web_host.h"
+
+#define SDLOP_WEB_SENSOR_ID(kind) (0x57450000u | (Uint32)(kind))
+#define SDLOP_WEB_SENSOR_COUNT 2
+
+typedef struct SDLOP_WebSensor
+{
+    SDL_SensorType type;
+    float data[3];
+    bool new_data;
+    int open_count; /* how many SDL_Sensor objects are open on this kind */
+} SDLOP_WebSensor;
+
+static SDLOP_WebSensor SDLOP_web_sensors[SDLOP_WEB_SENSOR_COUNT] = {
+    { SDL_SENSOR_ACCEL, { 0, 0, 0 }, false, 0 },
+    { SDL_SENSOR_GYRO, { 0, 0, 0 }, false, 0 },
+};
+
+static bool SDLOP_web_sensor_present(SDL_SensorType kind)
+{
+    return sdlop_host_sensor_available(kind) != 0;
+}
+
+static SDL_SensorType SDLOP_web_sensor_kind_at(int device_index)
+{
+    int index = 0;
+    for (int i = 0; i < SDLOP_WEB_SENSOR_COUNT; i++) {
+        if (!SDLOP_web_sensor_present(SDLOP_web_sensors[i].type)) {
+            continue;
+        }
+        if (index == device_index) {
+            return SDLOP_web_sensors[i].type;
+        }
+        index++;
+    }
+    return SDL_SENSOR_INVALID;
+}
+
+static bool SDL_WEB_SensorInit(void)
+{
+    /* SDL_INIT_SENSOR succeeds even when the page has no motion API: that is a
+     * session with no sensors, not an error (the dummy driver behaves the same
+     * way), and GetCount() reports nothing then. A browser that needs a
+     * permission prompt still answers yes here; the prompt happens when a watch
+     * starts. */
+    return true;
+}
+
+static int SDL_WEB_SensorGetCount(void)
+{
+    int count = 0;
+    for (int i = 0; i < SDLOP_WEB_SENSOR_COUNT; i++) {
+        if (SDLOP_web_sensor_present(SDLOP_web_sensors[i].type)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void SDL_WEB_SensorDetect(void)
+{
+    /* the set of kinds does not change while the page runs */
+}
+
+static const char *SDL_WEB_SensorGetDeviceName(int device_index)
+{
+    switch (SDLOP_web_sensor_kind_at(device_index)) {
+    case SDL_SENSOR_ACCEL:
+        return "Accelerometer"; /* the names SDL3's emscripten backend uses */
+    case SDL_SENSOR_GYRO:
+        return "Gyroscope";
+    default:
+        return NULL;
+    }
+}
+
+static SDL_SensorType SDL_WEB_SensorGetDeviceType(int device_index)
+{
+    return SDLOP_web_sensor_kind_at(device_index);
+}
+
+static int SDL_WEB_SensorGetDeviceNonPortableType(int device_index)
+{
+    /* SDL3's emscripten backend reports the sensor type as the platform type */
+    const SDL_SensorType kind = SDLOP_web_sensor_kind_at(device_index);
+    return (kind == SDL_SENSOR_INVALID) ? -1 : (int)kind;
+}
+
+static SDL_SensorID SDL_WEB_SensorGetDeviceInstanceID(int device_index)
+{
+    const SDL_SensorType kind = SDLOP_web_sensor_kind_at(device_index);
+    return (kind == SDL_SENSOR_INVALID) ? 0 : SDLOP_WEB_SENSOR_ID(kind);
+}
+
+static bool SDL_WEB_SensorOpen(SDL_Sensor *sensor, int device_index)
+{
+    const SDL_SensorType kind = SDLOP_web_sensor_kind_at(device_index);
+    if (kind == SDL_SENSOR_INVALID) {
+        return SDL_SetError("No such web sensor");
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    if (entry->open_count++ == 0) {
+        /* A page may refuse the watch (a motion permission that was never
+         * granted): opening still succeeds, the sensor just never delivers a
+         * reading, and the next open asks again. */
+        sdlop_host_sensor_watch(kind, 1);
+    }
+    sensor->device_index = device_index;
+    return true;
+}
+
+static void SDL_WEB_SensorUpdate(SDL_Sensor *sensor)
+{
+    /* SDL3's emscripten backend: the callback stores the reading, Update()
+     * publishes it once. This is what SDL_UpdateSensors() - and so the event
+     * pump - drives. */
+    const SDL_SensorType kind = (SDL_SensorType)sensor->type;
+    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
+        return;
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    if (!entry->new_data) {
+        return;
+    }
+    entry->new_data = false;
+    const Uint64 timestamp = SDL_GetTicksNS();
+    SDLOP_SendSensorUpdate(SDLOP_MonotonicNS(), sensor, timestamp, entry->data, SDL_arraysize(entry->data));
+}
+
+static void SDL_WEB_SensorClose(SDL_Sensor *sensor)
+{
+    const SDL_SensorType kind = (SDL_SensorType)sensor->type;
+    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
+        return;
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    if (entry->open_count > 0 && --entry->open_count == 0) {
+        entry->new_data = false;
+        sdlop_host_sensor_watch(kind, 0);
+    }
+}
+
+static void SDL_WEB_SensorQuit(void)
+{
+    for (int i = 0; i < SDLOP_WEB_SENSOR_COUNT; i++) {
+        if (SDLOP_web_sensors[i].open_count > 0) {
+            SDLOP_web_sensors[i].open_count = 0;
+            SDLOP_web_sensors[i].new_data = false;
+            sdlop_host_sensor_watch(SDLOP_web_sensors[i].type, 0);
+        }
+    }
+}
+
+static SDL_SensorDriver SDL_WEB_SensorDriver = {
+    SDL_WEB_SensorInit,
+    SDL_WEB_SensorGetCount,
+    SDL_WEB_SensorDetect,
+    SDL_WEB_SensorGetDeviceName,
+    SDL_WEB_SensorGetDeviceType,
+    SDL_WEB_SensorGetDeviceNonPortableType,
+    SDL_WEB_SensorGetDeviceInstanceID,
+    SDL_WEB_SensorOpen,
+    SDL_WEB_SensorUpdate,
+    SDL_WEB_SensorClose,
+    SDL_WEB_SensorQuit,
+};
+
+#endif /* SDLOP_WEB */
+
+/* ------------------------------------------------------------------ */
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -617,8 +897,14 @@ static SDL_SensorDriver *SDL_sensor_drivers[] = {
 #ifdef __linux__
     &SDL_EVDEV_SensorDriver,
 #endif
+#ifdef __ANDROID__
+    &SDL_ANDROID_SensorDriver,
+#endif
 #ifdef _WIN32
     &SDL_WINDOWS_SensorDriver,
+#endif
+#ifdef SDLOP_WEB
+    &SDL_WEB_SensorDriver,
 #endif
     &SDL_DUMMY_SensorDriver,
 };
@@ -1122,6 +1408,26 @@ void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_
         SDLOP_PushEventInternal(&event);
     }
 }
+
+#ifdef SDLOP_WEB
+/* One reading from the page (web/sdlop.mjs -> sdlop_web_on_sensor). It arrives
+ * on the DOM path - a plain stack, since the runtime counts every handler that
+ * way - so it only stores the numbers: Update() publishes them from the event
+ * pump, which is where SDL3's emscripten backend hands them over too. The
+ * values are already in SDL units and axes (m/s^2 with the gravity part
+ * re-normalized to SDL_STANDARD_GRAVITY, rad/s for the gyroscope). */
+void SDLOP_WebOnSensor(int kind, double x, double y, double z)
+{
+    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
+        return; /* not a kind this backend reports */
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    entry->data[0] = (float)x;
+    entry->data[1] = (float)y;
+    entry->data[2] = (float)z;
+    entry->new_data = true;
+}
+#endif /* SDLOP_WEB */
 
 #ifndef __linux__
 bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata)

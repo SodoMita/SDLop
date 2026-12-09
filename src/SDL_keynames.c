@@ -13,7 +13,13 @@
 #include "internal/sdlop_internal.h"
 
 #include <string.h>
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
+#endif
+#endif
+#endif
 
 #define CHECK_WINDOW(window, retval)                                  \
     if (!sdlop.video) {                                               \
@@ -40,6 +46,8 @@ bool SDL_StartTextInputWithProperties(SDL_Window *window, SDL_PropertiesID props
             return false;
         }
         if (!SDL_CopyProperties(props, window->text_input_props)) {
+            SDL_DestroyProperties(window->text_input_props);
+            window->text_input_props = 0;
             return false;
         }
     }
@@ -158,13 +166,16 @@ bool SDL_ClearComposition(SDL_Window *window)
 
 bool SDL_HasScreenKeyboardSupport(void)
 {
-    return false; /* desktop/web backends: no on-screen keyboard */
+    /* desktop/web backends: no on-screen keyboard; Android reports true. */
+    return sdlop.video && sdlop.video->HasScreenKeyboardSupport &&
+           sdlop.video->HasScreenKeyboardSupport(sdlop.video);
 }
 
 bool SDL_ScreenKeyboardShown(SDL_Window *window)
 {
     CHECK_WINDOW(window, false);
-    return false;
+    return sdlop.video && sdlop.video->ScreenKeyboardShown &&
+           sdlop.video->ScreenKeyboardShown(sdlop.video, window);
 }
 
 void SDLOP_SendKeyboardText(const char *utf8, Uint64 timestamp_ns)

@@ -25,7 +25,39 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Base name of the running executable, extension kept on Windows like the
+   metadata does. Taken from argv[0] rather than a hard-coded literal: the
+   shared-library variant of this test runs as test_core_shared, and asserting
+   the string "test_core" failed for a reason that had nothing to do with the
+   library. argv[0] is the one portable answer - /proc/self/exe does not exist
+   on Windows, and SDL_GetCurrentPath is the working directory, not the exe. */
+static const char *exe_base_name(const char *argv0, char *buf, size_t buflen)
+{
+    const char *fwd, *back, *last;
+    size_t len;
+
+    if (!argv0 || !*argv0) {
+        return NULL;
+    }
+    fwd = SDL_strrchr(argv0, '/');
+    back = SDL_strrchr(argv0, '\\');
+    last = (!fwd) ? back : ((!back) ? fwd : (fwd > back ? fwd : back));
+    last = last ? last + 1 : argv0;
+
+    len = SDL_strlen(last);
+    if (len == 0 || len >= buflen) {
+        return NULL;
+    }
+    SDL_memcpy(buf, last, len + 1);
+    return buf;
+}
+
 static int failures = 0;
+
+/* argv[0] of the running test, captured in main(). The metadata check below
+   lives in a helper that has no access to argv, and the portable way to learn
+   the executable's own name is argv[0] (not /proc, which is Linux-only). */
+static const char *g_argv0;
 
 #define CHECK(cond, ...)                                     \
     do {                                                     \
@@ -601,13 +633,23 @@ static void test_misc(void)
     CHECK(!set_error_v("err %d", 5) && strcmp(SDL_GetError(), "err 5") == 0, "SetErrorV");
 
     CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING), "application") == 0, "type default");
-#ifdef _WIN32
-    /* Windows reports the full executable file name, extension included */
-    CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "test_core.exe") == 0,
-          "exe name default: '%s'", SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING));
-#else
-    CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "test_core") == 0, "exe name default");
-#endif
+    /* The default name is the executable's own file name, so it cannot be a
+       hard-coded literal: the shared-library variant of this test runs as
+       test_core_shared and would fail on a string that has nothing to do with
+       the library. Compare against what the OS actually launched. */
+    {
+        const char *exe = SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING);
+        char basebuf[512];
+        const char *base = exe_base_name(g_argv0, basebuf, sizeof(basebuf));
+        if (base) {
+            CHECK(exe && SDL_strcasecmp(exe, base) == 0,
+                  "exe name default: '%s' vs argv[0] '%s'", exe ? exe : "(null)", base);
+        } else {
+            /* No usable argv[0] (some launchers pass nothing): require only
+               that the default is non-empty, which is the contract. */
+            CHECK(exe && *exe, "exe name default is empty");
+        }
+    }
     CHECK(SDL_SetAppMetadata("Core", "1.0", "org.sdlop.core"), "set metadata");
     CHECK(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), "Core") == 0, "name");
     SDL_SetHint(SDL_HINT_APP_NAME, "Hinted");
@@ -615,8 +657,9 @@ static void test_misc(void)
     CHECK(!SDL_SetAppMetadataProperty("SDL.app.metadata.bogus", "x"), "bogus rejected");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    g_argv0 = (argc > 0) ? argv[0] : NULL;
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
     test_hints();
     test_properties();

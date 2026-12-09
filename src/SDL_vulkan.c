@@ -11,7 +11,7 @@
 */
 
 #include "internal/sdlop_internal.h"
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
 #include "video/sdlop_vk_offload.h"
 #endif
 #ifndef _WIN32
@@ -33,6 +33,17 @@ bool SDL_Vulkan_LoadLibrary(const char *path)
             continue;
         }
         vulkan_handle = (void *)LoadLibraryA(names[i]);
+        if (vulkan_handle) {
+            break;
+        }
+    }
+#elif defined(__APPLE__)
+    const char *names[] = { path, "libvulkan.dylib", "libvulkan.1.dylib", "libMoltenVK.dylib" };
+    for (size_t i = 0; i < SDL_arraysize(names); i++) {
+        if (!names[i]) {
+            continue;
+        }
+        vulkan_handle = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
         if (vulkan_handle) {
             break;
         }
@@ -75,7 +86,7 @@ bool SDL_Vulkan_LoadLibrary(const char *path)
 
 SDL_FunctionPointer SDL_Vulkan_GetVkGetInstanceProcAddr(void)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (vk_get_instance_proc_addr) {
         return SDLOP_VulkanOffload_WrapGetInstanceProcAddr(vk_get_instance_proc_addr);
     }
@@ -85,7 +96,7 @@ SDL_FunctionPointer SDL_Vulkan_GetVkGetInstanceProcAddr(void)
 
 void SDL_Vulkan_UnloadLibrary(void)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_VulkanOffload_Shutdown();
 #endif
     if (vulkan_handle) {
@@ -101,7 +112,7 @@ void SDL_Vulkan_UnloadLibrary(void)
 
 void SDLOP_Vulkan_NotifyWindowDestroyed(SDL_Window *window)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_VulkanOffload_NotifyWindowDestroyed(window);
 #else
     (void)window;
@@ -110,7 +121,7 @@ void SDLOP_Vulkan_NotifyWindowDestroyed(SDL_Window *window)
 
 void SDLOP_Vulkan_Quit(void)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_VulkanOffload_Shutdown();
 #endif
 }
@@ -123,7 +134,7 @@ bool SDLOP_Vulkan_CanCreateWindow(void)
     if (sdlop.video->Vulkan_CreateSurface) {
         return true;
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (sdlop.video->CreateWindowFramebuffer &&
         SDLOP_VulkanOffload_GetPolicy() != SDLOP_VK_OFFLOAD_NEVER) {
         if (vk_get_instance_proc_addr) {
@@ -145,7 +156,7 @@ static const char *const sdlop_vulkan_extensions[] = {
 
 char const *const *SDL_Vulkan_GetInstanceExtensions(Uint32 *count)
 {
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (!vulkan_handle) {
         if (!SDL_Vulkan_LoadLibrary(NULL)) {
             /* Keep going for drivers with a static native list; clear only if needed below. */
@@ -188,7 +199,7 @@ bool SDL_Vulkan_CreateSurface(SDL_Window *window, VkInstance instance, const str
         return false;
     }
 
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (SDLOP_VulkanOffload_IsActive() ||
         ((!sdlop.video || !sdlop.video->Vulkan_CreateSurface) &&
          SDLOP_VulkanOffload_ShouldUseOffload(vk_get_instance_proc_addr))) {
@@ -201,7 +212,7 @@ bool SDL_Vulkan_CreateSurface(SDL_Window *window, VkInstance instance, const str
         if (sdlop.video->Vulkan_CreateSurface(sdlop.video, window, instance, allocator, (Uint64 *)surface)) {
             return true;
         }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
         if (SDLOP_VulkanOffload_GetPolicy() != SDLOP_VK_OFFLOAD_NEVER &&
             vk_get_instance_proc_addr) {
             typedef SDL_FunctionPointer (*PFN_gipa)(VkInstance, const char *);
@@ -223,7 +234,7 @@ void SDL_Vulkan_DestroySurface(VkInstance instance, VkSurfaceKHR surface, const 
     if (!instance || !vulkan_handle) {
         return;
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     SDLOP_VulkanOffload_NotifyDestroySurface((Uint64)surface);
 #endif
     typedef void (*PFN_vkDestroySurfaceKHR)(VkInstance, VkSurfaceKHR, const struct VkAllocationCallbacks *);
@@ -248,7 +259,7 @@ bool SDL_Vulkan_GetPresentationSupport(VkInstance instance, VkPhysicalDevice phy
     if (!vulkan_handle && !SDL_Vulkan_LoadLibrary(NULL)) {
         return false;
     }
-#ifndef __EMSCRIPTEN__
+#ifndef SDLOP_WEB
     if (SDLOP_VulkanOffload_IsActive()) {
         return true;
     }

@@ -61,7 +61,7 @@ int main(void)
 {
     if (!getenv("DISPLAY")) {
         printf("test_x11_icc: SKIP (DISPLAY not set)\n");
-        return 0;
+        return 77;
     }
     setenv("SDL_VIDEODRIVER", "x11", 1);
     int scr = 0;

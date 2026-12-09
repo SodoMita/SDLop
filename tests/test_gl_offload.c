@@ -409,12 +409,16 @@ static void test_context_flags_offload(void)
     typedef void (*PFN_glClear)(unsigned int);
     typedef void (*PFN_glGetIntegerv)(unsigned int, int *);
 
-    SDL_setenv_unsafe("SDL_VIDEODRIVER", "dummy", 1);
+    const char *driver = getenv("SDLOP_TEST_GL_DRIVER");
+    if (!driver || !driver[0]) {
+        driver = "dummy";
+    }
+    SDL_setenv_unsafe("SDL_VIDEODRIVER", driver, 1);
     SDL_setenv_unsafe("SDLOP_DISABLE_RAW_INPUT", "1", 1);
     SDL_setenv_unsafe("SDLOP_GL_OFFLOAD", "1", 1);
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        printf("test_gl_offload: context flags check skipped (SDL_Init: %s)\n", SDL_GetError());
+        printf("test_gl_offload: %s context check skipped (SDL_Init: %s)\n", driver, SDL_GetError());
         goto done;
     }
 
