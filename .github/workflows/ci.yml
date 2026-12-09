@@ -5,17 +5,20 @@ on:
   pull_request:
   workflow_dispatch:
 
-# apt-ensure keeps downloaded .deb files here so the toolchain cache can carry
-# them between runs. Must be writable by `runner` without sudo: that is exactly
-# what the old /var/cache/apt cache got wrong.
-env:
-  SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
 
 jobs:
   linux:
     name: Linux (${{ matrix.wm }}${{ matrix.sanitizers == 'ON' && ', ASan+UBSan' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # apt-ensure keeps downloaded .deb files here so the toolchain cache can
+    # carry them between runs. It has to be a path `runner` can write without
+    # sudo - which is precisely what the old /var/cache/apt cache got wrong.
+    # Declared per job rather than at workflow level because runner.temp is not
+    # a permitted context there, and a workflow that uses it is rejected whole
+    # (GitHub reported the file name instead of "CI" on run 48319906544).
+    env:
+      SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
     strategy:
       fail-fast: false
       matrix:
@@ -197,6 +200,14 @@ jobs:
           fi
 
   windows:
+    # apt-ensure keeps downloaded .deb files here so the toolchain cache can
+    # carry them between runs. It has to be a path `runner` can write without
+    # sudo - which is precisely what the old /var/cache/apt cache got wrong.
+    # Declared per job rather than at workflow level because runner.temp is not
+    # a permitted context there, and a workflow that uses it is rejected whole
+    # (GitHub reported the file name instead of "CI" on run 48319906544).
+    env:
+      SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
     # The Win32 driver is only ever exercised here: without this job the
     # 28 Windows tests and the PE export/subset gates run nowhere, which is
     # how three filesystem bugs and a clipboard bug survived a full audit.
@@ -689,6 +700,10 @@ jobs:
   # NOTFOUND and only an LTO build noticed.
   # ---------------------------------------------------------------------------
   library-matrix:
+    # See the note on the linux job: apt-ensure's .deb cache, per job because
+    # runner.temp is not usable at workflow level.
+    env:
+      SDLOP_DEB_DIR: ${{ runner.temp }}/sdlop-debs
     name: ${{ matrix.platform }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(' [shard {0}]', matrix.shard) || '' }}
     runs-on: ubuntu-24.04
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
