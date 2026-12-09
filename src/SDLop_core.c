@@ -239,16 +239,32 @@ static void subsystem_quit(SDL_InitFlags flags)
     if (flags & SDL_INIT_HAPTIC) {
         SDLOP_QuitHaptics();
     }
-    if (flags & SDL_INIT_SENSOR) {
+    const bool quit_sensors = (flags & SDL_INIT_SENSOR) != 0;
+    if (quit_sensors) {
+        /* Disables callbacks and clears the sensor list. Retired callback
+         * snapshots are reclaimed below, only after the worker is joined. */
         SDLOP_QuitSensors();
     }
+    bool worker_stopped = false;
     if (flags & SDL_INIT_VIDEO) {
         /* the evdev worker on Linux, the Raw Input worker on Windows; a no-op
          * when neither was started */
         SDLOP_RawInputQuit();
+        worker_stopped = true;
         SDLOP_VideoQuit();
         SDLOP_KeyboardQuit();
         SDLOP_DevicesQuit();
+    } else if (quit_sensors && !SDL_WasInit(SDL_INIT_VIDEO)) {
+        /* A sensor-only init may have started the worker by itself. If video
+         * is still initialized the worker belongs to it and keeps running. */
+        SDLOP_RawInputQuit();
+        worker_stopped = true;
+    }
+    /* Reclaim snapshots only when no worker can be holding one. Quitting
+     * the sensor subsystem alone while video is alive leaves them allocated
+     * until the worker is finally joined by SDL_Quit(). */
+    if (quit_sensors && worker_stopped) {
+        SDLOP_SensorCallbacksQuit();
     }
 }
 
@@ -326,6 +342,13 @@ void SDL_Quit(void)
         subsystem_quit(sdlop.init_flags);
         sdlop.init_flags = 0;
     }
+    /* The app may have quit the sensor subsystem earlier while video was
+     * still active (subsystem_quit then kept the worker and skipped
+     * SDLOP_SensorCallbacksQuit()). No later subsystem_quit will run, so
+     * reclaim pending snapshots here. Both calls are no-ops when their
+     * subsystem was never started. */
+    SDLOP_RawInputQuit(); /* guarantee the worker is joined first */
+    SDLOP_SensorCallbacksQuit();
     SDLOP_QuitTimers();
     SDLOP_QuitEvents();
     SDLOP_QuitClipboard();

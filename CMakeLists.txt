@@ -18,6 +18,14 @@ option(SDLop_BUILD_TESTS "Build SDLop tests" ON)
 option(SDLop_BUILD_BENCHMARKS "Build SDLop benchmarks (incl. SDL3 comparison)" ON)
 option(SDLop_BUILD_TOOLS "Build developer tools (wl_injector, behaviour probes)" ${SDLop_BUILD_TESTS})
 
+# Linux input worker backend. epoll (default) multiplexes all device fds on
+# one thread; threads uses one poll/blocking-read thread per device instead.
+set(SDLop_INPUT_BACKEND "epoll" CACHE STRING "Linux input backend: epoll or threads")
+set_property(CACHE SDLop_INPUT_BACKEND PROPERTY STRINGS epoll threads)
+if(NOT SDLop_INPUT_BACKEND STREQUAL "epoll" AND NOT SDLop_INPUT_BACKEND STREQUAL "threads")
+  message(FATAL_ERROR "SDLop_INPUT_BACKEND must be 'epoll' or 'threads'")
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
@@ -49,7 +57,6 @@ if(EMSCRIPTEN)
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
-    src/sensor/dummy/SDL_dummysensor.c
     src/SDL_filesystem.c
     src/SDL_main.c
     src/SDL_rect.c
@@ -381,7 +388,6 @@ set(SDLop_SOURCES
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
-  src/sensor/dummy/SDL_dummysensor.c
   src/SDL_filesystem.c
   src/SDL_main.c
   src/SDL_rect.c
@@ -513,7 +519,8 @@ if(WIN32)
     imm32
     winmm
     dwmapi
-    setupapi)
+    setupapi
+    sensorsapi)
 else()
   set(SDLop_LIB_DEPS
     pthread
@@ -577,6 +584,11 @@ target_include_directories(sdlop_shared PRIVATE
   ${SDLop_LIB_INCS})
 target_link_libraries(sdlop_shared PUBLIC ${SDLop_LIB_DEPS})
 target_compile_definitions(sdlop_shared PUBLIC ${SDLop_VIDEO_DEFS})
+
+if(SDLop_INPUT_BACKEND STREQUAL "threads" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(sdlop PRIVATE SDLOP_THREADS_BACKEND)
+  target_compile_definitions(sdlop_shared PRIVATE SDLOP_THREADS_BACKEND)
+endif()
 
 # Drop-in packaging for applications built against stock SDL3.
 #  - SDLOP_SYMBOL_VERSIONING (default ON): export only SDL_*, tagged with

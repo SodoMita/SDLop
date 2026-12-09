@@ -25,6 +25,10 @@
 /* Ring marker: worker -> main thread "sensor report published".
    EV_* codes live in 0x00..0x1F; this value never collides. */
 #define SDLOP_EV_SENSOR 0xFFFD
+/* Control-channel token asking the worker to re-scan /dev/input for sensors.
+ * The worker owns the device array, so main must never open devices while it
+ * is running. */
+#define SDLOP_CONTROL_RESCAN 2
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SDLOP_PREDICT_FALSE(x) __builtin_expect(!!(x), 0)
@@ -36,10 +40,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <linux/vt.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -70,22 +77,25 @@ typedef struct SDLOP_RawDevice
     bool is_pointer;
     bool clock_monotonic; /* EVIOCSCLOCKID succeeded for this fd */
     bool has_abs;
-    _Atomic bool is_sensor; /* main publishes before epoll_ctl ADD; worker acquires */
+    _Atomic bool is_sensor; /* published before epoll_ctl ADD; worker acquires */
     SDL_SensorType sensor_type;
-    int sensor_non_portable;
-    int sensor_axes;          /* ABS_* bitmask (worker reads after acquire) */
+    int sensor_non_portable;  /* -1 when unknown */
+    int sensor_axis_base;     /* ABS_X (accel) or ABS_RX (gyro): axis code 0 */
+    int sensor_axes;          /* bitmask relative to sensor_axis_base */
     int sensor_axis_count;
     char *sensor_name;        /* main-owned, worker never touches */
     float sensor_accum[6];    /* worker-only: current report accumulation */
     float sensor_data[16];    /* worker writes, main reads after ring acquire */
     Uint64 sensor_timestamp_ns;
-    Uint64 sensor_last_ns;    /* worker-only rate estimate */
-    float sensor_rate_hz;
-    Uint32 sensor_instance_id;
+    _Atomic SDL_SensorID sensor_instance_id; /* main assigns, worker reads */
     dev_t devnum;             /* st_rdev; duplicate skip on re-scan */
     bool wheel_highres_x, wheel_highres_y; /* immutable capabilities */
     bool dead_fd; /* worker only; fd kept open until join */
     atomic_bool disconnected; /* worker release -> main acquire */
+#ifdef SDLOP_THREADS_BACKEND
+    pthread_t thread;
+    bool thread_started;
+#endif
 
     /* Main-thread SDL adapter state (never touched by the worker). */
     unsigned long keys[SDLOP_KEY_WORDS];
@@ -129,11 +139,15 @@ static struct
     pthread_t thread;
     int epoll_fd;
     int control_fd; /* shutdown and slow-path state-query requests */
+    int hotplug_fd; /* inotify on /dev/input; -1 if unavailable */
     SDLOP_RawDevice devices[SDLOP_MAX_DEVICES];
     int num_devices;
     bool have_keyboard;
     bool have_pointer;
     bool sensors_on; /* main-thread: SDL_INIT_SENSOR requested the sensor source */
+    /* Hot re-scan is performed by the worker itself (see SDLOP_RawInputAddSensors)
+     * so main never mutates the device array under the worker's feet. */
+    _Atomic bool sensor_rescan_request;
     bool fallback_pending, source_lost; /* main-thread only, all-or-nothing */
     Uint16 alias_head[SDL_SCANCODE_COUNT], alias_next[SDLOP_EVDEV_KEY_MAX + 1];
     Uint16 delivered_code[SDL_SCANCODE_COUNT]; /* native code owning logical down */
@@ -156,7 +170,24 @@ static struct
     /* callbacks (RCU-style snapshot pointer swap) */
     _Alignas(SDLOP_CACHELINE) _Atomic(SDLOP_CallbackSet *) callbacks;
     pthread_mutex_t cb_mutex;
+#ifdef SDLOP_THREADS_BACKEND
+    /* N device threads publish into the same SPSC rings; serialize just the
+     * push + tail-refresh. Callbacks still run outside the lock. */
+    pthread_mutex_t publish_mutex;
+    Uint64 rt_offset_ns; /* sampled once at init, shared by device threads */
+    int supervisor_fd;   /* shutdown token for the supervisor thread */
+    pthread_t supervisor_thread;
+    bool supervisor_started;
+#endif
 } raw;
+
+#ifdef SDLOP_THREADS_BACKEND
+#define SDLOP_PUBLISH_LOCK()   pthread_mutex_lock(&raw.publish_mutex)
+#define SDLOP_PUBLISH_UNLOCK() pthread_mutex_unlock(&raw.publish_mutex)
+#else
+#define SDLOP_PUBLISH_LOCK()   ((void)0)
+#define SDLOP_PUBLISH_UNLOCK() ((void)0)
+#endif
 
 /* Console keyboard ownership and the Ctrl+Alt+Fn chord.
 
@@ -179,6 +210,18 @@ static bool test_bit(const unsigned long *bits, unsigned int bit)
     return (bits[bit / (8 * sizeof(unsigned long))] >> (bit % (8 * sizeof(unsigned long)))) & 1ul;
 }
 
+/* Close every device and release the per-sensor name copy. Used on all
+ * teardown paths, including cold-open failures that never started a worker. */
+static void close_all_devices(void)
+{
+    for (int i = 0; i < raw.num_devices; ++i) {
+        close(raw.devices[i].fd);
+        SDL_free(raw.devices[i].sensor_name);
+        raw.devices[i].sensor_name = NULL;
+    }
+    raw.num_devices = 0;
+}
+
 static int open_input_devices(bool sensors_on)
 {
     DIR *dir = opendir("/dev/input");
@@ -193,7 +236,13 @@ static int open_input_devices(bool sensors_on)
         }
         char path[300];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        /* epoll needs non-blocking fds; the threads backend relies on a
+         * genuinely blocking read() in each device thread. */
+        int open_flags = O_RDONLY | O_CLOEXEC;
+#ifndef SDLOP_THREADS_BACKEND
+        open_flags |= O_NONBLOCK;
+#endif
+        int fd = open(path, open_flags);
         if (fd < 0) {
             continue; /* no permission or busy */
         }
@@ -207,7 +256,7 @@ static int open_input_devices(bool sensors_on)
         }
         bool already_open = false;
         for (int i = 0; i < raw.num_devices; ++i) {
-            if (raw.devices[i].devnum == devnum) {
+            if (raw.devices[i].devnum == devnum && !raw.devices[i].dead_fd) {
                 already_open = true;
                 break;
             }
@@ -233,7 +282,9 @@ static int open_input_devices(bool sensors_on)
         memset(dev, 0, sizeof(*dev)); /* a previous rejected fd may have used this slot */
         atomic_init(&dev->disconnected, false);
         atomic_init(&dev->snapshot_ready, false);
+        atomic_init(&dev->sensor_instance_id, 0);
         atomic_store_explicit(&dev->is_sensor, false, memory_order_relaxed);
+        dev->sensor_non_portable = -1;
         dev->fd = fd;
         dev->index = (Uint32)raw.num_devices;
         dev->clock_monotonic = clock_monotonic;
@@ -301,6 +352,7 @@ static int open_input_devices(bool sensors_on)
          * sensor is still rejected below - exactly as before. */
         bool is_sensor = false;
         SDL_SensorType sensor_type = SDL_SENSOR_UNKNOWN;
+        int sensor_axis_base = ABS_X;
         int sensor_axes = 0, sensor_axis_count = 0;
         char sensor_name[256] = "evdev sensor";
         if (sensors_on && test_bit(evbits, EV_ABS)) {
@@ -316,15 +368,17 @@ static int open_input_devices(bool sensors_on)
                 if (accel || gyro) {
                     is_sensor = true;
                     sensor_type = accel ? SDL_SENSOR_ACCEL : SDL_SENSOR_GYRO;
-                    for (int axis = 0; axis < 6; ++axis) {
-                        if (test_bit(absbits, (unsigned int)(ABS_X + axis))) {
+                    /* SDL exposes exactly three values for both sensor types:
+                     * accelerometers use ABS_X/Y/Z, gyroscopes ABS_RX/RY/RZ.
+                     * Number the axes from the type's first evdev code so
+                     * readings (and SDL_SensorEvent.data) always start at
+                     * data[0], regardless of which ABS range the driver uses. */
+                    sensor_axis_base = accel ? ABS_X : ABS_RX;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        if (test_bit(absbits, (unsigned int)(sensor_axis_base + axis))) {
                             sensor_axes |= 1 << axis;
                             sensor_axis_count++;
                         }
-                    }
-                    struct input_absinfo info;
-                    if (ioctl(fd, EVIOCGABS(ABS_X), &info) >= 0) {
-                        /* keep the evdev range for future scaling; not needed yet */
                     }
                     (void)ioctl(fd, EVIOCGNAME(sizeof(sensor_name)), sensor_name);
                 }
@@ -332,14 +386,21 @@ static int open_input_devices(bool sensors_on)
         }
         if (is_sensor) {
             dev->sensor_type = sensor_type;
+            dev->sensor_axis_base = sensor_axis_base;
             dev->sensor_axes = sensor_axes;
             dev->sensor_axis_count = sensor_axis_count;
-            dev->sensor_instance_id = 0; /* assigned by the main thread below */
+            atomic_store_explicit(&dev->sensor_instance_id, 0, memory_order_relaxed);
             dev->sensor_name = SDL_strdup(sensor_name);
             if (!dev->sensor_name) {
                 close(fd);
                 continue;
             }
+            /* Publish the fully initialized slot BEFORE the fd becomes
+             * visible to epoll. Once the worker can receive an event for
+             * this fd it must already see the sensor classification; an
+             * is_sensor store after epoll_ctl(ADD) leaves a window where
+             * sensor records are misread as ordinary input. */
+            atomic_store_explicit(&dev->is_sensor, true, memory_order_release);
         }
 
         if (!dev->is_keyboard && !dev->is_pointer && !is_sensor) {
@@ -347,6 +408,9 @@ static int open_input_devices(bool sensors_on)
             continue; /* not interesting for windowing+input core */
         }
 
+#ifdef SDLOP_THREADS_BACKEND
+        /* No readiness registration: the device thread blocks in read(). */
+#else
         struct epoll_event ev;
         ev.events = EPOLLIN;
         ev.data.u32 = dev->index;
@@ -355,15 +419,11 @@ static int open_input_devices(bool sensors_on)
             if (is_sensor && dev->sensor_name) {
                 SDL_free(dev->sensor_name);
                 dev->sensor_name = NULL;
+                atomic_store_explicit(&dev->is_sensor, false, memory_order_relaxed);
             }
             continue;
         }
-        if (is_sensor) {
-            /* Publish the sensor slot before the worker can see the fd.
-             * Cold path (once per device); the hot path stays lock-free. */
-            atomic_thread_fence(memory_order_release);
-            atomic_store_explicit(&dev->is_sensor, true, memory_order_release);
-        }
+#endif
         raw.have_keyboard |= dev->is_keyboard;
         raw.have_pointer |= dev->is_pointer;
         raw.num_devices++;
@@ -383,7 +443,7 @@ static int open_input_devices(bool sensors_on)
  * drops or spills one ring marker, never a callback). */
 typedef struct SDLop_SensorCallbackSet
 {
-    struct SDLop_SensorCallbackSet *previous; /* RCU: retired after grace */
+    struct SDLop_SensorCallbackSet *previous; /* RCU: reclaimed only after worker join */
     int count;
     struct
     {
@@ -393,30 +453,48 @@ typedef struct SDLop_SensorCallbackSet
     } entries[4];
 } SDLop_SensorCallbackSet;
 
+/* Dedicated mutex: unlike raw.cb_mutex this outlives worker (re)starts and
+ * failed cold opens, so registering a sensor callback is always safe. */
+static pthread_mutex_t sdlop_sensor_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
 static SDLop_SensorCallbackSet * _Atomic sdlop_sensor_callbacks;
+/* Snapshots retired by sensor quit. They stay alive (and never fire again)
+ * until SDLOP_SensorCallbacksQuit() runs after the worker has joined. */
+static SDLop_SensorCallbackSet *sdlop_sensor_retired;
+static _Atomic bool sdlop_sensor_callbacks_enabled = true;
 
 static void sdlop_sensor_dispatch(const SDLOP_RawDevice *dev)
 {
+    if (!atomic_load_explicit(&sdlop_sensor_callbacks_enabled, memory_order_relaxed)) {
+        return;
+    }
     int n = dev->sensor_axis_count > 6 ? 6 : dev->sensor_axis_count;
     SDLop_SensorCallbackSet *set = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_acquire);
     if (!set || set->count == 0) {
         return;
     }
+    SDL_SensorID instance_id = atomic_load_explicit(&dev->sensor_instance_id, memory_order_relaxed);
     for (int i = 0; i < set->count; ++i) {
-        if (set->entries[i].id == 0 || set->entries[i].id == dev->sensor_instance_id) {
-            set->entries[i].cb(dev->sensor_instance_id, dev->sensor_type, dev->sensor_data, n,
+        if (set->entries[i].id == 0 || set->entries[i].id == instance_id) {
+            set->entries[i].cb(instance_id, dev->sensor_type, dev->sensor_data, n,
                                dev->sensor_timestamp_ns, set->entries[i].userdata);
         }
     }
 }
 
 static bool raw_input_init(bool sensors_on);
+#ifdef SDLOP_THREADS_BACKEND
+static bool spawn_device_thread(int index);
+static void device_snapshot(SDLOP_RawDevice *dev);
+#endif
 
 static void sdlop_sensor_record(SDLOP_RawDevice *dev, const struct input_event *ie)
 {
     if (ie->type == EV_ABS) {
-        int axis = ie->code - ABS_X;
-        if (axis >= 0 && axis < 6 && (dev->sensor_axes & (1 << axis))) {
+        /* sensor_axes is numbered from the sensor type's first evdev axis
+         * (ABS_X for accel, ABS_RX for gyro), so both types report their
+         * readings in data[0..2]. */
+        int axis = ie->code - dev->sensor_axis_base;
+        if (axis >= 0 && axis < 3 && (dev->sensor_axes & (1 << axis))) {
             dev->sensor_accum[axis] = (float)ie->value;
         }
         return;
@@ -432,16 +510,6 @@ static void sdlop_sensor_record(SDLOP_RawDevice *dev, const struct input_event *
     Uint64 usec = (Uint64)ie->input_event_usec;
     dev->sensor_timestamp_ns = sec * 1000000000ull + usec * 1000ull;
 
-    /* Rate estimate: one interval sample per report (worker-only fields). */
-    Uint64 now = SDLOP_MonotonicNS();
-    if (dev->sensor_last_ns != 0) {
-        float dt = (float)(now - dev->sensor_last_ns) * 1e-9f;
-        if (dt > 0.0001f) {
-            dev->sensor_rate_hz = 1.0f / dt;
-        }
-    }
-    dev->sensor_last_ns = now;
-
     /* 1. user callbacks on this thread - the read thread, lowest latency. */
     sdlop_sensor_dispatch(dev);
 
@@ -454,11 +522,17 @@ static void sdlop_sensor_record(SDLOP_RawDevice *dev, const struct input_event *
         ev2.code = 0;
         ev2.value = 0;
         ev2.timestamp_ns = dev->sensor_timestamp_ns;
+        SDLOP_PUBLISH_LOCK();
         SDLOP_RingPush(&raw.sdl_ring, &ev2);
         SDLOP_RingPush(&raw.poll_ring, &ev2);
+#ifdef SDLOP_THREADS_BACKEND
+        atomic_fetch_add_explicit(&raw.event_count, 1, memory_order_relaxed);
+#else
         atomic_store_explicit(&raw.event_count,
                               atomic_load_explicit(&raw.event_count, memory_order_relaxed) + 1,
                               memory_order_relaxed);
+#endif
+        SDLOP_PUBLISH_UNLOCK();
     }
 }
 
@@ -477,17 +551,30 @@ static void sdlop_pump_sensor(const SDLop_RawEvent *ev)
     SDL_Sensor *sensor = SDLOP_FindSensorByDeviceIndex((int)ev->device);
     if (sensor) {
         int n = dev->sensor_axis_count > 6 ? 6 : dev->sensor_axis_count;
-        SDLOP_SendSensorUpdate(SDLOP_MonoToSDLTicks(ev->timestamp_ns), sensor, ev->timestamp_ns,
+        /* SDLOP_SendSensorUpdate() converts the absolute monotonic timestamp
+         * once, into SDL ticks-nanoseconds (same as the other event senders).
+         * Passing an already-converted delta here would convert it twice and
+         * leave every sensor event with timestamp 0. */
+        SDLOP_SendSensorUpdate(ev->timestamp_ns, sensor, ev->timestamp_ns,
                                dev->sensor_data, n);
     }
 }
 
 /* Main thread: describe the worker's sensor devices for the SDL_Sensor list. */
+/* Only slots with an assigned instance ID are part of the public sensor
+ * list. A quit clears the IDs, so a GetSensors() call before the next init
+ * must not hand out 0 (which also trips SDL_GetSensors' assert). */
+static bool sdlop_sensor_enumerable(const SDLOP_RawDevice *dev)
+{
+    return atomic_load_explicit(&dev->is_sensor, memory_order_acquire) &&
+           atomic_load_explicit(&dev->sensor_instance_id, memory_order_relaxed) != 0;
+}
+
 int SDLOP_EvdevSensorCount(void)
 {
     int count = 0;
     for (int i = 0; i < raw.num_devices; ++i) {
-        if (atomic_load_explicit(&raw.devices[i].is_sensor, memory_order_acquire)) {
+        if (sdlop_sensor_enumerable(&raw.devices[i])) {
             count++;
         }
     }
@@ -498,7 +585,7 @@ static SDLOP_RawDevice *sdlop_sensor_device(int device_index)
 {
     int seen = 0;
     for (int i = 0; i < raw.num_devices; ++i) {
-        if (atomic_load_explicit(&raw.devices[i].is_sensor, memory_order_acquire)) {
+        if (sdlop_sensor_enumerable(&raw.devices[i])) {
             if (seen == device_index) {
                 return &raw.devices[i];
             }
@@ -529,7 +616,60 @@ int SDLOP_EvdevSensorNonPortableType(int device_index)
 SDL_SensorID SDLOP_EvdevSensorInstanceID(int device_index)
 {
     SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
-    return dev ? dev->sensor_instance_id : 0;
+    return dev ? atomic_load_explicit(&dev->sensor_instance_id, memory_order_relaxed) : 0;
+}
+
+/* Map a driver sensor index to the worker's raw device slot. SDL_OpenSensor()
+ * passes the driver index to driver->Open(); the SDL sensor list, however, is
+ * keyed by the raw slot (see SDLOP_AddSensor), so a sensor created on open
+ * needs the same mapping. */
+int SDLOP_EvdevSensorDeviceIndex(int device_index)
+{
+    SDLOP_RawDevice *dev = sdlop_sensor_device(device_index);
+    return dev ? (int)dev->index : -1;
+}
+
+/* Ask the worker to re-scan while it is running. Handing the whole open
+ * path to the worker keeps the device array single-threaded; the release /
+ * acquire handshake also publishes every new slot before main enumerates it. */
+void SDLOP_RawInputAddSensors(void)
+{
+    if (!raw.running) {
+        return;
+    }
+#ifdef SDLOP_THREADS_BACKEND
+    /* No worker to delegate to: main owns the device array here, and each
+     * device thread only touches its own slot. */
+    int before = raw.num_devices;
+    open_input_devices(true);
+    for (int i = before; i < raw.num_devices; ++i) {
+        if (!spawn_device_thread(i)) {
+            SDL_SetError("Could not start device input thread");
+            return;
+        }
+    }
+    return;
+#endif
+    atomic_store_explicit(&raw.sensor_rescan_request, true, memory_order_relaxed);
+    uint64_t token = SDLOP_CONTROL_RESCAN;
+    ssize_t result;
+    do {
+        result = write(raw.control_fd, &token, sizeof(token));
+    } while (result < 0 && errno == EINTR);
+    if (result != (ssize_t)sizeof(token)) {
+        atomic_store_explicit(&raw.sensor_rescan_request, false, memory_order_relaxed);
+        SDL_SetError("sensor re-scan request failed");
+        return;
+    }
+    Uint64 deadline = SDLOP_MonotonicNS() + 200000000ull; /* 200 ms */
+    while (atomic_load_explicit(&raw.sensor_rescan_request, memory_order_acquire)) {
+        if (SDLOP_MonotonicNS() > deadline) {
+            atomic_store_explicit(&raw.sensor_rescan_request, false, memory_order_relaxed);
+            SDL_SetError("sensor re-scan timed out");
+            return;
+        }
+        sched_yield();
+    }
 }
 
 /* Main thread. Open sensor devices in the worker (start it if it is not
@@ -548,18 +688,46 @@ void SDLOP_EvdevSensorsInit(void)
         SDLOP_RawInputAddSensors();
     }
     raw.sensors_on = true;
+    atomic_store_explicit(&sdlop_sensor_callbacks_enabled, true, memory_order_release);
     for (int i = 0; i < raw.num_devices; ++i) {
         SDLOP_RawDevice *dev = &raw.devices[i];
-        if (atomic_load_explicit(&dev->is_sensor, memory_order_acquire) && dev->sensor_instance_id == 0) {
-            dev->sensor_instance_id = SDLOP_AddSensor(dev->sensor_name ? dev->sensor_name : "evdev sensor",
-                                                     dev->sensor_type, dev->sensor_non_portable, i);
+        if (atomic_load_explicit(&dev->is_sensor, memory_order_acquire) &&
+            atomic_load_explicit(&dev->sensor_instance_id, memory_order_relaxed) == 0) {
+            SDL_SensorID id = SDLOP_AddSensor(dev->sensor_name ? dev->sensor_name : "evdev sensor",
+                                             dev->sensor_type, dev->sensor_non_portable, i);
+            atomic_store_explicit(&dev->sensor_instance_id, id, memory_order_relaxed);
         }
     }
 }
 
 void SDLOP_EvdevSensorsQuit(void)
 {
-    pthread_mutex_lock(&raw.cb_mutex);
+    /* Stop callbacks immediately and move every snapshot to the retired
+     * list. The objects stay alive (the worker may be inside
+     * sdlop_sensor_dispatch()); they are reclaimed by
+     * SDLOP_SensorCallbacksQuit() after the worker has joined. */
+    atomic_store_explicit(&sdlop_sensor_callbacks_enabled, false, memory_order_release);
+    pthread_mutex_lock(&sdlop_sensor_cb_mutex);
+    SDLop_SensorCallbackSet *set = atomic_exchange_explicit(&sdlop_sensor_callbacks, NULL, memory_order_relaxed);
+    while (set) {
+        SDLop_SensorCallbackSet *previous = set->previous;
+        set->previous = sdlop_sensor_retired;
+        sdlop_sensor_retired = set;
+        set = previous;
+    }
+    pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
+    for (int i = 0; i < raw.num_devices; ++i) {
+        atomic_store_explicit(&raw.devices[i].sensor_instance_id, 0, memory_order_relaxed);
+    }
+    /* The next sensor init must re-arm classification (and, if the worker is
+     * still running for video, trigger a re-scan). Leaving this set would let
+     * a later video-only init silently keep the sensor source alive. */
+    raw.sensors_on = false;
+}
+
+void SDLOP_SensorCallbacksQuit(void)
+{
+    pthread_mutex_lock(&sdlop_sensor_cb_mutex);
     SDLop_SensorCallbackSet *set = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_relaxed);
     while (set) {
         SDLop_SensorCallbackSet *previous = set->previous;
@@ -567,15 +735,14 @@ void SDLOP_EvdevSensorsQuit(void)
         set = previous;
     }
     atomic_store_explicit(&sdlop_sensor_callbacks, NULL, memory_order_relaxed);
-    pthread_mutex_unlock(&raw.cb_mutex);
-}
-
-void SDLOP_RawInputAddSensors(void)
-{
-    if (!raw.running) {
-        return;
+    set = sdlop_sensor_retired;
+    sdlop_sensor_retired = NULL;
+    while (set) {
+        SDLop_SensorCallbackSet *previous = set->previous;
+        SDL_free(set);
+        set = previous;
     }
-    open_input_devices(true);
+    pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
 }
 
 
@@ -599,29 +766,70 @@ static void dispatch_callbacks(const SDLop_RawEvent *event)
 static void retire_device(SDLOP_RawDevice *dev)
 {
     if (dev->fd < 0 || dev->dead_fd) { return; }
+#ifndef SDLOP_THREADS_BACKEND
     (void)epoll_ctl(raw.epoll_fd, EPOLL_CTL_DEL, dev->fd, NULL);
+#endif
     dev->dead_fd = true;
     atomic_store_explicit(&dev->disconnected, true, memory_order_release);
 }
 
-/* Drain only on the worker. Recovery reuses the same publication/callback
- * path before querying kernel state; queries never run in the event loop. */
-static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
-                                Uint64 mono_now, Uint64 rt_offset_ns)
+/* Publish one already-read batch. Shared by the epoll worker and by the
+ * optional per-device blocking-read threads. */
+static void process_batch(SDLOP_RawDevice *dev, const struct input_event *batch, int count,
+                          Uint64 mono_now, Uint64 rt_offset_ns, uint64_t *event_count)
 {
-    /* UINT64_MAX disables guessing without adding a clock-mode
-     * branch to each event. Clock negotiation is per device. */
+#ifdef SDLOP_THREADS_BACKEND
+    (void)event_count; /* readers use the shared atomic counter */
+#endif
+    /* UINT64_MAX disables guessing without adding a clock-mode branch to each
+     * event. Clock negotiation is per device. */
     const Uint64 device_rt_offset = dev->clock_monotonic ? UINT64_MAX : rt_offset_ns;
-    /* The worker is the only writer until it joins at shutdown. Publish the
-     * same per-event value as before, without a locked read-modify-write for
-     * a counter no other thread increments. Callbacks still observe the count
-     * of events completed before the current callback. */
-    uint64_t event_count = atomic_load_explicit(&raw.event_count, memory_order_relaxed);
-    /* Level-triggered epoll will report remaining input again. A permanently
-     * readable source must not postpone wakeups/shutdown/other devices forever.
-     * Recovery queries require a genuine EAGAIN boundary, so exhausting this
-     * budget returns false and lets the adapter retry its snapshot later. */
-    for (int reads = 0; reads < SDLOP_MAX_READS_PER_DEVICE; reads++) {
+    for (int j = 0; j < count; ++j) {
+        const struct input_event *ie = &batch[j];
+        if (ie->type == EV_MSC && ie->code == MSC_SCAN) {
+            continue; /* redundant */
+        }
+        /* Sensor devices are handled entirely on the read thread. */
+        if (SDLOP_PREDICT_FALSE(atomic_load_explicit(&dev->is_sensor, memory_order_acquire))) {
+            sdlop_sensor_record(dev, ie);
+            continue;
+        }
+        SDLop_RawEvent ev2;
+        ev2.device = dev->index;
+        ev2.type = ie->type;
+        ev2.code = ie->code;
+        ev2.value = ie->value;
+        ev2.timestamp_ns = (Uint64)ie->input_event_sec * 1000000000ull + (Uint64)ie->input_event_usec * 1000ull;
+        if (ev2.timestamp_ns > mono_now + 2000000000ull && ev2.timestamp_ns > device_rt_offset) {
+            ev2.timestamp_ns -= device_rt_offset; /* realtime-stamped source */
+        }
+
+        SDLOP_PUBLISH_LOCK();
+        SDLOP_RingPush(&raw.sdl_ring, &ev2);
+        SDLOP_RingPush(&raw.poll_ring, &ev2);
+        SDLOP_PUBLISH_UNLOCK();
+        dispatch_callbacks(&ev2);
+#ifdef SDLOP_THREADS_BACKEND
+        atomic_fetch_add_explicit(&raw.event_count, 1, memory_order_relaxed);
+#else
+        atomic_store_explicit(&raw.event_count, ++(*event_count), memory_order_relaxed);
+#endif
+    }
+}
+
+#ifndef SDLOP_THREADS_BACKEND
+/* max_reads bounds a permanently readable source so it cannot starve other
+ * devices or shutdown. */
+static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
+                                Uint64 mono_now, Uint64 rt_offset_ns, int max_reads)
+{
+    uint64_t event_count = 0;
+#ifndef SDLOP_THREADS_BACKEND
+    /* The single worker is the only writer until it joins, so it keeps the
+     * counter in a register instead of doing RMW atomics per event. */
+    event_count = atomic_load_explicit(&raw.event_count, memory_order_relaxed);
+#endif
+    for (int reads = 0; reads < max_reads; ++reads) {
         ssize_t got = read(dev->fd, batch, SDLOP_MAX_EVENTS_PER_READ * sizeof(*batch));
         if (got < 0 && errno == EINTR) {
             continue;
@@ -632,41 +840,13 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
             return empty;
         }
         int count = (int)(got / (ssize_t)sizeof(struct input_event));
-        for (int j = 0; j < count; j++) {
-            const struct input_event *ie = &batch[j];
-            if (ie->type == EV_MSC && ie->code == MSC_SCAN) {
-                continue; /* redundant */
-            }
-            /* Sensor devices are handled entirely on this thread (the read
-             * thread): callbacks run here, readings go to the ring as a
-             * one-word marker. Zero cost for non-sensor devices - a
-             * predicted-not-taken branch on a field already in the cache
-             * line `dev` lives in - and sensor devices are never opened
-             * unless SDL_INIT_SENSOR asked for them. */
-            if (SDLOP_PREDICT_FALSE(atomic_load_explicit(&dev->is_sensor, memory_order_acquire))) {
-                sdlop_sensor_record(dev, ie);
-                continue;
-            }
-            SDLop_RawEvent ev2;
-            ev2.device = dev->index;
-            ev2.type = ie->type;
-            ev2.code = ie->code;
-            ev2.value = ie->value;
-            ev2.timestamp_ns = (Uint64)ie->input_event_sec * 1000000000ull + (Uint64)ie->input_event_usec * 1000ull;
-            if (ev2.timestamp_ns > mono_now + 2000000000ull && ev2.timestamp_ns > device_rt_offset) {
-                /* fallback realtime-stamped source: normalize */
-                ev2.timestamp_ns -= device_rt_offset;
-            }
-
-            SDLOP_RingPush(&raw.sdl_ring, &ev2);
-            SDLOP_RingPush(&raw.poll_ring, &ev2);
-            dispatch_callbacks(&ev2);
-            atomic_store_explicit(&raw.event_count, ++event_count, memory_order_relaxed);
-        }
+        process_batch(dev, batch, count, mono_now, rt_offset_ns, &event_count);
     }
     return false;
 }
+#endif /* !SDLOP_THREADS_BACKEND */
 
+#ifndef SDLOP_THREADS_BACKEND
 static void *worker_main(void *arg)
 {
     (void)arg;
@@ -728,11 +908,26 @@ static void *worker_main(void *arg)
                     quit_requested = true;
                     break;
                 }
+                if (control == SDLOP_CONTROL_RESCAN) {
+                    /* Worker-owned re-scan: main must not touch the device
+                     * array while this thread can read it. */
+                    (void)open_input_devices(true);
+                    atomic_store_explicit(&raw.sensor_rescan_request, false, memory_order_release);
+                }
+                continue;
+            }
+            if (evs[i].data.u32 == 0xFFFFFFFEu) {
+                /* evdev hotplug (inotify on /dev/input): drain the events and
+                 * additive re-scan for newly appeared devices. */
+                char inbuf[4096] __attribute__((aligned(8)));
+                while (read(raw.hotplug_fd, inbuf, sizeof(inbuf)) > 0) { }
+                (void)open_input_devices(raw.sensors_on);
+                recovered = true;
                 continue;
             }
             SDLOP_RawDevice *dev = &raw.devices[evs[i].data.u32];
             if (!dev->dead_fd) {
-                bool drained = drain_device_events(dev, batch, mono_now, rt_offset_ns);
+                bool drained = drain_device_events(dev, batch, mono_now, rt_offset_ns, SDLOP_MAX_READS_PER_DEVICE);
                 if (drained && (evs[i].events & (EPOLLHUP | EPOLLERR))) { retire_device(dev); }
                 recovered |= dev->dead_fd; /* wake even when no native record arrived */
             }
@@ -746,7 +941,7 @@ static void *worker_main(void *arg)
                 }
                 SDLOP_RawDevice *dev = &raw.devices[i];
                 if (dev->dead_fd) { continue; } /* main handles terminal state */
-                bool drained = drain_device_events(dev, batch, SDLOP_MonotonicNS(), rt_offset_ns);
+                bool drained = drain_device_events(dev, batch, SDLOP_MonotonicNS(), rt_offset_ns, SDLOP_MAX_READS_PER_DEVICE);
                 if (dev->dead_fd) { recovered = true; continue; }
                 memset(dev->snapshot_keys, 0, sizeof(dev->snapshot_keys));
                 int result = -1;
@@ -802,6 +997,113 @@ static void *worker_main(void *arg)
     }
     return NULL;
 }
+#else /* SDLOP_THREADS_BACKEND */
+
+/* Optional backend: one thread per device doing a plain blocking read() -
+ * no epoll, no poll, no per-device wake fd. Shutdown is owned by a supervisor
+ * thread that cancels the readers; snapshot queries run on the main thread,
+ * so readers never need interruption for control traffic. Only ring
+ * publication is serialized across readers. */
+static void device_snapshot(SDLOP_RawDevice *dev)
+{
+    if (dev->dead_fd) { return; }
+    memset(dev->snapshot_keys, 0, sizeof(dev->snapshot_keys));
+    int result = -1;
+    do {
+        result = ioctl(dev->fd, EVIOCGKEY(sizeof(dev->snapshot_keys)), dev->snapshot_keys);
+    } while (result < 0 && errno == EINTR);
+    if (result >= 0 && dev->has_abs) {
+        for (int axis = 0; axis < 2; ++axis) {
+            int queried;
+            do {
+                queried = ioctl(dev->fd, EVIOCGABS(ABS_X + axis), &dev->snapshot_abs[axis]);
+            } while (queried < 0 && errno == EINTR);
+            if (queried < 0 || dev->snapshot_abs[axis].maximum <= dev->snapshot_abs[axis].minimum) {
+                result = -1;
+            }
+        }
+    }
+    dev->snapshot_ok = result >= 0;
+    dev->snapshot_boundary = atomic_load_explicit(&raw.sdl_ring.head, memory_order_relaxed);
+    dev->snapshot_dropped = atomic_load_explicit(&raw.sdl_ring.dropped, memory_order_relaxed);
+    atomic_store_explicit(&dev->snapshot_ready, true, memory_order_release);
+    atomic_fetch_and_explicit(&raw.resync_requests, ~(1u << dev->index), memory_order_relaxed);
+    if (sdlop.wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t r;
+        do { r = write(sdlop.wake_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);
+    }
+}
+
+static void *device_thread_main(void *arg)
+{
+    int index = (int)(intptr_t)arg;
+    SDLOP_RawDevice *dev = &raw.devices[index];
+    struct input_event batch[SDLOP_MAX_EVENTS_PER_READ];
+    uint64_t published_sdl_dropped = 0, published_poll_dropped = 0;
+    uint64_t unused_count = 0;
+
+    if (sdlop.vt_signals[0] > 0 || sdlop.vt_signals[1] > 0) {
+        sigset_t vt_mask;
+        sigemptyset(&vt_mask);
+        if (sdlop.vt_signals[0] > 0) sigaddset(&vt_mask, sdlop.vt_signals[0]);
+        if (sdlop.vt_signals[1] > 0) sigaddset(&vt_mask, sdlop.vt_signals[1]);
+        pthread_sigmask(SIG_BLOCK, &vt_mask, NULL);
+    }
+
+    while (atomic_load_explicit(&raw.running, memory_order_acquire)) {
+        ssize_t got;
+        /* Cancellation is enabled only while blocked in read(): the
+         * supervisor can always stop us, but no publication is interrupted. */
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+        got = read(dev->fd, batch, sizeof(batch));
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) {
+            retire_device(dev);
+            break;
+        }
+        int count = (int)(got / (ssize_t)sizeof(struct input_event));
+        process_batch(dev, batch, count, SDLOP_MonotonicNS(), raw.rt_offset_ns, &unused_count);
+
+        if (atomic_load_explicit(&raw.sdl_ring.dropped, memory_order_relaxed) != published_sdl_dropped) {
+            published_sdl_dropped = atomic_load_explicit(&raw.sdl_ring.dropped, memory_order_relaxed);
+            atomic_store_explicit(&raw.sdl_dropped, published_sdl_dropped, memory_order_release);
+        }
+        if (atomic_load_explicit(&raw.poll_ring.dropped, memory_order_relaxed) != published_poll_dropped) {
+            published_poll_dropped = atomic_load_explicit(&raw.poll_ring.dropped, memory_order_relaxed);
+            atomic_store_explicit(&raw.poll_dropped, published_poll_dropped, memory_order_relaxed);
+        }
+        if (sdlop.wake_fd >= 0) {
+            uint64_t one = 1;
+            ssize_t r;
+            do { r = write(sdlop.wake_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);
+        }
+    }
+    return NULL;
+}
+
+/* Waits for the shutdown token, then cancels and joins every reader. Keeps
+ * control traffic out of the blocking-read threads entirely. */
+static void *supervisor_main(void *arg)
+{
+    (void)arg;
+    uint64_t token;
+    ssize_t r;
+    do { r = read(raw.supervisor_fd, &token, sizeof(token)); } while (r < 0 && errno == EINTR);
+    for (int i = 0; i < raw.num_devices; ++i) {
+        if (raw.devices[i].thread_started) pthread_cancel(raw.devices[i].thread);
+    }
+    for (int i = 0; i < raw.num_devices; ++i) {
+        if (raw.devices[i].thread_started) {
+            pthread_join(raw.devices[i].thread, NULL);
+            raw.devices[i].thread_started = false;
+        }
+    }
+    return NULL;
+}
+#endif /* SDLOP_THREADS_BACKEND */
 
 /* ------------------------------------------------------------------ */
 /* Init / Quit                                                         */
@@ -832,6 +1134,19 @@ static bool raw_input_wanted(bool winsys)
     return true;
 }
 
+#ifdef SDLOP_THREADS_BACKEND
+static bool spawn_device_thread(int index)
+{
+    raw.devices[index].thread_started = false;
+    if (pthread_create(&raw.devices[index].thread, NULL, device_thread_main,
+                       (void *)(intptr_t)index) != 0) {
+        return false;
+    }
+    raw.devices[index].thread_started = true;
+    return true;
+}
+#endif
+
 static bool raw_input_init(bool sensors_on)
 {
     const bool winsys = video_has_window_system_input();
@@ -848,8 +1163,10 @@ static bool raw_input_init(bool sensors_on)
     }
     memset(&raw, 0, sizeof(raw));
     raw.sensors_on = sensors_on;
+    raw.hotplug_fd = -1;
     atomic_init(&raw.running, false);
     atomic_init(&raw.callbacks, NULL);
+    atomic_init(&raw.sensor_rescan_request, false);
     atomic_init(&raw.event_count, 0);
     atomic_init(&raw.sdl_dropped, 0);
     atomic_init(&raw.poll_dropped, 0);
@@ -863,6 +1180,17 @@ static bool raw_input_init(bool sensors_on)
         }
     }
     pthread_mutex_init(&raw.cb_mutex, NULL);
+#ifdef SDLOP_THREADS_BACKEND
+    pthread_mutex_init(&raw.publish_mutex, NULL);
+    {
+        struct timespec mono, real;
+        clock_gettime(CLOCK_MONOTONIC, &mono);
+        clock_gettime(CLOCK_REALTIME, &real);
+        Uint64 m = (Uint64)mono.tv_sec * 1000000000ull + (Uint64)mono.tv_nsec;
+        Uint64 r = (Uint64)real.tv_sec * 1000000000ull + (Uint64)real.tv_nsec;
+        raw.rt_offset_ns = r - m;
+    }
+#endif
 
     SDLOP_RingInit(&raw.sdl_ring, raw.sdl_ring_storage, SDLOP_SDL_RING_SIZE, sizeof(SDLop_RawEvent));
     SDLOP_RingInit(&raw.poll_ring, raw.poll_ring_storage, SDLOP_POLL_RING_SIZE, sizeof(SDLop_RawEvent));
@@ -871,6 +1199,7 @@ static bool raw_input_init(bool sensors_on)
         sdlop.wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     }
 
+#ifndef SDLOP_THREADS_BACKEND
     raw.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (raw.epoll_fd < 0) {
         pthread_mutex_destroy(&raw.cb_mutex);
@@ -896,11 +1225,31 @@ static bool raw_input_init(bool sensors_on)
             return SDL_SetError("epoll_ctl failed: %s", strerror(errno));
         }
     }
+    /* evdev hotplug: inotify on /dev/input, handled on the worker. Best
+     * effort: no hotplug source simply means no runtime re-scan. */
+    raw.hotplug_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (raw.hotplug_fd >= 0) {
+        uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB;
+        if (inotify_add_watch(raw.hotplug_fd, "/dev/input", mask) < 0) {
+            close(raw.hotplug_fd);
+            raw.hotplug_fd = -1;
+        } else {
+            struct epoll_event ev;
+            ev.events = EPOLLIN;
+            ev.data.u32 = 0xFFFFFFFEu; /* hotplug channel */
+            if (epoll_ctl(raw.epoll_fd, EPOLL_CTL_ADD, raw.hotplug_fd, &ev) < 0) {
+                close(raw.hotplug_fd);
+                raw.hotplug_fd = -1;
+            }
+        }
+    }
+#endif /* !SDLOP_THREADS_BACKEND */
 
     if (open_input_devices(sensors_on) == 0) {
         close(raw.control_fd);
         close(raw.epoll_fd);
         raw.control_fd = raw.epoll_fd = -1;
+        if (raw.hotplug_fd >= 0) { close(raw.hotplug_fd); raw.hotplug_fd = -1; }
         pthread_mutex_destroy(&raw.cb_mutex);
         return SDL_SetError("No readable /dev/input devices (need root or the 'input' group); falling back to window-system input");
     }
@@ -909,31 +1258,62 @@ static bool raw_input_init(bool sensors_on)
         /* never mix: evdev replaces the window system's keyboard *and* mouse
            or neither of them */
         const bool kb = raw.have_keyboard;
-        for (int i = 0; i < raw.num_devices; i++) {
-            close(raw.devices[i].fd);
-        }
+        close_all_devices();
         close(raw.control_fd);
         close(raw.epoll_fd);
         raw.control_fd = raw.epoll_fd = -1;
-        raw.num_devices = 0;
+        if (raw.hotplug_fd >= 0) { close(raw.hotplug_fd); raw.hotplug_fd = -1; }
         pthread_mutex_destroy(&raw.cb_mutex);
         return SDL_SetError("SDLOP_RAW_INPUT needs a readable keyboard and pointer (no %s); using window-system input",
                             kb ? "pointer" : "keyboard");
     }
 
     raw.running = true;
+#ifdef SDLOP_THREADS_BACKEND
+    for (int i = 0; i < raw.num_devices; ++i) {
+        if (!spawn_device_thread(i)) {
+            raw.running = false;
+            for (int j = 0; j < i; ++j) {
+                pthread_cancel(raw.devices[j].thread);
+                pthread_join(raw.devices[j].thread, NULL);
+                raw.devices[j].thread_started = false;
+            }
+            close_all_devices();
+            pthread_mutex_destroy(&raw.publish_mutex);
+            pthread_mutex_destroy(&raw.cb_mutex);
+            return SDL_SetError("Could not start device input threads");
+        }
+    }
+    raw.supervisor_fd = eventfd(0, EFD_CLOEXEC);
+    if (raw.supervisor_fd < 0 ||
+        pthread_create(&raw.supervisor_thread, NULL, supervisor_main, NULL) != 0) {
+        raw.running = false;
+        for (int j = 0; j < raw.num_devices; ++j) {
+            pthread_cancel(raw.devices[j].thread);
+            pthread_join(raw.devices[j].thread, NULL);
+            raw.devices[j].thread_started = false;
+        }
+        if (raw.supervisor_fd >= 0) {
+            close(raw.supervisor_fd);
+            raw.supervisor_fd = -1;
+        }
+        close_all_devices();
+        pthread_mutex_destroy(&raw.publish_mutex);
+        pthread_mutex_destroy(&raw.cb_mutex);
+        return SDL_SetError("Could not start input supervisor thread");
+    }
+    raw.supervisor_started = true;
+#else
     if (pthread_create(&raw.thread, NULL, worker_main, NULL) != 0) {
         raw.running = false;
-        for (int i = 0; i < raw.num_devices; i++) {
-            close(raw.devices[i].fd);
-        }
+        close_all_devices();
         close(raw.control_fd);
         close(raw.epoll_fd);
         raw.control_fd = raw.epoll_fd = -1;
-        raw.num_devices = 0;
         pthread_mutex_destroy(&raw.cb_mutex);
         return SDL_SetError("Could not start input worker thread");
     }
+#endif
 
     SDL_LogInfo(SDL_LOG_CATEGORY_INPUT,
                 "SDLop raw input: %d device(s)%s%s%s",
@@ -955,6 +1335,21 @@ void SDLOP_RawInputQuit(void)
         return;
     }
     raw.running = false;
+#ifdef SDLOP_THREADS_BACKEND
+    if (raw.supervisor_started) {
+        uint64_t one = 1;
+        ssize_t result;
+        do {
+            result = write(raw.supervisor_fd, &one, sizeof(one));
+        } while (result < 0 && errno == EINTR);
+        pthread_join(raw.supervisor_thread, NULL); /* cancels + joins readers */
+        raw.supervisor_started = false;
+    }
+    if (raw.supervisor_fd >= 0) {
+        close(raw.supervisor_fd);
+        raw.supervisor_fd = -1;
+    }
+#else
     /* wake the worker via its control eventfd, then join */
     if (raw.control_fd >= 0) {
         uint64_t one = 1;
@@ -964,9 +1359,8 @@ void SDLOP_RawInputQuit(void)
         } while (result < 0 && errno == EINTR);
     }
     pthread_join(raw.thread, NULL);
-    for (int i = 0; i < raw.num_devices; i++) {
-        close(raw.devices[i].fd);
-    }
+#endif
+    close_all_devices();
     if (raw.control_fd >= 0) {
         close(raw.control_fd);
         raw.control_fd = -1;
@@ -975,7 +1369,10 @@ void SDLOP_RawInputQuit(void)
         close(raw.epoll_fd);
         raw.epoll_fd = -1;
     }
-    raw.num_devices = 0;
+    if (raw.hotplug_fd >= 0) {
+        close(raw.hotplug_fd);
+        raw.hotplug_fd = -1;
+    }
     raw.winsys = false;
     SDLOP_CallbackSet *set = atomic_load_explicit(&raw.callbacks, memory_order_relaxed);
     while (set) {
@@ -985,6 +1382,9 @@ void SDLOP_RawInputQuit(void)
     }
     atomic_store_explicit(&raw.callbacks, NULL, memory_order_relaxed);
     pthread_mutex_destroy(&raw.cb_mutex);
+#ifdef SDLOP_THREADS_BACKEND
+    pthread_mutex_destroy(&raw.publish_mutex);
+#endif
 }
 
 void SDLOP_RawInputAttachConsole(int console_fd)
@@ -1483,11 +1883,17 @@ static void request_snapshot(SDLOP_RawDevice *dev)
     dev->abs_recovered = false;
     atomic_store_explicit(&dev->snapshot_ready, false, memory_order_relaxed);
     atomic_fetch_or_explicit(&raw.resync_requests, 1u << dev->index, memory_order_release);
+#ifdef SDLOP_THREADS_BACKEND
+    /* Readers are blocked in read(); query kernel state on the main thread
+     * instead of interrupting them. */
+    device_snapshot(dev);
+#else
     uint64_t one = 1;
     ssize_t result;
     do {
         result = write(raw.control_fd, &one, sizeof(one));
     } while (result < 0 && errno == EINTR);
+#endif
 }
 
 /* Main-thread recovery slow path. The snapshot is immutable until the next
@@ -1640,7 +2046,7 @@ void SDLOP_RawInputPump(void)
         } else if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
             begin_sync(dev, true);
         } else if (ev.type == SDLOP_EV_SENSOR) {
-                sdlop_pump_sensor(&ev);
+            sdlop_pump_sensor(&ev);
         } else if (dev->syncing) {
             if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
                 dev->wait_report = false;
@@ -1727,16 +2133,16 @@ bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, 
     if (!cb) {
         return SDL_SetError("NULL callback");
     }
-    pthread_mutex_lock(&raw.cb_mutex);
+    pthread_mutex_lock(&sdlop_sensor_cb_mutex);
     SDLop_SensorCallbackSet *old = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_relaxed);
     int count = old ? old->count : 0;
     if (count >= 4) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
         return SDL_SetError("Too many sensor callbacks (max 4)");
     }
     SDLop_SensorCallbackSet *set = (SDLop_SensorCallbackSet *)calloc(1, sizeof(*set));
     if (!set) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
         return SDL_OutOfMemory();
     }
     if (old) {
@@ -1748,13 +2154,13 @@ bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, 
     set->count = count + 1;
     set->previous = old;
     atomic_store_explicit(&sdlop_sensor_callbacks, set, memory_order_release);
-    pthread_mutex_unlock(&raw.cb_mutex);
+    pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
     return true;
 }
 
 void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb)
 {
-    pthread_mutex_lock(&raw.cb_mutex);
+    pthread_mutex_lock(&sdlop_sensor_cb_mutex);
     SDLop_SensorCallbackSet *old = atomic_load_explicit(&sdlop_sensor_callbacks, memory_order_relaxed);
     bool found = false;
     for (int i = 0; old && i < old->count; i++) {
@@ -1764,12 +2170,12 @@ void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb)
         }
     }
     if (!found) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
         return;
     }
     SDLop_SensorCallbackSet *set = (SDLop_SensorCallbackSet *)calloc(1, sizeof(*set));
     if (!set) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
         return;
     }
     set->count = 0;
@@ -1780,7 +2186,7 @@ void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb)
     }
     set->previous = old;
     atomic_store_explicit(&sdlop_sensor_callbacks, set, memory_order_release);
-    pthread_mutex_unlock(&raw.cb_mutex);
+    pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
 }
 
 int SDLop_PollRawEvents(SDLop_RawEvent *events, int max_events)

@@ -165,9 +165,12 @@ UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro)
         close(fd);
         return NULL;
     }
+    /* A gyro exposes only ABS_RX/RY/RZ: the worker's accel fallback also
+     * matches ABS_X/Y/Z, which would misclassify a device carrying both
+     * ranges as an accelerometer. */
     uint16_t axes[] = { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ };
-    int num_axes = gyro ? 6 : 3;
-    for (int i = 0; i < num_axes; i++) {
+    const int base = gyro ? 3 : 0;
+    for (int i = base; i < base + 3; i++) {
         struct uinput_abs_setup abs;
         memset(&abs, 0, sizeof(abs));
         abs.code = axes[i];
@@ -179,9 +182,11 @@ UInputDevice *uinput_synth_create_sensor(const char *name, bool gyro)
             return NULL;
         }
     }
-    if (ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_ACCELEROMETER) < 0) {
+    if (!gyro && ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_ACCELEROMETER) < 0) {
         /* not fatal: the ABS_X/Y/Z fallback classification still applies */
     }
+    /* A gyro must NOT advertise INPUT_PROP_ACCELEROMETER: the worker checks
+     * that property first and would classify it as an accelerometer. */
 
     struct uinput_setup setup;
     memset(&setup, 0, sizeof(setup));

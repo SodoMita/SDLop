@@ -740,12 +740,12 @@ bool SDLOP_ProgramInPath(const char *prog);
 int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char **output, bool wait_for_exit);
 bool SDLOP_ZenityVersion(int *major, int *minor);
 
-/* Sensors (SDL_sensor.h core + evdev source). The SDL_Sensor list and
-   sensor->data are main-thread only; the evdev worker writes raw device
-   slots and publishes readings through the lock-free ring (no lock on
-   the hot path - one acquire load of a bool already in the device cache
-   line, no atomics in the callback path beyond the snapshot pointer load
-   the raw-event callbacks already use). */
+/* Sensors (SDL_sensor.h core + platform backends). The SDL_Sensor list and
+   sensor->data are protected by SDLOP_LockSensors/SDLOP_UnlockSensors:
+   evdev worker and Windows COM callbacks may update sensor data off the
+   main thread. */
+void SDLOP_LockSensors(void);
+void SDLOP_UnlockSensors(void);
 bool SDLOP_SensorValid(SDL_Sensor *sensor);
 SDL_Sensor *SDLOP_FindSensorByID(SDL_SensorID instance_id);
 SDL_Sensor *SDLOP_FindSensorByDeviceIndex(int device_index);

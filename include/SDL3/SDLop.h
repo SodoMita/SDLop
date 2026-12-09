@@ -287,8 +287,8 @@ typedef void (*SDLop_SensorCallback)(SDL_SensorID instance_id, SDL_SensorType ty
  *
  * The callback is invoked on the input worker thread, right after the
  * device read - the lowest latency path. `instance_id` selects a sensor
- * (SDL_SensorID from SDL_GetSensors()), or 0 for all sensors. NULL cb
- * unregisters (same semantics as SDLop_UnregisterRawEventCallback).
+ * (SDL_SensorID from SDL_GetSensors()), or 0 for all sensors. A NULL `cb`
+ * is rejected; use SDLop_UnsetSensorCallback() to unregister.
  *
  * \returns true on success, false for a full callback list or an allocation
  *          failure (SDL error set).
