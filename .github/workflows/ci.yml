@@ -98,7 +98,12 @@ jobs:
           path: |
             /tmp/sdl3-ref
             /tmp/sdl3-ref-build
-          key: sdl3-ref-${{ runner.os }}-3.4.20-${{ hashFiles('.github/workflows/ci.yml') }}
+          # Keyed on the upstream tag only, not on this file: the artifact is
+          # a build of libsdl-org/SDL at a fixed tag and nothing in ci.yml can
+          # change it. Hash-of-ci.yml meant every workflow edit threw away 37 MB
+          # and rebuilt SDL three times (+294 s across the run). Bump 3.4.20 ->
+          # 3.4.21 here when the reference moves.
+          key: sdl3-ref-${{ runner.os }}-3.4.20
           restore-keys: |
             sdl3-ref-${{ runner.os }}-3.4.20-
 
@@ -123,6 +128,18 @@ jobs:
             -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_SHARED=ON -DSDL_STATIC=OFF $off > /tmp/sdl3-ref-cfg.log \
             || { tail -n 40 /tmp/sdl3-ref-cfg.log; exit 1; }
           cmake --build /tmp/sdl3-ref-build -j"$(nproc)"
+
+      # The ccache directory has to be restored for the ccache installed above
+      # to be worth anything: without it, every run compiles from zero into an
+      # empty ~/.cache/ccache, which is what Build 40-57 s in these rows was.
+      # library-matrix has had this step all along and hits 93.55%.
+      - name: Cache compiled objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.wm }}-${{ matrix.sanitizers }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.wm }}-${{ matrix.sanitizers }}-
 
       - name: Configure
         run: |
@@ -298,7 +315,8 @@ jobs:
           path: |
             /tmp/sdl3-ref-win
             /tmp/sdl3-ref-win-build
-          key: sdl3-ref-win-3.4.20-${{ hashFiles('.github/workflows/ci.yml') }}
+          # Same reasoning as sdl3-ref above: the tag is the only input.
+          key: sdl3-ref-win-3.4.20
           restore-keys: |
             sdl3-ref-win-3.4.20-
 
@@ -321,6 +339,16 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF $off > /tmp/ref-win.log \
             || { tail -n 40 /tmp/ref-win.log; exit 1; }
           cmake --build /tmp/sdl3-ref-win-build -j"$(nproc)"
+
+      # Same as the linux job: ccache is installed above, so its directory has
+      # to survive between runs or the install buys nothing.
+      - name: Cache compiled objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-wine-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: |
+            ccache-wine-${{ matrix.shard }}-
 
       - name: Configure
         run: |
