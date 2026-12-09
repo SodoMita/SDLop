@@ -54,6 +54,7 @@ const GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_FLOAT_32_UNSIGNED_INT_24_8_RE
 const GL_HALF_FLOAT = 0x140B;
 const GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5;
 const GL_INVALID_VALUE = 0x0501;
+const GL_EXTENSIONS = 0x1F03, GL_VERSION = 0x1F02, GL_NUM_EXTENSIONS = 0x821D;
 
 /* GLES entry points whose WebGL method is named differently. Deriving the
  * method from the C name (drop "gl", lowercase the next letter) gets these
@@ -64,6 +65,101 @@ const GL_INVALID_VALUE = 0x0501;
 const GL_METHOD_ALIASES = {
     glClearDepthf: "clearDepth",
     glDepthRangef: "depthRange",
+};
+
+/* WebGL extension names and the GLES names an application probes instead.
+ *
+ * The browser's name is the only string getExtension() accepts; the GLES name
+ * is the only string SDL_GL_ExtensionSupported() can answer for, because SDL
+ * compares probe strings exactly. Reporting therefore translates forward
+ * (browser -> GLES) and nothing else leaks out: an app that sits behind a
+ * GLES renderer switches features on GL_EXT_draw_buffers, not on a
+ * GL_WEBGL_draw_buffers that exists in no GLES header.
+ *
+ * GLES 2.0 is the ES 2.0 extension set plus the ES 3.0 features WebGL 1
+ * exposes as extensions, so a WebGL 1 app finds the same names it would find
+ * on a native ES 2.0 driver that supports them. */
+const EXT_GLES_NAMES = {
+    ANGLE_instanced_arrays: ["ANGLE_instanced_arrays"],
+    OES_vertex_array_object: ["OES_vertex_array_object"],
+    OES_standard_derivatives: ["OES_standard_derivatives"],
+    OES_element_index_uint: ["OES_element_index_uint"],
+    OES_texture_float: ["OES_texture_float"],
+    OES_texture_float_linear: ["OES_texture_float_linear"],
+    OES_texture_half_float: ["OES_texture_half_float"],
+    OES_texture_half_float_linear: ["OES_texture_half_float_linear"],
+    OES_fbo_render_sample: ["OES_fbo_render_sample"],
+    OES_depth_texture: ["OES_depth_texture"],
+    OES_packed_depth_stencil: ["OES_packed_depth_stencil"],
+    EXT_sRGB: ["EXT_sRGB"],
+    EXT_blend_minmax: ["EXT_blend_minmax"],
+    EXT_float_blend: ["EXT_float_blend"],
+    EXT_frag_depth: ["EXT_frag_depth"],
+    EXT_shader_texture_lod: ["EXT_shader_texture_lod"],
+    EXT_texture_filter_anisotropic: ["EXT_texture_filter_anisotropic"],
+    EXT_disjoint_timer_query: ["EXT_disjoint_timer_query"],
+    WEBGL_draw_buffers: ["EXT_draw_buffers"],
+    WEBGL_color_buffer_float: ["EXT_color_buffer_float"],
+    WEBGL_color_buffer_half_float: ["EXT_color_buffer_half_float"],
+    WEBGL_depth_texture: ["ANGLE_depth_texture"],
+    WEBGL_compressed_texture_s3tc: ["EXT_texture_compression_s3tc"],
+    WEBGL_compressed_texture_s3tc_srgb: ["EXT_texture_compression_srgb"],
+    WEBGL_compressed_texture_etc: ["OES_compressed_ETC1_RGB8_texture"],
+    WEBGL_compressed_texture_etc1: ["OES_compressed_ETC1_RGB8_texture"],
+    WEBGL_compressed_texture_astc: ["OES_texture_compression_astc"],
+    WEBGL_compressed_texture_pvrtc: ["IMG_texture_compression_pvrtc"],
+    /* no GLES spelling exists for these: they are debugging aids or have no
+     * GLES counterpart, so reporting them under a made-up name would be an
+     * answer to a question no GLES program asks */
+    WEBGL_debug_renderer_info: [],
+    WEBGL_debug_shaders: [],
+    WEBGL_lose_context: [],
+    OES_webgl_multi_draw: [],
+};
+
+/* Names with no GLES spelling are not reported (the empty lists above also do
+ * this); a WEBGL_ name that is not in the table above is unknown to this
+ * bridge and is dropped rather than mangled into GL_WEBGL_*. */
+const extensionReport = (browserList) => {
+    const reported = [];
+    const seen = new Set();
+    for (const browser of browserList || []) {
+        let gles;
+        if (Object.prototype.hasOwnProperty.call(EXT_GLES_NAMES, browser)) {
+            gles = EXT_GLES_NAMES[browser];
+        } else if (browser.startsWith("WEBGL_") || browser.startsWith("GL_")) {
+            continue; /* a WEBGL_ name with no known GLES spelling */
+        } else {
+            gles = [browser];
+        }
+        for (const name of gles) {
+            if (!seen.has(name)) {
+                seen.add(name);
+                reported.push(name);
+            }
+        }
+    }
+    return reported;
+};
+
+/* probing a reported GLES name has to enable the browser extension that
+ * provides it (WebGL extensions are opt-in). Identity unless remapped. */
+let extBrowserForGles = null;
+const browserExtensionFor = (glesName) => {
+    if (!extBrowserForGles) {
+        extBrowserForGles = new Map();
+        for (const browser of Object.keys(EXT_GLES_NAMES)) {
+            for (const name of EXT_GLES_NAMES[browser]) {
+                if (!extBrowserForGles.has(name)) {
+                    extBrowserForGles.set(name, browser);
+                }
+            }
+        }
+    }
+    /* a GL_ prefix on an extension name is a GLES convention; getExtension()
+     * never takes it */
+    const bare = glesName.startsWith("GL_") ? glesName.slice(3) : glesName;
+    return extBrowserForGles.get(bare) || bare;
 };
 
 /* bytes per pixel of a GL/texture format + type pair (0 = unknown) */
@@ -1133,6 +1229,22 @@ export class SDLopHost {
                 });
                 host.contexts.get(id).lifecycle =
                     new GLLifecycle(host.contexts.get(id).handles);
+                /* WebGL extensions are opt-in: an app that never probes the
+                 * extension gets nothing, so a shader with
+                 * `#extension GL_OES_standard_derivatives : enable` fails to
+                 * compile and a compressed upload is INVALID_ENUM - while an
+                 * app that enumerates currently ends up with everything
+                 * enabled as a side effect of reading the string. Native
+                 * GLES gives an app no reason to probe at all. Enable what
+                 * this bridge reports as soon as the context exists, so both
+                 * kinds of app work and the probe stops being a state change.
+                 * Nothing is enabled that is not reported, so the extension
+                 * string cannot describe a context that is not there. */
+                if (ctx.getExtension && ctx.getSupportedExtensions) {
+                    for (const extension of extensionReport(ctx.getSupportedExtensions())) {
+                        ctx.getExtension(browserExtensionFor(extension));
+                    }
+                }
                 /* a fresh context becomes current, like emscripten/EGL do */
                 host.currentContext = id;
                 return id;
@@ -1514,6 +1626,27 @@ export class SDLopHost {
             return call(...copy);
         }
         case "getstring": {
+            /* GL_EXTENSIONS is the one query whose answer is not the browser's
+             * to give: WebGL reports its own names (WEBGL_draw_buffers, ...)
+             * and this bridge speaks GLES to the app. The list is translated
+             * and each name is enabled on the context, because WebGL
+             * extensions are opt-in while a GL extension string describes
+             * functionality the current context already has. */
+            if (args[0] === GL_EXTENSIONS) {
+                const reported = extensionReport(ctx.getSupportedExtensions ? ctx.getSupportedExtensions() : []);
+                if (ctx.getExtension) {
+                    for (const name of reported) {
+                        ctx.getExtension(browserExtensionFor(name));
+                    }
+                }
+                const text = reported.map((name) => "GL_" + name).join(" ");
+                const ptr = this.exports.sdlop_web_gl_string(rendering.id, args[0], text.length);
+                if (!ptr) {
+                    return 0;
+                }
+                mem.writeString(ptr, text, text.length + 1);
+                return ptr;
+            }
             const value = call(...args);
             const text = value === null || value === undefined ? "" : String(value);
             /* One slot per (context, name): an application keeps the pointer it
@@ -1538,6 +1671,13 @@ export class SDLopHost {
              * object, which has to come back as its GL name. */
             const out = args[1];
             let value = ctx.getParameter(args[0]);
+            /* GL_NUM_EXTENSIONS has to agree with glGetString(GL_EXTENSIONS):
+             * the translated list is what the app can see and index, so the
+             * browser's own count (which includes names this bridge drops and
+             * excludes the GLES spellings it substitutes) would be a lie. */
+            if (kindName === "intparam" && args[0] === GL_NUM_EXTENSIONS) {
+                value = extensionReport(ctx.getSupportedExtensions ? ctx.getSupportedExtensions() : []).length;
+            }
             if (value && typeof value === "object" && typeof value.length !== "number") {
                 value = registry.intern(value);
             }

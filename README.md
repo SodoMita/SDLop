@@ -1125,6 +1125,21 @@ Notes:
   the context goes - `SDL_GL_DestroyContext` *and* the window that owned it
   being destroyed without that call - so creating and dropping windows does not
   accumulate them;
+* `glGetString(GL_EXTENSIONS)` reports **GLES** names, which is not what a
+  WebGL context says. `WEBGL_draw_buffers` is reported as `GL_EXT_draw_buffers`
+  (its name in `gl2ext.h`), `WEBGL_compressed_texture_s3tc` as
+  `GL_EXT_texture_compression_s3tc`, and a name with no GLES spelling -
+  `GL_WEBGL_*` exists in no GLES header, and the debug/lose-context extensions
+  are browser-only - is not reported at all. `GL_NUM_EXTENSIONS` agrees with the
+  list an app can read, rather than with the browser's own count. This matters
+  because a renderer written against GLES asks for `GL_EXT_draw_buffers`, and
+  `SDL_GL_ExtensionSupported()` compares the string exactly;
+* every extension that is reported is also enabled when the context is created.
+  WebGL extensions are opt-in, so without this a shader with `#extension
+  GL_OES_standard_derivatives : enable` fails to compile on a context that
+  reports `GL_OES_standard_derivatives` - a state no native ES 2.0/3.0 driver
+  produces, because there an advertised extension already works. Probing an
+  extension still enables it, so the answer never depends on which came first.
 * a window surface and a GL context can be used on the same window, as in stock
   SDL: the canvas has exactly one WebGL context, so the software presenter
   blits through the one the app draws with. It saves the app's state before the

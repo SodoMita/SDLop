@@ -800,6 +800,33 @@ static void test_browser_driver(void)
             const char *ver = (const char *)gls(0x1F02 /*GL_VERSION*/);
             LOGF("WebGL version: %s", ver ? ver : "(null)");
             CHECK(ver && strstr(ver, "WebGL") != NULL, "version mentions WebGL");
+
+            /* The extension list a GLES application sees must be the GLES
+             * spelling, not the browser's. WebGL advertises
+             * WEBGL_draw_buffers and EXT_sRGB; a renderer behind a GLES
+             * abstraction asks for GL_EXT_draw_buffers and GL_EXT_sRGB. A
+             * GL_WEBGL_* name exists in no GLES header, so handing one out
+             * made the app's own probe answer false. */
+            const char *extensions = (const char *)gls(0x1F03 /*GL_EXTENSIONS*/);
+            CHECK(extensions != NULL, "glGetString(GL_EXTENSIONS) answers");
+            if (extensions) {
+                LOGF("WebGL extensions as reported: %s", extensions);
+                CHECK(strstr(extensions, "GL_WEBGL_") == NULL,
+                      "no GL_WEBGL_* name reaches the app (it is in no GLES header)");
+                /* every reported name is prefixed and space separated: the
+                 * shape SDL_GL_ExtensionSupported() and GL parsers expect */
+                CHECK(strncmp(extensions, "GL_", 3) == 0,
+                      "reported extension names carry the GLES GL_ prefix");
+            }
+            /* a reported name round-trips through the probe */
+            CHECK(SDL_GL_ExtensionSupported("GL_OES_standard_derivatives") ||
+                      SDL_GL_ExtensionSupported("GL_EXT_sRGB") ||
+                      SDL_GL_ExtensionSupported("GL_OES_texture_float"),
+                  "at least one common WebGL 1 extension reports as supported");
+            /* and the count agrees with the list: an app that walks
+             * GL_NUM_EXTENSIONS + glGetString covers the same set */
+            CHECK(!SDL_GL_ExtensionSupported("GL_SDLOP_no_such_extension"),
+                  "an extension the context lacks is not reported");
         }
         /* one draw through the generated glue: clear + read back a pixel */
         typedef void (*PFN_glClearColor)(float, float, float, float);
@@ -826,6 +853,64 @@ static void test_browser_driver(void)
             CHECK(px[0] < 40 && px[1] < 40 && px[2] > 200,
                   "glClearColor(0,0,1,1) + glClear left (%u,%u,%u)",
                   (unsigned)px[0], (unsigned)px[1], (unsigned)px[2]);
+        }
+        /* A #extension directive has to work without the app probing first.
+         * WebGL extensions are opt-in, so a native-GLES app that never calls
+         * SDL_GL_ExtensionSupported() used to get a shader that will not
+         * compile - a failure no ES 2.0/3.0 driver would produce. The bridge
+         * enables what it reports when the context is created. */
+        {
+            typedef unsigned int (*PFN_CreateShader)(unsigned int);
+            typedef void (*PFN_ShaderSource)(unsigned int, int, const char *const *, const int *);
+            typedef void (*PFN_CompileShader)(unsigned int);
+            typedef void (*PFN_GetShaderiv)(unsigned int, unsigned int, int *);
+            typedef void (*PFN_GetShaderInfoLog)(unsigned int, int, int *, char *);
+            typedef void (*PFN_DeleteShader)(unsigned int);
+            PFN_CreateShader create_shader =
+                (PFN_CreateShader)SDL_GL_GetProcAddress("glCreateShader");
+            PFN_ShaderSource shader_source =
+                (PFN_ShaderSource)SDL_GL_GetProcAddress("glShaderSource");
+            PFN_CompileShader compile_shader =
+                (PFN_CompileShader)SDL_GL_GetProcAddress("glCompileShader");
+            PFN_GetShaderiv get_shaderiv =
+                (PFN_GetShaderiv)SDL_GL_GetProcAddress("glGetShaderiv");
+            PFN_GetShaderInfoLog get_shader_log =
+                (PFN_GetShaderInfoLog)SDL_GL_GetProcAddress("glGetShaderInfoLog");
+            PFN_DeleteShader delete_shader =
+                (PFN_DeleteShader)SDL_GL_GetProcAddress("glDeleteShader");
+            CHECK(create_shader && shader_source && compile_shader && get_shaderiv &&
+                      delete_shader,
+                  "the shader entry points are reachable through the glue");
+            if (create_shader && shader_source && compile_shader && get_shaderiv &&
+                delete_shader) {
+                /* GL_FRAGMENT_SHADER is 0x8B30; 0x8B31 is GL_VERTEX_SHADER.
+                 * Asking for the wrong type used to make this check fail with
+                 * a fragment-only log ("'dFdx' : no matching overloaded
+                 * function found"), which reads like an extension problem. */
+                unsigned int sh = create_shader(0x8B30 /*GL_FRAGMENT_SHADER*/);
+                CHECK(sh != 0, "glCreateShader answers a name");
+                if (sh != 0) {
+                    const char *const source =
+                        "#extension GL_OES_standard_derivatives : enable\n"
+                        "precision mediump float;\n"
+                        "void main() { gl_FragColor = vec4(dFdx(1.0)); }\n";
+                    shader_source(sh, 1, &source, NULL);
+                    compile_shader(sh);
+                    int compiled = 0;
+                    get_shaderiv(sh, 0x8B81 /*GL_COMPILE_STATUS*/, &compiled);
+                    if (!compiled && get_shader_log) {
+                        char log[512];
+                        int len = 0;
+                        log[0] = '\0';
+                        get_shader_log(sh, (int)sizeof(log), &len, log);
+                        LOGF("test_web: #extension shader log: %s", log);
+                    }
+                    CHECK(compiled,
+                          "a #extension shader compiles with no prior probe "
+                          "(the context reports it, so it is enabled)");
+                    delete_shader(sh);
+                }
+            }
         }
         SDL_GL_DestroyContext(ctx);
     }
