@@ -68,6 +68,14 @@ sudo apt-get update
 # restore - the whole reason the old /var/cache/apt cache never worked is that
 # tar runs as `runner` and /var/cache/apt is root's.
 DEB_DIR="${SDLOP_DEB_DIR:-}"
+# Create it: on a cache miss actions/cache does not leave the directory behind,
+# and the first version of this bailed out on `-d` being false - so the run
+# downloaded 253 MB, never pointed apt anywhere, kept zero .deb files and
+# saved a 4 MB cache of nothing. The cache held only lock/partial, which is
+# exactly what a 4 MB archive of this directory looks like.
+if [ -n "$DEB_DIR" ]; then
+  mkdir -p "$DEB_DIR" 2>/dev/null || true
+fi
 if [ -n "$DEB_DIR" ] && [ -d "$DEB_DIR" ]; then
   # A --print-uris pass costs a second and turns "download 253 MB from the
   # mirror" into "download what the cache does not already have".
