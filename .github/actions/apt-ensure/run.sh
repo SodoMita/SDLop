@@ -61,7 +61,15 @@ rm -f /tmp/apt-summary.$$
 
 # Only reached when something is genuinely absent: a stale package list is
 # only worth refreshing if we are about to install from it.
-sudo apt-get update
+#
+# No Translation-en and no by-hash: the runner image already carries the lists
+# it shipped with, and installing by exact version needs neither. Measured on
+# linux Debug in run 48333848942, this step was 33 s of which 15 s was
+# `apt-get update` pulling 14.4 MB - the .deb files themselves came from the
+# cache in the next command.
+sudo apt-get update \
+  -o Acquire::Languages=none \
+  -o Acquire::IndexTargets::deb::Contents-deb::DefaultEnabled=false
 
 # Where the .deb files live. This directory is world-writable so that the
 # toolchain cache (see ci.yml) can carry them across runs from a plain tar
