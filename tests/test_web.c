@@ -1026,18 +1026,34 @@ static void test_browser_driver(void)
                         LOGF("test_web: #extension shader log: %s", log);
                     }
                     if (!compiled) {
-                        /* Split the failure: is the extension even reported,
-                         * and does an explicit probe (which enables) fix the
-                         * compile? Two more FAIL lines, only on failure. */
-                        int reported = SDL_GL_ExtensionSupported(
-                            "GL_OES_standard_derivatives");
-                        compile_shader(sh);
-                        get_shaderiv(sh, 0x8B81 /* GL_COMPILE_STATUS */, &compiled);
-                        CHECK(reported && compiled,
-                              "diagnostic: reported=%d, compiles after an explicit "
-                              "probe=%d (1/1 = creation-time enablement was the gap)",
-                              reported, compiled);
-                        compiled = 0;
+                        /* What did the translator actually receive, and does a
+                         * dFdx-free twin compile? Both answers ride in FAIL
+                         * lines so the CI annotation carries them. */
+                        typedef int (*PFN_w1GetShaderSource)(unsigned int, int,
+                                                             int *, char *);
+                        PFN_w1GetShaderSource get_source =
+                            (PFN_w1GetShaderSource)SDL_GL_GetProcAddress(
+                                "glGetShaderSource");
+                        char seen[96];
+                        int seen_len = 0;
+                        seen[0] = '\0';
+                        if (get_source) {
+                            get_source(sh, (int)sizeof(seen), &seen_len, seen);
+                            seen[sizeof(seen) - 1] = '\0';
+                        }
+                        unsigned int twin = create_shader(0x8B31);
+                        const char *const plain_source =
+                            "precision mediump float;\n"
+                            "void main() { gl_FragColor = vec4(1.0); }\n";
+                        shader_source(twin, 1, &plain_source, NULL);
+                        compile_shader(twin);
+                        int twin_ok = 0;
+                        get_shaderiv(twin, 0x8B81 /* GL_COMPILE_STATUS */, &twin_ok);
+                        delete_shader(twin);
+                        CHECK(0,
+                              "diagnostic: translator saw [%.60s]; "
+                              "dFdx-free twin compiles=%d",
+                              seen, twin_ok);
                     }
                     CHECK(compiled,
                           "a #extension shader compiles with no prior probe "
