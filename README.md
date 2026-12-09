@@ -376,10 +376,18 @@ One artifact per configuration: the Windows rows are split into
 three shards to run the tests in parallel, but the build is not split, so only
 the first shard publishes and there is nothing to tell apart.
 
+Linux is built for both architectures GitHub hosts natively: x86_64 (Debug,
+Release, Release+LTO) and arm64 (Debug). The arm64 row is not decoration -
+`src/SDL_thread.c` and `src/video/sdlop_gl_offload.c` have `__x86_64__` /
+`__i386__` branches, so it is the only build that compiles the other side of
+those `#if`s and runs the tests on it. GitHub has no other Linux architecture:
+ARM32 runners were retired in November 2026.
+
 | artifact | static library | shared library |
 |---|---|---|
 | `SDLop-linux-x86_64-Release-LTO` | `libsdlop.a` | `libSDLop.so` |
 | `SDLop-linux-x86_64-Release` / `-Debug` | `libsdlop.a` | `libSDLop.so` |
+| `SDLop-linux-arm64-Debug` | `libsdlop.a` | `libSDLop.so` |
 | `SDLop-windows-x86_64-Release-LTO` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
 | `SDLop-windows-x86_64-Debug` | `libsdlop.a` | `libSDLop.dll` + `libSDLop_import.dll.a` (MinGW) |
 | `SDLop-windows-x86_64-msvc-Release` / `-Debug` / `-Release-LTO` | `sdlop.lib` | `SDLop.dll` + `SDLop_import.lib` (MSVC) |

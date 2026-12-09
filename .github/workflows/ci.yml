@@ -795,8 +795,12 @@ jobs:
     # the same rule for every job in this file. The shard goes last because it
     # is a split of the test run, not a variant of the product: a/b/c build the
     # same binaries.
-    name: ${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || 'x86_64' }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(', tests {0}/3', matrix.shard) || '' }}
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || matrix.arch || 'x86_64' }} ${{ matrix.build_type }}${{ matrix.lto == 'ON' && ' +LTO' || '' }}${{ matrix.shard && format(', tests {0}/3', matrix.shard) || '' }}
+    # A native runner per architecture, not cross-compilation: the arm64 row
+    # runs its tests on arm64 hardware, which is the point of having it. Both
+    # labels are 4 vCPU / 16 GB; arm64 hosted runners went GA in August 2025
+    # and work in private repositories since January 2026.
+    runs-on: ${{ matrix.platform == 'linux' && matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     # Without this a stalled apt mirror sits on GitHub's 6-hour default. That is
     # not hypothetical: `windows Release` hung in the apt step on three separate
     # runs, blocking the whole run's conclusion and telling us nothing. The
@@ -815,6 +819,15 @@ jobs:
           - {platform: linux,   build_type: Debug,   lto: 'OFF'}
           - {platform: linux,   build_type: Release, lto: 'OFF'}
           - {platform: linux,   build_type: Release, lto: 'ON'}
+          # Linux in the other architecture GitHub hosts (see runs-on below).
+          # arm64 is not a formality: src/SDL_thread.c and
+          # src/video/sdlop_gl_offload.c carry __x86_64__/__i386__ branches, so
+          # this row is the only thing that compiles the other side of those
+          # #ifs and runs the tests on it.
+          #
+          # Debug only. The arch is what the row proves; the optimisation level
+          # has nothing to do with it, and x86_64 already publishes all three.
+          - {platform: linux,   arch: arm64, build_type: Debug, lto: 'OFF'}
           # The three Windows rows carry a shard number; linux and web do not.
           # Only the Windows test step is sharded, because only it spends 172 s
           # in ctest with 36 of its 42 tests RUN_SERIAL (see the Test step).
@@ -863,9 +876,13 @@ jobs:
           # restoring that would fight the runner image. Key includes the platform
           # because the sets differ (mingw+wine vs wayland vs zig) and the script
           # because a change there changes what is fetched.
-          key: debs-${{ matrix.platform }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-${{ github.run_id }}-${{ github.job }}-${{ matrix.shard || 'x' }}
+          # arch in the key: a .deb is architecture-specific and so is every
+          # object ccache stores below. Without it the arm64 row would restore
+          # x86_64 archives, fail to install them, and ccache would hand back
+          # objects built for the wrong machine.
+          key: debs-${{ matrix.platform }}-${{ matrix.arch || 'x86_64' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-${{ github.run_id }}-${{ github.job }}-${{ matrix.shard || 'x' }}
           restore-keys: |
-            debs-${{ matrix.platform }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-
+            debs-${{ matrix.platform }}-${{ matrix.arch || 'x86_64' }}-${{ hashFiles('.github/actions/apt-ensure/run.sh') }}-
 
       - name: Install host tools
         uses: ./.github/actions/apt-ensure
@@ -938,9 +955,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.platform }}-${{ matrix.build_type }}-${{ matrix.lto }}-${{ github.run_id }}-${{ matrix.shard || 'x' }}
+          key: ccache-${{ matrix.platform }}-${{ matrix.arch || 'x86_64' }}-${{ matrix.build_type }}-${{ matrix.lto }}-${{ github.run_id }}-${{ matrix.shard || 'x' }}
           restore-keys: |
-            ccache-${{ matrix.platform }}-${{ matrix.build_type }}-${{ matrix.lto }}-
+            ccache-${{ matrix.platform }}-${{ matrix.arch || 'x86_64' }}-${{ matrix.build_type }}-${{ matrix.lto }}-
 
       - name: Configure (${{ matrix.platform }}, ${{ matrix.build_type }}, LTO=${{ matrix.lto }})
         run: |
@@ -1013,11 +1030,11 @@ jobs:
         if: ${{ !matrix.shard || matrix.shard == 'a' }}
         uses: ./.github/actions/package-artifacts
         with:
-          label: ${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || 'x86_64' }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          label: ${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || matrix.arch || 'x86_64' }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           extra: |
             build type: ${{ matrix.build_type }}
             LTO:        ${{ matrix.lto }}
-            platform:   ${{ matrix.platform == 'windows' && 'windows x86_64 (MinGW-w64)' || matrix.platform == 'web' && 'web wasm32' || 'linux x86_64' }}
+            platform:   ${{ matrix.platform == 'windows' && 'windows x86_64 (MinGW-w64)' || matrix.platform == 'web' && 'web wasm32' || format('linux {0}', matrix.arch || 'x86_64') }}
             test link:  ${{ matrix.platform == 'web' && 'static (wasm has no shared library)' || 'both' }}
 
       - name: Upload the libraries
@@ -1029,7 +1046,7 @@ jobs:
           # One name per configuration: no shard suffix, because only one shard
           # produces this artifact now. If that ever changes the duplicate-name
           # failure from upload-artifact is the alarm, not a suffix nobody reads.
-          name: SDLop-${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || 'x86_64' }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
+          name: SDLop-${{ matrix.platform }}-${{ matrix.platform == 'web' && 'wasm32' || matrix.arch || 'x86_64' }}-${{ matrix.build_type }}${{ matrix.lto == 'ON' && '-LTO' || '' }}
           path: dist/
           # 30 days: long enough to fetch a binary for the commit a bug report
           # names, short enough not to accumulate. The default is 90.
