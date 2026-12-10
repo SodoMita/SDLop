@@ -1,5 +1,5 @@
 /*
- * DriftKeys-SDLop Android Vulkan smoke test.
+ * SDLop Android Vulkan smoke test.
  *
  * Exercises the whole new Android backend end to end: SDL_Init -> window ->
  * Vulkan instance/surface/swapchain -> per-frame render -> touch input.
@@ -29,7 +29,7 @@
 #include "../shaders/keyboard_quad_push.vert.inc"
 #include "../shaders/keyboard_quad_push.frag.inc"
 
-#define LOG_TAG "DriftKeysSDLop"
+#define LOG_TAG "SDLopAndroid"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
@@ -395,7 +395,7 @@ static void destroy_swapchain(void)
 int main(int argc, char *argv[])
 {
     (void)argc; (void)argv;
-    LOGI("DriftKeys-SDLop Android Vulkan smoke test starting");
+    LOGI("SDLop Android Vulkan smoke test starting");
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         LOGE("SDL_Init failed: %s", SDL_GetError());
@@ -403,7 +403,7 @@ int main(int argc, char *argv[])
     }
     SDL_InitSubSystem(SDL_INIT_SENSOR);
 
-    SDL_Window *window = SDL_CreateWindow("DriftKeys-SDLop", 1080, 2280, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
+    SDL_Window *window = SDL_CreateWindow("SDLop Vulkan window", 1080, 2280, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
     if (!window) {
         LOGE("SDL_CreateWindow failed: %s", SDL_GetError());
         return 1;
@@ -420,7 +420,7 @@ int main(int argc, char *argv[])
 
     PFN_vkCreateInstance createInstance = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
     VkApplicationInfo app_info = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    app_info.pApplicationName = "DriftKeys-SDLop";
+    app_info.pApplicationName = "SDLop Vulkan window";
     app_info.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pApplicationInfo = &app_info;

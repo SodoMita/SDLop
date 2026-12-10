@@ -6,9 +6,13 @@
   a dedicated Java-created thread runs the native entry point and calls
   back into JNI only from already-attached threads) with the parts upstream
   SDL needs for joysticks/haptics/sensors/HID/clipboard/dialogs/IME-compose
-  left out; DriftKeys is a touch-only overlay and does not need them.
+  left out until something needs them.
 
-  Exported names follow Java package io.driftkeys.sdlop, class SDLOPActivity.
+  Nothing here is bound to a particular Java package or class. The natives are
+  registered at runtime by SDLOP_Android_JNIRegisterNatives() from whatever
+  jclass the host app hands over, so an app in any package can host SDLop
+  without a second copy of this file. The class still has to implement the
+  methods SDLOPActivity does - android-project/ ships one to copy.
 
   Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
@@ -23,16 +27,18 @@
 #include <time.h>
 #include <unistd.h>
 
-#define LOG_TAG "DriftKeysSDLop"
+#define LOG_TAG "SDLopAndroid"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define JNI_FN(name) Java_io_driftkeys_sdlop_SDLOPActivity_##name
-/* InputConnection natives live on the SDLOPInputConnection class (static). */
-#define JNI_IC_FN(name) Java_io_driftkeys_sdlop_SDLOPInputConnection_##name
+/* Natives carry plain names and are static: the export table encodes no Java
+ * package, so two SDLop-hosted apps in one process cannot collide, and the
+ * binary does not name a package that may not exist. Registration at the end
+ * of this file binds them to methods by name and signature. */
+#define JNI_FN(name) sdlop_jni_##name
+#define JNI_IC_FN(name) sdlop_jni_ic_##name
 
-/* The actual application entry point (e.g. examples/android_vulkan_window
- * or, later, the DriftKeys-SDLop keyboard app). Linked into the same .so. */
+/* The application's entry point, linked into the same .so. */
 extern int main(int argc, char *argv[]);
 
 void SDLOP_Android_PushEvent(const SDLOP_AndroidEvent *ev)
@@ -158,7 +164,7 @@ static void *main_thread_entry(void *arg)
     return NULL;
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz, jboolean hasAccelerometer)
+static void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz, jboolean hasAccelerometer)
 {
     (*env)->GetJavaVM(env, &sdlop_android.jvm);
     /* On Activity recreation a previous global ref may still be held (if
@@ -188,7 +194,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz, jboolean ha
  * a recreated Activity is a no-op (the latch is already set). After a FINAL
  * finish (isFinishing -> SDL_EVENT_QUIT) main() returns and main_thread_entry
  * clears the latch, so a later fresh launch can start the loop again. */
-JNIEXPORT void JNICALL JNI_FN(nativeRunMain)(JNIEnv *env, jclass clazz)
+static void JNICALL JNI_FN(nativeRunMain)(JNIEnv *env, jclass clazz)
 {
     (void)env;
     (void)clazz;
@@ -199,7 +205,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeRunMain)(JNIEnv *env, jclass clazz)
     main_thread_entry(NULL);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeSurfaceCreated)(JNIEnv *env, jobject thiz, jobject surface)
+static void JNICALL JNI_FN(nativeSurfaceCreated)(JNIEnv *env, jobject thiz, jobject surface)
 {
     (void)thiz;
     pthread_mutex_lock(&sdlop_android.window_mutex);
@@ -215,7 +221,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSurfaceCreated)(JNIEnv *env, jobject thiz, j
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeSurfaceChanged)(JNIEnv *env, jobject thiz, jint w, jint h)
+static void JNICALL JNI_FN(nativeSurfaceChanged)(JNIEnv *env, jobject thiz, jint w, jint h)
 {
     (void)env; (void)thiz;
     LOGI("nativeSurfaceChanged: %dx%d", w, h);
@@ -232,7 +238,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSurfaceChanged)(JNIEnv *env, jobject thiz, j
  * Latch them for android_Init's initial display add, and push an event so the
  * pump updates the live display on rotation. Only the main thread touches the
  * SDLop_Display; the atomics make the init-time read safe. */
-JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayOrientation)(JNIEnv *env, jobject thiz, jint natural, jint rotation)
+static void JNICALL JNI_FN(nativeSetDisplayOrientation)(JNIEnv *env, jobject thiz, jint natural, jint rotation)
 {
     (void)env; (void)thiz;
     atomic_store_explicit(&sdlop_android.natural_orientation, (int)natural, memory_order_release);
@@ -244,7 +250,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayOrientation)(JNIEnv *env, jobject 
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeSurfaceDestroyed)(JNIEnv *env, jobject thiz)
+static void JNICALL JNI_FN(nativeSurfaceDestroyed)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;
     LOGI("nativeSurfaceDestroyed");
@@ -286,7 +292,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSurfaceDestroyed)(JNIEnv *env, jobject thiz)
     pthread_mutex_unlock(&sdlop_android.window_mutex);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeTouch)(JNIEnv *env, jobject thiz, jint action, jint pointerId,
+static void JNICALL JNI_FN(nativeTouch)(JNIEnv *env, jobject thiz, jint action, jint pointerId,
                                            jfloat x, jfloat y, jfloat pressure)
 {
     (void)env; (void)thiz;
@@ -300,7 +306,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeTouch)(JNIEnv *env, jobject thiz, jint actio
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeAccel)(JNIEnv *env, jobject thiz, jfloat x, jfloat y, jfloat z)
+static void JNICALL JNI_FN(nativeAccel)(JNIEnv *env, jobject thiz, jfloat x, jfloat y, jfloat z)
 {
     (void)env; (void)thiz;
     /* Raw android.hardware.SensorEvent.values for TYPE_ACCELEROMETER (m/s^2,
@@ -317,7 +323,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeAccel)(JNIEnv *env, jobject thiz, jfloat x, 
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeWindowFocusChanged)(JNIEnv *env, jobject thiz, jboolean hasFocus)
+static void JNICALL JNI_FN(nativeWindowFocusChanged)(JNIEnv *env, jobject thiz, jboolean hasFocus)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -326,7 +332,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeWindowFocusChanged)(JNIEnv *env, jobject thi
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativePause)(JNIEnv *env, jobject thiz)
+static void JNICALL JNI_FN(nativePause)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -334,7 +340,7 @@ JNIEXPORT void JNICALL JNI_FN(nativePause)(JNIEnv *env, jobject thiz)
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeResume)(JNIEnv *env, jobject thiz)
+static void JNICALL JNI_FN(nativeResume)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -346,7 +352,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeResume)(JNIEnv *env, jobject thiz)
  * process to free memory. Forwarded to the main thread, which fires
  * SDL_EVENT_LOW_MEMORY (SDL_main's event watch dispatches it to callback-style
  * apps immediately, even while backgrounded and not polling). */
-JNIEXPORT void JNICALL JNI_FN(nativeLowMemory)(JNIEnv *env, jobject thiz)
+static void JNICALL JNI_FN(nativeLowMemory)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -357,7 +363,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeLowMemory)(JNIEnv *env, jobject thiz)
 /* SDL3's SDLSurface routes TOOL_TYPE_MOUSE motion/buttons (onTouch +
  * onGenericMotionEvent) to onNativeMouse. Absolute surface-pixel coordinates;
  * the pump diffs the button state into press/release like SDL_androidmouse.c. */
-JNIEXPORT void JNICALL JNI_FN(nativeMouse)(JNIEnv *env, jobject thiz, jint buttons, jint action,
+static void JNICALL JNI_FN(nativeMouse)(JNIEnv *env, jobject thiz, jint buttons, jint action,
                                            jfloat x, jfloat y)
 {
     (void)env; (void)thiz;
@@ -370,7 +376,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeMouse)(JNIEnv *env, jobject thiz, jint butto
     SDLOP_Android_PushEvent(&ev);
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeMouseWheel)(JNIEnv *env, jobject thiz, jfloat x, jfloat y)
+static void JNICALL JNI_FN(nativeMouseWheel)(JNIEnv *env, jobject thiz, jfloat x, jfloat y)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -383,7 +389,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeMouseWheel)(JNIEnv *env, jobject thiz, jfloa
 /* SDL3's onNativePen: stylus/eraser touch + hover. data1 carries the SDL pen
  * input flags computed in Java (barrel buttons >> 4, tip/eraser bit), data2 the
  * SDL_PenDeviceType. The pump registers the pen and emits SDL_EVENT_PEN_*. */
-JNIEXPORT void JNICALL JNI_FN(nativePen)(JNIEnv *env, jobject thiz, jint penId, jint deviceType,
+static void JNICALL JNI_FN(nativePen)(JNIEnv *env, jobject thiz, jint penId, jint deviceType,
                                          jint buttons, jint action, jfloat x, jfloat y, jfloat pressure)
 {
     (void)env; (void)thiz;
@@ -402,7 +408,7 @@ JNIEXPORT void JNICALL JNI_FN(nativePen)(JNIEnv *env, jobject thiz, jint penId, 
 /* Physical keyboard: SDL3's onNativeKeyDown/Up. The pump maps the Android
  * keycode to an SDL scancode (ported SDL3 table) and feeds SDLOP_SendKeyboardKey,
  * which also emits text via the active keymap when text input is on. */
-JNIEXPORT void JNICALL JNI_FN(nativeKey)(JNIEnv *env, jobject thiz, jboolean down, jint keycode, jint repeat)
+static void JNICALL JNI_FN(nativeKey)(JNIEnv *env, jobject thiz, jboolean down, jint keycode, jint repeat)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -416,7 +422,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeKey)(JNIEnv *env, jobject thiz, jboolean dow
 /* SDL3's nativeSetScreenResolution: surface size + density(dpi/160) + refresh.
  * The pump updates the display desktop mode / bounds / content scale so display
  * queries stay truthful across rotation and density changes. */
-JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayMetrics)(JNIEnv *env, jobject thiz, jint w, jint h,
+static void JNICALL JNI_FN(nativeSetDisplayMetrics)(JNIEnv *env, jobject thiz, jint w, jint h,
                                                        jfloat density, jfloat refreshRate)
 {
     (void)env; (void)thiz;
@@ -431,7 +437,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSetDisplayMetrics)(JNIEnv *env, jobject thiz
 
 /* Relative mouse motion (captured pointer / AXIS_RELATIVE_X/Y). The pump feeds
  * it to SDLOP_SendMouseMotion as relative-only deltas (SDLOP_NO_POS). */
-JNIEXPORT void JNICALL JNI_FN(nativeMouseRelative)(JNIEnv *env, jobject thiz, jfloat xrel, jfloat yrel)
+static void JNICALL JNI_FN(nativeMouseRelative)(JNIEnv *env, jobject thiz, jfloat xrel, jfloat yrel)
 {
     (void)env; (void)thiz;
     SDLOP_AndroidEvent ev = { 0 };
@@ -444,7 +450,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeMouseRelative)(JNIEnv *env, jobject thiz, jf
 /* SDL3's SDLSurface.updateHDRHeadroom -> window HDR properties (Android 15+).
  * Sets the stock SDL_PROP_WINDOW_HDR_* properties and fires the state-changed
  * event only when the enabled flag or headroom actually changes. */
-JNIEXPORT void JNICALL JNI_FN(nativeSetHDRHeadroom)(JNIEnv *env, jobject thiz, jfloat headroom)
+static void JNICALL JNI_FN(nativeSetHDRHeadroom)(JNIEnv *env, jobject thiz, jfloat headroom)
 {
     (void)env; (void)thiz;
     SDL_Window *window = sdlop_android.window;
@@ -467,7 +473,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSetHDRHeadroom)(JNIEnv *env, jobject thiz, j
 }
 
 /* Soft keyboard actually became visible (Java calls this after showSoftInput). */
-JNIEXPORT void JNICALL JNI_FN(onNativeScreenKeyboardShown)(JNIEnv *env, jclass cls)
+static void JNICALL JNI_FN(onNativeScreenKeyboardShown)(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     atomic_store_explicit(&sdlop_android.screen_keyboard_shown, true, memory_order_release);
@@ -475,7 +481,7 @@ JNIEXPORT void JNICALL JNI_FN(onNativeScreenKeyboardShown)(JNIEnv *env, jclass c
 
 /* SDL3's onNativeSoftReturnKey: optionally let the soft Return key hide the IME
  * (SDL_HINT_RETURN_KEY_HIDES_IME) instead of inserting a newline. */
-JNIEXPORT jboolean JNICALL JNI_FN(onNativeSoftReturnKey)(JNIEnv *env, jclass cls)
+static jboolean JNICALL JNI_FN(onNativeSoftReturnKey)(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     if (SDL_GetHintBoolean(SDL_HINT_RETURN_KEY_HIDES_IME, false)) {
@@ -487,7 +493,7 @@ JNIEXPORT jboolean JNICALL JNI_FN(onNativeSoftReturnKey)(JNIEnv *env, jclass cls
 
 /* SDL3's onNativeKeyboardFocusLost: the DummyEdit/SurfaceView lost IME focus
  * (e.g. Back hid the keyboard) -> stop text input, which also hides it. */
-JNIEXPORT void JNICALL JNI_FN(onNativeKeyboardFocusLost)(JNIEnv *env, jclass cls)
+static void JNICALL JNI_FN(onNativeKeyboardFocusLost)(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     SDL_StopTextInput(sdlop_android.window);
@@ -525,7 +531,7 @@ static void android_SendUnicodeKey(jchar c)
     SDLOP_SendKeyboardKey(false, false, sc, 0, 0);
 }
 
-JNIEXPORT void JNICALL JNI_IC_FN(nativeGenerateScancodeForUnichar)(JNIEnv *env, jclass cls, jchar c)
+static void JNICALL JNI_IC_FN(nativeGenerateScancodeForUnichar)(JNIEnv *env, jclass cls, jchar c)
 {
     (void)env; (void)cls;
     android_SendUnicodeKey(c);
@@ -533,7 +539,7 @@ JNIEXPORT void JNICALL JNI_IC_FN(nativeGenerateScancodeForUnichar)(JNIEnv *env, 
 
 /* SDL3's SDLInputConnection.nativeCommitText: committed IME text -> SDL text
  * input (gated by SDL_StartTextInput in the shared layer). */
-JNIEXPORT void JNICALL JNI_IC_FN(nativeCommitText)(JNIEnv *env, jclass cls, jstring text, jint newCursorPosition)
+static void JNICALL JNI_IC_FN(nativeCommitText)(JNIEnv *env, jclass cls, jstring text, jint newCursorPosition)
 {
     (void)cls; (void)newCursorPosition;
     if (!text) {
@@ -546,7 +552,7 @@ JNIEXPORT void JNICALL JNI_IC_FN(nativeCommitText)(JNIEnv *env, jclass cls, jstr
     }
 }
 
-JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)
+static void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean finishing)
 {
     SDLOP_AndroidEvent ev = { 0 };
     ev.type = SDLOP_ANDROID_EVENT_DESTROY;
@@ -563,4 +569,104 @@ JNIEXPORT void JNICALL JNI_FN(nativeDestroy)(JNIEnv *env, jobject thiz, jboolean
         (*env)->DeleteGlobalRef(env, sdlop_android.activity);
         sdlop_android.activity = NULL;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Registration                                                        */
+/*                                                                     */
+/* The natives are bound at runtime, by the host app, so no package    */
+/* name is baked into the binary. See SDLOP_Android_JNIRegisterNatives */
+/* in sdlop_android_internal.h. The one fixed symbol is                */
+/* Java_org_sdlop_SDLOPJNI_registerNatives at the very end: something  */
+/* must be callable before anything is registered, and org.sdlop is    */
+/* the library's own namespace, not an application's.                  */
+/* ------------------------------------------------------------------ */
+
+#define SDLOP_JNI_METHOD(java_name, sig, fn) { java_name, sig, (void *)(fn) }
+
+/* Names and descriptors must match the Java declarations one for one. JNI
+ * descriptors cannot be derived from the C prototypes by the preprocessor, so
+ * the two lists are kept side by side; a drift on either side makes
+ * RegisterNatives fail loudly at startup instead of hunting for a
+ * NoSuchMethodError at the first touch. */
+static const JNINativeMethod sdlop_jni_activity_methods[] = {
+    /* lifecycle and surface */
+    SDLOP_JNI_METHOD("nativeInit", "(Z)V", JNI_FN(nativeInit)),
+    SDLOP_JNI_METHOD("nativeRunMain", "()V", JNI_FN(nativeRunMain)),
+    SDLOP_JNI_METHOD("nativeSurfaceCreated", "(Landroid/view/Surface;)V", JNI_FN(nativeSurfaceCreated)),
+    SDLOP_JNI_METHOD("nativeSurfaceChanged", "(II)V", JNI_FN(nativeSurfaceChanged)),
+    SDLOP_JNI_METHOD("nativeSetDisplayOrientation", "(II)V", JNI_FN(nativeSetDisplayOrientation)),
+    SDLOP_JNI_METHOD("nativeSurfaceDestroyed", "()V", JNI_FN(nativeSurfaceDestroyed)),
+    SDLOP_JNI_METHOD("nativePause", "()V", JNI_FN(nativePause)),
+    SDLOP_JNI_METHOD("nativeResume", "()V", JNI_FN(nativeResume)),
+    SDLOP_JNI_METHOD("nativeLowMemory", "()V", JNI_FN(nativeLowMemory)),
+    SDLOP_JNI_METHOD("nativeDestroy", "(Z)V", JNI_FN(nativeDestroy)),
+    SDLOP_JNI_METHOD("nativeWindowFocusChanged", "(Z)V", JNI_FN(nativeWindowFocusChanged)),
+    /* input */
+    SDLOP_JNI_METHOD("nativeTouch", "(IIFFF)V", JNI_FN(nativeTouch)),
+    SDLOP_JNI_METHOD("nativeMouse", "(IIFF)V", JNI_FN(nativeMouse)),
+    SDLOP_JNI_METHOD("nativeMouseWheel", "(FF)V", JNI_FN(nativeMouseWheel)),
+    SDLOP_JNI_METHOD("nativeMouseRelative", "(FF)V", JNI_FN(nativeMouseRelative)),
+    SDLOP_JNI_METHOD("nativePen", "(IIIIFFF)V", JNI_FN(nativePen)),
+    SDLOP_JNI_METHOD("nativeKey", "(ZII)V", JNI_FN(nativeKey)),
+    SDLOP_JNI_METHOD("nativeAccel", "(FFF)V", JNI_FN(nativeAccel)),
+    /* display */
+    SDLOP_JNI_METHOD("nativeSetDisplayMetrics", "(IIFF)V", JNI_FN(nativeSetDisplayMetrics)),
+    SDLOP_JNI_METHOD("nativeSetHDRHeadroom", "(F)V", JNI_FN(nativeSetHDRHeadroom)),
+    /* soft-keyboard callbacks raised from native back into Java */
+    SDLOP_JNI_METHOD("onNativeScreenKeyboardShown", "()V", JNI_FN(onNativeScreenKeyboardShown)),
+    SDLOP_JNI_METHOD("onNativeSoftReturnKey", "()Z", JNI_FN(onNativeSoftReturnKey)),
+    SDLOP_JNI_METHOD("onNativeKeyboardFocusLost", "()V", JNI_FN(onNativeKeyboardFocusLost)),
+};
+
+/* InputConnection natives are static methods on the connection class. */
+static const JNINativeMethod sdlop_jni_inputconnection_methods[] = {
+    SDLOP_JNI_METHOD("nativeCommitText", "(Ljava/lang/String;I)V", JNI_IC_FN(nativeCommitText)),
+    SDLOP_JNI_METHOD("nativeGenerateScancodeForUnichar", "(C)V", JNI_IC_FN(nativeGenerateScancodeForUnichar)),
+};
+
+bool SDLOP_Android_JNIRegisterNatives(JNIEnv *env, jclass activity_class,
+                                      jclass input_connection_class)
+{
+    if (!env || !activity_class) {
+        return false;
+    }
+    if ((*env)->RegisterNatives(env, activity_class, sdlop_jni_activity_methods,
+                                (jint)(sizeof(sdlop_jni_activity_methods) /
+                                       sizeof(sdlop_jni_activity_methods[0]))) != 0) {
+        LOGE("RegisterNatives(activity) failed - the class passed in must declare "
+             "every native method listed in sdlop_android_jni.c");
+        return false;
+    }
+    /* The connection class is optional: an app that never shows the soft
+     * keyboard may not have one, and text input then reports unsupported
+     * instead of failing the whole bridge. */
+    if (input_connection_class) {
+        if ((*env)->RegisterNatives(env, input_connection_class,
+                                    sdlop_jni_inputconnection_methods,
+                                    (jint)(sizeof(sdlop_jni_inputconnection_methods) /
+                                           sizeof(sdlop_jni_inputconnection_methods[0]))) != 0) {
+            LOGE("RegisterNatives(input connection) failed - it must declare "
+                 "nativeCommitText(String,int) and nativeGenerateScancodeForUnichar(char)");
+            return false;
+        }
+    }
+    LOGI("natives registered%s", input_connection_class ? " (activity + input connection)"
+                                                       : " (activity only)");
+    return true;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_sdlop_SDLOPJNI_registerNatives(JNIEnv *env, jclass clazz,
+                                        jobject activity, jobject input_connection)
+{
+    (void)clazz;
+    jclass activity_class = (*env)->GetObjectClass(env, activity);
+    jclass ic_class = input_connection ? (*env)->GetObjectClass(env, input_connection) : NULL;
+    jboolean ok = SDLOP_Android_JNIRegisterNatives(env, activity_class, ic_class) ? JNI_TRUE : JNI_FALSE;
+    if (ic_class) {
+        (*env)->DeleteLocalRef(env, ic_class);
+    }
+    (*env)->DeleteLocalRef(env, activity_class);
+    return ok;
 }

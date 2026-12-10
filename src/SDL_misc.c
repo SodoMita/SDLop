@@ -41,6 +41,11 @@
 
 #if defined(SDLOP_WEB)
 #include "video/web/sdlop_web_host.h"
+#elif defined(__ANDROID__)
+/* bionic has no <spawn.h> and no posix_spawn: Android apps do not fork and
+ * exec helper programs, they send Intents. Everything below that shells out
+ * (zenity message boxes, xdg-open, portal dialogs) is excluded on Android
+ * instead of failing to compile - see the stubs further down. */
 #elif !defined(_WIN32)
 #include <spawn.h>
 #include <sys/wait.h>
@@ -107,7 +112,7 @@ SDL_GUID SDL_StringToGUID(const char *pchGUID)
 /* Child processes (message boxes, URLs)                               */
 /* ------------------------------------------------------------------ */
 
-#if !defined(SDLOP_WEB) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32) && !defined(__ANDROID__)
 /* is `prog` an executable in $PATH? (posix_spawnp would tell us too,
  * but glibc reports a missing program only through the exit status) */
 bool SDLOP_ProgramInPath(const char *prog)
@@ -253,7 +258,36 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
     }
     return -1;
 }
-#endif /* !SDLOP_WEB && !_WIN32 */
+#endif /* !SDLOP_WEB && !_WIN32 && !__ANDROID__ */
+
+/* Android has no child processes: keep the symbols the rest of the tree
+ * references, but every one of them reports "not available" instead of
+ * pretending. Same shape as the web stubs, different reason. */
+#if defined(__ANDROID__)
+bool SDLOP_ProgramInPath(const char *prog)
+{
+    (void)prog;
+    return false;
+}
+
+int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char **output, bool wait_for_exit)
+{
+    (void)argv;
+    (void)extra_env;
+    (void)wait_for_exit;
+    if (output) {
+        *output = NULL;
+    }
+    return SDL_SetError("Android apps cannot run child processes; use an Intent");
+}
+
+bool SDLOP_ZenityVersion(int *major, int *minor)
+{
+    (void)major;
+    (void)minor;
+    return false;
+}
+#endif /* __ANDROID__ */
 
 /* ------------------------------------------------------------------ */
 /* Message boxes (zenity, as stock SDL3 does on Wayland)               */
@@ -263,7 +297,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
 
 static SDL_AtomicInt sdlop_messagebox_count; /* stock tracks open boxes too */
 
-#if !defined(SDLOP_WEB) && !defined(_WIN32)
+#if !defined(SDLOP_WEB) && !defined(_WIN32) && !defined(__ANDROID__)
 bool SDLOP_ZenityVersion(int *major, int *minor)
 {
     const char *argv[] = { "zenity", "--version", NULL };
@@ -488,6 +522,10 @@ bool SDL_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonID)
     bool result = SDL_Unsupported();
 #elif defined(_WIN32)
     bool result = win32_show_messagebox(&mb, buttonID);
+#elif defined(__ANDROID__)
+    /* No zenity and no child process to run it: a real implementation needs
+     * an AlertDialog over JNI, which does not exist yet (docs/android-status.md). */
+    bool result = SDL_SetError("SDL_ShowMessageBox needs the AlertDialog JNI bridge, which is not written yet");
 #else
     bool result = zenity_show(&mb, buttonID);
 #endif
@@ -545,6 +583,12 @@ bool SDL_OpenURL(const char *url)
         return SDL_SetError("Unsupported URL scheme (only http: and https: are opened)");
     }
     return true;
+#elif defined(__ANDROID__)
+    /* An Android app opens a URL with startActivity(ACTION_VIEW), which needs a
+     * JNI call; nothing here forks xdg-open (there is no xdg-open, no fork).
+     * docs/android-status.md tracks this as a known gap, and saying so beats
+     * compiling a call to a function bionic does not have. */
+    return SDL_SetError("SDL_OpenURL needs the ACTION_VIEW Intent bridge, which is not written yet");
 #elif defined(_WIN32)
     wchar_t wurl[2048];
     if (MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, (int)SDL_arraysize(wurl)) <= 0) {

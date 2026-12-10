@@ -75,7 +75,15 @@
 #define SDLOP_HAVE_CLOCK_NANOSLEEP 1
 #endif
 #ifndef SDLOP_HAVE_ICONV
+/* bionic ships <iconv.h> at every API level but declares iconv_open/iconv/
+ * iconv_close __INTRODUCED_IN(28). Assuming iconv on every "linux-like"
+ * platform made the ANDROID_PLATFORM=24 build fail with four implicit
+ * function declaration errors. The API level decides, not the platform name. */
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 28)
+#define SDLOP_HAVE_ICONV 0
+#else
 #define SDLOP_HAVE_ICONV 1
+#endif
 #endif
 #ifndef SDLOP_HAVE_MKOSTEMP
 #define SDLOP_HAVE_MKOSTEMP 1
@@ -149,7 +157,14 @@
 #endif
 #if !defined(SDLOP_PLATFORM_HAIKU) && !defined(SDLOP_PLATFORM_APPLE)
 #ifndef SDLOP_HAVE_ICONV
+/* Same condition as above: this branch sits inside SDLOP_PLATFORM_LINUX and
+ * Android defines __linux__, so without the guard an API-24 build would set
+ * HAVE_ICONV=1 again right after the check at the top set it to 0. */
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 28)
+#define SDLOP_HAVE_ICONV 0
+#else
 #define SDLOP_HAVE_ICONV 1
+#endif
 #endif
 #endif
 #if defined(SDLOP_PLATFORM_BSD) || defined(SDLOP_PLATFORM_SOLARIS) || \

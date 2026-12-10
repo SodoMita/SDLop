@@ -6,7 +6,7 @@
   surface lifecycle, touch input and VK_KHR_android_surface. Joystick,
   haptic, sensor, camera, HID, clipboard-dialog and IME-composition glue
   that upstream SDL carries for general-purpose games are intentionally
-  left out; they can be ported the same way later if DriftKeys needs them.
+  left out; they can be ported the same way later if needed.
 
   Portions Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org> (SDL3).
   This software is provided 'as-is', without any express or implied
@@ -173,6 +173,17 @@ ANativeWindow *SDLOP_Android_GetWindowNativeWindow(SDL_Window *window);
 bool SDLOP_Android_Vulkan_CreateSurface(SDLop_VideoDevice *device, SDL_Window *window, void *instance,
                                         const void *allocator, Uint64 *surface);
 const char *const *SDLOP_Android_Vulkan_GetInstanceExtensions(SDLop_VideoDevice *device, Uint32 *count);
+
+/* sdlop_android_jni.c - native method registration.
+
+   The JNI bridge is not bound to any Java package: the host app calls the
+   exported Java_org_sdlop_SDLOPJNI_registerNatives() (from org.sdlop.SDLOPJNI)
+   passing its own Activity, and optionally its InputConnection. Registration
+   binds the C table to those classes by method name and signature, so an app
+   in any package can host SDLop. The class must declare the native methods
+   that SDLOPActivity does; android-project/ has one to copy. */
+bool SDLOP_Android_JNIRegisterNatives(JNIEnv *env, jclass activity_class,
+                                      jclass input_connection_class);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.driftkeys.sdlop">
+    package="org.sdlop">
 
     <!-- Vulkan (and VK_KHR_android_surface) require API 24+; minSdk 21 would
          let API 21-23 devices install and then fail at SDL_Vulkan_LoadLibrary.
@@ -12,11 +12,11 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:required="true" />
 
     <application
-        android:label="DriftKeys SDLop"
+        android:label="@string/app_name"
         android:allowBackup="false"
         android:hardwareAccelerated="true">
         <activity
-            android:name="io.driftkeys.sdlop.SDLOPActivity"
+            android:name="org.sdlop.SDLOPActivity"
             android:exported="true"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|mcc|mnc">

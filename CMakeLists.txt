@@ -783,6 +783,17 @@ if(ANDROID)
     src/SDL_thread.c
     src/SDL_misc.c
     src/SDL_joystick.c
+    # The joystick backend the rest of the tree links against. Without it
+    # SDLOP_JoystickPump() (called from SDL_PumpEvents and SDL_joystick.c) has
+    # no definition, and every Android consumer fails at link time with
+    # "undefined symbol: SDLOP_JoystickPump" - which is what happened to the
+    # bundled example the first time this configuration was built. evdev, not
+    # the dummy backend: Android's /dev/input/event* nodes are the same evdev
+    # devices desktop Linux has.
+    src/SDL_joystick_evdev.c
+    src/internal/sdlop_hidraw_ps.c
+    src/internal/sdlop_hidraw_conn.c
+    src/SDL_joystick_hidraw.c
     src/SDL_gamepad_mapping.c
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c

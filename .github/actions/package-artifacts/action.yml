@@ -67,6 +67,10 @@ runs:
         #    DLLs the test step copies in. None of that is the library this
         #    artifact is supposed to be.
         #
+        # Android's example .so is included because on that platform the
+        # static archive alone is not loadable: an Android app needs one
+        # shared object holding both SDLop and its own main().
+        #
         # The names below are the OUTPUT_NAMEs set in CMakeLists.txt: the
         # static target is `sdlop`, the shared one is `SDLop` with
         # ARCHIVE_OUTPUT_NAME `SDLop_import` on Windows, and `SDL3` when
@@ -78,7 +82,8 @@ runs:
                  "$build"/libSDL3.so "$build"/libSDL3.so.* \
                  "$build"/libSDLop.dylib \
                  "$build"/SDLop.dll "$build"/libSDLop.dll \
-                 "$build"/SDLop_import.lib "$build"/libSDLop_import.dll.a; do
+                 "$build"/SDLop_import.lib "$build"/libSDLop_import.dll.a \
+                 "$build"/examples/android_vulkan_window/*.so; do
           [ -f "$f" ] || continue
           # libSDL3.so.0.2.0 is a symlink to libSDL3.so.0.2.0? No: the versioned
           # file is real and the bare name is the symlink. Copy both, follow

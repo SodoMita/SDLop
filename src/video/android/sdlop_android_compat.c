@@ -1,7 +1,7 @@
 /*
   SDLop - Android libc compatibility shims.
 
-  Bionic has no qsort_r() at any API level DriftKeys targets (it only grew
+  Bionic has no qsort_r() at any API level SDLop's minSdk covers (it only grew
   one much later, with a different argument order than glibc/BSD), so
   SDL_stdlib.c's direct call to the GNU-signature qsort_r() needs a stand-in.
   Implemented with plain libc qsort() plus a thread-local trampoline context,

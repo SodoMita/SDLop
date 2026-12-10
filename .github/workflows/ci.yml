@@ -1126,3 +1126,117 @@ jobs:
               if echo "$flags" | grep -qE -- '(^| )-g( |$)'; then echo "Release carries -g"; exit 1; fi
               ;;
           esac
+
+  # ---------------------------------------------------------------------------
+  # Android: cross-compile (and publish) for every ABI Google still accepts.
+  #
+  # Nothing built Android before this row existed, and building it found four
+  # defects that had been on main: EGL_RENDERER_EXT/EGL_DRM_RENDER_NODE_FILE_EXT
+  # are missing from the NDK's eglext.h; SDLOP_HAVE_ICONV was set for every
+  # "linux-like" platform although bionic only declares iconv from API 28;
+  # SDL_misc.c compiled posix_spawn/fork paths that bionic does not have; and
+  # CMakeLists.txt listed src/SDL_joystick.c without a joystick backend, so
+  # SDLOP_JoystickPump() was undefined at link time.
+  #
+  # The NDK is preinstalled on ubuntu-24.04 (27.3, ANDROID_NDK_HOME) next to
+  # cmake 3.31.6 and ninja 1.13.2, so this job installs nothing.
+  #
+  # ANDROID_PLATFORM=android-24 matches android:minSdkVersion in the manifest.
+  # Building at 28 instead would hide the iconv problem - that is the API where
+  # it appears.
+  # ---------------------------------------------------------------------------
+  android:
+    name: android-${{ matrix.abi }} (API 24)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The four ABIs Play accepts. armeabi-v7a is still a required 32-bit
+        # target; the two emulator ABIs are what anyone without a device uses.
+        abi: [arm64-v8a, armeabi-v7a, x86_64, x86]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the toolchain
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::ANDROID_NDK_HOME is not set - ubuntu-24.04 normally ships NDK 27.3"
+            exit 1
+          fi
+          for tool in cmake ninja; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is missing from the image"; exit 1; }
+          done
+          echo "NDK: $ANDROID_NDK_HOME"
+          grep -E 'Pkg.Revision' "$ANDROID_NDK_HOME/source.properties" || true
+
+      - name: Configure (${{ matrix.abi }})
+        run: |
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=${{ matrix.abi }} \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDLop_BUILD_TESTS=OFF \
+            -DSDLop_BUILD_EXAMPLES=ON
+
+      - name: Build static library and example
+        run: cmake --build build-android -j"$(nproc)"
+
+      # The Java half has to be a real compile, not a grep: a typo in a native
+      # declaration only shows up at RegisterNatives time on a device, which
+      # nobody runs here. android.jar ships with the SDK on this image.
+      - name: Compile the Android host shell (javac)
+        run: |
+          ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
+          echo "android.jar: $ANDROID_JAR"
+          mkdir -p build-java
+          javac -Werror -Xlint:all -d build-java -cp "$ANDROID_JAR" \
+                android-project/app/src/main/java/org/sdlop/*.java
+
+      # A green build that produced nothing would still exit 0, so name the
+      # artifacts this row exists to prove and check the ABI is really ours.
+      - name: The library, the example and the Java shell all came out
+        run: |
+          for f in build-android/libsdlop.a \
+                   build-android/examples/android_vulkan_window/libsdlop_vulkan_window.so; do
+            if [ ! -f "$f" ]; then echo "::error::$f was not built"; exit 1; fi
+            printf '  %-72s %9s bytes\n' "$f" "$(stat -c %s "$f")"
+          done
+          ls -1 build-java/org/sdlop/*.class
+          python3 - "${{ matrix.abi }}" <<'PYEOF'
+          import struct, sys
+          abi = sys.argv[1]
+          want = {"arm64-v8a": 0xB7, "armeabi-v7a": 0x28, "x86_64": 0x3E, "x86": 0x03}[abi]
+          path = "build-android/examples/android_vulkan_window/libsdlop_vulkan_window.so"
+          head = open(path, "rb").read(20)
+          if head[:4] != b"\x7fELF":
+              sys.exit(f"::error::{path} is not an ELF file")
+          machine = struct.unpack_from("<H", head, 18)[0]
+          if machine != want:
+              sys.exit(f"::error::{path} has e_machine 0x{machine:02x}, expected 0x{want:02x} for {abi}")
+          print(f"  {path}: ELF e_machine 0x{machine:02x} - correct for {abi}")
+          PYEOF
+
+      # One artifact per configuration, named <platform>-<arch> like every
+      # other row. It carries the static library, the example .so and the
+      # public headers, so a download can actually be linked against.
+      - name: Package the libraries
+        uses: ./.github/actions/package-artifacts
+        with:
+          label: android-${{ matrix.abi }}
+          build-dir: build-android
+          extra: |
+            platform:   android ${{ matrix.abi }}
+            API level:  24 (matches android:minSdkVersion)
+            toolchain:  NDK clang ($ANDROID_NDK_HOME)
+            java shell: android-project/app/src/main/java/org/sdlop (copy into your app)
+            note:       cross-compiled only - no emulator or device runs in CI
+
+      - name: Upload the libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDLop-android-${{ matrix.abi }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error

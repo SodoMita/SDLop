@@ -2,7 +2,7 @@
 
 2026-11-03. Scope: everything needed to call the x86_64 Android port of
 SDLop "done", beyond the point reached in this session (`libsdlop.a` builds,
-`libdriftkeys_sdlop.so` links clean, zero undefined `SDL_`/`SDLOP_` symbols).
+the shared library links clean, zero undefined `SDL_`/`SDLOP_` symbols).
 A clean link is not feature parity. This document lists every subsystem that
 is currently a stub, a dummy backend, an unwired hook, or an unverified
 fallback, so none of them get mistaken for finished work later.
@@ -69,7 +69,7 @@ evdev-backed implementation Linux gets, not a port or a reimplementation:
   `pthread_cancel`/`pthread_setcancelstate` support at all, so that
   alternate backend would not have compiled on Android regardless).
 - Rebuilt clean: `ninja` in `build-android-x86_64` succeeds end to end,
-  `libdriftkeys_sdlop.so` still links with zero undefined `SDL_`/`SDLOP_`
+  the shared library still links with zero undefined `SDL_`/`SDLOP_`
   symbols (only legitimate `ANativeWindow_*`/`__android_log_print`/libc
   externs remain).
 
@@ -168,8 +168,8 @@ loudly:
   `getPrimaryClip`).
 - `StartTextInput` / `StopTextInput` / `UpdateTextInputArea` — unset, so SDL
   apps cannot ask Android to show/hide the system soft keyboard or report
-  the text-input caret rect. Not necessarily needed for DriftKeys itself
-  (DriftKeys *is* the IME), but any other SDLop/Android app would silently
+  the text-input caret rect. An app that is itself an IME does not need it,
+  but any other SDLop/Android app would silently
   get no system keyboard. Needs JNI calls into `InputMethodManager`.
 - The seven `GL_*` hooks (`GL_CreateContext`, `GL_MakeCurrent`,
   `GL_SwapWindow`, `GL_GetDrawableSize`, `GL_GetProcAddress`,
@@ -314,7 +314,7 @@ AVD, freshly installed APK — no reuse of any prior emulator state):
 - `vkCreateSwapchainKHR` succeeded immediately on first launch (240x320, 3
   images), the main loop was entered, and frames rendered continuously:
   logcat confirmed frame counts climbing past 7,260 with the process
-  (`io.driftkeys.sdlop`) still alive and un-crashed throughout, including
+  (the test app) still alive and un-crashed throughout, including
   through a period of heavy, unrelated `system_server`/SystemUI jank
   (`Skipped 828 frames!`, multi-hundred-ms "Davey!" GPU stalls, lock
   contention in `WindowManagerService`) caused by this sandbox's RAM
@@ -451,7 +451,7 @@ for style reasons.
 
 ### Investigated and rejected: switching to API 28 to avoid the ANR
 
-The separate Qt-based DriftKeys project's Android testing used a lighter
+An earlier, separate Qt-based consumer app's Android testing used a lighter
 Android 9 (API 28) x86_64 emulator and did not hit this ANR. An API 28
 system image + AVD was downloaded and booted in this sandbox to see if
 switching SDLop's test target would sidestep the same resource exhaustion.
@@ -460,7 +460,7 @@ unrelated reason: the Android emulator only enables Vulkan passthrough on
 API 29+ — its own log states outright `Host GPU selected, not enabling
 Vulkan because API level is < 29`. On API 28 the emulator falls back to
 pure software Vulkan/GL that SDLop's Vulkan path could not meaningfully
-exercise the same way. DriftKeys could use API 28 because its Qt/QML
+exercise the same way. That app could use API 28 because its Qt/QML
 keyboard renders through Skia/ANGLE's GL path, not a raw Vulkan swapchain —
 that option isn't available to SDLop's current Vulkan-clear-color example.
 The API 28 image/AVD were removed again after this finding; API 30 remains

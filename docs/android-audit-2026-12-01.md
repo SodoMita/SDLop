@@ -109,7 +109,7 @@ destroyed and recreated while the process lives — config changes *not* in the 
 `configChanges` list (density, locale, fontScale, mcc/mnc), or back-button + relaunch —
 the new Activity's `nativeRunMain` is a no-op and nothing pumps events again.
 `nativeDestroy` also `DeleteGlobalRef`s the activity while the native thread may still
-be running `main`. Fine for a smoke test; a blocker for the real DriftKeys keyboard.
+be running `main`. Fine for a smoke test; a blocker for a real IME.
 **Fix:** keep the native thread alive across Activity instances (upstream SDL's model)
 or restart it cleanly; don't treat `DESTROY` as process quit.
 
@@ -404,7 +404,7 @@ currently correct for its single-window, process-persistent-main design):
 -Werror=implicit-function-declaration`, 0 errors / 0 warnings) against the NDK
 header stubs; `android_vulkan_window.c` (Android) and `keyboard_demo.c` +
 `src/SDL_video.c` (desktop) compile clean; `nm` confirms
-`Java_io_driftkeys_sdlop_SDLOPActivity_nativeSetDisplayOrientation` and
+the `nativeSetDisplayOrientation` native and
 `SDLOP_SetDisplayOrientation` are exported; the Java `native` declaration list
 and the `JNI_FN(...)` implementation list match exactly (12 natives, `comm`
 diff empty). **No JDK/NDK/emulator in this environment: the Java changes are

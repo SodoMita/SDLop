@@ -1,4 +1,4 @@
-package io.driftkeys.sdlop;
+package org.sdlop;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -42,7 +42,11 @@ import android.view.inputmethod.InputMethodManager;
  * data has to be bridged from Java into native code explicitly here.
  */
 public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, SensorEventListener {
-    private static final String TAG = "DriftKeysSDLop";
+    private static final String TAG = "SDLopAndroid";
+    /* Name passed to System.loadLibrary(). The app owns this: it must match the
+     * CMake target that links SDLop with the app's main() (the reference in
+     * android-project/CMakeLists.txt builds "sdlop_app"). */
+    private static final String NATIVE_LIBRARY = "sdlop_app";
     /* SDL_DisplayOrientation values mirrored from SDL_video.h (like SDL3's
      * SDLActivity) for the natural-orientation computation below. */
     private static final int SDL_ORIENTATION_LANDSCAPE = 1;
@@ -69,7 +73,7 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
     private static String libraryErrorMsg = "";
     static {
         try {
-            System.loadLibrary("driftkeys_sdlop");
+            System.loadLibrary(NATIVE_LIBRARY);
         } catch (UnsatisfiedLinkError e) {
             brokenLibraries = true;
             libraryErrorMsg = e.toString();
@@ -217,6 +221,13 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // Passed synchronously, before nativeThread.start(), so main() sees
         // a fully-initialized value with no race (Thread.start() is a
         // happens-before edge for everything written before it).
+        /* Bind the natives before the first call. SDLop carries no Java
+         * package: registration maps method names and signatures onto this
+         * class, so a host app may live in any package. */
+        if (!SDLOPJNI.registerNatives(this, null)) {
+            throw new RuntimeException("SDLop: native method registration failed " +
+                    "(does this class declare every native method SDLOPActivity does?)");
+        }
         nativeInit(accelerometer != null);
         // SDL3-style: report natural orientation + current rotation so the native
         // display starts with the correct orientation (and refreshes on rotation).

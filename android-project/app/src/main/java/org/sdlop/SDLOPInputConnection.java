@@ -1,4 +1,4 @@
-package io.driftkeys.sdlop;
+package org.sdlop;
 
 import android.text.Editable;
 import android.view.KeyEvent;

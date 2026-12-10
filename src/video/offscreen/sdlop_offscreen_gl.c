@@ -127,6 +127,15 @@ static EGLConfig offscreen_choose_config(EGLDisplay dpy, EGLenum api)
     return config;
 }
 
+/* The NDK's eglext.h does not define these two; the desktop libegl-dev headers
+ * do. Guarded the same way sdlop_gl_offload.c guards its own tokens. */
+#ifndef EGL_RENDERER_EXT
+#define EGL_RENDERER_EXT 0x335F
+#endif
+#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
+#endif
+
 /* Mesa does not implement EGL_RENDERER_EXT (it always returns NULL), so the
  * only portable way to name a device is to ask GL itself. Create a throwaway
  * pbuffer context on `dpy` and read GL_RENDERER. Returns false when even that
