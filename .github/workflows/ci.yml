@@ -1191,7 +1191,12 @@ jobs:
           ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
           echo "android.jar: $ANDROID_JAR"
           mkdir -p build-java
-          javac -Werror -Xlint:all -d build-java -cp "$ANDROID_JAR" \
+          # -Werror, but with the deprecation lint off: the shell calls
+          # WindowManager.getDefaultDisplay() because it must keep working down
+          # to API 24, where the replacement getMaximumWindowMetrics() does not
+          # exist yet. Every other lint is still an error, so a real mistake
+          # (an undeclared native, a missing cast) fails the build.
+          javac -Werror -Xlint:all -Xlint:-deprecation -d build-java -cp "$ANDROID_JAR" \
                 android-project/app/src/main/java/org/sdlop/*.java
 
       # A green build that produced nothing would still exit 0, so name the
