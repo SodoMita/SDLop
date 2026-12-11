@@ -54,7 +54,7 @@ int main(void) {
 | `offscreen` driver (`SDL_VIDEODRIVER=offscreen`, explicit-only) | ✅ done, RAM-framebuffer surfaces, native OpenGL via EGL device + pbuffer (`test_offscreen`, `test_gl_offload_offscreen`), Vulkan via `VK_EXT_headless_surface` readback (`test_vk_offload_live_offscreen`), explicit GPU selection (`test_gpu_select`) |
 | Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
-| Android (x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, JNI `SensorManager` accelerometer | 🚧 partial — verified on an API 30 emulator (render + tilt); GL/clipboard/IME/filesystem paths still stubbed, see [docs/android-status.md](docs/android-status.md) |
+| Android (arm64-v8a, armeabi-v7a, x86, x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, IME text input, JNI `SensorManager` accelerometer | 🚧 partial — all four ABIs cross-compiled in CI at API 24; only x86_64 has been run, on an API 30 emulator (render + tilt). GL, clipboard and filesystem paths are still stubbed, see [docs/android-status.md](docs/android-status.md) |
 | macOS / Cocoa | 🔜 next platform |
 
 ## Architecture

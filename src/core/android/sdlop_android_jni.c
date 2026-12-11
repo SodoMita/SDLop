@@ -631,25 +631,48 @@ bool SDLOP_Android_JNIRegisterNatives(JNIEnv *env, jclass activity_class,
     if (!env || !activity_class) {
         return false;
     }
-    if ((*env)->RegisterNatives(env, activity_class, sdlop_jni_activity_methods,
-                                (jint)(sizeof(sdlop_jni_activity_methods) /
-                                       sizeof(sdlop_jni_activity_methods[0]))) != 0) {
-        LOGE("RegisterNatives(activity) failed - the class passed in must declare "
-             "every native method listed in sdlop_android_jni.c");
-        return false;
+    /* Idempotent on purpose. The host calls this from onCreate, and onCreate
+     * runs again whenever the Activity is recreated - a configuration change
+     * the manifest does not list, "don't keep activities", a theme switch - so
+     * a second RegisterNatives on an already-registered class is the normal
+     * case, not an error: it throws, and the binding is a property of the
+     * class, so registering once is all that is ever needed.
+     *
+     * Two flags rather than one: a host without the soft keyboard passes no
+     * connection on the first call and may pass one later, so "the activity is
+     * bound" and "the connection is bound" are tracked separately. */
+    static bool activity_registered;
+    static bool connection_registered;
+    if (activity_registered && (connection_registered || !input_connection_class)) {
+        return true;
+    }
+    if (!activity_registered) {
+        if ((*env)->RegisterNatives(env, activity_class, sdlop_jni_activity_methods,
+                                    (jint)(sizeof(sdlop_jni_activity_methods) /
+                                           sizeof(sdlop_jni_activity_methods[0]))) != 0) {
+            /* RegisterNatives throws when it fails; left pending, that
+             * exception surfaces at some unrelated later call. */
+            (*env)->ExceptionClear(env);
+            LOGE("RegisterNatives(activity) failed - the class passed in must declare "
+                 "every native method listed in sdlop_android_jni.c");
+            return false;
+        }
+        activity_registered = true;
     }
     /* The connection class is optional: an app that never shows the soft
      * keyboard may not have one, and text input then reports unsupported
      * instead of failing the whole bridge. */
-    if (input_connection_class) {
+    if (input_connection_class && !connection_registered) {
         if ((*env)->RegisterNatives(env, input_connection_class,
                                     sdlop_jni_inputconnection_methods,
                                     (jint)(sizeof(sdlop_jni_inputconnection_methods) /
                                            sizeof(sdlop_jni_inputconnection_methods[0]))) != 0) {
+            (*env)->ExceptionClear(env);
             LOGE("RegisterNatives(input connection) failed - it must declare "
                  "nativeCommitText(String,int) and nativeGenerateScancodeForUnichar(char)");
             return false;
         }
+        connection_registered = true;
     }
     LOGI("natives registered%s", input_connection_class ? " (activity + input connection)"
                                                        : " (activity only)");

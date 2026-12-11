@@ -166,11 +166,13 @@ loudly:
   SDLop's in-process clipboard cache and never touch Android's system
   `ClipboardManager`. Needs a JNI bridge (`ClipboardManager.setPrimaryClip`/
   `getPrimaryClip`).
-- `StartTextInput` / `StopTextInput` / `UpdateTextInputArea` — unset, so SDL
-  apps cannot ask Android to show/hide the system soft keyboard or report
-  the text-input caret rect. An app that is itself an IME does not need it,
-  but any other SDLop/Android app would silently
-  get no system keyboard. Needs JNI calls into `InputMethodManager`.
+- ~~`StartTextInput` / `StopTextInput` / `UpdateTextInputArea` — unset~~ —
+  **fixed**: all three are implemented in `sdlop_android.c` and wired into the
+  device struct (`android_StartTextInput`, `android_StopTextInput`,
+  `android_UpdateTextInputArea`, lines around 624/709/725 and 787-790). They
+  cross into Java as `showTextInput`/`hideTextInput` on the Activity, which
+  drives `InputMethodManager`. Text input works; this entry described the state
+  before that landed.
 - The seven `GL_*` hooks (`GL_CreateContext`, `GL_MakeCurrent`,
   `GL_SwapWindow`, `GL_GetDrawableSize`, `GL_GetProcAddress`,
   `GL_CreateSurface`, `GL_DestroySurface`) are all `NULL`, commented `/*

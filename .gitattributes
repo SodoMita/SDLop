@@ -1,0 +1,26 @@
+# Every text file is stored and checked out with LF, on every platform.
+#
+# Without this, a Windows runner with core.autocrlf=true rewrites the working
+# tree to CRLF, and the MSVC archives in the v0.2.0 release shipped headers with
+# CRLF while the other fourteen shipped LF: same content, different bytes, so
+# the same header had two different sha256 values depending on which archive it
+# came from. Reproducibility that changes with the checkout platform is not
+# reproducibility.
+#
+# The C sources and the Java shell do not care, but the headers are an artefact
+# and artefacts have to be byte-stable. Explicit `text eol=lf` rather than
+# `* text=auto`, because git's auto-detection heuristic is exactly what let the
+# two variants through.
+* text eol=lf
+
+# Binary: never touch the bytes, never diff them as text.
+*.png binary
+*.ico binary
+*.bmp binary
+*.jpg binary
+*.zip binary
+*.a binary
+*.so binary
+*.dll binary
+*.lib binary
+*.wasm binary

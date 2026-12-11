@@ -223,8 +223,17 @@ public class SDLOPActivity extends Activity implements SurfaceHolder.Callback, S
         // happens-before edge for everything written before it).
         /* Bind the natives before the first call. SDLop carries no Java
          * package: registration maps method names and signatures onto this
-         * class, so a host app may live in any package. */
-        if (!SDLOPJNI.registerNatives(this, null)) {
+         * class, so a host app may live in any package.
+         *
+         * The InputConnection instance is what its two natives register
+         * against, so one is created here rather than passing null - null
+         * skipped the second table, leaving nativeCommitText and
+         * nativeGenerateScancodeForUnichar unimplemented, and the IME's first
+         * commitText then threw UnsatisfiedLinkError. */
+        if (SDLOPInputConnection.current == null) {
+            new SDLOPInputConnection(surfaceView, true);
+        }
+        if (!SDLOPJNI.registerNatives(this, SDLOPInputConnection.current)) {
             throw new RuntimeException("SDLop: native method registration failed " +
                     "(does this class declare every native method SDLOPActivity does?)");
         }

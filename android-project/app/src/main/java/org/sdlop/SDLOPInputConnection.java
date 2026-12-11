@@ -22,12 +22,21 @@ import android.widget.EditText;
  * parameter - keeps the build-tools 30.0.3 d8 MethodParameters workaround intact.
  */
 class SDLOPInputConnection extends BaseInputConnection {
+    /* The connection the Activity used for SDLOPJNI.registerNatives(), kept so
+     * the class's two natives exist from the first commitText onwards: a
+     * static native cannot be registered against an instance that has not been
+     * created yet, and the first connection is only made when the IME asks
+     * for one - which can be before any text arrives, but not before the
+     * mechanism that handles it. */
+    static SDLOPInputConnection current;
+
     protected EditText mEditText;
     protected String mCommittedText = "";
 
     SDLOPInputConnection(View targetView, boolean fullEditor) {
         super(targetView, fullEditor);
         mEditText = new EditText(targetView.getContext());
+        current = this;
     }
 
     @Override
