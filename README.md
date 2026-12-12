@@ -695,6 +695,51 @@ CHROME_PATH=/usr/bin/chromium \
   ctest --test-dir build-web -R _browser     # real DOM + WebGL/WebGPU runs
 ```
 
+#### Threads (opt-in)
+
+The web build is threadless by default: `SDL_CreateThread` fails with
+"SDL threads are not supported on the web" and the artifact imports nothing
+pthread-shaped (`test_web_no_pthread` guards that). A **separate, opt-in
+build** adds real WebAssembly threads — each worker instantiates the same
+module against one shared `WebAssembly.Memory`; there is still no Emscripten
+and no emscripten pthreads:
+
+```sh
+cmake -S . -B build-web-threads -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DSDLOP_WEB_THREADS=ON
+cmake --build build-web-threads -j
+ctest --test-dir build-web-threads -E _browser    # node
+CHROME_PATH=/usr/bin/chromium \
+  ctest --test-dir build-web-threads -R _browser  # Chromium (JSPI + COOP/COEP)
+```
+
+What the option buys, and what it costs:
+
+* **Headers**: the page must be cross-origin isolated
+  (`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy:
+  require-corp`) or `SharedArrayBuffer` does not exist. A threaded artifact on
+  a page without those headers is refused at load with a readable error, not
+  at the first spawn. Node needs no headers.
+* **Link flags**: `-Wl,--shared-memory -Wl,--import-memory
+  -Wl,--max-memory=<bytes>` plus `-matomics -mbulk-memory` at link time; the
+  loader requires a maximum of at least 128 MiB (worker stacks and TLS are
+  reserved at the top of linear memory: 1 MiB stacks, 64 KiB TLS slots, 64
+  threads maximum) and interposes its own locked `malloc` — wasi-libc's
+  allocator is not multi-instance safe (measured).
+* **Main-thread waits**: joining from the page's main thread needs a
+  suspendable stack (JSPI, present in Chromium 158). Without it, waits return
+  "SDL_WaitThread would block on a stack that cannot wait" instead of
+  spinning. Node's main thread waits directly in `Atomics.wait`.
+* **Worker rejections** (named errors, never a hang or a DOM call): a worker
+  cannot create threads (`SDL_CreateThread`), cannot pump events
+  (`SDL_PumpEvents`), and other main-thread-owned host calls fail the same
+  way.
+
+The reasoning behind the mechanism is `docs/web-threads-feasibility.md`
+(Phase 0) and `docs/web-threads-design.md` (Phase 1).
+
 Each browser test launches its own headless Chromium with a software Vulkan
 adapter and spends most of its life waiting for one to start, so the suite is
 CPU-idle when run one at a time: about 39 s here, against about 16 s with four

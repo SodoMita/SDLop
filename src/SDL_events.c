@@ -813,6 +813,17 @@ void SDLOP_QuitEvents(void)
 
 void SDL_PumpEvents(void)
 {
+#if defined(SDLOP_WEB_THREADS)
+    /* The DOM pump belongs to the main instance; a worker has no page to
+     * pump (and the driver's host imports are stubs there). SDL3's contract
+     * is a silent no-op off the main thread - on a threaded web build say so
+     * with a named error instead, so a caller can tell "nothing to do" from
+     * "wrong thread". Desktop behaviour is untouched. */
+    if (!SDLOP_WebOnMainThread()) {
+        SDL_SetError("SDL_PumpEvents cannot be called from a worker thread");
+        return;
+    }
+#endif
     if (!SDLOP_IsMainThread()) {
         return; /* SDL3: only the main thread pumps */
     }

@@ -71,7 +71,7 @@ static inline void SDLOP_ReleaseTimerHandles(void) { }
 
 /* --- single thread (web) ----------------------------------------- */
 
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB) && !defined(SDLOP_WEB_THREADS)
 /* A wasm module built for wasi runs one thread (SDL_CreateThread() fails), so
  * none of these can ever wait for another thread:
  *
@@ -148,6 +148,351 @@ typedef struct SDLOP_COND_T
 #define SDLOP_COND_WAIT(c, m)           (((void)(c)), ((void)(m)), ETIMEDOUT)
 #define SDLOP_COND_WAIT_UNTIL(c, m, ts) (((void)(c)), ((void)(m)), ((void)(ts)), ETIMEDOUT)
 #define SDLOP_COND_TIMEDOUT             ETIMEDOUT
+
+#define SDLOP_YIELD() ((void)0)
+
+#elif defined(SDLOP_WEB_THREADS)
+/* A threaded web build: SDLop's own primitives on top of wasm shared memory
+ * and atomics, with the host providing a futex. No toolchain in this sandbox
+ * ships wasi threads (see docs/web-threads-feasibility.md), so pthread_* is
+ * not an option, and wasi-libc's single-threaded stubs would be wrong anyway.
+ *
+ * Blocking is environment-dependent, and measured, not assumed:
+ *   * a worker (browser or Node) may block in Atomics.wait directly;
+ *   * the Node main thread may block in Atomics.wait directly;
+ *   * the browser main thread may block only through the JSPI-wrapped
+ *     sdlop_host_futex_wait, and only on a stack that can suspend; anywhere
+ *     else the host import returns -1.
+ * Every primitive below maps -1 to a failure (false / SDL_SetError /
+ * ETIMEDOUT) rather than spinning or deadlocking; the exact per-API rows are
+ * in docs/web-threads-design.md.
+ */
+#include <stdatomic.h>
+
+/* declared here as well as in the shared section at the bottom of this file:
+ * the condvar deadline arithmetic above needs it before that section */
+Sint64 SDLOP_MonotonicNowNS(void);
+
+extern int sdlop_host_futex_wait(int addr, int expected, double timeout_ns)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_futex_wait")));
+extern int sdlop_host_futex_wake(int addr, int n)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_futex_wake")));
+
+/* Creates a worker running the module against the shared memory and returns
+ * its host-assigned thread id (> 0) or a negative code. Never blocks, so it
+ * works on the browser main thread without JSPI. Called only from
+ * SDL_CreateThread, which rejects worker threads first. */
+extern int sdlop_host_thread_spawn(int start_arg)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_thread_spawn")));
+
+/* 0 = woken, or the value already changed (the caller rechecks its condition);
+ * 1 = timed out; -1 = blocking is not possible on this stack. timeout_ns < 0
+ * waits forever. The address is a byte offset in linear memory: wasm pointers
+ * are i32, so this is exact on wasm32. */
+static inline int SDLOP_FutexWait(const volatile int *addr, int expected, Sint64 timeout_ns)
+{
+    return sdlop_host_futex_wait((int)(intptr_t)(const int *)addr, expected, (double)timeout_ns);
+}
+
+static inline int SDLOP_FutexWake(volatile int *addr, int n)
+{
+    return sdlop_host_futex_wake((int)(intptr_t)addr, n);
+}
+
+/* --- mutex ------------------------------------------------------- */
+/* owner is 0 when free, otherwise the owning thread id; count is the recursion
+ * depth, touched only by the owner. A static zero initialiser is a valid free
+ * mutex, which is what SDLOP_STATIC_MUTEX needs. */
+typedef struct SDLOP_MUTEX_T
+{
+    _Atomic int owner;
+    unsigned int count;
+} SDLOP_MUTEX_T;
+
+static inline bool SDLOP_MutexInit(SDLOP_MUTEX_T *mutex)
+{
+    atomic_store(&mutex->owner, 0);
+    mutex->count = 0;
+    return true;
+}
+
+#define SDLOP_MUTEX_INIT_ONCE(m)      SDLOP_MutexInit((m))
+#define SDLOP_MUTEX_INIT_PLAIN(m)     SDLOP_MutexInit((m))
+#define SDLOP_MUTEX_INIT_RECURSIVE(m) SDLOP_MutexInit((m))
+#define SDLOP_MUTEX_DESTROY(m)        SDLOP_MutexInit((m))
+
+static inline bool SDLOP_MutexLock(SDLOP_MUTEX_T *mutex)
+{
+    const int self = (int)SDL_GetCurrentThreadID();
+    for (;;) {
+        const int owner = atomic_load(&mutex->owner);
+        if (owner == 0) {
+            int expect = 0;
+            if (atomic_compare_exchange_weak(&mutex->owner, &expect, self)) {
+                mutex->count = 1;
+                return true;
+            }
+        } else if (owner == self) {
+            ++mutex->count;
+            return true;
+        } else {
+            const int r = SDLOP_FutexWait((const volatile int *)&mutex->owner, owner, -1);
+            if (r < 0) {
+                SDL_SetError("SDL_LockMutex would block on a stack that cannot wait");
+                return false;
+            }
+        }
+    }
+}
+
+static inline bool SDLOP_MutexUnlock(SDLOP_MUTEX_T *mutex)
+{
+    const int self = (int)SDL_GetCurrentThreadID();
+    if (atomic_load(&mutex->owner) != self) {
+        return false; /* not the owner: same answer as pthread_mutex_unlock */
+    }
+    if (--mutex->count == 0) {
+        atomic_store(&mutex->owner, 0);
+        SDLOP_FutexWake((volatile int *)&mutex->owner, -1);
+    }
+    return true;
+}
+
+static inline bool SDLOP_MutexTryLock(SDLOP_MUTEX_T *mutex)
+{
+    const int self = (int)SDL_GetCurrentThreadID();
+    const int owner = atomic_load(&mutex->owner);
+    if (owner == self) {
+        ++mutex->count;
+        return true;
+    }
+    if (owner != 0) {
+        return false;
+    }
+    int expect = 0;
+    if (atomic_compare_exchange_strong(&mutex->owner, &expect, self)) {
+        mutex->count = 1;
+        return true;
+    }
+    return false;
+}
+
+#define SDLOP_MUTEX_LOCK(m)    SDLOP_MutexLock((m))
+#define SDLOP_MUTEX_UNLOCK(m)  SDLOP_MutexUnlock((m))
+#define SDLOP_MUTEX_TRYLOCK(m) SDLOP_MutexTryLock((m))
+
+typedef struct SDLOP_StaticMutex
+{
+    SDLOP_MUTEX_T id;
+} SDLOP_StaticMutex;
+#define SDLOP_STATIC_MUTEX(name) SDLOP_StaticMutex name = { { 0, 0 } }
+#define SDLOP_SM(m)              (&(m)->id)
+
+/* --- once -------------------------------------------------------- */
+/* 0 = not started, 1 = running, 2 = done. A caller that cannot block waits in
+ * 1 ms SDL_Delay slices: bounded, and it never double-runs the function. */
+typedef _Atomic int SDLOP_ONCE_T;
+#define SDLOP_ONCE_INIT 0
+static inline void SDLOP_OnceRun(SDLOP_ONCE_T *once, void (*fn)(void))
+{
+    int expect = 0;
+    if (atomic_compare_exchange_strong(once, &expect, 1)) {
+        fn();
+        atomic_store(once, 2);
+        SDLOP_FutexWake((volatile int *)once, -1);
+        return;
+    }
+    for (;;) {
+        const int state = atomic_load(once);
+        if (state == 2) {
+            return;
+        }
+        if (state == 0) {
+            /* another caller gave up or failed between our CAS and now */
+            expect = 0;
+            if (atomic_compare_exchange_strong(once, &expect, 1)) {
+                fn();
+                atomic_store(once, 2);
+                SDLOP_FutexWake((volatile int *)once, -1);
+                return;
+            }
+            continue;
+        }
+        const int r = SDLOP_FutexWait((const volatile int *)once, 1, -1);
+        if (r < 0) {
+            SDL_Delay(1);
+        }
+    }
+}
+#define SDLOP_ONCE(once, fn) SDLOP_OnceRun((once), (fn))
+
+/* --- rw lock ----------------------------------------------------- */
+/* state: > 0 = that many readers, -1 = one writer, 0 = free. */
+typedef struct SDLOP_RWLOCK_T
+{
+    _Atomic int state;
+} SDLOP_RWLOCK_T;
+
+#define SDLOP_RWLOCK_INIT_ONCE(r)   SDLOP_RWlockInit((r))
+#define SDLOP_RWLOCK_DESTROY(r)     SDLOP_RWlockInit((r))
+
+static inline bool SDLOP_RWlockInit(SDLOP_RWLOCK_T *rw)
+{
+    atomic_store(&rw->state, 0);
+    return true;
+}
+
+static inline bool SDLOP_RWlockRead(SDLOP_RWLOCK_T *rw)
+{
+    for (;;) {
+        const int state = atomic_load(&rw->state);
+        if (state >= 0) {
+            int expect = state;
+            if (atomic_compare_exchange_weak(&rw->state, &expect, state + 1)) {
+                return true;
+            }
+        } else {
+            const int r = SDLOP_FutexWait((const volatile int *)&rw->state, state, -1);
+            if (r < 0) {
+                SDL_SetError("SDL_LockRWLock would block on a stack that cannot wait");
+                return false;
+            }
+        }
+    }
+}
+
+static inline bool SDLOP_RWlockWrite(SDLOP_RWLOCK_T *rw)
+{
+    for (;;) {
+        const int state = atomic_load(&rw->state);
+        if (state == 0) {
+            int expect = 0;
+            if (atomic_compare_exchange_weak(&rw->state, &expect, -1)) {
+                return true;
+            }
+        } else {
+            const int r = SDLOP_FutexWait((const volatile int *)&rw->state, state, -1);
+            if (r < 0) {
+                SDL_SetError("SDL_LockRWLock would block on a stack that cannot wait");
+                return false;
+            }
+        }
+    }
+}
+
+static inline bool SDLOP_RWlockReadTry(SDLOP_RWLOCK_T *rw)
+{
+    const int state = atomic_load(&rw->state);
+    if (state < 0) {
+        return false;
+    }
+    int expect = state;
+    return atomic_compare_exchange_strong(&rw->state, &expect, state + 1);
+}
+
+static inline bool SDLOP_RWlockWriteTry(SDLOP_RWLOCK_T *rw)
+{
+    int expect = 0;
+    return atomic_compare_exchange_strong(&rw->state, &expect, -1);
+}
+
+static inline void SDLOP_RWlockReadUnlock(SDLOP_RWLOCK_T *rw)
+{
+    if (atomic_fetch_sub(&rw->state, 1) == 1) {
+        SDLOP_FutexWake((volatile int *)&rw->state, -1);
+    }
+}
+
+static inline void SDLOP_RWlockWriteUnlock(SDLOP_RWLOCK_T *rw)
+{
+    atomic_store(&rw->state, 0);
+    SDLOP_FutexWake((volatile int *)&rw->state, -1);
+}
+
+/* The generic unlock: whichever side the caller holds. A reader's own count
+ * keeps state > 0 until it unlocks, and a writer is the only one who can see
+ * -1, so the classification cannot be stolen. */
+static inline void SDLOP_RWlockUnlockAny(SDLOP_RWLOCK_T *rw)
+{
+    const int state = atomic_load(&rw->state);
+    if (state == -1) {
+        SDLOP_RWlockWriteUnlock(rw);
+    } else if (state > 0) {
+        SDLOP_RWlockReadUnlock(rw);
+    }
+}
+
+#define SDLOP_RWLOCK_RDLOCK(r)      SDLOP_RWlockRead((r))
+#define SDLOP_RWLOCK_WRLOCK(r)      SDLOP_RWlockWrite((r))
+#define SDLOP_RWLOCK_RDLOCK_TRY(r)  SDLOP_RWlockReadTry((r))
+#define SDLOP_RWLOCK_WRLOCK_TRY(r)  SDLOP_RWlockWriteTry((r))
+#define SDLOP_RWLOCK_RUNLOCK(r)     SDLOP_RWlockReadUnlock((r))
+#define SDLOP_RWLOCK_WUNLOCK(r)     SDLOP_RWlockWriteUnlock((r))
+#define SDLOP_RWLOCK_UNLOCK(r)      SDLOP_RWlockUnlockAny((r))
+
+/* --- condition variable ------------------------------------------ */
+/* Sequence-numbered: waiters snapshot seq, drop the mutex, and wait for seq to
+ * change. A signal that lands before the wait starts changes seq, so the wait
+ * returns immediately (the value differs from the expected one). */
+typedef struct SDLOP_COND_T
+{
+    _Atomic int seq;
+} SDLOP_COND_T;
+
+#define SDLOP_COND_CLOCK CLOCK_MONOTONIC
+#define SDLOP_COND_TIMEDOUT ETIMEDOUT
+
+static inline void SDLOP_CondInit(SDLOP_COND_T *cond)
+{
+    atomic_store(&cond->seq, 0);
+}
+#define SDLOP_COND_INIT(c)  SDLOP_CondInit((c))
+#define SDLOP_COND_DESTROY(c) SDLOP_CondInit((c))
+
+static inline void SDLOP_CondSignal(SDLOP_COND_T *cond)
+{
+    atomic_fetch_add(&cond->seq, 1);
+    SDLOP_FutexWake((volatile int *)&cond->seq, 1);
+}
+#define SDLOP_COND_SIGNAL(c) SDLOP_CondSignal((c))
+
+static inline void SDLOP_CondBroadcast(SDLOP_COND_T *cond)
+{
+    atomic_fetch_add(&cond->seq, 1);
+    SDLOP_FutexWake((volatile int *)&cond->seq, -1);
+}
+#define SDLOP_COND_BROADCAST(c) SDLOP_CondBroadcast((c))
+
+/* Returns 0 when woken, ETIMEDOUT on timeout. The relock after the wait
+ * always happens, so the mutex is held on every return path - including the
+ * -1 "cannot block" path, which also sets the SDL error. */
+#define SDLOP_COND_WAIT(c, m) SDLOP_CondWait((c), (m), -1)
+
+static inline int SDLOP_CondWait(SDLOP_COND_T *cond, SDLOP_MUTEX_T *mutex, Sint64 timeout_ns)
+{
+    const int seq = atomic_load(&cond->seq);
+    SDLOP_MutexUnlock(mutex);
+    const int r = SDLOP_FutexWait((const volatile int *)&cond->seq, seq, timeout_ns);
+    SDLOP_MutexLock(mutex);
+    if (r < 0) {
+        SDL_SetError("SDL_WaitCondition would block on a stack that cannot wait");
+        return ETIMEDOUT;
+    }
+    if (r == 1) {
+        return ETIMEDOUT;
+    }
+    return 0;
+}
+
+/* ts is an absolute deadline in SDLOP_COND_CLOCK (CLOCK_MONOTONIC), the same
+ * clock abs_timeout_clock() produces on this platform. */
+static inline int SDLOP_CondWaitUntil(SDLOP_COND_T *cond, SDLOP_MUTEX_T *mutex, const struct timespec *ts)
+{
+    Sint64 abs_ns = (Sint64)ts->tv_sec * 1000000000ll + (Sint64)ts->tv_nsec;
+    Sint64 timeout_ns = abs_ns - SDLOP_MonotonicNowNS();
+    return SDLOP_CondWait(cond, mutex, timeout_ns);
+}
+#define SDLOP_COND_WAIT_UNTIL(c, m, ts) SDLOP_CondWaitUntil((c), (m), (ts))
 
 #define SDLOP_YIELD() ((void)0)
 
@@ -275,7 +620,7 @@ typedef pthread_cond_t SDLOP_COND_T;
 
 /* --- semaphore --------------------------------------------------- */
 
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB) && !defined(SDLOP_WEB_THREADS)
 /* A wasm module runs one thread, so a semaphore is a counter: SDL_SignalSemaphore
  * always succeeds, and a wait that would have to block runs off the end of the
  * world (nothing else can post while the caller is inside) - it reports the
@@ -341,6 +686,113 @@ static inline Uint32 SDLOP_SemValue(SDLOP_SEM_T *sem)
 #define SDLOP_SEM_POST(s)     SDLOP_SemPost(s)
 #define SDLOP_SEM_TRYWAIT(s)  SDLOP_SemTryWait(s)
 #define SDLOP_SEM_WAIT(s)     SDLOP_SemWait(s)
+
+#elif defined(SDLOP_WEB_THREADS)
+/* A counting semaphore over the threaded mutex + condvar above (the Apple
+ * shape: mutex + cond + counter), because it uses only SDLop's own primitives
+ * and needs no kernel object. A wait that cannot block on this stack reports
+ * failure the way the threadless web semaphore reports its timeout - it never
+ * spins and never claims to have waited. */
+typedef struct SDLOP_SEM_T
+{
+    SDLOP_MUTEX_T mutex;
+    SDLOP_COND_T cond;
+    Uint32 value;
+} SDLOP_SEM_T;
+
+#define SDLOP_SEM_CLOCK CLOCK_MONOTONIC
+
+static inline bool SDLOP_SemInit(SDLOP_SEM_T *sem, Uint32 initial_value)
+{
+    SDLOP_MutexInit(&sem->mutex);
+    SDLOP_CondInit(&sem->cond);
+    sem->value = initial_value;
+    return true;
+}
+
+static inline void SDLOP_SemDestroy(SDLOP_SEM_T *sem)
+{
+    SDLOP_MutexInit(&sem->mutex);
+    SDLOP_CondInit(&sem->cond);
+    sem->value = 0;
+}
+
+static inline bool SDLOP_SemPost(SDLOP_SEM_T *sem)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    if (sem->value != 0xFFFFFFFFu) {
+        ++sem->value;
+    }
+    SDLOP_CondBroadcast(&sem->cond);
+    SDLOP_MutexUnlock(&sem->mutex);
+    return true;
+}
+
+static inline bool SDLOP_SemTryWait(SDLOP_SEM_T *sem)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    bool got = false;
+    if (sem->value > 0) {
+        --sem->value;
+        got = true;
+    }
+    SDLOP_MutexUnlock(&sem->mutex);
+    return got;
+}
+
+static inline bool SDLOP_SemWait(SDLOP_SEM_T *sem)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    while (sem->value == 0) {
+        if (SDLOP_CondWait(&sem->cond, &sem->mutex, -1) != 0) {
+            /* an infinite wait only fails when the stack cannot block */
+            SDLOP_MutexUnlock(&sem->mutex);
+            return false;
+        }
+    }
+    --sem->value;
+    SDLOP_MutexUnlock(&sem->mutex);
+    return true;
+}
+
+static inline bool SDLOP_SemWaitUntil(SDLOP_SEM_T *sem, const struct timespec *deadline)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    while (sem->value == 0) {
+        if (SDLOP_CondWaitUntil(&sem->cond, &sem->mutex, deadline) != 0) {
+            SDLOP_MutexUnlock(&sem->mutex);
+            return false;
+        }
+    }
+    --sem->value;
+    SDLOP_MutexUnlock(&sem->mutex);
+    return true;
+}
+
+static inline Uint32 SDLOP_SemValue(SDLOP_SEM_T *sem)
+{
+    Uint32 value;
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return 0;
+    }
+    value = sem->value;
+    SDLOP_MutexUnlock(&sem->mutex);
+    return value;
+}
+
+#define SDLOP_SEM_INIT(s, v)   SDLOP_SemInit((s), (Uint32)(v))
+#define SDLOP_SEM_DESTROY(s)   SDLOP_SemDestroy(s)
+#define SDLOP_SEM_POST(s)      SDLOP_SemPost(s)
+#define SDLOP_SEM_TRYWAIT(s)   SDLOP_SemTryWait(s)
+#define SDLOP_SEM_WAIT(s)      SDLOP_SemWait(s)
 
 #elif defined(__APPLE__)
 /* macOS deprecates sem_init()/sem_destroy() and returns ENOSYS for
@@ -725,6 +1177,14 @@ Sint64 SDLOP_MonotonicNowNS(void);
 /* Fix the SDL tick origin on the main thread before timers/input workers can
  * push timestamped events from their own threads. */
 void SDLOP_InitTicks(void);
+
+#if defined(SDLOP_WEB_THREADS)
+/* True only on the instance the host bootstrapped as the main one
+ * (sdlop_web_thread_init sets it); false on every worker instance
+ * (sdlop_web_thread_start sets it). Guards the DOM/GL host imports, which do
+ * not exist in a worker. */
+bool SDLOP_WebOnMainThread(void);
+#endif
 
 /* Split a monotonic deadline into a struct timespec (the absolute-deadline
  * form the condition/semaphore waits take). */
