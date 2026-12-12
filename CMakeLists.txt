@@ -236,6 +236,13 @@ endif()
 if(SDLOP_WEB_BUILD)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+  # Opt-in threaded web variant (docs/web-threads-design.md): a second library
+  # and separate test artifacts, so the default web build stays threadless
+  # with zero pthread references and SDL_CreateThread keeps failing clearly.
+  # Only honoured in this branch; ignored elsewhere.
+  option(SDLOP_WEB_THREADS
+         "Build the threaded web variant (workers on wasm shared memory)" OFF)
+
   set(SDLOP_WEB_GENERATED ${CMAKE_CURRENT_BINARY_DIR}/generated)
   add_custom_command(
     OUTPUT ${SDLOP_WEB_GENERATED}/webgl_glue.h
@@ -339,6 +346,37 @@ if(SDLOP_WEB_BUILD)
   target_compile_definitions(sdlop PUBLIC SDLOP_WEB=1 SDLop_VIDEO_WEB=1)
   target_link_libraries(sdlop PUBLIC m)
 
+  # The threaded variant: the same sources compiled with SDLOP_WEB_THREADS=1
+  # plus atomics/bulk-memory codegen. A separate target with a separate
+  # artifact name (libsdlop_threads.a), so nothing in the default build can
+  # pick it up. Shared-memory *link* flags belong to the executables that
+  # link this library - a static library is never linked itself.
+  if(SDLOP_WEB_THREADS)
+    add_library(sdlop_threads STATIC ${SDLop_WEB_SOURCES})
+    add_dependencies(sdlop_threads sdlop_webgl_glue sdlop_webgpu_codegen)
+    target_include_directories(sdlop_threads PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+    target_include_directories(sdlop_threads PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_definitions(sdlop_threads PUBLIC
+      SDLOP_WEB=1 SDLop_VIDEO_WEB=1 SDLOP_WEB_THREADS=1)
+    target_compile_options(sdlop_threads PRIVATE -pthread -matomics -mbulk-memory)
+    target_link_libraries(sdlop_threads PUBLIC m)
+    sdlop_enable_lto(sdlop_threads)
+
+    # The interposed allocator as a DIRECT object, linked into every threaded
+    # executable: an archive member would lose the malloc symbol to wasi's
+    # libc before the linker ever looked at it (Phase 0 interposition was
+    # proven with a direct object), and without the interposition malloc
+    # returns NULL once memory is pre-grown for the stack bands (see
+    # src/internal/sdlop_web_alloc.c).
+    add_library(sdlop_web_alloc OBJECT src/internal/sdlop_web_alloc.c)
+    target_include_directories(sdlop_web_alloc PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include src ${SDLOP_WEB_GENERATED})
+    target_compile_definitions(sdlop_web_alloc PRIVATE
+      SDLOP_WEB=1 SDLop_VIDEO_WEB=1 SDLOP_WEB_THREADS=1)
+    target_compile_options(sdlop_web_alloc PRIVATE -pthread -matomics -mbulk-memory)
+  endif()
+
   # The browser runtime: web/*.mjs plus the generated WebGL glue, so a module
   # in this build tree can be loaded with ./web/sdlop.mjs. Copied per file so
   # that editing the runtime only re-copies what changed (a `file(COPY)` would
@@ -379,6 +417,22 @@ if(SDLOP_WEB_BUILD)
   if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
     list(APPEND SDLOP_WEB_LINK_OPTIONS -Wl,--strip-debug)
   endif()
+  # Threaded link line (flags verified in docs/web-threads-feasibility.md):
+  # shared imported memory with a maximum (without --max-memory a shared
+  # memory gets max == min and can never grow), and the three globals the
+  # per-instance bootstrap protocol needs (__stack_pointer and __tls_base are
+  # set per worker by web/sdlop_thread_worker.mjs; __tls_size sizes the TLS
+  # image snapshot).
+  # The CPU-feature flags are needed at link time too, not only when
+  # compiling: "shared memory requires atomics and bulk_memory CPU features"
+  # comes from the linker (Phase 0 link line has them in one zig cc call).
+  set(SDLOP_WEB_THREAD_LINK_OPTIONS
+      ${SDLOP_WEB_LINK_OPTIONS}
+      -pthread -matomics -mbulk-memory
+      -Wl,--shared-memory -Wl,--import-memory -Wl,--export-memory
+      -Wl,--max-memory=268435456
+      -Wl,--export=__stack_pointer -Wl,--export=__tls_base -Wl,--export=__tls_size
+      -Wl,--export=__heap_base)
 
   if(SDLop_BUILD_TESTS)
     enable_testing()
@@ -635,6 +689,22 @@ exec env CTEST_PARALLEL_LEVEL=${SDLOP_TEST_JOBS} \"${SDLOP_REAL_CTEST}\" \"\$@\"
     add_test(NAME test_web_no_pthread
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/check_no_pthread.mjs .)
+    # The default (threadless) build must still refuse SDL_CreateThread with
+    # the documented error: the threaded variant is a different library with
+    # different artifacts, and this is the threadless contract it must not
+    # silently break. run_node_test.mjs loads it like any other module.
+    add_executable(test_web_no_threads tests/test_web_no_threads.c)
+    set_target_properties(test_web_no_threads PROPERTIES SUFFIX ".wasm")
+    target_link_libraries(test_web_no_threads PRIVATE ${SDLOP_TEST_LIB})
+    target_include_directories(test_web_no_threads PRIVATE src ${SDLOP_WEB_GENERATED})
+    target_compile_options(test_web_no_threads PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
+    # same entry-point export as test_ring: a pure C test with no video driver
+    target_link_options(test_web_no_threads PRIVATE
+                        ${SDLOP_WEB_LINK_OPTIONS} -Wl,--export=__main_void)
+    add_test(NAME test_web_no_threads
+             COMMAND ${SDLOP_NODE_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_node_test.mjs
+                     test_web_no_threads.wasm)
     # Policies that protect the page rather than the module: sdlop_host_eval()
     # is opt-in, SDL_OpenURL() only opens http(s), and the iOS motion-permission
     # state machine does not cache a request that was refused for want of a
@@ -716,12 +786,56 @@ exec env CTEST_PARALLEL_LEVEL=${SDLOP_TEST_JOBS} \"${SDLOP_REAL_CTEST}\" \"\$@\"
              COMMAND ${SDLOP_NODE_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
                      --module test_web_block.wasm --alive 2 --finish --timeout 60)
+    # ---- threaded web tests (only with -DSDLOP_WEB_THREADS=ON) ----
+    # Separate artifacts (test_threads_web.wasm) linked against sdlop_threads
+    # with the shared-memory link line; the C assertions are a subset of
+    # tests/test_threads.c that Phase 0 actually proved on wasm (see
+    # docs/web-threads-feasibility.md for what is and is not measured).
+    if(SDLOP_WEB_THREADS)
+      add_executable(test_threads_web tests/test_threads_web.c)
+      set_target_properties(test_threads_web PROPERTIES SUFFIX ".wasm")
+      target_link_libraries(test_threads_web PRIVATE sdlop_threads sdlop_web_alloc)
+      target_include_directories(test_threads_web PRIVATE src ${SDLOP_WEB_GENERATED})
+      target_compile_options(test_threads_web PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
+      target_link_options(test_threads_web PRIVATE ${SDLOP_WEB_THREAD_LINK_OPTIONS})
+      # node: no headers needed, same C assertions (run_node_test loads the
+      # bytes, so the threaded path in loadSDLop runs exactly as in a browser)
+      add_test(NAME test_threads_web
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_node_test.mjs
+                       test_threads_web.wasm)
+      # the mechanism itself, without a browser: the module imports
+      # env.memory (shared), imports sdlop_host_thread_spawn, and carries the
+      # atomics target feature - and the default test_web.wasm does none of
+      # that, so a "threaded" artifact that is secretly threadless fails here.
+      add_test(NAME test_threaded_module
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/check_threaded_module.mjs .)
+      # browser, on a cross-origin isolated page (--threads adds the COEP
+      # header; COOP is already sent): the same C assertions plus main-thread
+      # joins through JSPI
+      add_test(NAME test_threads_web_browser
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                       --module test_threads_web.wasm --threads --timeout 120)
+      # the same threaded module on a page WITHOUT isolation headers must be
+      # refused with a readable error (loadSDLop throws before instantiation)
+      add_test(NAME test_threads_web_no_isolation_browser
+               COMMAND ${SDLOP_NODE_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/run_browser_test.mjs .
+                       --module test_threads_web.wasm --no-isolation
+                       --expect-error "cross-origin isolated" --timeout 60)
+    endif()
     set(SDLOP_BROWSER_TESTS
         test_web_browser test_web_frames_browser test_web_gl_browser
         test_web_rate_browser test_web_dom_sleep_browser
         test_web_block_browser test_web_webgpu_compute_browser
         test_web_webgpu_remap_browser test_web_webgpu_depth_browser
         test_web_webgpu_aspects_browser test_web_webgpu_surface_browser)
+    if(SDLOP_WEB_THREADS)
+      list(APPEND SDLOP_BROWSER_TESTS
+           test_threads_web_browser test_threads_web_no_isolation_browser)
+    endif()
     set_tests_properties(${SDLOP_BROWSER_TESTS} PROPERTIES TIMEOUT 180)
     # Each of these owns a Chromium with a software Vulkan adapter, so each one
     # claims a single slot: ctest then runs min(-j, slots) of them and never

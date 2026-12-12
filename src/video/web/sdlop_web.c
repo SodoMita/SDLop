@@ -726,6 +726,14 @@ void SDLOP_WebOnResize(int win, int width, int height)
 static bool web_Init(SDLop_VideoDevice *device)
 {
     (void)device;
+#if defined(SDLOP_WEB_THREADS)
+    /* The page's DOM belongs to the main instance; a worker has no document
+     * (and the host imports are safe stubs there). Fail with a named error
+     * instead of letting a stub answer for the driver. */
+    if (!SDLOP_WebOnMainThread()) {
+        return SDL_SetError("SDL_Init(SDL_INIT_VIDEO) cannot be called from a worker thread");
+    }
+#endif
     /* the DOM reports the modifier mask (including the lock keys) with every
      * key event, so it decides the locks - see SDLOP_WebOnKey() */
     sdlop.locks_from_driver = true;
@@ -776,6 +784,11 @@ static void web_Quit(SDLop_VideoDevice *device)
 static bool web_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
+#if defined(SDLOP_WEB_THREADS)
+    if (!SDLOP_WebOnMainThread()) {
+        return SDL_SetError("SDL_CreateWindow cannot be called from a worker thread");
+    }
+#endif
     WebWindowData *d = (WebWindowData *)calloc(1, sizeof(*d));
     if (!d) {
         return SDL_OutOfMemory();
@@ -981,6 +994,16 @@ static void web_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 {
     (void)device;
     (void)timeout_ms;
+#if defined(SDLOP_WEB_THREADS)
+    /* Nothing to pump in a worker: the page's frame loop is the main
+     * instance's, and it merges the events workers push through
+     * SDL_PushEvent's side queue on every pump (see SDL_events.c). Say so
+     * rather than pretending the call did something. */
+    if (!SDLOP_WebOnMainThread()) {
+        SDL_SetError("SDL_PumpEvents cannot be called from a worker thread");
+        return;
+    }
+#endif
     /* DOM listeners push events directly from the browser event loop */
 }
 
@@ -1174,6 +1197,12 @@ static void web_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *
 static void *web_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
+#if defined(SDLOP_WEB_THREADS)
+    if (!SDLOP_WebOnMainThread()) {
+        SDL_SetError("SDL_GL_CreateContext cannot be called from a worker thread");
+        return NULL;
+    }
+#endif
     WebWindowData *d = (WebWindowData *)window->driverdata;
     if (!d) {
         SDL_SetError("No window data");

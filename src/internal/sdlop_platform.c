@@ -329,3 +329,344 @@ void SDLOP_SleepUntilNS(Sint64 abs_ns)
 }
 
 #endif /* _WIN32 */
+
+#if defined(SDLOP_WEB_THREADS)
+/* ------------------------------------------------------------------ */
+/* Web-threaded primitives (SDLOP_WEB_THREADS): the bodies behind the   */
+/* declarations in sdlop_platform.h. One copy, compiled once, instead   */
+/* of an inline copy in every translation unit that includes the        */
+/* header.                                                             */
+/* ------------------------------------------------------------------ */
+
+extern int sdlop_host_futex_wait(int addr, int expected, double timeout_ns)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_futex_wait")));
+extern int sdlop_host_futex_wake(int addr, int n)
+    __attribute__((import_module("sdlop_web"), import_name("sdlop_host_futex_wake")));
+
+int SDLOP_FutexWait(const volatile int *addr, int expected, Sint64 timeout_ns)
+{
+    return sdlop_host_futex_wait((int)(intptr_t)(const int *)addr, expected, (double)timeout_ns);
+}
+
+int SDLOP_FutexWake(volatile int *addr, int n)
+{
+    return sdlop_host_futex_wake((int)(intptr_t)addr, n);
+}
+
+/* --- mutex ------------------------------------------------------- */
+
+bool SDLOP_MutexInit(SDLOP_MUTEX_T *mutex)
+{
+    atomic_store(&mutex->owner, 0);
+    mutex->count = 0;
+    return true;
+}
+
+bool SDLOP_MutexLock(SDLOP_MUTEX_T *mutex)
+{
+    const int self = (int)SDL_GetCurrentThreadID();
+    for (;;) {
+        const int owner = atomic_load(&mutex->owner);
+        if (owner == 0) {
+            int expect = 0;
+            if (atomic_compare_exchange_weak(&mutex->owner, &expect, self)) {
+                mutex->count = 1;
+                return true;
+            }
+        } else if (owner == self) {
+            ++mutex->count;
+            return true;
+        } else {
+            const int r = SDLOP_FutexWait((const volatile int *)&mutex->owner, owner, -1);
+            if (r < 0) {
+                SDL_SetError("SDL_LockMutex would block on a stack that cannot wait");
+                return false;
+            }
+        }
+    }
+}
+
+bool SDLOP_MutexUnlock(SDLOP_MUTEX_T *mutex)
+{
+    const int self = (int)SDL_GetCurrentThreadID();
+    if (atomic_load(&mutex->owner) != self) {
+        return false; /* not the owner: same answer as pthread_mutex_unlock */
+    }
+    if (--mutex->count == 0) {
+        atomic_store(&mutex->owner, 0);
+        SDLOP_FutexWake((volatile int *)&mutex->owner, -1);
+    }
+    return true;
+}
+
+bool SDLOP_MutexTryLock(SDLOP_MUTEX_T *mutex)
+{
+    const int self = (int)SDL_GetCurrentThreadID();
+    const int owner = atomic_load(&mutex->owner);
+    if (owner == self) {
+        ++mutex->count;
+        return true;
+    }
+    if (owner != 0) {
+        return false;
+    }
+    int expect = 0;
+    if (atomic_compare_exchange_strong(&mutex->owner, &expect, self)) {
+        mutex->count = 1;
+        return true;
+    }
+    return false;
+}
+
+/* --- once -------------------------------------------------------- */
+
+void SDLOP_OnceRun(SDLOP_ONCE_T *once, void (*fn)(void))
+{
+    int expect = 0;
+    if (atomic_compare_exchange_strong(once, &expect, 1)) {
+        fn();
+        atomic_store(once, 2);
+        SDLOP_FutexWake((volatile int *)once, -1);
+        return;
+    }
+    for (;;) {
+        const int state = atomic_load(once);
+        if (state == 2) {
+            return;
+        }
+        if (state == 0) {
+            /* another caller gave up or failed between our CAS and now */
+            expect = 0;
+            if (atomic_compare_exchange_strong(once, &expect, 1)) {
+                fn();
+                atomic_store(once, 2);
+                SDLOP_FutexWake((volatile int *)once, -1);
+                return;
+            }
+            continue;
+        }
+        const int r = SDLOP_FutexWait((const volatile int *)once, 1, -1);
+        if (r < 0) {
+            SDL_Delay(1);
+        }
+    }
+}
+
+/* --- rw lock ----------------------------------------------------- */
+
+bool SDLOP_RWlockInit(SDLOP_RWLOCK_T *rw)
+{
+    atomic_store(&rw->state, 0);
+    return true;
+}
+
+bool SDLOP_RWlockRead(SDLOP_RWLOCK_T *rw)
+{
+    for (;;) {
+        const int state = atomic_load(&rw->state);
+        if (state >= 0) {
+            int expect = state;
+            if (atomic_compare_exchange_weak(&rw->state, &expect, state + 1)) {
+                return true;
+            }
+        } else {
+            const int r = SDLOP_FutexWait((const volatile int *)&rw->state, state, -1);
+            if (r < 0) {
+                SDL_SetError("SDL_LockRWLock would block on a stack that cannot wait");
+                return false;
+            }
+        }
+    }
+}
+
+bool SDLOP_RWlockWrite(SDLOP_RWLOCK_T *rw)
+{
+    for (;;) {
+        const int state = atomic_load(&rw->state);
+        if (state == 0) {
+            int expect = 0;
+            if (atomic_compare_exchange_weak(&rw->state, &expect, -1)) {
+                return true;
+            }
+        } else {
+            const int r = SDLOP_FutexWait((const volatile int *)&rw->state, state, -1);
+            if (r < 0) {
+                SDL_SetError("SDL_LockRWLock would block on a stack that cannot wait");
+                return false;
+            }
+        }
+    }
+}
+
+bool SDLOP_RWlockReadTry(SDLOP_RWLOCK_T *rw)
+{
+    const int state = atomic_load(&rw->state);
+    if (state < 0) {
+        return false;
+    }
+    int expect = state;
+    return atomic_compare_exchange_strong(&rw->state, &expect, state + 1);
+}
+
+bool SDLOP_RWlockWriteTry(SDLOP_RWLOCK_T *rw)
+{
+    int expect = 0;
+    return atomic_compare_exchange_strong(&rw->state, &expect, -1);
+}
+
+void SDLOP_RWlockReadUnlock(SDLOP_RWLOCK_T *rw)
+{
+    if (atomic_fetch_sub(&rw->state, 1) == 1) {
+        SDLOP_FutexWake((volatile int *)&rw->state, -1);
+    }
+}
+
+void SDLOP_RWlockWriteUnlock(SDLOP_RWLOCK_T *rw)
+{
+    atomic_store(&rw->state, 0);
+    SDLOP_FutexWake((volatile int *)&rw->state, -1);
+}
+
+/* The generic unlock: whichever side the caller holds. A reader's own count
+ * keeps state > 0 until it unlocks, and a writer is the only one who can see
+ * -1, so the classification cannot be stolen. */
+void SDLOP_RWlockUnlockAny(SDLOP_RWLOCK_T *rw)
+{
+    const int state = atomic_load(&rw->state);
+    if (state == -1) {
+        SDLOP_RWlockWriteUnlock(rw);
+    } else if (state > 0) {
+        SDLOP_RWlockReadUnlock(rw);
+    }
+}
+
+/* --- condition variable ------------------------------------------ */
+
+void SDLOP_CondInit(SDLOP_COND_T *cond)
+{
+    atomic_store(&cond->seq, 0);
+}
+
+void SDLOP_CondSignal(SDLOP_COND_T *cond)
+{
+    atomic_fetch_add(&cond->seq, 1);
+    SDLOP_FutexWake((volatile int *)&cond->seq, 1);
+}
+
+void SDLOP_CondBroadcast(SDLOP_COND_T *cond)
+{
+    atomic_fetch_add(&cond->seq, 1);
+    SDLOP_FutexWake((volatile int *)&cond->seq, -1);
+}
+
+int SDLOP_CondWait(SDLOP_COND_T *cond, SDLOP_MUTEX_T *mutex, Sint64 timeout_ns)
+{
+    const int seq = atomic_load(&cond->seq);
+    SDLOP_MutexUnlock(mutex);
+    const int r = SDLOP_FutexWait((const volatile int *)&cond->seq, seq, timeout_ns);
+    SDLOP_MutexLock(mutex);
+    if (r < 0) {
+        SDL_SetError("SDL_WaitCondition would block on a stack that cannot wait");
+        return ETIMEDOUT;
+    }
+    if (r == 1) {
+        return ETIMEDOUT;
+    }
+    return 0;
+}
+
+int SDLOP_CondWaitUntil(SDLOP_COND_T *cond, SDLOP_MUTEX_T *mutex, const struct timespec *ts)
+{
+    Sint64 abs_ns = (Sint64)ts->tv_sec * 1000000000ll + (Sint64)ts->tv_nsec;
+    Sint64 timeout_ns = abs_ns - SDLOP_MonotonicNowNS();
+    return SDLOP_CondWait(cond, mutex, timeout_ns);
+}
+
+/* --- counting semaphore ------------------------------------------ */
+
+bool SDLOP_SemInit(SDLOP_SEM_T *sem, Uint32 initial_value)
+{
+    SDLOP_MutexInit(&sem->mutex);
+    SDLOP_CondInit(&sem->cond);
+    sem->value = initial_value;
+    return true;
+}
+
+void SDLOP_SemDestroy(SDLOP_SEM_T *sem)
+{
+    SDLOP_MutexInit(&sem->mutex);
+    SDLOP_CondInit(&sem->cond);
+    sem->value = 0;
+}
+
+bool SDLOP_SemPost(SDLOP_SEM_T *sem)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    if (sem->value != 0xFFFFFFFFu) {
+        ++sem->value;
+    }
+    SDLOP_CondBroadcast(&sem->cond);
+    SDLOP_MutexUnlock(&sem->mutex);
+    return true;
+}
+
+bool SDLOP_SemTryWait(SDLOP_SEM_T *sem)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    bool got = false;
+    if (sem->value > 0) {
+        --sem->value;
+        got = true;
+    }
+    SDLOP_MutexUnlock(&sem->mutex);
+    return got;
+}
+
+bool SDLOP_SemWait(SDLOP_SEM_T *sem)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    while (sem->value == 0) {
+        if (SDLOP_CondWait(&sem->cond, &sem->mutex, -1) != 0) {
+            /* an infinite wait only fails when the stack cannot block */
+            SDLOP_MutexUnlock(&sem->mutex);
+            return false;
+        }
+    }
+    --sem->value;
+    SDLOP_MutexUnlock(&sem->mutex);
+    return true;
+}
+
+bool SDLOP_SemWaitUntil(SDLOP_SEM_T *sem, const struct timespec *deadline)
+{
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return false;
+    }
+    while (sem->value == 0) {
+        if (SDLOP_CondWaitUntil(&sem->cond, &sem->mutex, deadline) != 0) {
+            SDLOP_MutexUnlock(&sem->mutex);
+            return false;
+        }
+    }
+    --sem->value;
+    SDLOP_MutexUnlock(&sem->mutex);
+    return true;
+}
+
+Uint32 SDLOP_SemValue(SDLOP_SEM_T *sem)
+{
+    Uint32 value;
+    if (!SDLOP_MutexLock(&sem->mutex)) {
+        return 0;
+    }
+    value = sem->value;
+    SDLOP_MutexUnlock(&sem->mutex);
+    return value;
+}
+#endif /* SDLOP_WEB_THREADS */

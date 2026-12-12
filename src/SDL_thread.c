@@ -541,6 +541,27 @@ static void tls_init(void)
 {
     tls_key = FlsAlloc(tls_thread_exit);
 }
+#elif defined(SDLOP_WEB_THREADS)
+/* Thread-local storage via _Thread_local: every wasm instance has its own
+ * globals, and the bootstrap (sdlop_web_thread_init on the main instance,
+ * sdlop_web_thread_start on a worker) points __tls_base at a host-allocated
+ * region for that instance. The table lives in that region, so a worker and
+ * the main thread never share it. Keys are ints shared by all instances
+ * (SDL_TLSID is global by contract); the per-key data is per instance. */
+typedef int sdlop_tls_key;
+static _Thread_local void *tls_slot;
+static void tls_ensure_init(void)
+{
+}
+static void *tls_get(void)
+{
+    return tls_slot;
+}
+static int tls_set(void *value)
+{
+    tls_slot = value;
+    return 0;
+}
 #elif defined(SDLOP_WEB)
 /* One thread, so thread-local storage is a single slot. This also keeps
  * pthread_key_create()/pthread_once() out of the link, exactly like the
@@ -598,6 +619,25 @@ static int tls_set(void *value)
 #endif
 }
 #endif /* !SDLOP_WEB */
+
+#if defined(SDLOP_WEB_THREADS)
+/* Which instance is running: the host assigns the id (1 = main, assigned by
+ * sdlop_web_thread_init at load time; >= 2 = workers, assigned by
+ * sdlop_host_thread_spawn before the worker exists), and it is thread-local
+ * because every wasm instance has its own globals. */
+static _Thread_local int web_thread_id;
+static _Thread_local int web_thread_is_main;
+
+SDL_ThreadID SDLOP_WebCurrentThreadID(void)
+{
+    return web_thread_id ? (SDL_ThreadID)web_thread_id : (SDL_ThreadID)1;
+}
+
+bool SDLOP_WebOnMainThread(void)
+{
+    return web_thread_is_main != 0;
+}
+#endif /* SDLOP_WEB_THREADS */
 
 static void tls_run_destructors(TLSData *storage)
 {
@@ -880,6 +920,9 @@ SDL_ThreadID SDL_GetCurrentThreadID(void)
 {
 #ifdef _WIN32
     return (SDL_ThreadID)GetCurrentThreadId();
+#elif defined(SDLOP_WEB_THREADS)
+    /* the host-assigned id of this instance (1 = main, >= 2 = a worker) */
+    return SDLOP_WebCurrentThreadID();
 #elif defined(SDLOP_WEB)
     /* one thread, one id (SDL3 says the value is opaque, only != is defined) */
     return (SDL_ThreadID)1;
@@ -937,6 +980,13 @@ static void set_current_thread_name(const char *name)
     (void)name;
 #endif
 }
+#elif defined(SDLOP_WEB_THREADS)
+/* nothing to set: a worker has no debugger-facing thread name, and the
+ * pthread_setname_np of the branch above does not exist here */
+static void set_current_thread_name(const char *name)
+{
+    (void)name;
+}
 #elif defined(_WIN32)
 /* The CRT's _beginthreadex, as passed in by <SDL3/SDL_thread.h>. SDL3 keeps
  * this typedef private to its Windows thread code; so does this file. */
@@ -945,7 +995,9 @@ typedef uintptr_t (__cdecl * SDLop_BeginThreadEx)(void *security, unsigned stack
                                                   void *arglist, unsigned initflag, unsigned *threadaddr);
 #endif
 
-#if !defined(SDLOP_WEB) /* only pthread_create() ever starts it */
+#if !defined(SDLOP_WEB) || defined(SDLOP_WEB_THREADS)
+/* pthread_create() starts it on POSIX, and so does sdlop_web_thread_start()
+ * on a threaded web build (the same body, driven by the host's worker). */
 static
 #ifdef _WIN32
 unsigned __stdcall
@@ -958,7 +1010,9 @@ run_thread(void *arg)
 
 #ifndef _WIN32
     set_current_thread_name(thread->name);
-    /* SDL3: SDL threads don't receive asynchronous signals */
+#if !defined(SDLOP_WEB)
+    /* SDL3: SDL threads don't receive asynchronous signals. wasi has no
+     * signals at all, so a web instance skips this whole block. */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGHUP);
@@ -978,6 +1032,7 @@ run_thread(void *arg)
      * this only ever affected a thread's own response to being canceled. */
     pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
 #endif
+#endif /* !SDLOP_WEB */
 #else
     /* Windows has no signal mask to inherit; SDL3 sets the thread
      * description so debuggers and the debugger's thread list show it. */
@@ -990,7 +1045,12 @@ run_thread(void *arg)
 #endif
 
     thread->threadid = SDL_GetCurrentThreadID();
-    SDL_SignalSemaphore(thread->started);
+    if (thread->started) {
+        /* NULL on a threaded web build: the host assigned the id before the
+         * worker existed, so there is nothing to wait for (and signalling
+         * NULL would only set a stray SDL error) */
+        SDL_SignalSemaphore(thread->started);
+    }
 
     int status = thread->userfunc(thread->userdata);
     thread->status = status;
@@ -1008,6 +1068,15 @@ run_thread(void *arg)
             thread = NULL;
         }
     }
+#if defined(SDLOP_WEB_THREADS)
+    /* A joiner may be sleeping on the state word; an atomic store alone does
+     * not wake anybody (Phase 0: memory.atomic.wait needs a notify). thread
+     * is NULL only when the child just freed itself as detached, and then
+     * nobody is joining it. */
+    if (thread) {
+        SDLOP_FutexWake(&thread->state.value, -1);
+    }
+#endif
 #ifdef _WIN32
     /* _beginthreadex wants an unsigned return; _endthreadex finishes the CRT's
      * per-thread bookkeeping the same way a normal return does. It must be the
@@ -1022,15 +1091,100 @@ run_thread(void *arg)
 #endif
 }
 
-#endif /* !SDLOP_WEB */
+#if defined(SDLOP_WEB_THREADS)
+/* The bootstrap exports of a threaded build: the host calls
+ * sdlop_web_thread_init(1) on the main instance right after instantiation
+ * (before _initialize), and the worker script
+ * (web/sdlop_thread_worker.mjs) calls sdlop_web_thread_start(tid, start_arg)
+ * after setting that instance's __stack_pointer/__tls_base and TLS image.
+ * start_arg is the SDL_Thread* record, handed over as an i32 because wasm
+ * pointers are 32-bit. */
+__attribute__((export_name("sdlop_web_thread_init")))
+void sdlop_web_thread_init(int tid)
+{
+    web_thread_id = tid;
+    web_thread_is_main = 1;
+}
+
+__attribute__((export_name("sdlop_web_thread_start")))
+void sdlop_web_thread_start(int tid, int start_arg)
+{
+    SDL_Thread *thread = (SDL_Thread *)(intptr_t)start_arg;
+    web_thread_id = tid;
+    web_thread_is_main = 0;
+    run_thread(thread);
+}
+
+/* A worker that dies before run_thread() reaches its completion CAS never
+ * wakes SDL_WaitThread, and the main thread would wait forever (the original
+ * browser hang: a worker startup error left the join futex blocked). The host
+ * calls this from its worker error handlers.
+ *
+ * expected_tid is a guard against a LATE message: by the time it arrives the
+ * join may already be complete, the record freed, and its address reused by
+ * the next SDL_CreateThread - a bare CAS would then complete somebody else's
+ * thread. A freed record has magic 0, a reused one has a different threadid,
+ * so both cases stop here; the CAS covers the rest (idempotent for the
+ * already-complete case, and it refuses a detached record). */
+__attribute__((export_name("sdlop_web_thread_spawn_failed")))
+void sdlop_web_thread_spawn_failed(int start_arg, int expected_tid)
+{
+    SDL_Thread *thread = (SDL_Thread *)(intptr_t)start_arg;
+    if (thread && thread->magic == SDLOP_THREAD_MAGIC &&
+        thread->threadid == (SDL_ThreadID)expected_tid &&
+        SDL_CompareAndSwapAtomicInt(&thread->state, SDL_THREAD_ALIVE,
+                                    SDL_THREAD_COMPLETE)) {
+        SDLOP_FutexWake(&thread->state.value, -1);
+    }
+}
+
+/* Node's main thread waits in a synchronous Atomics.wait (no JSPI there), so
+ * it cannot run a message handler while a failed worker's message sits in the
+ * queue - the worker itself has to complete the join. These numbers let
+ * web/sdlop_thread_worker.mjs do the same atomic transition that
+ * run_thread's completion does, without the worker instantiating the module
+ * (instantiation may be exactly what failed): the state word's offset, and
+ * the ALIVE/COMPLETE values for a compare-exchange (unconditional store
+ * would clobber a record that was detached in the meantime). */
+__attribute__((export_name("sdlop_web_thread_join_state_offset")))
+int sdlop_web_thread_join_state_offset(void)
+{
+    return (int)offsetof(SDL_Thread, state);
+}
+
+__attribute__((export_name("sdlop_web_thread_join_alive_value")))
+int sdlop_web_thread_join_alive_value(void)
+{
+    return (int)SDL_THREAD_ALIVE;
+}
+
+__attribute__((export_name("sdlop_web_thread_join_complete_value")))
+int sdlop_web_thread_join_complete_value(void)
+{
+    return (int)SDL_THREAD_COMPLETE;
+}
+#endif /* SDLOP_WEB_THREADS */
+
+#endif /* !SDLOP_WEB || SDLOP_WEB_THREADS */
 
 SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_FunctionPointer pfnBeginThread,
                                                   SDL_FunctionPointer pfnEndThread)
 {
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB_THREADS)
+    /* The host import spawns a worker on the page's main thread only; a worker
+     * calling this would need to nest workers, which is not in scope (see
+     * docs/web-threads-design.md). Reject it with a named error rather than
+     * reaching the import. */
+    if (!SDLOP_WebOnMainThread()) {
+        SDL_SetError("SDL_CreateThread cannot be called from a worker thread");
+        return NULL;
+    }
+#endif
+#if defined(SDLOP_WEB) && !defined(SDLOP_WEB_THREADS)
     /* A wasm module runs on the host's single thread; there is no worker to run
      * this function on, so report it the way stock SDL does on a platform
-     * without threads instead of pretending. */
+     * without threads instead of pretending. A build with SDLOP_WEB_THREADS
+     * falls through and creates a real worker below. */
     (void)pfnBeginThread;
     (void)pfnEndThread;
     SDL_SetError("SDL threads are not supported on the web");
@@ -1088,6 +1242,13 @@ SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_Fu
 #else
     (void)pfnEndThread;
 #endif
+#if defined(SDLOP_WEB_THREADS)
+    /* The host assigns the thread id synchronously (sdlop_host_thread_spawn
+     * returns it), so the creator holds the id from here on without blocking:
+     * no started-handshake semaphore exists, and run_thread skips its signal
+     * (thread->started stays NULL). */
+    thread->started = NULL;
+#else
     thread->started = SDL_CreateSemaphore(0);
     if (!thread->started) {
         free_thread(thread);
@@ -1095,6 +1256,7 @@ SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_Fu
     }
 
     SDL_Semaphore *started = thread->started;
+#endif
 #ifdef _WIN32
     if (thread->pfnBeginThread) {
         /* Run in the caller's CRT, which also ends it (see run_thread). */
@@ -1113,6 +1275,19 @@ SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_Fu
         return NULL;
     }
     ResumeThread(thread->handle);
+#elif defined(SDLOP_WEB_THREADS)
+    {
+        /* start_arg is the SDL_Thread* record (an i32 on wasm32). The host
+         * creates the worker and returns its id (> 0) or a negative code; it
+         * never blocks, so this works without JSPI on the main thread. */
+        const int tid = sdlop_host_thread_spawn((int)(intptr_t)thread);
+        if (tid <= 0) {
+            free_thread(thread);
+            SDL_SetError("SDL_CreateThread: the host could not start a worker (code %d)", tid);
+            return NULL;
+        }
+        thread->threadid = (SDL_ThreadID)tid;
+    }
 #elif !defined(SDLOP_WEB)
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1129,9 +1304,11 @@ SDL_Thread *SDL_CreateThreadWithPropertiesRuntime(SDL_PropertiesID props, SDL_Fu
     }
     pthread_attr_destroy(&attr);
 #endif
+#if !defined(SDLOP_WEB_THREADS)
     SDL_WaitSemaphore(started); /* threadid valid from here on */
     thread->started = NULL;
     SDL_DestroySemaphore(started);
+#endif
     return thread;
 }
 
@@ -1181,6 +1358,26 @@ void SDL_WaitThread(SDL_Thread *thread, int *status)
 #ifdef _WIN32
     WaitForSingleObject(thread->handle, INFINITE);
     CloseHandle(thread->handle);
+#elif defined(SDLOP_WEB_THREADS)
+    /* Wait for the child to store COMPLETE. The child wakes this futex after
+     * the store (an atomic store alone notifies nobody). If the stack we are
+     * on cannot block - the browser main thread without JSPI - report the
+     * failure instead of spinning, and leave the thread registered so a later
+     * SDL_WaitThread on a suspendable stack can still collect it. */
+    for (;;) {
+        const int state = SDL_GetAtomicInt(&thread->state);
+        if (state != SDL_THREAD_ALIVE) {
+            break;
+        }
+        const int r = SDLOP_FutexWait((const volatile int *)&thread->state.value, state, -1);
+        if (r < 0) {
+            SDL_SetError("SDL_WaitThread would block on a stack that cannot wait");
+            if (status) {
+                *status = -1;
+            }
+            return;
+        }
+    }
 #elif !defined(SDLOP_WEB)
     pthread_join(thread->handle, NULL);
 #endif
