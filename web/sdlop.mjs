@@ -426,7 +426,10 @@ class Memory {
 
     refresh() {
         const buffer = this.getMemory().buffer;
-        if (buffer !== this._buffer) {
+        /* A shared buffer keeps its identity when the memory grows (only its
+         * byteLength changes), so identity alone is not enough on a threaded
+         * build: a view made before the growth would silently stay short. */
+        if (buffer !== this._buffer || this._u8.length !== buffer.byteLength) {
             this._buffer = buffer;
             this._u8 = new Uint8Array(buffer);
         }
@@ -551,7 +554,19 @@ class Memory {
         while (end < limit && mem[end] !== 0) {
             end++;
         }
-        return this.decoder.decode(mem.subarray(start, end));
+        return this.decode(mem.subarray(start, end));
+    }
+
+    /* TextDecoder.decode() refuses views backed by a SharedArrayBuffer
+     * ("The provided ArrayBufferView value must not be shared") - and the
+     * threaded build's memory IS one. Copy first; the threadless build never
+     * takes the branch. */
+    decode(bytes) {
+        if (typeof SharedArrayBuffer !== "undefined" &&
+            bytes.buffer instanceof SharedArrayBuffer) {
+            return this.decoder.decode(new Uint8Array(bytes));
+        }
+        return this.decoder.decode(bytes);
     }
 
     u64(ptr, value) {
@@ -648,6 +663,27 @@ export class SDLopHost {
         this.promisingExports = new Map();
         this.framePending = false;
         this.frameAgain = false;
+
+        /* threads (opt-in, -DSDLOP_WEB_THREADS=ON): a module that imports
+         * sdlop_host_thread_spawn is threaded. The host then imports memory,
+         * snapshots TLS right after instantiation, assigns ids, and spawns
+         * workers through web/sdlop_thread_worker.mjs. Design and measured
+         * limits: docs/web-threads-design.md, docs/web-threads-feasibility.md. */
+        this.threaded = false;
+        this.sharedMemory = null;   /* the one WebAssembly.Memory, imported by
+                                     * main and every worker */
+        this.wasmBytes = null;      /* set by loadSDLop: what workers compile */
+        this.moduleMaxBytes = 0;    /* memory ceiling: stacks/TLS live at the
+                                     * top of linear memory */
+        this.tlsImage = null;       /* pristine snapshot of the TLS segment */
+        this.nextThreadId = 1;      /* 1 = this instance; workers get 2, 3, ... */
+        this.nodeWorkerThreads = null; /* preload of node:worker_threads */
+        this._futexView = null;
+        /* Node's main thread may block in Atomics.wait; a browser page may
+         * not (Phase 0). The worker script never constructs an SDLopHost. */
+        this.nodeRuntime = typeof process === "object" && process !== null &&
+            typeof process.versions === "object" && process.versions !== null &&
+            !!process.versions.node && typeof window === "undefined";
 
         this._onExit = null;
         this._onLog = null;
@@ -903,7 +939,7 @@ export class SDLopHost {
             fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
                 let written = 0;
                 for (const [ptr, len] of iovs(iovsPtr, iovsLen)) {
-                    stdout(fd, host.memory.decoder.decode(host.memory.bytes(ptr, len)));
+                    stdout(fd, host.memory.decode(host.memory.bytes(ptr, len)));
                     written += len;
                 }
                 mem().u32(nwrittenPtr)[0] = written;
@@ -1543,6 +1579,19 @@ export class SDLopHost {
             },
             sdlop_host_sleep_spin_ns(ns) {
                 host.spin(ns);
+            },
+            /* --- threads: only a module built with SDLOP_WEB_THREADS imports
+             * these; the threadless module never reaches them --- */
+            sdlop_host_thread_spawn(startArg) {
+                return host.spawnThread(startArg);
+            },
+            sdlop_host_futex_wait(addr, expected, timeoutNs) {
+                /* may return a promise (browser main thread, JSPI): the
+                 * runtime wraps this import in WebAssembly.Suspending at load */
+                return host.futexWait(addr, expected, timeoutNs);
+            },
+            sdlop_host_futex_wake(addr, n) {
+                return host.futexWake(addr, n);
             },
             /* A canvas has exactly one WebGL context, so an app that asked for
              * SDL_WINDOW_OPENGL and the software presenter that blits
@@ -2861,7 +2910,7 @@ export class SDLopHost {
             let source = "";
             for (let i = 0; i < pointers.length; i++) {
                 if (lengths && lengths[i] >= 0) {
-                    source += mem.decoder.decode(mem.bytes(pointers[i], lengths[i]));
+                    source += mem.decode(mem.bytes(pointers[i], lengths[i]));
                 } else {
                     source += mem.string(pointers[i]);
                 }
@@ -3563,21 +3612,286 @@ export class SDLopHost {
         this.finish(1);
     }
 
+    /* ---------- threads ---------- */
+
+    /* A wasm pointer is an i32 byte offset into linear memory. The view must
+     * cover it; a shared buffer keeps its identity when the memory grows, so
+     * length is what tells us to rebuild. */
+    futexView() {
+        const buffer = this.sharedMemory.buffer;
+        const view = this._futexView;
+        if (!view || view.buffer !== buffer || view.length * 4 < buffer.byteLength) {
+            this._futexView = new Int32Array(buffer, 0, buffer.byteLength >> 2);
+        }
+        return this._futexView;
+    }
+
+    /* The suspending half of the browser-main-thread wait: an async function,
+     * wrapped in WebAssembly.Suspending at load. Atomics.waitAsync + await
+     * suspends the wasm stack; timers keep running (Phase 0). */
+    async futexWaitSuspending(addr, expected, timeoutNs) {
+        const view = this.futexView();
+        const index = addr >>> 2;
+        if (view[index] !== expected) {
+            return 0; /* the value already changed: the caller rechecks */
+        }
+        const infinite = !(timeoutNs >= 0);
+        const timeoutMs = infinite ? undefined : Math.max(0, timeoutNs / 1e6);
+        const result = Atomics.waitAsync(view, index, expected, timeoutMs);
+        if (result.async === "not-equal") {
+            return 0;
+        }
+        if (result.async === "timed-out") {
+            return 1;
+        }
+        const how = await result.value;
+        return how === "timed-out" ? 1 : 0;
+    }
+
+    /* Main-instance futex wait. Returns 0 (woken/changed), 1 (timeout) or -1
+     * (this stack cannot block - never spin, never deadlock). Node's main
+     * thread blocks directly in Atomics.wait (measured); the browser main
+     * thread only through JSPI on a suspendable stack. Workers never use this:
+     * they have their own import object in sdlop_thread_worker.mjs. */
+    futexWait(addr, expected, timeoutNs) {
+        if (!this.sharedMemory) {
+            return -1;
+        }
+        if (this.nodeRuntime) {
+            const view = this.futexView();
+            const index = addr >>> 2;
+            if (view[index] !== expected) {
+                return 0;
+            }
+            const infinite = !(timeoutNs >= 0);
+            const how = Atomics.wait(view, index, expected,
+                                     infinite ? Infinity : Math.max(0, timeoutNs / 1e6));
+            return how === "timed-out" ? 1 : 0;
+        }
+        if (!this.canSuspend()) {
+            return -1;
+        }
+        return this.futexWaitSuspending(addr, expected, timeoutNs);
+    }
+
+    futexWake(addr, n) {
+        if (!this.sharedMemory) {
+            return 0;
+        }
+        const view = this.futexView();
+        return Atomics.notify(view, addr >>> 2, n < 0 ? Infinity : n);
+    }
+
+    /* Create a worker running web/sdlop_thread_worker.mjs against this
+     * instance's shared memory. Returns the host-assigned thread id (> 0) or
+     * a negative code. Synchronous and non-blocking on purpose: SDL_CreateThread
+     * must work on the browser main thread without JSPI (the id is known
+     * before the worker runs anything). */
+    spawnThread(startArg) {
+        if (!this.threaded || !this.wasmBytes || !this.sharedMemory || !this.tlsImage) {
+            return -1;
+        }
+        if (this.nodeRuntime && !this.nodeWorkerThreads) {
+            return -1; /* loadSDLop preloads it for a threaded node run */
+        }
+        if (!this.nodeRuntime && typeof Worker !== "function") {
+            return -1;
+        }
+        const tid = ++this.nextThreadId;
+        if (tid > 64) {
+            /* the stack/TLS bands below are sized for 64 threads */
+            this.nextThreadId--;
+            return -1;
+        }
+        /* Stacks grow down from the top of linear memory (1 MiB each), TLS
+         * sits in a band below them (64 KiB slots). The heap grows up from
+         * __heap_base and only meets this region under extreme use - the same
+         * address space on every instance, which is why the allocator must be
+         * locked (Phase 0: wasi-libc's is not). */
+        const stackTop = this.moduleMaxBytes - (tid - 2) * 1024 * 1024;
+        const tlsBase = this.moduleMaxBytes - 64 * 1024 * 1024 - (tid - 2) * 64 * 1024;
+        if (tlsBase < this.moduleMaxBytes / 2 || this.tlsImage.length > 64 * 1024) {
+            this.nextThreadId--;
+            return -1;
+        }
+        /* The join-completion numbers a dying worker needs (see
+         * sdlop_web_thread_join_state_offset in src/SDL_thread.c): node's
+         * main thread waits in a synchronous Atomics.wait and cannot run a
+         * message handler, so the worker completes the join itself. */
+        const raw = this.instance && this.instance.exports;
+        const stateOffset = raw &&
+            typeof raw.sdlop_web_thread_join_state_offset === "function"
+            ? raw.sdlop_web_thread_join_state_offset() : 0;
+        const aliveValue = raw &&
+            typeof raw.sdlop_web_thread_join_alive_value === "function"
+            ? raw.sdlop_web_thread_join_alive_value() : 0;
+        const completeValue = raw &&
+            typeof raw.sdlop_web_thread_join_complete_value === "function"
+            ? raw.sdlop_web_thread_join_complete_value() : 0;
+        const payload = {
+            bytes: this.wasmBytes,
+            memory: this.sharedMemory,
+            tid,
+            startArg,
+            stackTop,
+            tlsBase,
+            tlsImage: this.tlsImage,
+            stateOffset,
+            aliveValue,
+            completeValue,
+        };
+        /* A worker that dies before run_thread() completes never wakes
+         * SDL_WaitThread itself; the C export completes the join, and it
+         * validates magic+tid because the record may already be freed and
+         * reused by the time a late message arrives (its CAS makes a double
+         * completion harmless). Spawn returning tid means the record is
+         * registered, so this is safe from every handler below - but NOT
+         * from the construction catch, where spawn returned -1. */
+        const spawnFailed = (reason) => {
+            this.emit(`sdlop: thread ${tid} worker error: ${reason}\n`);
+            try {
+                const fail = this.instance &&
+                    this.instance.exports.sdlop_web_thread_spawn_failed;
+                if (typeof fail === "function") {
+                    fail(startArg | 0, tid);
+                }
+            } catch (error) {
+                this.emit(`sdlop: join completion for thread ${tid} failed: ${error}\n`);
+            }
+        };
+        try {
+            if (this.nodeRuntime) {
+                const { Worker } = this.nodeWorkerThreads;
+                const worker = new Worker(new URL("./sdlop_thread_worker.mjs", import.meta.url),
+                                          { workerData: payload });
+                /* One verdict per worker: 'done' or 'error' settles it; an
+                 * 'exit' with nothing reported (a crash node reports only as
+                 * an exit code) would otherwise leave the join blocked
+                 * forever, and a later verdict must not touch a record that
+                 * may already be freed and reused. */
+                let reported = false;
+                worker.on("error", (error) => {
+                    if (reported) {
+                        return;
+                    }
+                    reported = true;
+                    spawnFailed(String(error));
+                });
+                worker.on("message", (message) => {
+                    if (reported) {
+                        return;
+                    }
+                    reported = true;
+                    if (message && message.type === "error") {
+                        spawnFailed(message.message);
+                    }
+                    /* 'done': run_thread already completed the join */
+                });
+                worker.on("exit", (code) => {
+                    if (reported) {
+                        return;
+                    }
+                    reported = true;
+                    spawnFailed(`worker exited with code ${code} before reporting`);
+                });
+            } else {
+                const worker = new Worker(new URL("./sdlop_thread_worker.mjs", import.meta.url));
+                let reported = false;
+                worker.onerror = (event) => {
+                    if (reported) {
+                        return;
+                    }
+                    reported = true;
+                    spawnFailed(event.message || String(event));
+                };
+                worker.onmessage = (event) => {
+                    if (reported) {
+                        return;
+                    }
+                    reported = true;
+                    const message = event.data;
+                    if (message && message.type === "error") {
+                        spawnFailed(message.message);
+                    }
+                };
+                worker.postMessage(payload);
+            }
+        } catch (error) {
+            this.nextThreadId--;
+            this.emit(`sdlop: could not start thread ${tid}: ${error}\n`);
+            return -1;
+        }
+        return tid;
+    }
+
     /* ---------- loading ---------- */
 
     async load(module) {
+        const needed = WebAssembly.Module.imports(module);
+        /* Threaded = it imports shared memory or the spawn entry point. The
+         * OR matters: a module linked with --import-memory always has
+         * env.memory, but sdlop_host_thread_spawn only survives the link when
+         * something references SDL_CreateThread. */
+        this.threaded = needed.some((entry) =>
+            (entry.module === "sdlop_web" && entry.name === "sdlop_host_thread_spawn") ||
+            (entry.module === "env" && entry.name === "memory"));
         const importObject = {
             wasi_snapshot_preview1: this.makeWasi(),
             sdlop_web: this.makeHostModule(),
             gl: this.makeGLModule(),
             wgpu: this.webgpu.makeImports(),
         };
+        if (this.threaded) {
+            /* One shared memory for this instance and every worker: created
+             * from the module's own import limits (host initial >= module min,
+             * host maximum <= module max - the constraint Phase 0 hit
+             * experimentally). */
+            if (!this.wasmBytes) {
+                throw new Error("web runtime: a threaded module needs the wasm bytes " +
+                                "(pass a URL or bytes to loadSDLop, not a precompiled WebAssembly.Module)");
+            }
+            const limits = parseMemoryImportLimits(this.wasmBytes);
+            if (!limits || limits.max === null) {
+                throw new Error("web runtime: the threaded module imports env.memory without a " +
+                                "maximum; link it with -Wl,--max-memory=<bytes>");
+            }
+            if (!limits.shared) {
+                /* detected as threaded (it imports env.memory or spawns), but
+                 * a non-shared memory cannot be handed to workers - say so
+                 * here rather than failing later with an opaque LinkError */
+                throw new Error("web runtime: a threaded module must import a SHARED " +
+                                "env.memory; link it with -Wl,--shared-memory " +
+                                "-Wl,--import-memory -Wl,--max-memory=<bytes>");
+            }
+            this.sharedMemory = new WebAssembly.Memory({
+                initial: limits.min,
+                maximum: limits.max,
+                shared: true,
+            });
+            /* Reserve the full address space up front: worker stacks and TLS
+             * live at the TOP of linear memory (spawnThread), and a typed
+             * array cannot be built past the buffer's current length (the
+             * first spawn hit exactly that: RangeError at tlsBase). Growing
+             * does not change the memory's min/max, so the import check
+             * below still sees the module's own limits. The heap grows inside
+             * this space; where the two meet under extreme use is the
+             * documented limitation, same as any fixed stack placement. */
+            if (limits.max > limits.min) {
+                this.sharedMemory.grow(limits.max - limits.min);
+            }
+            this.moduleMaxBytes = limits.max * 65536;
+            importObject.env = { memory: this.sharedMemory };
+        }
 
-        const needed = WebAssembly.Module.imports(module);
-        for (const { module: name, name: field } of needed) {
+        for (const { module: name, name: field, kind } of needed) {
             const provider = importObject[name];
             if (!provider) {
                 throw new Error(`web runtime: unknown import module "${name}" (${field})`);
+            }
+            if (kind === "memory") {
+                /* env.memory on a threaded build: a WebAssembly.Memory, not a
+                 * function; created from the module's own limits above */
+                continue;
             }
             if (typeof provider[field] !== "function") {
                 if (name === "wasi_snapshot_preview1") {
@@ -3598,6 +3912,10 @@ export class SDLopHost {
             const hostModule = importObject.sdlop_web;
             hostModule.sdlop_host_sleep_ns =
                 new WebAssembly.Suspending(hostModule.sdlop_host_sleep_ns);
+            /* the futex wait may return a promise too (a join or a lock on the
+             * browser main thread): same wrapping, same rules */
+            hostModule.sdlop_host_futex_wait =
+                new WebAssembly.Suspending(hostModule.sdlop_host_futex_wait);
             importObject.wgpu.wgpu_wait_any_suspend =
                 new WebAssembly.Suspending(importObject.wgpu.wgpu_wait_any_suspend);
         } else if (this.jspiRequested) {
@@ -3620,7 +3938,53 @@ export class SDLopHost {
 
         this.instance = await WebAssembly.instantiate(module, importObject);
         this.exports = this.makeExportView();
-        this.memory = new Memory(() => this.instance.exports.memory);
+        /* A threaded module links with --export-memory, but an imported memory
+         * may or may not be re-exported; the shared one is the answer either
+         * way. */
+        this.memory = new Memory(() => this.instance.exports.memory || this.sharedMemory);
+        if (this.threaded) {
+            /* Phase 0 protocol, in order: snapshot the TLS image while it
+             * still holds the linked-in initial values (instantiation has
+             * already run __wasm_init_memory, which only the first instance -
+             * this one - initialises), then mark this instance as the main
+             * one. Workers restore the image into their own __tls_base. */
+            const exports = this.instance.exports;
+            if (typeof exports.__stack_pointer !== "object" ||
+                typeof exports.__tls_base !== "object" ||
+                typeof exports.__tls_size !== "object" ||
+                typeof exports.sdlop_web_thread_init !== "function" ||
+                typeof exports.sdlop_web_thread_spawn_failed !== "function" ||
+                typeof exports.sdlop_web_thread_join_state_offset !== "function" ||
+                typeof exports.sdlop_web_thread_join_alive_value !== "function" ||
+                typeof exports.sdlop_web_thread_join_complete_value !== "function") {
+                throw new Error("web runtime: a threaded module must export __stack_pointer, " +
+                                "__tls_base, __tls_size, sdlop_web_thread_init and the " +
+                                "sdlop_web_thread_spawn_failed/join_* family " +
+                                "(link with -Wl,--export=__stack_pointer and friends)");
+            }
+            const tlsBase = exports.__tls_base.value;
+            const tlsSize = exports.__tls_size.value;
+            if (!(tlsBase >= 0) || !(tlsSize >= 0) || tlsBase + tlsSize > this.moduleMaxBytes) {
+                throw new Error(`web runtime: bad TLS globals (base=${tlsBase} size=${tlsSize})`);
+            }
+            /* Hand the interposed allocator its region before _initialize():
+             * [__heap_base, max - stack band - TLS band). The bands must match
+             * spawnThread() exactly (64 MiB stacks + 4 MiB TLS at the top), or
+             * malloc would hand out stack or TLS addresses. */
+            if (this.moduleMaxBytes < 128 * 1024 * 1024) {
+                throw new Error("web runtime: a threaded module needs --max-memory of at least " +
+                                "128MiB for the stack and TLS bands");
+            }
+            if (typeof exports.__heap_base !== "object" ||
+                typeof exports.sdlop_web_set_heap !== "function") {
+                throw new Error("web runtime: a threaded module must export __heap_base and " +
+                                "sdlop_web_set_heap (link with -Wl,--export=__heap_base)");
+            }
+            exports.sdlop_web_set_heap(exports.__heap_base.value,
+                                       this.moduleMaxBytes - 68 * 1024 * 1024);
+            this.tlsImage = new Uint8Array(this.sharedMemory.buffer, tlsBase, tlsSize).slice();
+            exports.sdlop_web_thread_init(1);
+        }
         if (typeof this.instance.exports._initialize === "function") {
             /* a static constructor can sleep too, so it gets the same rules as
              * the entry point: a promising call, which may suspend */
@@ -4024,6 +4388,79 @@ const PROMISING_EXPORTS = new Set(["sdlop_web_entry", "sdlop_web_frame", "_initi
 /* public helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/* The limits of a module's memory import: a threaded module imports
+ * env.memory (shared), and the host has to create it with initial >= the
+ * module's minimum and maximum <= the module's maximum. The limits are not
+ * part of WebAssembly.Module.imports(), so read them from the binary: walk
+ * the sections until the import section and decode the memory entry. */
+function parseMemoryImportLimits(source) {
+    /* node hands over a Buffer (a view), the browser an ArrayBuffer: normalise
+     * to a Uint8Array so byteOffset/byteLength are always right */
+    const bytes = ArrayBuffer.isView(source)
+        ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
+        : new Uint8Array(source);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const decoder = new TextDecoder();
+    let offset = 8; /* magic + version */
+    const u32 = () => {
+        let result = 0;
+        let shift = 0;
+        for (;;) {
+            const byte = view.getUint8(offset++);
+            result += (byte & 0x7f) * Math.pow(2, shift);
+            if (!(byte & 0x80)) {
+                return result >>> 0;
+            }
+            shift += 7;
+        }
+    };
+    const name = () => {
+        const length = u32();
+        const text = decoder.decode(new Uint8Array(view.buffer, view.byteOffset + offset, length));
+        offset += length;
+        return text;
+    };
+    while (offset < view.byteLength) {
+        const id = view.getUint8(offset++);
+        const size = u32();
+        const end = offset + size;
+        if (id === 2) { /* import section */
+            const count = u32();
+            for (let i = 0; i < count; i++) {
+                const moduleName = name();
+                const fieldName = name();
+                const kind = view.getUint8(offset++);
+                if (kind === 2) { /* memory */
+                    const flags = u32();
+                    const min = u32();
+                    const max = (flags & 1) ? u32() : null;
+                    if (moduleName === "env" && fieldName === "memory") {
+                        return { min, max, shared: !!(flags & 2) };
+                    }
+                } else if (kind === 0) { /* func */
+                    u32();
+                } else if (kind === 1) { /* table */
+                    offset += 1; /* element type */
+                    const tableFlags = u32();
+                    u32();
+                    if (tableFlags & 1) {
+                        u32();
+                    }
+                } else if (kind === 3) { /* global */
+                    offset += 2; /* value type + mutability */
+                } else if (kind === 4) { /* tag */
+                    offset += 1;
+                    u32();
+                } else {
+                    throw new Error(`web runtime: unknown import kind ${kind}`);
+                }
+            }
+        }
+        offset = end;
+    }
+    return null;
+}
+
 export async function loadSDLop(options = {}) {
     const source = options.wasm;
     if (!source) {
@@ -4034,22 +4471,64 @@ export async function loadSDLop(options = {}) {
         host._onLog = options.onLog;
     }
     let module;
+    let sourceBytes = null;
     if (typeof source === "string" || source instanceof URL) {
         if (typeof WebAssembly.instantiateStreaming === "function" && typeof fetch === "function") {
             const response = await fetch(source);
             if (!response.ok) {
                 throw new Error(`fetch ${source}: ${response.status} ${response.statusText}`);
             }
+            const forWorkers = response.clone();
             module = await WebAssembly.compileStreaming(response);
+            sourceBytes = await forWorkers.arrayBuffer();
         } else {
             const bytes = await (await import("node:fs/promises")).readFile(source);
             module = await WebAssembly.compile(bytes);
+            sourceBytes = bytes;
         }
     } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
         module = await WebAssembly.compile(source);
+        sourceBytes = source;
     } else {
         module = source; /* an already compiled WebAssembly.Module */
     }
+
+    /* ---- threaded modules: detect, gate, keep the bytes ----
+     * (same rule as load(): shared memory OR the spawn import) */
+    const threaded = WebAssembly.Module.imports(module).some((entry) =>
+        (entry.module === "sdlop_web" && entry.name === "sdlop_host_thread_spawn") ||
+        (entry.module === "env" && entry.name === "memory"));
+    if (threaded && options.threads === false) {
+        throw new Error("loadSDLop: this module is threaded, but threads: false was requested");
+    }
+    if (!threaded && options.threads === true) {
+        throw new Error("loadSDLop: threads: true was requested, but the module does not import " +
+                        "sdlop_host_thread_spawn (build it with -DSDLOP_WEB_THREADS=ON)");
+    }
+    if (threaded) {
+        /* SharedArrayBuffer needs a cross-origin isolated page in a browser
+         * (measured, Phase 0); Node needs no headers at all. Refuse here,
+         * before any instantiation, with the exact headers to add. */
+        const isBrowser = typeof window === "object" && window !== null &&
+            typeof document === "object" && document !== null;
+        if (isBrowser && !crossOriginIsolated) {
+            const message = "SDLop: this page is not cross-origin isolated, so a threaded wasm " +
+                "module cannot run: serve it with Cross-Origin-Opener-Policy: same-origin and " +
+                "Cross-Origin-Embedder-Policy: require-corp";
+            host.emit(message + "\n");
+            throw new Error(message);
+        }
+        if (!sourceBytes) {
+            throw new Error("loadSDLop: a threaded module needs the wasm bytes or a URL, " +
+                            "not a precompiled WebAssembly.Module");
+        }
+        host.wasmBytes = sourceBytes;
+        if (host.nodeRuntime) {
+            /* preloaded here (async) so spawnThread() can stay synchronous */
+            host.nodeWorkerThreads = await import("node:worker_threads");
+        }
+    }
+
     await host.load(module);
     return host;
 }
