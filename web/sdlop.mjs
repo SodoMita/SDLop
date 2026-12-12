@@ -3759,61 +3759,37 @@ export class SDLopHost {
                 this.emit(`sdlop: join completion for thread ${tid} failed: ${error}\n`);
             }
         };
+        /* One verdict per worker, whichever channel reports it: the first
+         * 'done' or error settles it; an 'exit' with nothing reported (a
+         * crash node reports only as an exit code) would otherwise leave the
+         * join blocked forever; a later verdict must not touch a record that
+         * may already be freed and reused. */
+        let reported = false;
+        const settle = (failed, value) => {
+            if (reported) {
+                return;
+            }
+            reported = true;
+            if (failed) {
+                spawnFailed(value);
+            }
+        };
         try {
             if (this.nodeRuntime) {
                 const { Worker } = this.nodeWorkerThreads;
                 const worker = new Worker(new URL("./sdlop_thread_worker.mjs", import.meta.url),
                                           { workerData: payload });
-                /* One verdict per worker: 'done' or 'error' settles it; an
-                 * 'exit' with nothing reported (a crash node reports only as
-                 * an exit code) would otherwise leave the join blocked
-                 * forever, and a later verdict must not touch a record that
-                 * may already be freed and reused. */
-                let reported = false;
-                worker.on("error", (error) => {
-                    if (reported) {
-                        return;
-                    }
-                    reported = true;
-                    spawnFailed(String(error));
-                });
-                worker.on("message", (message) => {
-                    if (reported) {
-                        return;
-                    }
-                    reported = true;
-                    if (message && message.type === "error") {
-                        spawnFailed(message.message);
-                    }
-                    /* 'done': run_thread already completed the join */
-                });
-                worker.on("exit", (code) => {
-                    if (reported) {
-                        return;
-                    }
-                    reported = true;
-                    spawnFailed(`worker exited with code ${code} before reporting`);
-                });
+                worker.on("error", (error) => settle(true, String(error)));
+                worker.on("message", (message) => settle(
+                    !!message && message.type === "error", message && message.message));
+                worker.on("exit", (code) =>
+                    settle(true, `worker exited with code ${code} before reporting`));
             } else {
                 const worker = new Worker(new URL("./sdlop_thread_worker.mjs", import.meta.url));
-                let reported = false;
-                worker.onerror = (event) => {
-                    if (reported) {
-                        return;
-                    }
-                    reported = true;
-                    spawnFailed(event.message || String(event));
-                };
-                worker.onmessage = (event) => {
-                    if (reported) {
-                        return;
-                    }
-                    reported = true;
-                    const message = event.data;
-                    if (message && message.type === "error") {
-                        spawnFailed(message.message);
-                    }
-                };
+                worker.onerror = (event) => settle(true, event.message || String(event));
+                worker.onmessage = (event) => settle(
+                    !!event.data && event.data.type === "error",
+                    event.data && event.data.message);
                 worker.postMessage(payload);
             }
         } catch (error) {
