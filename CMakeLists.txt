@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.13)
 option(SDLOP_SANITIZERS "Build with ASan+UBSan and tune leak checks for GPU tests" OFF)
 option(SDLOP_LTO "Link-time optimisation (thin LTO where the toolchain offers it)" OFF)
+# Precompile sdlop_internal.h (which pulls in SDL.h) for the native object
+# library: every TU used to re-parse it. Non-Windows only - see the
+# target_precompile_headers call below.
+option(SDLOP_PCH "Precompile the internal header for the native build" ON)
 # Which library the tests link against. Both are built either way; this only
 # decides what the suite exercises. Static is the default because it needs no
 # rpath and cannot accidentally test a stale copy in the loader path. "shared"
@@ -273,10 +277,17 @@ if(SDLOP_WEB_BUILD)
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_string.c
+    src/SDL_sort.c
+    src/SDL_random.c
+    src/SDL_iconv.c
+    src/SDL_environment.c
     src/SDL_error.c
     src/SDL_log.c
     src/SDL_timer.c
     src/SDL_events.c
+    src/SDL_events_push.c
+    src/SDL_events_api.c
     src/SDL_properties.c
     src/SDL_hints.c
     src/SDL_events_desc.c
@@ -284,34 +295,63 @@ if(SDLOP_WEB_BUILD)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_atomic.c
+    src/SDL_mutex.c
+    src/SDL_tls.c
     src/SDL_misc.c
+    src/SDL_power.c
+    src/SDL_assert.c
     src/SDL_dbus.c
+    src/SDL_dbus_write.c
+    src/SDL_dbus_msg.c
     src/SDL_desktop.c
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
     src/SDL_joystick.c
+    src/SDL_joystick_input.c
+    src/SDL_joystick_api.c
+    src/SDL_gamepad.c
     src/SDL_joystick_dummy_backend.c
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
     src/SDL_filesystem.c
+    src/SDL_filesystem_win32.c
+    src/SDL_filesystem_folders.c
+    src/SDL_filesystem_ops.c
     src/SDL_main.c
     src/internal/sdlop_platform.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_palette.c
     src/SDL_blit.c
+    src/SDL_stretch.c
     src/SDL_blit_float.c
     src/SDL_rotate.c
     src/SDL_keyboard_web.c
     src/SDL_keynames.c
     src/SDL_mouse.c
+    src/SDL_cursor.c
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
+    src/SDL_display.c
+    src/SDL_window.c
+    src/SDL_window_management.c
     src/SDL_surface.c
+    src/SDL_surface_blit.c
+    src/SDL_surface_convert.c
+    src/SDL_surface_pixel.c
+    src/SDL_fillrect.c
+    src/SDL_window_surface.c
     src/SDL_gl.c
+    src/SDL_gl_offload_api.c
     src/SDL_vulkan.c
     src/video/web/sdlop_web.c
+    src/video/web/sdlop_web_events.c
+    src/video/web/sdlop_web_driver.c
+    src/video/web/sdlop_web_fb.c
+    src/video/web/sdlop_web_gl.c
     src/video/web/sdlop_webgpu.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
     src/video/dummy/sdlop_dummy.c
@@ -770,10 +810,17 @@ if(ANDROID)
   set(SDLop_ANDROID_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_string.c
+    src/SDL_sort.c
+    src/SDL_random.c
+    src/SDL_iconv.c
+    src/SDL_environment.c
     src/SDL_error.c
     src/SDL_log.c
     src/SDL_timer.c
     src/SDL_events.c
+    src/SDL_events_push.c
+    src/SDL_events_api.c
     src/SDL_properties.c
     src/SDL_hints.c
     src/SDL_events_desc.c
@@ -781,8 +828,16 @@ if(ANDROID)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_atomic.c
+    src/SDL_mutex.c
+    src/SDL_tls.c
     src/SDL_misc.c
+    src/SDL_power.c
+    src/SDL_assert.c
     src/SDL_joystick.c
+    src/SDL_joystick_input.c
+    src/SDL_joystick_api.c
+    src/SDL_gamepad.c
     # The joystick backend the rest of the tree links against. Without it
     # SDLOP_JoystickPump() (called from SDL_PumpEvents and SDL_joystick.c) has
     # no definition, and every Android consumer fails at link time with
@@ -791,7 +846,11 @@ if(ANDROID)
     # the dummy backend: Android's /dev/input/event* nodes are the same evdev
     # devices desktop Linux has.
     src/SDL_joystick_evdev.c
+    src/SDL_joystick_evdev_scan.c
+    src/SDL_joystick_evdev_read.c
     src/internal/sdlop_hidraw_ps.c
+    src/internal/sdlop_hidraw_ps5.c
+    src/internal/sdlop_hidraw_ps_out.c
     src/internal/sdlop_hidraw_conn.c
     src/SDL_joystick_hidraw.c
     src/SDL_gamepad_mapping.c
@@ -799,32 +858,61 @@ if(ANDROID)
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
     src/SDL_filesystem.c
+    src/SDL_filesystem_win32.c
+    src/SDL_filesystem_folders.c
+    src/SDL_filesystem_ops.c
     src/SDL_main.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_palette.c
     src/SDL_blit.c
+    src/SDL_stretch.c
     src/SDL_blit_float.c
     src/SDL_rotate.c
     src/SDL_keyboard.c
+    src/SDL_keyboard_keysym.c
+    src/SDL_keyboard_events.c
     src/SDL_keynames.c
     src/SDL_mouse.c
+    src/SDL_cursor.c
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
+    src/SDL_display.c
+    src/SDL_window.c
+    src/SDL_window_management.c
     src/SDL_desktop.c
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
     src/internal/sdlop_platform.c
     src/internal/sdlop_evdev.c
+    src/internal/sdlop_evdev_discovery.c
+    src/internal/sdlop_evdev_sensor.c
+    src/internal/sdlop_evdev_worker.c
+    src/internal/sdlop_evdev_consume.c
     src/internal/sdlop_dbus_stub_android.c
     src/SDL_surface.c
+    src/SDL_surface_blit.c
+    src/SDL_surface_convert.c
+    src/SDL_surface_pixel.c
+    src/SDL_fillrect.c
+    src/SDL_window_surface.c
     src/SDL_gl.c
+    src/SDL_gl_offload_api.c
     src/SDL_vulkan.c
     src/video/dummy/sdlop_dummy.c
     src/video/offscreen/sdlop_offscreen.c
     src/video/offscreen/sdlop_offscreen_gl.c
     src/video/sdlop_vk_offload.c
+    src/video/sdlop_vk_offload_track.c
+    src/video/sdlop_vk_offload_stage.c
+    src/video/sdlop_vk_offload_wrap.c
+    src/video/sdlop_vk_offload_swapchain.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_hw.c
+    src/video/sdlop_gl_offload_life.c
+    src/video/sdlop_gl_offload_copy.c
+    src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_egl_dyn.c
     src/video/android/sdlop_android.c
@@ -1152,10 +1240,17 @@ endif()  # NOT WIN32: POSIX dependencies
 set(SDLop_SOURCES
   src/SDLop_core.c
   src/SDL_stdlib.c
+  src/SDL_string.c
+  src/SDL_sort.c
+  src/SDL_random.c
+  src/SDL_iconv.c
+  src/SDL_environment.c
   src/SDL_error.c
   src/SDL_log.c
   src/SDL_timer.c
   src/SDL_events.c
+  src/SDL_events_push.c
+  src/SDL_events_api.c
   src/SDL_properties.c
   src/SDL_hints.c
   src/SDL_events_desc.c
@@ -1163,40 +1258,82 @@ set(SDLop_SOURCES
   src/SDL_clipboard.c
   src/SDL_dropevents.c
   src/SDL_thread.c
+  src/SDL_atomic.c
+  src/SDL_mutex.c
+  src/SDL_tls.c
   src/SDL_misc.c
+  src/SDL_power.c
+  src/SDL_assert.c
   src/SDL_joystick.c
+  src/SDL_joystick_input.c
+  src/SDL_joystick_api.c
+  src/SDL_gamepad.c
   src/SDL_gamepad_mapping.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
   src/SDL_filesystem.c
+  src/SDL_filesystem_win32.c
+  src/SDL_filesystem_folders.c
+  src/SDL_filesystem_ops.c
   src/SDL_main.c
   src/SDL_rect.c
   src/SDL_pixels.c
+  src/SDL_palette.c
   src/SDL_blit.c
+  src/SDL_stretch.c
   src/SDL_blit_float.c
   src/SDL_rotate.c
   src/SDL_keyboard.c
+  src/SDL_keyboard_keysym.c
+  src/SDL_keyboard_events.c
   src/SDL_keynames.c
   src/SDL_mouse.c
+  src/SDL_cursor.c
   src/SDL_pen.c
   src/SDL_devices.c
   src/SDL_video.c
+  src/SDL_display.c
+  src/SDL_window.c
+  src/SDL_window_management.c
   src/SDL_dbus.c
+  src/SDL_dbus_write.c
+  src/SDL_dbus_msg.c
   src/SDL_ime_dbus.c
   src/SDL_desktop.c
   src/internal/sdlop_platform.c
   src/SDL_dialog.c
   src/SDL_surface.c
+  src/SDL_surface_blit.c
+  src/SDL_surface_convert.c
+  src/SDL_surface_pixel.c
+  src/SDL_fillrect.c
+  src/SDL_window_surface.c
   src/SDL_gl.c
+  src/SDL_gl_offload_api.c
   src/SDL_vulkan.c
   src/internal/sdlop_evdev.c
+  src/internal/sdlop_evdev_discovery.c
+  src/internal/sdlop_evdev_sensor.c
+  src/internal/sdlop_evdev_worker.c
+  src/internal/sdlop_evdev_consume.c
   src/sdlop_xkb_dyn.c
   src/video/sdlop_gl_offload.c
+  src/video/sdlop_gl_offload_hw.c
+  src/video/sdlop_gl_offload_life.c
+  src/video/sdlop_gl_offload_copy.c
+  src/video/sdlop_gl_offload_readback.c
   src/video/sdlop_gpu_select.c
   src/video/sdlop_vk_offload.c
+  src/video/sdlop_vk_offload_track.c
+  src/video/sdlop_vk_offload_stage.c
+  src/video/sdlop_vk_offload_wrap.c
+  src/video/sdlop_vk_offload_swapchain.c
   src/video/sdlop_egl_dyn.c
   src/video/sdlop_xcursor.c
+  src/video/sdlop_xcursor_file.c
+  src/video/sdlop_xcursor_library.c
+  src/video/sdlop_xcursor_bitmap.c
   src/video/dummy/sdlop_dummy.c
   src/video/offscreen/sdlop_offscreen.c
   src/video/offscreen/sdlop_offscreen_gl.c
@@ -1223,6 +1360,9 @@ if(SDL_KMSDRM)
 endif()
 if(SDL_FBDEV)
   list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev.c)
+  list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev_paint.c)
+  list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev_open.c)
+  list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev_vt.c)
 endif()
 # Which joystick backend gets compiled. SDL_JOYSTICK=OFF still keeps the core
 # (src/SDL_joystick.c) so the public API stays callable and linked -- that is
@@ -1230,11 +1370,15 @@ endif()
 # evdev backend is not built at all.
 if(SDL_JOYSTICK AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND SDLop_SOURCES src/SDL_joystick_evdev.c)
+  list(APPEND SDLop_SOURCES src/SDL_joystick_evdev_scan.c)
+  list(APPEND SDLop_SOURCES src/SDL_joystick_evdev_read.c)
   # The hidraw backend is Linux-only for the same reason evdev is: it reads
   # /sys/class/hidraw and /dev/hidraw*, and linux/hidraw.h does not exist on
   # MinGW. The decoder is portable and stays available on every platform.
   list(APPEND SDLop_SOURCES
        src/internal/sdlop_hidraw_ps.c
+       src/internal/sdlop_hidraw_ps5.c
+       src/internal/sdlop_hidraw_ps_out.c
        src/internal/sdlop_hidraw_conn.c
        src/SDL_joystick_hidraw.c)
 else()
@@ -1303,6 +1447,9 @@ if(WIN32)
     src/video/kmsdrm/sdlop_kmsdrm_gl.c
     src/video/kmsdrm/sdlop_kmsdrm_vulkan.c
     src/video/fbdev/sdlop_fbdev.c
+    src/video/fbdev/sdlop_fbdev_paint.c
+    src/video/fbdev/sdlop_fbdev_open.c
+    src/video/fbdev/sdlop_fbdev_vt.c
     src/video/x11/sdlop_x11.c
     src/video/x11/sdlop_x11_dyn.c
     src/video/x11/sdlop_x11_gl.c
@@ -1314,13 +1461,30 @@ if(WIN32)
     src/video/x11/sdlop_x11_vulkan.c
     src/video/sdlop_evdev.c
     src/video/sdlop_xcursor.c
+    src/video/sdlop_xcursor_file.c
+    src/video/sdlop_xcursor_library.c
+    src/video/sdlop_xcursor_bitmap.c
     src/internal/sdlop_evdev.c
+    src/internal/sdlop_evdev_discovery.c
+    src/internal/sdlop_evdev_sensor.c
+    src/internal/sdlop_evdev_worker.c
+    src/internal/sdlop_evdev_consume.c
     src/sdlop_xkb_dyn.c
     src/video/sdlop_egl_dyn.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_hw.c
+    src/video/sdlop_gl_offload_life.c
+    src/video/sdlop_gl_offload_copy.c
+    src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_vk_offload.c
-    src/SDL_dbus.c)
+    src/video/sdlop_vk_offload_track.c
+    src/video/sdlop_vk_offload_stage.c
+    src/video/sdlop_vk_offload_wrap.c
+    src/video/sdlop_vk_offload_swapchain.c
+    src/SDL_dbus.c
+    src/SDL_dbus_write.c
+    src/SDL_dbus_msg.c)
   set(SDLop_VIDEO_DEFS SDLop_VIDEO_WINDOWS=1)
 endif()
 
@@ -1426,6 +1590,11 @@ if(SDLOP_NEEDS_DLL_EXPORT)
 endif()
 if(SDLOP_NEEDS_EXPORT_LINUX_API)
   target_compile_definitions(sdlop_objects PRIVATE SDLOP_EXPORT_LINUX_API)
+endif()
+
+if(SDLOP_PCH AND NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.16)
+  target_precompile_headers(sdlop_objects PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/internal/sdlop_internal.h)
 endif()
 
 add_library(sdlop STATIC $<TARGET_OBJECTS:sdlop_objects>)
@@ -1854,7 +2023,7 @@ if(SDLop_BUILD_TESTS)
     # The DualShock 4 / DualSense decoder is pure arithmetic and says so: it
     # must decode the same bytes identically wherever it is built, so it is
     # tested here too rather than only on Linux. No hidraw node is involved.
-    add_executable(test_hidraw_ps tests/test_hidraw_ps.c src/internal/sdlop_hidraw_ps.c)
+    add_executable(test_hidraw_ps tests/test_hidraw_ps.c src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_ps5.c src/internal/sdlop_hidraw_ps_out.c)
     target_link_libraries(test_hidraw_ps PRIVATE sdlop)
     target_include_directories(test_hidraw_ps PRIVATE src tests include)
     target_compile_options(test_hidraw_ps PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
@@ -1991,7 +2160,7 @@ if(SDLop_BUILD_TESTS)
 
     # DualShock 4 / DualSense report parsing. Pure functions, so this runs
     # anywhere: no hidraw node and no privileges needed.
-    add_executable(test_hidraw_ps tests/test_hidraw_ps.c src/internal/sdlop_hidraw_ps.c)
+    add_executable(test_hidraw_ps tests/test_hidraw_ps.c src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_ps5.c src/internal/sdlop_hidraw_ps_out.c)
     target_link_libraries(test_hidraw_ps PRIVATE sdlop m)
     target_include_directories(test_hidraw_ps PRIVATE src tests include)
     target_compile_options(test_hidraw_ps PRIVATE -Wall -Wextra $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
@@ -2002,7 +2171,7 @@ if(SDLop_BUILD_TESTS)
     # linux/input.h constants, so it is built only where the hidraw backend is.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       add_executable(test_hidraw_conn tests/test_hidraw_conn.c
-                     src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_conn.c)
+                     src/internal/sdlop_hidraw_ps.c src/internal/sdlop_hidraw_ps5.c src/internal/sdlop_hidraw_ps_out.c src/internal/sdlop_hidraw_conn.c)
       target_link_libraries(test_hidraw_conn PRIVATE sdlop m)
       target_include_directories(test_hidraw_conn PRIVATE src tests include)
       target_compile_options(test_hidraw_conn PRIVATE -Wall -Wextra $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)

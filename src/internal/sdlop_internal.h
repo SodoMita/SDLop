@@ -311,6 +311,13 @@ extern SDLop_VideoDevice SDLop_fbdev_device;
 extern SDLop_VideoDevice SDLop_dummy_device;
 extern SDLop_VideoDevice SDLop_offscreen_device;
 
+/* Driver table and display helpers (SDL_video.c, shared with the split
+ * SDL_display.c / SDL_window.c). */
+extern SDLop_VideoDevice *const SDLOP_VideoDrivers[];
+int SDLOP_NumVideoDrivers(void); /* sizeof the (unsized) extern table above */
+SDLop_Display *SDLOP_DisplayByID(SDL_DisplayID displayID);
+void SDLOP_FinalizeDisplayMode(SDL_DisplayMode *mode);
+
 /* offscreen OpenGL (sdlop_offscreen_gl.c): EGL device + a pbuffer per window,
  * no readback and no copy -- SDL_GL_SwapWindow is eglSwapBuffers on the
  * pbuffer, which is what stock SDL3's offscreen driver does. */
@@ -438,6 +445,13 @@ bool SDLOP_GetTextInputMultiline(SDL_PropertiesID props);
  * the stored position untouched (relative-only motion). */
 #define SDLOP_NO_POS (-1e30f)
 void SDLOP_SendMouseMotion(float x, float y, float xrel, float yrel, Uint64 timestamp_ns);
+/* SDL_mouse.c state shared with SDL_cursor.c */
+extern SDL_MouseMotionTransformCallback relative_transform;
+extern void *relative_transform_data;
+extern bool capture_desired;
+extern SDL_Window *capture_window;
+bool update_mouse_capture(bool force_release);
+extern float wheel_residual_x, wheel_residual_y;
 void SDLOP_SendMouseButton(bool down, Uint8 button, float x, float y, Uint64 timestamp_ns);
 void SDLOP_SendTouch(Uint32 type, Uint64 touchID, Uint64 fingerID, float x, float y,
                      float dx, float dy, float pressure, SDL_WindowID windowID,
@@ -513,6 +527,21 @@ void SDLOP_GetEGLAttributeCallbacks(SDL_EGLAttribArrayCallback *platform, SDL_EG
                                     SDL_EGLIntArrayCallback *context, void **userdata); /* SDL_gl.c */
 void SDLOP_AssertionsQuit(void);       /* SDL_misc.c, from SDL_Quit */
 bool SDLOP_WindowValid(SDL_Window *window);   /* in the window list */
+/* shared by SDL_window.c and SDL_window_management.c */
+#define CHECK_WINDOW(window, retval)                     \
+    if (!sdlop.video) {                                  \
+        SDL_SetError("Video subsystem has not been initialized"); \
+        return retval;                                   \
+    }                                                    \
+    if (!SDLOP_WindowValid(window)) {                    \
+        SDL_SetError("Invalid window");                  \
+        return retval;                                   \
+    }
+#define CHECK_WINDOW_NOT_POPUP(window, retval)           \
+    if (SDLOP_WINDOW_IS_POPUP(window)) {                 \
+        SDL_SetError("Operation invalid on popup windows"); \
+        return retval;                                   \
+    }
 SDL_Window *SDLOP_GetFocusedKeyboardWindow(void);
 SDL_WindowID SDLOP_FocusWindowID(void);   /* focused window id or 0 */
 

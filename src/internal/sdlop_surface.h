@@ -86,6 +86,11 @@ float SDL_GetSurfaceHDRHeadroom(SDL_Surface *surface, SDL_Colorspace colorspace)
 void SDLOP_BlitSlowFloat(const SDLOP_BlitInfo *info, SDL_Surface *src_surface, const Uint8 *src, int src_pitch,
                          int src_w, int src_h, SDL_Surface *dst_surface, Uint8 *dst, int dst_pitch, int dst_w, int dst_h);
 
+/* SDL_surface.c, shared with SDL_surface_convert.c (split files) */
+void SDLOP_UpdateSurfaceLockFlag(SDL_Surface *surface);
+bool SDLOP_InitializeSurface(SDL_Surface *surface, int width, int height, SDL_PixelFormat format, SDL_Colorspace colorspace, SDL_PropertiesID props, void *pixels, int pitch, bool onstack);
+void SDLOP_ConvertColorkeyToAlpha(SDL_Surface *surface, bool ignore_alpha);
+
 /* SDL_blit.c */
 bool SDLOP_BlitUnchecked(SDL_Surface *src, const SDL_Rect *srcrect, SDL_Surface *dst, const SDL_Rect *dstrect);
 SDL_Surface *SDLOP_ConvertSurfaceRect(SDL_Surface *surface, const SDL_Rect *rect, SDL_PixelFormat format);

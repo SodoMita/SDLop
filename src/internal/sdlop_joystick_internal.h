@@ -11,6 +11,7 @@
 #include <SDL3/SDL_events.h> /* SDL_EventType (SendDeviceEvent) */
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
+#include "sdlop_platform.h" /* SDLOP_MUTEX_T / SDLOP_ONCE_T (shared lock below) */
 
 #define SDLOP_JOYSTICK_MAGIC 0x53444C4A /* "SDLJ" */
 #define SDLOP_GAMEPAD_MAGIC  0x53444C47 /* "SDLG" */
@@ -224,6 +225,33 @@ struct SDL_Gamepad
 /* Maximum fds exposed to SDL_WaitEventTimeout(): evdev devices plus one
  * inotify descriptor used for hotplug notification. */
 #define SDLOP_JOYSTICK_MAX_WAIT_FDS 65
+
+/* Shared state and helpers across the split joystick TUs
+ * (SDL_joystick.c, SDL_joystick_input.c, SDL_joystick_api.c, SDL_gamepad.c). */
+extern SDLOP_MUTEX_T joystick_lock;
+extern SDLOP_ONCE_T joystick_lock_once;
+extern bool joystick_events_enabled;
+extern bool gamepad_events_enabled;
+extern SDL_Joystick *joysticks;
+extern SDL_Gamepad *gamepads;
+void joystick_lock_init(void);
+Sint16 sdloP_invert_axis_value(int gpad_axis, Sint16 out);
+extern bool (*sdlop_joystick_rumble_impl)(SDL_Joystick *, Uint16, Uint16, Uint32);
+extern bool (*sdlop_joystick_rumble_triggers_impl)(SDL_Joystick *, Uint16, Uint16, Uint32);
+bool no_joystick(SDL_JoystickID instance_id);
+bool no_gamepad(SDL_JoystickID instance_id);
+SDL_GUID zero_guid(void);
+void sdloP_destroy_joystick(SDL_Joystick *joystick);
+void sdloP_release_joystick(SDL_Joystick *joystick);
+SDL_Gamepad *sdloP_gamepad_from_joystick(SDL_Joystick *joystick);
+void sdloP_apply_stored_mapping(SDL_Joystick *j);
+void sdloP_setup_gamepad(SDL_Joystick *j);
+void sdloP_push_input(SDL_Event *event);
+bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half);
+bool sdloP_bad_joystick(SDL_Joystick *joystick);
+bool sdloP_bad_gamepad(SDL_Gamepad *gamepad);
+void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs);
+SDL_Joystick *sdloP_gamepad_joystick(SDL_JoystickID instance_id);
 
 /* Lifecycle (called from SDLop_core.c / SDL_PumpEvents()). */
 bool SDLOP_InitJoysticks(void);
