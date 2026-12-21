@@ -15,7 +15,15 @@
 #include <gbm.h>
 #endif
 
+#ifndef EGL_PLATFORM_DEVICE_EXT
+#define EGL_PLATFORM_DEVICE_EXT 0x313F
+#endif
+#ifndef EGL_PLATFORM_GBM_MESA
+#define EGL_PLATFORM_GBM_MESA 0x31D7
+#endif
+#ifndef EGL_DRM_DEVICE_FILE_EXT
 #define EGL_DRM_DEVICE_FILE_EXT 0x3233
+#endif
 #ifndef EGL_DRM_RENDER_NODE_FILE_EXT
 #define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
 #endif
