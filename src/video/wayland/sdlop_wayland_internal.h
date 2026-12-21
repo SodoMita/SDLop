@@ -334,4 +334,18 @@ void wayland_SetWindowClearColor(SDLop_VideoDevice *device, SDL_Window *window);
 void wayland_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void window_check_resize_stall(SDL_Window *window);
 
+/* Shared between the split driver TUs. */
+WaylandShmBuffer *shm_acquire(WaylandWindowData *wd);
+bool wayland_ResizeWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *surface);
+bool window_resize_buffers(SDL_Window *window, int w, int h);
+uint32_t window_clear_xrgb(SDL_Window *window);
+void fill_xrgb(void *pixels, size_t npix, uint32_t color);
+void shm_commit(WaylandWindowData *wd, WaylandShmBuffer *b, const SDL_Rect *rects, int numrects);
+void shm_set_size(WaylandWindowData *wd, int w, int h);
+void surface_set_buffer_geometry(SDL_Window *window, WaylandWindowData *wd, int bw, int bh);
+void window_commit(SDL_Window *window);
+void window_destroy_buffers(WaylandWindowData *wd);
+void window_update_opaque_region(SDL_Window *window, WaylandWindowData *wd);
+void window_update_pixel_size(SDL_Window *window, bool force_resize);
+
 #endif /* sdlop_wayland_internal_h_ */

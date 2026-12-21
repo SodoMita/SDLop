@@ -292,6 +292,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
     src/SDL_joystick.c
+    src/SDL_joystick_objects.c
     src/SDL_gamepad.c
     src/SDL_joystick_dummy_backend.c
     src/SDL_haptic.c
@@ -311,6 +312,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
+    src/SDL_window.c
     src/SDL_display.c
     src/SDL_surface.c
     src/SDL_stretch.c
@@ -792,6 +794,7 @@ if(ANDROID)
     src/SDL_thread.c
     src/SDL_misc.c
     src/SDL_joystick.c
+    src/SDL_joystick_objects.c
     src/SDL_gamepad.c
     # The joystick backend the rest of the tree links against. Without it
     # SDLOP_JoystickPump() (called from SDL_PumpEvents and SDL_joystick.c) has
@@ -821,6 +824,7 @@ if(ANDROID)
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
+    src/SDL_window.c
     src/SDL_display.c
     src/SDL_desktop.c
     src/SDL_dialog.c
@@ -1187,6 +1191,7 @@ set(SDLop_SOURCES
   src/SDL_thread.c
   src/SDL_misc.c
   src/SDL_joystick.c
+  src/SDL_joystick_objects.c
   src/SDL_gamepad.c
   src/SDL_gamepad_mapping.c
   src/SDL_haptic.c
@@ -1205,6 +1210,7 @@ set(SDLop_SOURCES
   src/SDL_pen.c
   src/SDL_devices.c
   src/SDL_video.c
+  src/SDL_window.c
   src/SDL_display.c
   src/SDL_dbus.c
   src/SDL_ime_dbus.c
@@ -1243,6 +1249,7 @@ if(SDL_WAYLAND)
     src/video/wayland/sdlop_wayland_touch.c
     src/video/wayland/sdlop_wayland_output.c
     src/video/wayland/sdlop_wayland_seat.c
+    src/video/wayland/sdlop_wayland_shm.c
     src/video/wayland/sdlop_wayland_window.c
     src/video/wayland/sdlop_wayland_clipboard.c
     src/video/wayland/sdlop_wayland_textinput.c
@@ -1255,6 +1262,7 @@ endif()
 if(SDL_KMSDRM)
   list(APPEND SDLop_SOURCES
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_vt.c
     src/video/kmsdrm/sdlop_kmsdrm_display.c
     src/video/kmsdrm/sdlop_kmsdrm_scanout.c
     src/video/kmsdrm/sdlop_kmsdrm_cursor.c
@@ -1348,6 +1356,7 @@ if(WIN32)
     src/video/wayland/sdlop_wayland_touch.c
     src/video/wayland/sdlop_wayland_output.c
     src/video/wayland/sdlop_wayland_seat.c
+    src/video/wayland/sdlop_wayland_shm.c
     src/video/wayland/sdlop_wayland_window.c
     src/video/wayland/sdlop_wayland_dyn.c
     src/video/wayland/sdlop_wayland_protos.c
@@ -1357,6 +1366,7 @@ if(WIN32)
     src/video/wayland/sdlop_wayland_tablet.c
     src/video/wayland/sdlop_wayland_textinput.c
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_vt.c
     src/video/kmsdrm/sdlop_kmsdrm_display.c
     src/video/kmsdrm/sdlop_kmsdrm_scanout.c
     src/video/kmsdrm/sdlop_kmsdrm_cursor.c

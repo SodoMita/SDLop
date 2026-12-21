@@ -324,4 +324,16 @@ void kmsdrm_move_cursor(KMSDRM_DisplayData *dd, float x, float y);
 void kmsdrm_restore_original_mode(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *dd);
 void kmsdrm_show_cursor(KMSDRM_DisplayData *dd);
 
+/* Shared between the split driver TUs. */
+bool kmsdrm_Init(SDLop_VideoDevice *device);
+bool kmsdrm_vt_init(void);
+extern int kmsdrm_vt_pipe[2];
+extern bool kmsdrm_vt_refused;
+extern int kmsdrm_vt_console_fd;
+extern int kmsdrm_vt_num;
+int kmsdrm_vt_active_number(int fd);
+void kmsdrm_vt_check(void);
+void kmsdrm_vt_finish_acquire(KMSDRM_DeviceData *vid);
+void kmsdrm_vt_shutdown(void);
+
 #endif /* sdlop_kmsdrm_h_ */

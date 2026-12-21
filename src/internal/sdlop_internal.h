@@ -513,6 +513,22 @@ void SDLOP_GetEGLAttributeCallbacks(SDL_EGLAttribArrayCallback *platform, SDL_EG
                                     SDL_EGLIntArrayCallback *context, void **userdata); /* SDL_gl.c */
 void SDLOP_AssertionsQuit(void);       /* SDL_misc.c, from SDL_Quit */
 bool SDLOP_WindowValid(SDL_Window *window);   /* in the window list */
+
+/* CHECK_WINDOW_MAGIC */
+#define CHECK_WINDOW(window, retval)                     \
+    if (!sdlop.video) {                                  \
+        SDL_SetError("Video subsystem has not been initialized"); \
+        return retval;                                   \
+    }                                                    \
+    if (!SDLOP_WindowValid(window)) {                    \
+        SDL_SetError("Invalid window");                  \
+        return retval;                                   \
+    }
+#define CHECK_WINDOW_NOT_POPUP(window, retval)           \
+    if (SDLOP_WINDOW_IS_POPUP(window)) {                 \
+        SDL_SetError("Operation invalid on popup windows"); \
+        return retval;                                   \
+    }
 SDL_Window *SDLOP_GetFocusedKeyboardWindow(void);
 SDL_WindowID SDLOP_FocusWindowID(void);   /* focused window id or 0 */
 
