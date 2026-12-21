@@ -1,5 +1,5 @@
 /*
-  SDLop test: the value transforms a stored mapping can ask for (SDL_joystick.c).
+  SDLop test: the value transforms a stored mapping can ask for (SDL_gamepad.c).
 
   The mapping database test (test_gamepad_mapping.c) covers the grammar and the
   priority rules; the sensors test covers the transforms end to end through

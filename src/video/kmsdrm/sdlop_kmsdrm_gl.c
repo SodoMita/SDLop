@@ -234,7 +234,7 @@ static KMSDRM_DeviceData *vid(void)
     return KMSDRM_GetDevice();
 }
 
-static bool is_permission_error(int err)
+ bool gl_is_permission_error(int err)
 {
     return err == EPERM || err == EACCES;
 }
@@ -1042,7 +1042,7 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                 err = errno;
             }
             if (ret != 0) {
-                if (is_permission_error(err)) {
+                if (gl_is_permission_error(err)) {
                     windata->lost_master = true;
                     present_ok = false;
                     SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: atomic flip lost DRM master");
@@ -1103,7 +1103,7 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                 }
             }
             if (ret != 0) {
-                if (is_permission_error(err)) {
+                if (gl_is_permission_error(err)) {
                     windata->lost_master = true;
                     present_ok = false;
                     SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: pageflip lost DRM master");

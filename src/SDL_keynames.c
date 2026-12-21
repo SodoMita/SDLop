@@ -489,4 +489,3 @@ SDL_Keycode SDL_GetKeyFromName(const char *name)
 
     return SDLK_UNKNOWN;
 }
-

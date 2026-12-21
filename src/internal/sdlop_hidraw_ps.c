@@ -812,4 +812,3 @@ int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *b
         return 0;
     }
 }
-

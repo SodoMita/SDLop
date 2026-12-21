@@ -273,6 +273,8 @@ if(SDLOP_WEB_BUILD)
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_string.c
+    src/SDL_iconv.c
     src/SDL_error.c
     src/SDL_log.c
     src/SDL_timer.c
@@ -290,6 +292,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
     src/SDL_joystick.c
+    src/SDL_gamepad.c
     src/SDL_joystick_dummy_backend.c
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
@@ -308,7 +311,11 @@ if(SDLOP_WEB_BUILD)
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
+    src/SDL_display.c
     src/SDL_surface.c
+    src/SDL_stretch.c
+    src/SDL_fillrect.c
+    src/SDL_surface_pixels.c
     src/SDL_gl.c
     src/SDL_vulkan.c
     src/video/web/sdlop_web.c
@@ -770,6 +777,8 @@ if(ANDROID)
   set(SDLop_ANDROID_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_string.c
+    src/SDL_iconv.c
     src/SDL_error.c
     src/SDL_log.c
     src/SDL_timer.c
@@ -783,6 +792,7 @@ if(ANDROID)
     src/SDL_thread.c
     src/SDL_misc.c
     src/SDL_joystick.c
+    src/SDL_gamepad.c
     # The joystick backend the rest of the tree links against. Without it
     # SDLOP_JoystickPump() (called from SDL_PumpEvents and SDL_joystick.c) has
     # no definition, and every Android consumer fails at link time with
@@ -811,20 +821,30 @@ if(ANDROID)
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
+    src/SDL_display.c
     src/SDL_desktop.c
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
     src/internal/sdlop_platform.c
     src/internal/sdlop_evdev.c
+    src/internal/sdlop_evdev_sensor.c
+    src/internal/sdlop_evdev_worker.c
+    src/internal/sdlop_evdev_poll.c
     src/internal/sdlop_dbus_stub_android.c
     src/SDL_surface.c
+    src/SDL_stretch.c
+    src/SDL_fillrect.c
+    src/SDL_surface_pixels.c
     src/SDL_gl.c
     src/SDL_vulkan.c
     src/video/dummy/sdlop_dummy.c
     src/video/offscreen/sdlop_offscreen.c
     src/video/offscreen/sdlop_offscreen_gl.c
     src/video/sdlop_vk_offload.c
+    src/video/sdlop_vk_offload_readback.c
+    src/video/sdlop_vk_offload_wrap.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_egl_dyn.c
     src/video/android/sdlop_android.c
@@ -1152,6 +1172,8 @@ endif()  # NOT WIN32: POSIX dependencies
 set(SDLop_SOURCES
   src/SDLop_core.c
   src/SDL_stdlib.c
+  src/SDL_string.c
+  src/SDL_iconv.c
   src/SDL_error.c
   src/SDL_log.c
   src/SDL_timer.c
@@ -1165,6 +1187,7 @@ set(SDLop_SOURCES
   src/SDL_thread.c
   src/SDL_misc.c
   src/SDL_joystick.c
+  src/SDL_gamepad.c
   src/SDL_gamepad_mapping.c
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
@@ -1182,19 +1205,29 @@ set(SDLop_SOURCES
   src/SDL_pen.c
   src/SDL_devices.c
   src/SDL_video.c
+  src/SDL_display.c
   src/SDL_dbus.c
   src/SDL_ime_dbus.c
   src/SDL_desktop.c
   src/internal/sdlop_platform.c
   src/SDL_dialog.c
   src/SDL_surface.c
+  src/SDL_stretch.c
+  src/SDL_fillrect.c
+  src/SDL_surface_pixels.c
   src/SDL_gl.c
   src/SDL_vulkan.c
   src/internal/sdlop_evdev.c
+  src/internal/sdlop_evdev_sensor.c
+  src/internal/sdlop_evdev_worker.c
+  src/internal/sdlop_evdev_poll.c
   src/sdlop_xkb_dyn.c
   src/video/sdlop_gl_offload.c
+  src/video/sdlop_gl_offload_readback.c
   src/video/sdlop_gpu_select.c
   src/video/sdlop_vk_offload.c
+  src/video/sdlop_vk_offload_readback.c
+  src/video/sdlop_vk_offload_wrap.c
   src/video/sdlop_egl_dyn.c
   src/video/sdlop_xcursor.c
   src/video/dummy/sdlop_dummy.c
@@ -1205,6 +1238,12 @@ set(SDLop_SOURCES
 if(SDL_WAYLAND)
   list(APPEND SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_keyboard.c
+    src/video/wayland/sdlop_wayland_pointer.c
+    src/video/wayland/sdlop_wayland_touch.c
+    src/video/wayland/sdlop_wayland_output.c
+    src/video/wayland/sdlop_wayland_seat.c
+    src/video/wayland/sdlop_wayland_window.c
     src/video/wayland/sdlop_wayland_clipboard.c
     src/video/wayland/sdlop_wayland_textinput.c
     src/video/wayland/sdlop_wayland_tablet.c
@@ -1216,6 +1255,9 @@ endif()
 if(SDL_KMSDRM)
   list(APPEND SDLop_SOURCES
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_display.c
+    src/video/kmsdrm/sdlop_kmsdrm_scanout.c
+    src/video/kmsdrm/sdlop_kmsdrm_cursor.c
     src/video/kmsdrm/sdlop_kmsdrm_atomic.c
     src/video/kmsdrm/sdlop_kmsdrm_dyn.c
     src/video/kmsdrm/sdlop_kmsdrm_gl.c
@@ -1223,6 +1265,7 @@ if(SDL_KMSDRM)
 endif()
 if(SDL_FBDEV)
   list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev.c)
+  list(APPEND SDLop_SOURCES src/video/fbdev/sdlop_fbdev_paint.c src/video/fbdev/sdlop_fbdev_vt.c)
 endif()
 # Which joystick backend gets compiled. SDL_JOYSTICK=OFF still keeps the core
 # (src/SDL_joystick.c) so the public API stays callable and linked -- that is
@@ -1263,6 +1306,11 @@ endif()
 if(SDL_X11)
   list(APPEND SDLop_SOURCES
     src/video/x11/sdlop_x11.c
+    src/video/x11/sdlop_x11_keyboard.c
+    src/video/x11/sdlop_x11_modes.c
+    src/video/x11/sdlop_x11_window.c
+    src/video/x11/sdlop_x11_mouse.c
+    src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
     src/video/x11/sdlop_x11_gl.c
     src/video/x11/sdlop_x11_clipboard.c
@@ -1282,6 +1330,11 @@ if(WIN32)
     src/internal/sdlop_rawinput_win32.c
     src/SDL_win32_keymap.c
     src/video/windows/sdlop_windows.c
+    src/video/windows/sdlop_windows_keyboard.c
+    src/video/windows/sdlop_windows_msg.c
+    src/video/windows/sdlop_windows_window.c
+    src/video/windows/sdlop_windows_framebuffer.c
+    src/video/windows/sdlop_windows_mouse.c
     src/video/windows/sdlop_windows_gl.c
     src/video/windows/sdlop_windows_ime.c
     src/video/windows/sdlop_windows_vulkan.c
@@ -1290,6 +1343,12 @@ if(WIN32)
     src/internal/sdlop_dbus_stub_win32.c)
   list(REMOVE_ITEM SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_keyboard.c
+    src/video/wayland/sdlop_wayland_pointer.c
+    src/video/wayland/sdlop_wayland_touch.c
+    src/video/wayland/sdlop_wayland_output.c
+    src/video/wayland/sdlop_wayland_seat.c
+    src/video/wayland/sdlop_wayland_window.c
     src/video/wayland/sdlop_wayland_dyn.c
     src/video/wayland/sdlop_wayland_protos.c
     src/video/wayland/sdlop_wayland_gl.c
@@ -1298,12 +1357,22 @@ if(WIN32)
     src/video/wayland/sdlop_wayland_tablet.c
     src/video/wayland/sdlop_wayland_textinput.c
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_display.c
+    src/video/kmsdrm/sdlop_kmsdrm_scanout.c
+    src/video/kmsdrm/sdlop_kmsdrm_cursor.c
     src/video/kmsdrm/sdlop_kmsdrm_atomic.c
     src/video/kmsdrm/sdlop_kmsdrm_dyn.c
     src/video/kmsdrm/sdlop_kmsdrm_gl.c
     src/video/kmsdrm/sdlop_kmsdrm_vulkan.c
     src/video/fbdev/sdlop_fbdev.c
+    src/video/fbdev/sdlop_fbdev_paint.c
+    src/video/fbdev/sdlop_fbdev_vt.c
     src/video/x11/sdlop_x11.c
+    src/video/x11/sdlop_x11_keyboard.c
+    src/video/x11/sdlop_x11_modes.c
+    src/video/x11/sdlop_x11_window.c
+    src/video/x11/sdlop_x11_mouse.c
+    src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
     src/video/x11/sdlop_x11_gl.c
     src/video/x11/sdlop_x11_clipboard.c
@@ -1315,11 +1384,17 @@ if(WIN32)
     src/video/sdlop_evdev.c
     src/video/sdlop_xcursor.c
     src/internal/sdlop_evdev.c
+    src/internal/sdlop_evdev_sensor.c
+    src/internal/sdlop_evdev_worker.c
+    src/internal/sdlop_evdev_poll.c
     src/sdlop_xkb_dyn.c
     src/video/sdlop_egl_dyn.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_vk_offload.c
+    src/video/sdlop_vk_offload_readback.c
+    src/video/sdlop_vk_offload_wrap.c
     src/SDL_dbus.c)
   set(SDLop_VIDEO_DEFS SDLop_VIDEO_WINDOWS=1)
 endif()

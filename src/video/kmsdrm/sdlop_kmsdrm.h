@@ -212,6 +212,12 @@ typedef struct KMSDRM_DeviceData
     KMSDRM_Flip *flips;             /* all page flips the kernel may still signal */
 } KMSDRM_DeviceData;
 
+extern KMSDRM_DeviceData kmsdrm;
+
+void KMSDRM_XCursorQuit(void);
+void kmsdrm_hide_cursor(KMSDRM_DisplayData *dd);
+void kmsdrm_refresh_cursors(void);
+
 /* DRM master helper shared by the GL path */
 bool kmsdrm_ensure_master(KMSDRM_DeviceData *vid);
 
@@ -288,5 +294,34 @@ const char *const *SDLOP_KMSDRM_Vulkan_GetInstanceExtensions(SDLop_VideoDevice *
 
 /* shared bits for the Vulkan module (sdlop_kmsdrm_vulkan.c) */
 int KMSDRM_ModeRefreshMHz(const drmModeModeInfo *m);
+
+/* Shared between the split driver TUs. */
+bool KMSDRM_CrtcGetVrr(int fd, uint32_t crtc_id);
+bool is_permission_error(int err);
+bool kmsdrm_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+bool kmsdrm_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);
+bool kmsdrm_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+bool kmsdrm_connector_check_vrr_capable(int fd, uint32_t connector_id, const char *name);
+bool kmsdrm_create_dumb(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, uint32_t w, uint32_t h);
+bool kmsdrm_ensure_cursor_bo(KMSDRM_DisplayData *dd);
+bool kmsdrm_init_displays(void);
+bool kmsdrm_present_sw(KMSDRM_DeviceData *vid, SDL_Window *window);
+drmModeModeInfo kmsdrm_select_mode_for_window(SDL_Window *window, KMSDRM_DisplayData *dd, bool fullscreen);
+int KMSDRM_ConnectorGetOrientation(int fd, uint32_t connector_id);
+int flip_timeout_ms(void);
+void KMSDRM_CrtcSetVrr(int fd, uint32_t crtc_id, bool enabled);
+void kmsdrm_FreeCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+void kmsdrm_blend_sw_cursor(KMSDRM_WindowData *windata);
+void kmsdrm_cursor_dumb_free(KMSDRM_DisplayData *dd);
+void kmsdrm_cursor_state_reset(void);
+void kmsdrm_deinit_displays(void);
+void kmsdrm_destroy_dumb(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata);
+void kmsdrm_fill_sw(KMSDRM_WindowData *windata, uint32_t w, uint32_t h, uint32_t argb);
+void kmsdrm_flip_drain(KMSDRM_DeviceData *vid);
+void kmsdrm_flip_reap(KMSDRM_DeviceData *vid);
+void kmsdrm_log(const char *fmt, ...);
+void kmsdrm_move_cursor(KMSDRM_DisplayData *dd, float x, float y);
+void kmsdrm_restore_original_mode(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *dd);
+void kmsdrm_show_cursor(KMSDRM_DisplayData *dd);
 
 #endif /* sdlop_kmsdrm_h_ */

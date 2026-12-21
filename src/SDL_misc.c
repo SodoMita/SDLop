@@ -1170,5 +1170,3 @@ void SDL_GDKSuspendComplete(void)
 {
     SDL_Unsupported(); /* GDK only */
 }
-
-

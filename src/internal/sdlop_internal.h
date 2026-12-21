@@ -564,6 +564,8 @@ void SDLOP_SendQuitEvent(void);
 
 /* Display list management (used by backends). Bounds are laid out
  * left-to-right on every add/remove, like SDL3. */
+SDLop_Display *SDLOP_DisplayByID(SDL_DisplayID displayID);
+void SDLOP_FinalizeDisplayMode(SDL_DisplayMode *mode);
 SDL_DisplayID SDLOP_AddDisplay(const char *name, int w, int h, int refresh_mhz,
                                SDL_DisplayOrientation natural_orientation,
                                void *internal, bool send_event);
