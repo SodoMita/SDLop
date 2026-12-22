@@ -345,6 +345,12 @@ int main(void)
     shared_cond = SDL_CreateCondition();
     worker_started = SDL_CreateSemaphore(0);
     assert(shared_mutex && shared_cond && worker_started);
+    assert(SDL_TryLockMutex(shared_mutex));
+    SDL_UnlockMutex(shared_mutex);
+    assert(!SDL_WaitSemaphoreTimeout(worker_started, 0));
+    SDL_LockMutex(shared_mutex);
+    assert(!SDL_WaitConditionTimeout(shared_cond, shared_mutex, 0));
+    SDL_UnlockMutex(shared_mutex);
     cond_flag = 0;
     {
         t = SDL_CreateThread(sync_thread, "sync", NULL);

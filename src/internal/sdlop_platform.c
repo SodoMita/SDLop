@@ -579,6 +579,12 @@ int SDLOP_CondWaitUntil(SDLOP_COND_T *cond, SDLOP_MUTEX_T *mutex, const struct t
 {
     Sint64 abs_ns = (Sint64)ts->tv_sec * 1000000000ll + (Sint64)ts->tv_nsec;
     Sint64 timeout_ns = abs_ns - SDLOP_MonotonicNowNS();
+    /* A negative futex timeout means "wait forever" in the JS host ABI.
+     * An expired absolute deadline must instead return immediately while
+     * leaving the caller's mutex locked, as condition-variable APIs require. */
+    if (timeout_ns <= 0) {
+        return ETIMEDOUT;
+    }
     return SDLOP_CondWait(cond, mutex, timeout_ns);
 }
 

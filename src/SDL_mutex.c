@@ -103,7 +103,7 @@ bool SDL_TryLockMutex(SDL_Mutex *mutex)
 #ifdef _WIN32
     return TryEnterCriticalSection(&mutex->id) != 0;
 #else
-    return SDLOP_MUTEX_TRYLOCK(&mutex->id) == 0;
+    return SDLOP_MUTEX_TRYLOCK(&mutex->id);
 #endif
 }
 
