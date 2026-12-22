@@ -1,10 +1,4 @@
-/*
-  SDLop - D-Bus client internals shared by SDL_dbus.c and
-  SDL_dbus_marshal.c.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - D-Bus client internals shared by SDL_dbus.c and SDL_dbus_marshal.c. Zlib license, see LICENSE. */
 
 #ifndef sdlop_dbus_internal_h_
 #define sdlop_dbus_internal_h_
@@ -56,7 +50,6 @@ void w_pad(WBuf *w, size_t a);
 void w_raw(WBuf *w, const void *p, size_t n);
 void w_u32(WBuf *w, Uint32 v);
 void w_string(WBuf *w, const char *s, bool short_len);
-
 
 #endif
 

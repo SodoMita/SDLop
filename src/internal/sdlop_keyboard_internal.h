@@ -1,10 +1,4 @@
-/*
-  SDLop - keyboard internals shared by SDL_keyboard.c and
-  SDL_keyboard_layout.c.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - keyboard internals shared by SDL_keyboard.c and SDL_keyboard_layout.c. Zlib license, see LICENSE. */
 
 #ifndef sdlop_keyboard_internal_h_
 #define sdlop_keyboard_internal_h_

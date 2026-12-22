@@ -21,8 +21,6 @@
 
 #include "internal/sdlop_hidraw_ps.h"
 
-#include <string.h>
-
 /* Sony's USB vendor id. */
 #define SDLOP_USB_VENDOR_SONY 0x054c
 

@@ -1,11 +1,4 @@
-/*
-  SDLop - event queue storage (temporary memory, side queue,
-  filters/watchers, enabled types), split from SDL_events.c
-  (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - event queue storage (temporary memory, side queue, filters/watchers, enabled types), split from SDL_events.c (SDL3 layout). Zlib license, see LICENSE. */
 
 /*
   SDLop - event queue.
@@ -39,14 +32,12 @@
 #include <unistd.h>
 #endif
 
-
 /* ------------------------------------------------------------------ */
 /* Temporary memory (SDL3): pointers carried by events (clipboard mime  */
 /* type arrays) live on a per-thread list, move into the queue entry   */
 /* when the event is pushed, move to the reader's list when it is      */
 /* polled, and are freed at the next SDL_PumpEvents().                  */
 /* ------------------------------------------------------------------ */
-
 
 static _Thread_local TempMem *thread_temp;
 
@@ -139,7 +130,6 @@ static void give_memory_to_thread(TempMem *list)
  * notifications that cannot fit are dropped. */
 #define SDLOP_EVENT_QUEUE_SIZE 8192 /* power of two */
 
-
 static SDLOP_EventSlot event_queue[SDLOP_EVENT_QUEUE_SIZE];
  Uint32 queue_head; /* next write index */
  Uint32 queue_tail; /* next read index */
@@ -220,7 +210,6 @@ static bool queue_add_with_memory(const SDL_Event *event, TempMem *memory)
 
 #define SDLOP_SIDE_QUEUE_MAX 4096
 
-
 SDLOP_STATIC_MUTEX(side_lock);
  SideEvent *side_queue;
 int side_count, side_capacity;
@@ -299,7 +288,6 @@ int side_count, side_capacity;
 /* ------------------------------------------------------------------ */
 /* Filter / watchers                                                   */
 /* ------------------------------------------------------------------ */
-
 
  SDLOP_MUTEX_T watch_lock;
 static SDLOP_ONCE_T watch_once = SDLOP_ONCE_INIT;

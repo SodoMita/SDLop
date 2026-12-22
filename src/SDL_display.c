@@ -1,18 +1,8 @@
-/*
-  SDLop - display list and public display API (SDL_video.h),
-  split from SDL_video.c: displays and windows change for different
-  reasons and now compile separately.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - display list and public display API (SDL_video.h), split from SDL_video.c: displays and windows change for different reasons and now compile separately. Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
-#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
-#include <strings.h>
-#endif
 #endif
 #endif
 #include <math.h>

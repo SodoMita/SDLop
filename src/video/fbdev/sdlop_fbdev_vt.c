@@ -1,36 +1,9 @@
-/*
-  SDLop - fbdev console (VT) ownership, split from sdlop_fbdev.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - fbdev console (VT) ownership, split from sdlop_fbdev.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "sdlop_fbdev_internal.h"
 
 #if defined(__linux__)
-
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/fb.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/signalfd.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
-
-#define FBDEV_MAX_WINDOWS 8
-#define FBDEV_DEFAULT_W 1024
-#define FBDEV_DEFAULT_H 768
-#define FBDEV_MAX_DIM 16384
 
 
 /* ------------------------------------------------------------------ */
@@ -557,6 +530,5 @@ static bool fbdev_vt_open_target(void)
         fbdev_vt_acquire();
     }
 }
-
 
 #endif /* __linux__ */

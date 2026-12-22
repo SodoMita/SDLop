@@ -1,11 +1,5 @@
-/*
-  SDLop - gamepad API (SDL_gamepad.h), split from SDL_joystick.c:
-  SDL3 keeps these in src/joystick/SDL_gamepad.c for the same reason -
-  the two halves change for different reasons and compile separately.
+/* SDLop - gamepad API (SDL_gamepad.h), split from SDL_joystick.c: SDL3 keeps these in src/joystick/SDL_gamepad.c for the same reason - the two halves change for different reasons and compile separately. Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -17,20 +11,14 @@
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
 
-#include <stdio.h>
-#include <string.h>
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
-#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
-#include <strings.h>
-#endif
 #endif
 #endif
 
 #ifdef __linux__
 #include <linux/input.h>
 #endif
-
 
 /* ------------------------------------------------------------------ */
 /* Gamepad: string / enum helpers (pure, same as stock)                */
@@ -227,7 +215,6 @@ SDL_Joystick *SDLOP_JoystickForGUID(SDL_GUID guid)
 }
 
 /* The stored mapping table lives in src/SDL_gamepad_mapping.c. */
-
 
 /* ------------------------------------------------------------------ */
 /* Gamepad helpers                                                     */

@@ -23,7 +23,6 @@
 
 #include "sdlop_x11_internal.h"
 
-#include <string.h>
 
 static struct
 {

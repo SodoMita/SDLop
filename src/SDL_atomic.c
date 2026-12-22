@@ -1,19 +1,12 @@
-/*
-  SDLop - atomics, split from SDL_thread.c (SDL3 layout).
+/* SDLop - atomics, split from SDL_thread.c (SDL3 layout). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
-#include <errno.h>
-#include <stdatomic.h>
 #if defined(_MSC_VER)
 #include <intrin.h> /* YieldProcessor */
 #endif
-#include <time.h>
 
 #if !defined(_WIN32) && !defined(SDLOP_WEB)
 #include <pthread.h>
@@ -40,7 +33,6 @@
 #endif
 #include <unistd.h>
 #endif
-
 
 /* ------------------------------------------------------------------ */
 /* Atomics                                                             */

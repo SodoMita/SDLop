@@ -24,11 +24,6 @@
  * on auto-export. SDL_MAIN_NOIMPL above keeps the header from emitting main. */
 #include <SDL3/SDL_main.h>
 
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 #ifdef _WIN32
 /* Win32 has no posix_spawn/dirent/unistd; the few places that need them
  * (SDL_OpenURL, the file dialogs) use ShellExecuteExW instead. */

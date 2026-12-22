@@ -1,9 +1,4 @@
-/*
-  SDLop - Windows keyboard (key translation + raw keyboard input), split from sdlop_windows.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Windows keyboard (key translation + raw keyboard input), split from sdlop_windows.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_win32_keymap.h"
@@ -12,9 +7,6 @@
 
 #include "sdlop_windows.h"
 
-#include <windowsx.h>
-#include <imm.h>
-#include <shellapi.h>
 
 /* ------------------------------------------------------------------ */
 /* Key translation                                                     */
@@ -57,7 +49,6 @@ static SDL_Scancode scancode_from_msg(const MSG *msg, Uint16 *rawcode)
     }
     return SDLOP_Win32ScancodeFromScan(scan_code);
 }
-
 
 /* Translate the character a WM_CHAR/WM_UNICHAR produced. WM_CHAR gives UTF-16
  * code units; WM_UNICHAR gives a code point. */
@@ -874,6 +865,5 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
-
 
 #endif /* _WIN32 */

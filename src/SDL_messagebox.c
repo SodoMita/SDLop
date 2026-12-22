@@ -1,24 +1,5 @@
-/*
-  SDLop - message boxes (zenity) and SDL_OpenURL, split from
-  SDL_misc.c (SDL3 layout).
+/* SDLop - message boxes (zenity) and SDL_OpenURL, split from SDL_misc.c (SDL3 layout). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
-/*
-  SDLop - miscellaneous SDL3 API: assertions, GUID strings, message boxes,
-  SDL_OpenURL, power info, and the platform stubs a Linux build of stock
-  SDL3 exports (SDL_RegisterApp, SDL_GDKSuspendComplete, ...).
-
-  Ported from SDL 3.4.20 (src/SDL_assert.c, src/SDL_guid.c,
-  src/dialog/unix/SDL_zenitymessagebox.c, src/misc/unix/SDL_sysurl.c,
-  src/power/linux/SDL_syspower.c), (C) Sam Lantinga, zlib license.
-  Process spawning uses posix_spawn directly (SDLop has no SDL_Process).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -31,11 +12,6 @@
  * they drop out of the DLL's export list as soon as the build stops relying
  * on auto-export. SDL_MAIN_NOIMPL above keeps the header from emitting main. */
 #include <SDL3/SDL_main.h>
-
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #ifdef _WIN32
 /* Win32 has no posix_spawn/dirent/unistd; the few places that need them
@@ -68,7 +44,6 @@
 extern char **environ;
 #endif
 #endif
-
 
 /* ------------------------------------------------------------------ */
 /* Message boxes (zenity, as stock SDL3 does on Wayland)               */

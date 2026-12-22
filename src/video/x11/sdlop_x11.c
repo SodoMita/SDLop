@@ -21,14 +21,6 @@
 #include "internal/sdlop_xkb_dyn.h"
 #include "../sdlop_xcursor.h"
 
-#include <errno.h>
-#include <poll.h>
-#include <math.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ipc.h>
-#include <sys/shm.h>
-#include <unistd.h>
 
 X11DeviceData x11;
 

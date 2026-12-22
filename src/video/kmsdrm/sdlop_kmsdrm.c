@@ -60,37 +60,13 @@
 
 #include "sdlop_kmsdrm.h"
 #include "internal/sdlop_vt.h"
-#include "../sdlop_xcursor.h"
-#include "../sdlop_gl_offload.h"
 #include "../sdlop_vk_offload.h"
 
 #include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
-#ifdef __linux__
-#include <sys/epoll.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-#include <linux/netlink.h>
-#include <sys/sysmacros.h>
-#include <linux/major.h>
-#endif
-#include <unistd.h>
-#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
-#include <strings.h>
-#endif
-#include <stdarg.h>
-#include <limits.h>
 
 KMSDRM_DeviceData kmsdrm;
-
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -140,7 +116,6 @@ static bool kmsdrm_require_master(void)
 {
     return SDLOP_HintFlag("SDLOP_KMSDRM_REQUIRE_MASTER", true);
 }
-
 
 /* ------------------------------------------------------------------ */
 /* DRM master                                                          */

@@ -24,12 +24,9 @@
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
-#include <errno.h>
-#include <stdatomic.h>
 #if defined(_MSC_VER)
 #include <intrin.h> /* YieldProcessor */
 #endif
-#include <time.h>
 
 #if !defined(_WIN32) && !defined(SDLOP_WEB)
 #include <pthread.h>

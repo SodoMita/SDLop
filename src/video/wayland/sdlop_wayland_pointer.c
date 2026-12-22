@@ -1,10 +1,4 @@
-/*
-  SDLop - Wayland pointer (wl_pointer, cursor, pinch), split from sdlop_wayland.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
+/* SDLop - Wayland pointer (wl_pointer, cursor, pinch), split from sdlop_wayland.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/scancode_evdev.h"
@@ -17,53 +11,12 @@
 #include "sdlop_wayland_dyn.h"
 #include "../sdlop_egl_dyn.h"
 
-#include "pointer-constraints-client-protocol.h"
-#include "relative-pointer-client-protocol.h"
-#include "xdg-decoration-client-protocol.h"
-#include "idle-inhibit-client-protocol.h"
-#include "keyboard-shortcuts-inhibit-client-protocol.h"
-#include "xdg-activation-client-protocol.h"
-#include "viewporter-client-protocol.h"
-#include "fractional-scale-v1-client-protocol.h"
 #include "cursor-shape-v1-client-protocol.h"
-#include "xdg-toplevel-icon-v1-client-protocol.h"
-#include "xdg-dialog-v1-client-protocol.h"
-#include "alpha-modifier-v1-client-protocol.h"
-#include "pointer-warp-v1-client-protocol.h"
 #include "pointer-gestures-unstable-v1-client-protocol.h"
-#include "xdg-foreign-unstable-v2-client-protocol.h"
 #include "../sdlop_xcursor.h"
 
-#include <errno.h>
-#include <limits.h>
-#include <poll.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#ifdef __linux__
-#include <linux/input-event-codes.h>
-#endif
-/* Wayland's protocol defines wl_pointer.button codes as Linux
- * input-event-codes regardless of OS (matching SDL3's SDL_waylandevents.c). */
-#ifndef BTN_LEFT
-#define BTN_LEFT    0x110
-#define BTN_RIGHT   0x111
-#define BTN_MIDDLE  0x112
-#define BTN_SIDE    0x113
-#define BTN_EXTRA   0x114
-#define BTN_FORWARD 0x115
-#define BTN_BACK    0x116
-#endif
 
 #include "xdg-shell-client-protocol.h"
-
-/* wayland-protocols < 1.32 (Debian 12, Ubuntu 22.04) predates the
- * xdg_toplevel "suspended" state; the value is fixed by the protocol */
-#ifndef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
-#define XDG_TOPLEVEL_STATE_SUSPENDED 9
-#endif
-
-/* SDL surface pitches and wl_shm strides are int/int32_t even though the
- * byte counts are computed in size_t; never let w * 4 wrap on the way in. */
 
 /* ------------------------------------------------------------------ */
 /* wl_pointer                                                          */
@@ -97,7 +50,6 @@ static const char *arrow_rows[CURSOR_H] = {
 };
 
 static struct wl_surface *cursor_surface;
-
 
 /* stock Wayland_GetSystemCursorShape */
 static uint32_t system_cursor_shape(SDL_SystemCursor id)

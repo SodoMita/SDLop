@@ -25,8 +25,6 @@
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
 
-#include <stdio.h>
-#include <string.h>
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
@@ -88,7 +86,6 @@ static bool no_joystick(SDL_JoystickID instance_id)
     memset(&guid, 0, sizeof(guid));
     return guid;
 }
-
 
 /* ------------------------------------------------------------------ */
 /* Joystick                                                            */
@@ -220,7 +217,6 @@ SDL_Joystick *SDL_GetJoystickFromPlayerIndex(int player_index)
  * fixed bound keeps that function allocation-free; virtual devices are
  * application-created, so a handful is the realistic case. */
 #define SDLOP_MAX_PENDING_UPDATES 32
-
 
 void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs)
 {

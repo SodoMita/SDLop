@@ -19,29 +19,9 @@
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_evdev_internal.h"
 
-
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/input.h>
-#include <sched.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <stdint.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <sys/inotify.h>
-#include <linux/vt.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
-
 SDLOP_RawState raw;
 SDLOP_ChordState chord = { .vt_fd = -1 };
 SDLOP_AbsState abs_state[SDLOP_MAX_DEVICES];
-
-
 
 /* ------------------------------------------------------------------ */
 /* Device discovery                                                    */

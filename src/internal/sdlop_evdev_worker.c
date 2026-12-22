@@ -1,9 +1,4 @@
-/*
-  SDLop - evdev worker thread, split from sdlop_evdev.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - evdev worker thread, split from sdlop_evdev.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_evdev_internal.h"
 

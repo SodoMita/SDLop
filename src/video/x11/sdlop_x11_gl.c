@@ -53,8 +53,6 @@
 #include "../sdlop_egl_dyn.h"
 #include "../sdlop_gl_offload.h"
 
-#include <dlfcn.h>
-#include <string.h>
 
 #ifndef EGL_PLATFORM_X11_EXT
 #define EGL_PLATFORM_X11_EXT 0x31D5
@@ -71,7 +69,6 @@
 #ifndef EGL_OPENGL_ES3_BIT
 #define EGL_OPENGL_ES3_BIT 0x0040
 #endif
-
 
 static bool current_is_glx(void);
 

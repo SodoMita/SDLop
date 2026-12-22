@@ -1,16 +1,31 @@
-/*
-  SDLop - Wayland driver internals shared between sdlop_wayland.c,
-  sdlop_wayland_gl.c and sdlop_wayland_vulkan.c.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Wayland driver internals shared between sdlop_wayland.c, sdlop_wayland_gl.c and sdlop_wayland_vulkan.c. Zlib license, see LICENSE. */
 
 #ifndef sdlop_wayland_internal_h_
 #define sdlop_wayland_internal_h_
 
 #include "internal/sdlop_internal.h"
 #include <stdbool.h>
+#if defined(__linux__)
+#include <unistd.h>
+#include <poll.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <limits.h>
+#include <string.h>
+#include <linux/input-event-codes.h>
+#endif
+
+/* Wayland's protocol defines wl_pointer.button codes as Linux
+ * input-event-codes regardless of OS (matching SDL3's SDL_waylandevents.c). */
+#ifndef BTN_LEFT
+#define BTN_LEFT    0x110
+#define BTN_RIGHT   0x111
+#define BTN_MIDDLE  0x112
+#define BTN_SIDE    0x113
+#define BTN_EXTRA   0x114
+#define BTN_FORWARD 0x115
+#define BTN_BACK    0x116
+#endif
 
 struct wl_display;
 struct wl_surface;
@@ -188,7 +203,6 @@ extern WaylandDeviceData wl_data;
 /* forward decls (pointer lock helpers, defined below) */
 bool wayland_arm_pointer_lock(SDL_Window *window);
 void wayland_release_pointer_lock(void);
-
 
 /* main wayland module (sdlop_wayland.c) */
 struct wl_display *SDLOP_Wayland_GetDisplay(void);

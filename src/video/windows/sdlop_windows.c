@@ -21,9 +21,6 @@
 
 #include "sdlop_windows.h"
 
-#include <windowsx.h>
-#include <imm.h>
-#include <shellapi.h>
 
 /* ------------------------------------------------------------------ */
 /* Globals                                                             */
@@ -33,7 +30,6 @@ SDLop_Win32State sdlop_win32;
 
 /* Taskbar button created message (Application User Model IDs) */
  UINT WM_TASKBARBUTTONCREATED;
-
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -506,7 +502,6 @@ static int win32_GetEventFD(SDLop_VideoDevice *device)
 /* ------------------------------------------------------------------ */
 /* Device table                                                        */
 /* ------------------------------------------------------------------ */
-
 
 /* ---- Clipboard ----------------------------------------------------------
  *

@@ -44,28 +44,11 @@
 
 #if defined(__linux__)
 
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/fb.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/signalfd.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
 
 FBDEV_DeviceData fbdev;
 volatile sig_atomic_t fbdev_vt_rel_pending;
 volatile sig_atomic_t fbdev_vt_acq_pending;
 
-#define FBDEV_MAX_WINDOWS 8
 #define FBDEV_DEFAULT_W 1024
 #define FBDEV_DEFAULT_H 768
 #define FBDEV_MAX_DIM 16384

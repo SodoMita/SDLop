@@ -9,14 +9,8 @@
 #ifdef SDLop_VIDEO_WAYLAND
 #include "wayland/sdlop_wayland_internal.h"
 #endif
-#include <stdlib.h>
-#include <string.h>
-#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
-#include <strings.h>
-#endif
 
 SDLOP_VkOffloadState vk_offload;
-
 
 void track_gpu_instance(VkPhysicalDevice_ gpu, VkInstance_ instance)
 {

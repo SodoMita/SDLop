@@ -1,9 +1,4 @@
-/*
-  SDLop - Windows window procedure, split from sdlop_windows.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Windows window procedure, split from sdlop_windows.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_win32_keymap.h"
@@ -12,9 +7,6 @@
 
 #include "sdlop_windows.h"
 
-#include <windowsx.h>
-#include <imm.h>
-#include <shellapi.h>
 
 /* ------------------------------------------------------------------ */
 /* Window procedure                                                    */
@@ -338,6 +330,5 @@ static bool is_button_down_msg(const MSG *msg)
     default: return false;
     }
 }
-
 
 #endif /* _WIN32 */

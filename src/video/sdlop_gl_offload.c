@@ -5,32 +5,19 @@
   warranty (zlib license, see LICENSE).
 */
 
-#include "sdlop_gl_offload.h"
-#include "sdlop_egl_dyn.h"
-
 #ifdef SDLop_VIDEO_KMSDRM
 #include "kmsdrm/sdlop_kmsdrm_dyn.h"
 #include <gbm.h>
 #endif
 
 #include <ctype.h>
-#include <dirent.h>
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <stdlib.h>
-#include <string.h>
-#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
-#include <strings.h>
-#endif
-#include <unistd.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <emmintrin.h>
 #if defined(__GNUC__) || defined(__clang__)
 #include <tmmintrin.h>
-#define SDLOP_HAVE_SSSE3_TARGET 1
+#include <dirent.h>
 #endif
 #endif
 

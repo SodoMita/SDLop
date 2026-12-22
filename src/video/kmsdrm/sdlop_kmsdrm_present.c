@@ -1,10 +1,4 @@
-/*
-  SDLop - KMSDRM GL presentation (page-flip present, MakeCurrent,
-  SwapBuffers), split from sdlop_kmsdrm_gl.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - KMSDRM GL presentation (page-flip present, MakeCurrent, SwapBuffers), split from sdlop_kmsdrm_gl.c (SDL3 layout). Zlib license, see LICENSE. */
 
 /*
   SDLop - KMS/DRM OpenGL support via GBM + EGL.
@@ -20,18 +14,10 @@
 
 #include "sdlop_kmsdrm.h"
 
-#include "../sdlop_egl_dyn.h"
 #include "../sdlop_gl_offload.h"
 
 #if SDLOP_HAVE_EGL
 
-#include <errno.h>
-#include <string.h>
-#include <dlfcn.h>
-#include <stdint.h>
-#include <limits.h>
-#include <stdbool.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 #ifndef DRM_IOCTL_GEM_CLOSE
@@ -39,7 +25,6 @@ struct sdlop_drm_gem_close {
     uint32_t handle;
     uint32_t pad;
 };
-#define SDLOP_DRM_IOCTL_GEM_CLOSE _IOW('d', 0x09, struct sdlop_drm_gem_close)
 #endif
 
 #ifndef EGL_OPENGL_ES3_BIT
@@ -66,7 +51,6 @@ struct sdlop_drm_gem_close {
 #ifndef EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR
 #define EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR 0x00000002
 #endif
-
 
 static EGLDisplay egl_display = EGL_NO_DISPLAY;
 static bool egl_initialized;
@@ -611,6 +595,5 @@ bool KMSDRM_GL_GetSwapInterval(SDLop_VideoDevice *device, int *interval)
     *interval = swap_interval;
     return true;
 }
-
 
 #endif /* SDLOP_HAVE_EGL */

@@ -1,10 +1,5 @@
-/*
-  SDLop - GL offload internals shared by sdlop_gl_offload*.c
-  (GL/EGL constants, offload state, context/surface layouts).
+/* SDLop - GL offload internals shared by sdlop_gl_offload*.c (GL/EGL constants, offload state, context/surface layouts). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef sdlop_gl_offload_internal_h_
 #define sdlop_gl_offload_internal_h_
 

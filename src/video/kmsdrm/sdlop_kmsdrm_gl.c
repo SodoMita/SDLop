@@ -12,18 +12,10 @@
 
 #include "sdlop_kmsdrm.h"
 
-#include "../sdlop_egl_dyn.h"
 #include "../sdlop_gl_offload.h"
 
 #if SDLOP_HAVE_EGL
 
-#include <errno.h>
-#include <string.h>
-#include <dlfcn.h>
-#include <stdint.h>
-#include <limits.h>
-#include <stdbool.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 #ifndef DRM_IOCTL_GEM_CLOSE
@@ -59,7 +51,6 @@ struct sdlop_drm_gem_close {
 #define EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR 0x00000002
 #endif
 
-
 static EGLDisplay egl_display = EGL_NO_DISPLAY;
 static bool egl_initialized;
  int swap_interval = 1; /* vsync by default (SDL3 behavior) */
@@ -67,7 +58,6 @@ static bool egl_initialized;
  bool kmsdrm_use_offload;
  bool kmsdrm_prime_disabled;
 static void kmsdrm_native_gl_deinit(void);
-
 
 static void kmsdrm_close_gem_handle(int drm_fd, uint32_t handle)
 {

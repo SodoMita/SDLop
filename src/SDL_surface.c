@@ -37,15 +37,9 @@
 #include "internal/sdlop_pixels.h"
 #include "internal/sdlop_surface.h"
 
-#include <stdint.h>
-
 #define CHECK_PARAM(invalid) if (invalid)
 
 /* pixel packing helpers from SDL3's SDL_blit.h */
-#define ARGB8888_FROM_RGBA(Pixel, r, g, b, a) { Pixel = (a << 24) | (r << 16) | (g << 8) | b; }
-#define RGBA8888_FROM_RGBA(Pixel, r, g, b, a) { Pixel = (r << 24) | (g << 16) | (b << 8) | a; }
-#define RGBA_FROM_RGBA8888(Pixel, r, g, b, a) { r = (Pixel >> 24); g = ((Pixel >> 16) & 0xFF); b = ((Pixel >> 8) & 0xFF); a = (Pixel & 0xFF); }
-#define RGBA_FROM_ARGB8888(Pixel, r, g, b, a) { r = ((Pixel >> 16) & 0xFF); g = ((Pixel >> 8) & 0xFF); b = (Pixel & 0xFF); a = (Pixel >> 24); }
 #undef SDL_assert
 #define SDL_assert(x) ((void)0)
 

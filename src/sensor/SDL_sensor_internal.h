@@ -1,9 +1,4 @@
-/*
-  SDLop - sensor internals shared by the split sensor TUs.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - sensor internals shared by the split sensor TUs. Zlib license, see LICENSE. */
 
 #ifndef sdlop_sensor_internal_h_
 #define sdlop_sensor_internal_h_
@@ -43,7 +38,6 @@ struct SDL_Sensor
     int ref_count;              /* reference count for multiple opens */
     struct SDL_Sensor *next;    /* pointer to next sensor we have allocated */
 };
-
 
 #ifdef SDLOP_WEB
 #define SDLOP_WEB_SENSOR_COUNT 2

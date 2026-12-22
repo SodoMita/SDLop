@@ -1,10 +1,4 @@
-/*
-  SDLop - event queue internals shared by SDL_events.c and
-  SDL_events_queue.c.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - event queue internals shared by SDL_events.c and SDL_events_queue.c. Zlib license, see LICENSE. */
 
 #ifndef sdlop_events_internal_h_
 #define sdlop_events_internal_h_

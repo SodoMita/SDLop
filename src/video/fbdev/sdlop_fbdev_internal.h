@@ -30,6 +30,24 @@
 #include <sys/signalfd.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <stdarg.h>
+#include <sys/sysmacros.h>
+#include <linux/vt.h>
+#include <linux/fb.h>
+#include <sys/signalfd.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <linux/kd.h>
+#endif
 
 #define FBDEV_MAX_WINDOWS 8
 #define FBDEV_DEFAULT_W 1024

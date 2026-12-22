@@ -1,65 +1,4 @@
-/*
-  SDLop - KMSDRM framebuffer helpers, page flips, software scanout, split from sdlop_kmsdrm.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
-/*
-  SDLop - KMS/DRM video driver (Linux).
-
-  A lean port of SDL3's kmsdrm backend, adapted to SDLop's architecture and
-  extended with a zero-copy dumb-buffer software scanout (the wayland driver
-  maps its shm buffer directly into the window surface; this driver does the
-  same with dumb buffers, so pure software apps never need GBM or EGL).
-
-  Two scanout paths per window:
-
-  - software (default): double-buffered dumb buffers wrapped by an
-    SDL_PIXELFORMAT_XRGB8888 surface (SDL_CreateSurfaceFrom, preallocated).
-    SDL_UpdateWindowSurface = vsync page flip (drmModePageFlip) with a
-    fallback to blocking drmModeSetCrtc when flips are unsupported or
-    SDLOP_KMSDRM_NOFLIP=1 is set. No GL, no libgbm required.
-  - GL (after SDL_GL_CreateContext): SDL3-style GBM surface + EGL + page
-    flip. Requires libgbm + libEGL (dlopen-ed); created lazily so pure
-    software apps work on GBM-less (e.g. no-virgl) setups.
-
-  Environment hints:
-    SDLOP_KMSDRM_DEVICE=<n|/dev/dri/cardN>  pick the DRM device (default: probe)
-    SDLOP_KMSDRM_CONNECTOR=<substr>         pick the output by name, e.g. VGA, HDMI
-    SDLOP_KMSDRM_NOFLIP=1                   never page flip; always drmModeSetCrtc
-    SDLOP_KMSDRM_FLIP_TIMEOUT_MS=<n>        page flip wait timeout (default 1500)
-    SDLOP_KMSDRM_REQUIRE_MASTER=0           do not require DRM master at startup
-    SDLOP_KMSDRM_KEEP_MASTER=1              keep DRM master even when a Vulkan
-                                            window asks for it (default: hand it
-                                            over to VK_KHR_display)
-    SDLOP_KMSDRM_VT_SWITCH=1                activate our VT on start; default is
-                                            to render without switching so the
-                                            user decides when to look
-    $TTYNO=<n>                              run on tty<n> and switch to it
-    SDLOP_KMSDRM_VT_TAKEOVER=0              leave the console alone entirely
-                                            (KD_GRAPHICS/K_OFF/VT_PROCESS)
-                                          (default: require it; SDL3 semantics)
-    SDLOP_KMSDRM_DOUBLE_BUFFER=1           wait for the flip immediately after
-                                          queueing it (GL path; SDL_HINT_VIDEO_DOUBLE_BUFFER)
-    SDLOP_KMSDRM_ATOMIC=0                   never use DRM atomic modesetting; always the
-                                          legacy drmModeSetCrtc/drmModePageFlip path
-                                          (default: try atomic, fall back automatically)
-
-  VRR is enabled automatically when the connector reports VRR_CAPABLE and is
-  restored to its saved state on quit. Panel orientation is logged when set.
-  VT switching (Ctrl+Alt+Fn) is handled with VT_PROCESS mode: scanout is torn
-  down, the console goes back to KD_TEXT with its keyboard handler and the
-  cursor plane is taken off on switch-away; presents are dropped until the
-  acquire signal so the other VT keeps its terminal, and all of it is restored
-  on switch-back. Starting never activates a VT on its own (SDLOP_KMSDRM_VT_SWITCH
-  or $TTYNO ask for that): the picture appears on the VT the user is on.
-  Vulkan windows (SDL_WINDOW_VULKAN) get a VK_KHR_display surface and own the
-  output; the dumb/GL paths re-acquire master in kmsdrm_CreateWindow().
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - KMSDRM framebuffer helpers, page flips, software scanout, split from sdlop_kmsdrm.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE  /* for SIGRTMIN/SIGRTMAX in VT signal setup */
@@ -67,35 +6,9 @@
 
 #include "sdlop_kmsdrm.h"
 #include "internal/sdlop_vt.h"
-#include "../sdlop_xcursor.h"
 #include "../sdlop_gl_offload.h"
-#include "../sdlop_vk_offload.h"
 
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#ifdef __linux__
-#include <sys/epoll.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-#include <linux/netlink.h>
-#include <sys/sysmacros.h>
-#include <linux/major.h>
-#endif
-#include <unistd.h>
-#if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
-#include <strings.h>
-#endif
-#include <stdarg.h>
-#include <limits.h>
-
 
 /* ------------------------------------------------------------------ */
 /* Framebuffer helpers                                                 */

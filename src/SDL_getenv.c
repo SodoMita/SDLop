@@ -1,36 +1,10 @@
-/*
-  SDLop - environment variables (SDL_getenv family), split from
-  SDL_stdlib.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
-/*
-  SDLop - SDL_stdinc.h runtime: memory, ctype, math, environment, sorting,
-  pseudo-random numbers and checksums. Strings/UTF-8/printf live in
-  SDL_string.c, iconv in SDL_iconv.c (SDL3 src/stdlib layout).
-
-  Thin wrappers over the C library wherever libc already has SDL3's exact
-  semantics; the rest (ASCII-only ctype, strl*, UTF-8 stepping, the LCG of
-  SDL_rand, crc16/crc32/murmur3, SDL_Environment) follows SDL3's
-  src/stdlib so results are bit-identical to stock SDL3.
-
-  Parts adapted from SDL3 (src/stdlib/SDL_string.c, SDL_random.c,
-  SDL_crc16.c, SDL_crc32.c, SDL_murmur3.c, SDL_iconv.c),
-  Copyright (C) 1997-2026 Sam Lantinga, zlib license.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - environment variables (SDL_getenv family), split from SDL_stdlib.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
 
-#include <ctype.h>
-#include <errno.h>
 #ifndef SDLOP_HAVE_ICONV
 #  if !defined(_WIN32) && defined(__has_include)
 #    if __has_include(<iconv.h>)
@@ -49,11 +23,6 @@
 #endif
 #include <iconv.h>
 #endif
-#include <math.h>
-#include <stdarg.h>
-#include <stddef.h>
-#include <wchar.h>
-#include <wctype.h>
 
 /* SDL_stdinc.h maps these to the libc names; we define the real symbols */
 #undef SDL_memcpy
@@ -66,7 +35,6 @@
  * environment is read through the CRT instead (see SDLOP_EnvironmentQuit). */
 extern char **environ;
 #endif
-
 
 /* ------------------------------------------------------------------ */
 /* Environment                                                         */

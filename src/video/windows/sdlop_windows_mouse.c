@@ -1,9 +1,4 @@
-/*
-  SDLop - Windows cursors (mouse), split from sdlop_windows.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Windows cursors (mouse), split from sdlop_windows.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_win32_keymap.h"
@@ -12,9 +7,6 @@
 
 #include "sdlop_windows.h"
 
-#include <windowsx.h>
-#include <imm.h>
-#include <shellapi.h>
 
 /* ------------------------------------------------------------------ */
 /* Cursors                                                             */
@@ -511,6 +503,5 @@ static HCURSOR win32_create_cursor_from_surface(SDL_Surface *surface, int hot_x,
     }
     return SDL_SYSTEM_THEME_UNKNOWN;
 }
-
 
 #endif /* _WIN32 */

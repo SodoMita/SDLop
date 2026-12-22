@@ -100,4 +100,3 @@ SDL_Surface *SDLgfx_rotateSurface(SDL_Surface *src, double angle, int smooth, in
 bool SDLOP_InitializeSurface(SDL_Surface *surface, int width, int height, SDL_PixelFormat format, SDL_Colorspace colorspace, SDL_PropertiesID props, void *pixels, int pitch, bool onstack);
 void SDLOP_ConvertColorkeyToAlpha(SDL_Surface *surface, bool ignore_alpha);
 
-

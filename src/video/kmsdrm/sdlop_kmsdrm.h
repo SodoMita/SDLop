@@ -1,9 +1,4 @@
-/*
-  SDLop - KMS/DRM video driver internals.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - KMS/DRM video driver internals. Zlib license, see LICENSE. */
 
 #ifndef sdlop_kmsdrm_h_
 #define sdlop_kmsdrm_h_
@@ -16,6 +11,22 @@
 #include <gbm.h>
 #include "../sdlop_egl_dyn.h"
 #include <SDL3/SDL.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#include <sys/epoll.h>
+#include <linux/netlink.h>
+#include <linux/vt.h>
+#include <linux/major.h>
+#include <linux/kd.h>
+#endif
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <sys/ioctl.h>
 
 #if !SDLOP_HAVE_EGL
 typedef void *EGLSurface;

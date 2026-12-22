@@ -1,10 +1,5 @@
-/*
-  SDLop - internal joystick object model shared by the public API and the
-  Linux evdev backend.
+/* SDLop - internal joystick object model shared by the public API and the Linux evdev backend. Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef sdloP_joystick_internal_h_
 #define sdloP_joystick_internal_h_
 
@@ -211,7 +206,6 @@ struct SDL_Joystick
     void *driverdata;                 /* evdev device (SDLOP_EvdevJoystick *) */
     struct SDL_Joystick *next;
 };
-
 
 struct SDL_Gamepad
 {

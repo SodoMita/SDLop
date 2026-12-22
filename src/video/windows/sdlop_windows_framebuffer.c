@@ -1,9 +1,4 @@
-/*
-  SDLop - Windows software framebuffer, split from sdlop_windows.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Windows software framebuffer, split from sdlop_windows.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_win32_keymap.h"
@@ -12,9 +7,6 @@
 
 #include "sdlop_windows.h"
 
-#include <windowsx.h>
-#include <imm.h>
-#include <shellapi.h>
 
 /* ------------------------------------------------------------------ */
 /* Software framebuffer                                                */
@@ -158,6 +150,5 @@ static bool create_dib(SDLop_Win32WindowData *data, int w, int h)
         SDLOP_MUTEX_UNLOCK(&data->surfacelock);
     }
 }
-
 
 #endif /* _WIN32 */

@@ -1,13 +1,5 @@
-/*
-  SDLop - GL offload readback + top-down XRGB8888 copy,
-  split from sdlop_gl_offload.c (one topic per file).
+/* SDLop - GL offload readback + top-down XRGB8888 copy, split from sdlop_gl_offload.c (one topic per file). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
-#include "sdlop_gl_offload.h"
-#include "sdlop_egl_dyn.h"
 #include "sdlop_gl_offload_internal.h"
 
 #ifdef SDLop_VIDEO_KMSDRM
@@ -15,32 +7,19 @@
 #include <gbm.h>
 #endif
 
-#include <ctype.h>
-#include <dirent.h>
-#include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <stdlib.h>
-#include <string.h>
-#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
-#include <strings.h>
-#endif
-#include <unistd.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <emmintrin.h>
 #if defined(__GNUC__) || defined(__clang__)
 #include <tmmintrin.h>
+#include <dirent.h>
 #define SDLOP_HAVE_SSSE3_TARGET 1
 #endif
 #endif
 
-
 /* ------------------------------------------------------------------ */
 /* Readback + top-down XRGB8888 copy                                   */
 /* ------------------------------------------------------------------ */
-
 
 static inline uint32_t rgba_word_to_xrgb(uint32_t v);
 static inline uint32_t rgb_bytes_to_xrgb(const uint8_t *p);

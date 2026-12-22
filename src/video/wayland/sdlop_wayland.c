@@ -38,25 +38,6 @@
 #include "xdg-foreign-unstable-v2-client-protocol.h"
 #include "../sdlop_xcursor.h"
 
-#include <errno.h>
-#include <limits.h>
-#include <poll.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#ifdef __linux__
-#include <linux/input-event-codes.h>
-#endif
-/* Wayland's protocol defines wl_pointer.button codes as Linux
- * input-event-codes regardless of OS (matching SDL3's SDL_waylandevents.c). */
-#ifndef BTN_LEFT
-#define BTN_LEFT    0x110
-#define BTN_RIGHT   0x111
-#define BTN_MIDDLE  0x112
-#define BTN_SIDE    0x113
-#define BTN_EXTRA   0x114
-#define BTN_FORWARD 0x115
-#define BTN_BACK    0x116
-#endif
 
 #include "xdg-shell-client-protocol.h"
 
@@ -68,7 +49,7 @@
 
 /* SDL surface pitches and wl_shm strides are int/int32_t even though the
  * byte counts are computed in size_t; never let w * 4 wrap on the way in. */
- bool wayland_rgb_pitch(int w, int *pitch)
+bool wayland_rgb_pitch(int w, int *pitch)
 {
     size_t p;
 

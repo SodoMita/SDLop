@@ -1,17 +1,9 @@
-/*
-  SDLop - sensor Windows backend (Win7 Sensor COM API), split from SDL_sensor.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
+/* SDLop - sensor Windows backend (Win7 Sensor COM API), split from SDL_sensor.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "sensor/SDL_sensor_internal.h"
 
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_sensor.h>
-
-
 
 /* ------------------------------------------------------------------ */
 /* The Windows backend (adapted from SDL 3.4.20                       */

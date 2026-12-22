@@ -1,9 +1,4 @@
-/*
-  SDLop - Windows window management, split from sdlop_windows.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Windows window management, split from sdlop_windows.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_win32_keymap.h"
@@ -12,9 +7,6 @@
 
 #include "sdlop_windows.h"
 
-#include <windowsx.h>
-#include <imm.h>
-#include <shellapi.h>
 
 /* ------------------------------------------------------------------ */
 /* Windows                                                             */
@@ -73,7 +65,6 @@ static wchar_t *utf8_to_wide_alloc(const char *text)
     MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, len);
     return wide;
 }
-
 
 static void win32_AdjustWindowSize(SDL_Window *window, RECT *rc)
 {
@@ -1086,6 +1077,5 @@ static HRGN win32_region_from_shape(SDL_Surface *shape, int offset_x, int offset
     }
     return true;
 }
-
 
 #endif /* _WIN32 */

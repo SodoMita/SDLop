@@ -1,9 +1,4 @@
-/*
-  SDLop - internal shared definitions.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - internal shared definitions. Zlib license, see LICENSE. */
 
 #ifndef sdlop_internal_h_
 #define sdlop_internal_h_
@@ -14,6 +9,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
+#include <strings.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 

@@ -1,27 +1,5 @@
-/*
-  SDLop - XDG user folders (Documents/Downloads/... lookup), split
-  from SDL_filesystem.c (SDL3 layout).
+/* SDLop - XDG user folders (Documents/Downloads/... lookup), split from SDL_filesystem.c (SDL3 layout). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
-/*
-  SDLop - filesystem helpers (SDL_filesystem.h).
-
-  Not windowing, but applications built against stock SDL3 commonly locate
-  their data and save files with SDL_GetBasePath() / SDL_GetPrefPath(), so
-  a drop-in replacement has to export them. Implemented for POSIX exactly
-  like stock SDL3's unix backend; SDL_GlobDirectory is not provided.
-
-  Ported from SDL 3.4.20 (src/filesystem/SDL_filesystem.c,
-  src/filesystem/unix/SDL_sysfilesystem.c, src/filesystem/posix/
-  SDL_sysfsops.c), (C) Sam Lantinga, zlib license. The XDG user-dirs
-  lookup follows xdg-user-dir-lookup.c, (C) 2007 Red Hat, Inc., MIT license.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -74,8 +52,6 @@
 #include <mach-o/dyld.h>
 #endif
 #endif
-#include <errno.h>
-#include <stdio.h>
 
 /* ------------------------------------------------------------------ */
 /* User folders (XDG user-dirs)                                        */

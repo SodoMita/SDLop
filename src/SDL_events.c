@@ -1,23 +1,11 @@
 /*
-  SDLop - event queue.
+  SDLop - event pump and polling (SDL_events.h).
 
-  Fixed-capacity ring of SDL_Event structures owned by the main thread: no
-  allocation and no locking on the hot path. Input arrives through the
-  lock-free raw ring / window system fd and is translated in
-  SDL_PumpEvents().
-
-  SDL3 semantics on top of that:
-    - SDL_PushEvent() is thread-safe: other threads (timer callbacks, worker
-      threads) append to a small locked side queue and wake the main thread
-      through the eventfd; the main thread merges it in on the next pump /
-      poll / peep, preserving order per producer.
-    - the event filter and watchers run on the pushing thread, before the
-      event is queued (SDL3 order: filter first, then watchers);
-    - SDL_SetEventEnabled() drops internally generated events of disabled
-      types and flushes pending ones;
-    - SDL_PollEvent() pumps when the queue is empty, SDL_PeepEvents() never
-      pumps;
-    - SDL_RunOnMainThread() callbacks run inside SDL_PumpEvents().
+  SDL_PumpEvents() drains the window-system fd and the raw ring,
+  translates input, merges the side queue and runs main-thread
+  callbacks; SDL_PollEvent() / SDL_PeepEvents() / SDL_WaitEvent()
+  read the queue on top of that. Queue storage, filters/watchers and
+  the side queue live in SDL_events_queue.c.
 
   This software is provided 'as-is', without any express or implied
   warranty (zlib license, see LICENSE).

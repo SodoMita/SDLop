@@ -1,9 +1,4 @@
-/*
-  SDLop - X11 GLX backend, split from sdlop_x11_gl.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - X11 GLX backend, split from sdlop_x11_gl.c (SDL3 layout). Zlib license, see LICENSE. */
 
 /*
   SDLop - X11 OpenGL support: GLX and EGL.
@@ -50,15 +45,12 @@
     3. eglGetDisplay(Display *)
   SDLOP_X11_EGL_PLATFORM=x11 skips (1), which is how (2) is tested.
 
-
 */
 
 #include "sdlop_x11_gl_internal.h"
 #include "../sdlop_egl_dyn.h"
 #include "../sdlop_gl_offload.h"
 
-#include <dlfcn.h>
-#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* GLX                                                                 */

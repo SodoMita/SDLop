@@ -1,17 +1,9 @@
-/*
-  SDLop - sensor web backend (DeviceMotionEvent), split from SDL_sensor.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
+/* SDLop - sensor web backend (DeviceMotionEvent), split from SDL_sensor.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "sensor/SDL_sensor_internal.h"
 
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_sensor.h>
-
-
 
 /* ------------------------------------------------------------------ */
 /* The web backend: the page's DeviceMotionEvent, shaped like SDL3's    */
@@ -38,7 +30,6 @@
 #include "video/web/sdlop_web_host.h"
 
 #define SDLOP_WEB_SENSOR_ID(kind) (0x57450000u | (Uint32)(kind))
-
 
 SDLOP_WebSensor SDLOP_web_sensors[SDLOP_WEB_SENSOR_COUNT] = {
     { SDL_SENSOR_ACCEL, { 0, 0, 0 }, false, 0 },

@@ -1,9 +1,4 @@
-/*
-  SDLop - evdev main-thread consumption, split from sdlop_evdev.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - evdev main-thread consumption, split from sdlop_evdev.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_evdev_internal.h"
 
@@ -117,7 +112,6 @@ bool SDLOP_RawInputKeyboardAllowed(void)
 }
 
 /* absolute pointers, per device (main thread) */
-
 
 /* union of all displays: what an absolute device spans on a desktop */
 static void desktop_size(float *w, float *h)

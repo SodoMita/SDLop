@@ -1,9 +1,4 @@
-/*
-  SDLop - evdev input worker internals, shared by the split TUs.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - evdev input worker internals, shared by the split TUs. Zlib license, see LICENSE. */
 
 #ifndef sdlop_evdev_internal_h_
 #define sdlop_evdev_internal_h_

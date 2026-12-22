@@ -1,16 +1,7 @@
-/*
-  SDLop - keyboard layout translation (xkb state, keysym -> keycode,
-  text composition), split from SDL_keyboard.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
+/* SDLop - keyboard layout translation (xkb state, keysym -> keycode, text composition), split from SDL_keyboard.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_keyboard_internal.h"
 
-#include <string.h>
-#include <stdlib.h>
 #if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
 #endif
@@ -95,7 +86,6 @@ static void revtab_put(SDL_Keycode key, SDL_Scancode sc, SDL_Keymod mod)
 }
 
 static SDL_Keycode keysym_to_keycode(xkb_keysym_t sym);
-
 
 static void find_mod_indices(void)
 {
@@ -651,7 +641,6 @@ void SDLOP_KeyboardClearComposition(void)
 }
 
 #endif /* !SDLOP_USE_XKB */
-
 
 /* SDL3's built-in US layout (SDL_GetDefaultKeyFromScancode): used when no
  * xkb keymap is available (no libxkbcommon), and as the Windows mapping, so

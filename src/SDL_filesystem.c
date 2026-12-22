@@ -41,9 +41,6 @@
 #include <mach-o/dyld.h>
 #endif
 #endif
-#include <errno.h>
-#include <stdio.h>
-#include <string.h>
 
 #ifdef _WIN32
 #include <shlobj.h> /* SHGetKnownFolderPath, SHCreateDirectoryExW */

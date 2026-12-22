@@ -1,20 +1,10 @@
-/*
-  SDLop - strings, UTF-8 and printf/scanf (SDL_stdinc.h).
-
-  Split from SDL_stdlib.c (SDL3 src/stdlib layout: one topic per file,
-  so only this file recompiles when it changes).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - strings, UTF-8 and printf/scanf (SDL_stdinc.h). Zlib license, see LICENSE. */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
 
-#include <ctype.h>
-#include <errno.h>
 #ifndef SDLOP_HAVE_ICONV
 #  if !defined(_WIN32) && defined(__has_include)
 #    if __has_include(<iconv.h>)
@@ -33,11 +23,6 @@
 #endif
 #include <iconv.h>
 #endif
-#include <math.h>
-#include <stdarg.h>
-#include <stddef.h>
-#include <wchar.h>
-#include <wctype.h>
 
 /* SDL_stdinc.h maps these to the libc names; we define the real symbols */
 #undef SDL_memcpy

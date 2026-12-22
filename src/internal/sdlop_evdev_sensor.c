@@ -1,9 +1,4 @@
-/*
-  SDLop - evdev sensor source (evdev worker -> SDL sensor API), split from sdlop_evdev.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - evdev sensor source (evdev worker -> SDL sensor API), split from sdlop_evdev.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_evdev_internal.h"
 
@@ -324,5 +319,4 @@ void SDLOP_SensorCallbacksQuit(void)
     }
     pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
 }
-
 

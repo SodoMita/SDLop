@@ -1,39 +1,5 @@
-/*
-  SDLop - palette management, split from SDL_pixels.c (SDL3 layout).
+/* SDLop - palette management, split from SDL_pixels.c (SDL3 layout). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
-/*
-  SDLop - pixel formats and palettes (SDL_pixels.h).
-
-  Port of SDL3's src/video/SDL_pixels.c (release-3.4.20): format names,
-  mask <-> format mapping, SDL_PixelFormatDetails, palettes and
-  SDL_MapRGB(A)/SDL_GetRGB(A) are verbatim; the details cache is a small
-  locked list instead of SDL's hash table. The sRGB/PQ transfer functions
-  and colour primaries matrices used by the float blitter are included;
-  the YUV matrices are not (FOURCC formats are unsupported).
-
-  Simple DirectMedia Layer
-  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
-
-  This software is provided 'as-is', without any express or implied
-  warranty.  In no event will the authors be held liable for any damages
-  arising from the use of this software.
-
-  Permission is granted to anyone to use this software for any purpose,
-  including commercial applications, and to alter it and redistribute it
-  freely, subject to the following restrictions:
-
-  1. The origin of this software must not be misrepresented; you must not
-     claim that you wrote the original software. If you use this software
-     in a product, an acknowledgment in the product documentation would be
-     appreciated but is not required.
-  2. Altered source versions must be plainly marked as such, and must not be
-     misrepresented as being the original software.
-  3. This notice may not be removed or altered from any source distribution.
-*/
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_pixels.h"
 

@@ -1,24 +1,9 @@
-/*
-  SDLop - X11 event dispatch (events), split from sdlop_x11.c
-  (SDL3 layout: src/video/x11/SDL_x11event.c).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - X11 event dispatch (events), split from sdlop_x11.c (SDL3 layout: src/video/x11/SDL_x11event.c). Zlib license, see LICENSE. */
 
 #include "sdlop_x11_internal.h"
 #include "internal/scancode_evdev.h"
 #include "internal/sdlop_xkb_dyn.h"
 #include "../sdlop_xcursor.h"
-
-#include <errno.h>
-#include <poll.h>
-#include <math.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ipc.h>
-#include <sys/shm.h>
-#include <unistd.h>
 
 
 /* ------------------------------------------------------------------ */

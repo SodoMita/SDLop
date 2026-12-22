@@ -1,18 +1,8 @@
-/*
-  SDLop - surface pixel access: premultiply, clear, map, read/write pixel.
-
-  Split from SDL_surface.c (SDL3 layout: one topic per file).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
+/* SDLop - surface pixel access: premultiply, clear, map, read/write pixel. Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_pixels.h"
 #include "internal/sdlop_surface.h"
-
-#include <stdint.h>
 
 #define CHECK_PARAM(invalid) if (invalid)
 
@@ -23,7 +13,6 @@
 #define RGBA_FROM_ARGB8888(Pixel, r, g, b, a) { r = ((Pixel >> 16) & 0xFF); g = ((Pixel >> 8) & 0xFF); b = (Pixel & 0xFF); a = (Pixel >> 24); }
 #undef SDL_assert
 #define SDL_assert(x) ((void)0)
-
 
 static void SDL_PremultiplyAlpha_AXYZ8888(int width, int height, const void *src, int src_pitch, void *dst, int dst_pitch)
 {
@@ -115,7 +104,6 @@ static void SDL_PremultiplyAlpha_AXYZ128(int width, int height, const void *src,
         dst = (Uint8 *)dst + dst_pitch;
     }
 }
-
 
 static bool SDL_PremultiplyAlphaPixelsAndColorspace(int width, int height, SDL_PixelFormat src_format, SDL_Colorspace src_colorspace, SDL_PropertiesID src_properties, const void *src, int src_pitch, SDL_PixelFormat dst_format, SDL_Colorspace dst_colorspace, SDL_PropertiesID dst_properties, void *dst, int dst_pitch, bool linear)
 {

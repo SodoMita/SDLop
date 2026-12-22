@@ -1,10 +1,5 @@
-/*
-  SDLop - Vulkan offload internals shared by sdlop_vk_offload*.c
-  (minimal Vulkan types, tracked-object tables, global state).
+/* SDLop - Vulkan offload internals shared by sdlop_vk_offload*.c (minimal Vulkan types, tracked-object tables, global state). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef sdlop_vk_offload_internal_h_
 #define sdlop_vk_offload_internal_h_
 
@@ -525,7 +520,6 @@ typedef VkResult_ (*PFN_vkWaitForFences_)(VkDevice_, uint32_t, const VkFence_ *,
 typedef VkResult_ (*PFN_vkCreateSemaphore_)(VkDevice_, const VkSemaphoreCreateInfo_ *, const void *, VkSemaphore_ *);
 typedef void (*PFN_vkDestroySemaphore_)(VkDevice_, VkSemaphore_, const void *);
 typedef VkResult_ (*PFN_vkQueueSubmit_)(VkQueue_, uint32_t, const VkSubmitInfo_ *, VkFence_);
-
 
 typedef struct TrackedSurface
 {

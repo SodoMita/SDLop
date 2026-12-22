@@ -1,16 +1,9 @@
-/*
-  SDLop - Platform-agnostic headless GPU Vulkan offload: staging readback into the software framebuffer.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - Platform-agnostic headless GPU Vulkan offload: staging readback into the software framebuffer. Zlib license, see LICENSE. */
 
 #include "sdlop_vk_offload_internal.h"
 #ifdef SDLop_VIDEO_WAYLAND
 #include "wayland/sdlop_wayland_internal.h"
 #endif
-#include <stdlib.h>
-#include <string.h>
 #if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
 #endif

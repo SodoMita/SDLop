@@ -11,8 +11,6 @@
 
 #include "internal/sdlop_keyboard_internal.h"
 
-#include <string.h>
-#include <stdlib.h>
 #if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
 #include <strings.h>
 #endif

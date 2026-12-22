@@ -29,7 +29,6 @@
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_sensor.h>
 
-
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
 /* ------------------------------------------------------------------ */
@@ -269,12 +268,6 @@ bool SDLOP_SensorEventsEnabled(void)
 {
     return atomic_load_explicit(&sdlop_sensor_events_enabled, memory_order_relaxed);
 }
-
-#define CHECK_SENSOR_MAGIC(sensor, result)                          \
-    CHECK_PARAM(!SDLOP_SensorValid(sensor)) {                       \
-        SDL_InvalidParamError("sensor");                            \
-        return result;                                              \
-    }
 
 /* ------------------------------------------------------------------ */
 /* Internal helpers (main thread owns the list)                        */

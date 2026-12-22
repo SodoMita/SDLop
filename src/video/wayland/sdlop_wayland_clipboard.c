@@ -33,13 +33,9 @@
 #include "sdlop_wayland_dyn.h"
 #include "primary-selection-client-protocol.h"
 
-#include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <string.h>
-#include <unistd.h>
 
 static const char *const text_mime_types[] = {
     "text/plain;charset=utf-8",

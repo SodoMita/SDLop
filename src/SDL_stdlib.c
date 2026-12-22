@@ -21,8 +21,6 @@
 #endif
 #include "internal/sdlop_internal.h"
 
-#include <ctype.h>
-#include <errno.h>
 #ifndef SDLOP_HAVE_ICONV
 #  if !defined(_WIN32) && defined(__has_include)
 #    if __has_include(<iconv.h>)
@@ -42,10 +40,6 @@
 #include <iconv.h>
 #endif
 #include <math.h>
-#include <stdarg.h>
-#include <stddef.h>
-#include <wchar.h>
-#include <wctype.h>
 
 /* SDL_stdinc.h maps these to the libc names; we define the real symbols */
 #undef SDL_memcpy

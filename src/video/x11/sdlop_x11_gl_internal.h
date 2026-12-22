@@ -1,11 +1,4 @@
-/*
-  SDLop - X11 GL/GLX internals shared by sdlop_x11_gl.c and
-  sdlop_x11_glx.c. Kept apart from sdlop_x11_internal.h: sdlop_x11_xim.c
-  has its own independent Xlib ABI shims under the same names.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - X11 GL/GLX internals shared by sdlop_x11_gl.c and sdlop_x11_glx.c. Kept apart from sdlop_x11_internal.h: sdlop_x11_xim.c has its own independent Xlib ABI shims under the same names. Zlib license, see LICENSE. */
 
 #ifndef sdlop_x11_gl_internal_h_
 #define sdlop_x11_gl_internal_h_
@@ -104,6 +97,5 @@ extern void *xlib_handle;
 void *glx_CreateContext(xcb_visualid_t visual);
 void glx_DeleteContext(X11GLContext *glctx);
 void glx_Quit(void);
-
 
 #endif /* sdlop_x11_gl_internal_h_ */

@@ -1,37 +1,12 @@
-/*
-  SDLop - fbdev painting (pixel packing, present, software cursor), split from sdlop_fbdev.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - fbdev painting (pixel packing, present, software cursor), split from sdlop_fbdev.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #include "sdlop_fbdev_internal.h"
 
 #if defined(__linux__)
 
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/fb.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/signalfd.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
 
 #define FBDEV_MAX_WINDOWS 8
-#define FBDEV_DEFAULT_W 1024
-#define FBDEV_DEFAULT_H 768
-#define FBDEV_MAX_DIM 16384
-
 
 /* ------------------------------------------------------------------ */
 /* Pixel packing                                                       */
@@ -129,7 +104,6 @@ static SDL_Rect fbdev_clip(SDL_Rect rect)
     }
     return out;
 }
-
 
  bool fbdev_frame_ready(void)
 {
@@ -511,6 +485,5 @@ bool fbdev_console_visible(void)
     fbdev_present_dirty();
     fbdev_dump_frame();
 }
-
 
 #endif /* __linux__ */

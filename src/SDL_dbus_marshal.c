@@ -1,10 +1,4 @@
-/*
-  SDLop - D-Bus wire marshalling (signatures, reading, writing),
-  split from SDL_dbus.c (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - D-Bus wire marshalling (signatures, reading, writing), split from SDL_dbus.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_dbus_internal.h"
 
@@ -417,7 +411,6 @@ bool SDLOP_DBus_IterInit(const SDLop_DBusMsg *msg, SDLop_DBusIter *it)
 /* writing                                                             */
 /* ------------------------------------------------------------------ */
 
-
 static void w_reserve(WBuf *w, size_t n)
 {
     if (w->oom || n == 0 || w->len + n <= w->cap) {
@@ -580,6 +573,5 @@ void SDLOP_DBus_PutDictVariantKey(SDLop_DBusMsg *m, const char *key, const char 
     SDLOP_DBus_PutString(m, key);
     SDLOP_DBus_PutSignature(m, value_sig);
 }
-
 
 #endif /* !SDLOP_WEB && !_WIN32 */

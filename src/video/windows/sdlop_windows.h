@@ -1,10 +1,4 @@
-/*
-  SDLop - private definitions for the Win32 video driver (and its WGL and
-  Vulkan WSI halves).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - private definitions for the Win32 video driver (and its WGL and Vulkan WSI halves). Zlib license, see LICENSE. */
 
 #ifndef sdlop_windows_h_
 #define sdlop_windows_h_
@@ -16,6 +10,9 @@
 #include <windows.h>
 #include <imm.h>
 #include <stdint.h>
+#include <imm.h>
+#include <windowsx.h>
+#include <shellapi.h>
 
 #define SDLOP_WIN32_CLASS L"SDLop_Window"
 

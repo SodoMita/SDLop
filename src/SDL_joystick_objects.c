@@ -1,10 +1,5 @@
-/*
-  SDLop - real joystick/gamepad objects (lifecycle + state), split from
-  SDL_joystick.c (SDL3 layout).
+/* SDLop - real joystick/gamepad objects (lifecycle + state), split from SDL_joystick.c (SDL3 layout). Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -16,8 +11,6 @@
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
 
-#include <stdio.h>
-#include <string.h>
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
@@ -29,7 +22,6 @@
 #ifdef __linux__
 #include <linux/input.h>
 #endif
-
 
 /* ------------------------------------------------------------------ */
 /* Real joystick / gamepad objects                                     */
@@ -1275,7 +1267,6 @@ int SDLOP_JoystickHatIndex(SDL_Joystick *joystick, Uint16 code, bool *is_x)
     }
     return false;
 }
-
 
 char *SDLOP_GamepadMappingString(SDL_Joystick *joystick)
 {

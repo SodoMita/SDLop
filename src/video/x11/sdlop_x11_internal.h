@@ -1,15 +1,19 @@
-/*
-  SDLop - X11 driver internals shared by the window, GL and Vulkan modules.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - X11 driver internals shared by the window, GL and Vulkan modules. Zlib license, see LICENSE. */
 
 #ifndef sdlop_x11_internal_h_
 #define sdlop_x11_internal_h_
 
 #include "internal/sdlop_internal.h"
 #include "sdlop_x11_dyn.h"
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <poll.h>
+#include <math.h>
+#include <dlfcn.h>
 
 /* ------------------------------------------------------------------ */
 /* protocol constants not exported by the core xcb headers             */
@@ -358,7 +362,6 @@ void SDLOP_X11_XIM_WindowDestroyed(SDL_Window *window);
 void SDLOP_X11_XIM_Quit(void);
 /* sdlop_x11.c: a key event the IM passed back (not filtered again) */
 void SDLOP_X11_HandleKeyFromIM(const xcb_key_press_event_t *kev);
-
 
 /* Shared between the split driver TUs (was file-local in sdlop_*). */
 SDL_Window *window_from_xid(xcb_window_t xid);

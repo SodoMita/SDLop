@@ -1,11 +1,4 @@
-/*
-  SDLop - SDL 3.4 window management API, split from SDL_video.c
-  (SDL3 layout).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
-
+/* SDLop - SDL 3.4 window management API, split from SDL_video.c (SDL3 layout). Zlib license, see LICENSE. */
 
 #include "internal/sdlop_internal.h"
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
@@ -15,7 +8,6 @@
 #endif
 #endif
 #endif
-#include <math.h>
 
 /* ------------------------------------------------------------------ */
 /* SDL 3.4 window management                                           */

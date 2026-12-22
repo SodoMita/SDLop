@@ -13,8 +13,6 @@
 #endif
 #endif
 #endif
-#include <math.h>
-
 
 static SDLop_VideoDevice *const video_drivers[] = {
 #if SDLop_VIDEO_ANDROID
