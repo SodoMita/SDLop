@@ -316,6 +316,7 @@ if(SDLOP_WEB_BUILD)
     src/internal/sdlop_platform.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_pixels_colorspace.c
     src/SDL_palette.c
     src/SDL_blit.c
     src/SDL_blit_float.c
@@ -845,6 +846,7 @@ if(ANDROID)
     src/SDL_main.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_pixels_colorspace.c
     src/SDL_palette.c
     src/SDL_blit.c
     src/SDL_blit_float.c
@@ -1246,6 +1248,7 @@ set(SDLop_SOURCES
   src/SDL_main.c
   src/SDL_rect.c
   src/SDL_pixels.c
+  src/SDL_pixels_colorspace.c
   src/SDL_palette.c
   src/SDL_blit.c
   src/SDL_blit_float.c
