@@ -296,6 +296,9 @@ if(SDLOP_WEB_BUILD)
     src/SDL_atomic.c
     src/SDL_mutex.c
     src/SDL_misc.c
+    src/SDL_guid.c
+    src/SDL_power.c
+    src/SDL_assert.c
     src/SDL_messagebox.c
     src/SDL_dbus.c
     src/SDL_dbus_marshal.c
@@ -825,6 +828,9 @@ if(ANDROID)
     src/SDL_atomic.c
     src/SDL_mutex.c
     src/SDL_misc.c
+    src/SDL_guid.c
+    src/SDL_power.c
+    src/SDL_assert.c
     src/SDL_messagebox.c
     src/SDL_joystick.c
     src/SDL_joystick_objects.c
@@ -1242,6 +1248,9 @@ set(SDLop_SOURCES
   src/SDL_atomic.c
   src/SDL_mutex.c
   src/SDL_misc.c
+  src/SDL_guid.c
+  src/SDL_power.c
+  src/SDL_assert.c
   src/SDL_messagebox.c
   src/SDL_joystick.c
   src/SDL_joystick_objects.c
