@@ -1388,6 +1388,7 @@ endif()
 if(SDL_X11)
   list(APPEND SDLop_SOURCES
     src/video/x11/sdlop_x11.c
+    src/video/x11/sdlop_x11_framebuffer.c
     src/video/x11/sdlop_x11_keyboard.c
     src/video/x11/sdlop_x11_modes.c
     src/video/x11/sdlop_x11_window.c
@@ -1454,6 +1455,7 @@ if(WIN32)
     src/video/fbdev/sdlop_fbdev_paint.c
     src/video/fbdev/sdlop_fbdev_vt.c
     src/video/x11/sdlop_x11.c
+    src/video/x11/sdlop_x11_framebuffer.c
     src/video/x11/sdlop_x11_keyboard.c
     src/video/x11/sdlop_x11_modes.c
     src/video/x11/sdlop_x11_window.c
