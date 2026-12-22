@@ -189,6 +189,12 @@ SDL_MouseButtonFlags win32_GetGlobalMouseState(SDLop_VideoDevice *device, float 
 bool win32_CaptureMouse(SDLop_VideoDevice *device, SDL_Window *window);
 bool win32_ClearComposition(SDLop_VideoDevice *device, SDL_Window *window);
 bool win32_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+extern DWORD win32_clipboard_sequence;
+bool win32_open_clipboard(void);
+UINT win32_clipboard_format_png(void);
+bool win32_SetClipboardData(SDLop_VideoDevice *device);
+void *win32_GetClipboardData(SDLop_VideoDevice *device, const char *mime_type, size_t *size);
+bool win32_HasClipboardData(SDLop_VideoDevice *device, const char *mime_type);
 bool win32_FlashWindow(SDLop_VideoDevice *device, SDL_Window *window, SDL_FlashOperation operation);
 bool win32_ResizeWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *surface);
 bool win32_SetWindowHitTest(SDLop_VideoDevice *device, SDL_Window *window, bool enabled);

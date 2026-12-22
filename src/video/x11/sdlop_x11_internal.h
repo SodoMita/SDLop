@@ -370,6 +370,7 @@ bool x11_confine_pointer(SDL_Window *window);
 bool x11_grab_keyboard(SDL_Window *window);
 bool x11_grab_pointer(SDL_Window *window);
 bool x11_size_locked(SDL_Window *window);
+SDL_Rect x11_current_rect(SDL_Window *window);
 bool x11_wm_running(void);
 bool x11_wm_supports(xcb_atom_t feature);
 int x11_get_property32(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, uint32_t max_items, uint32_t **out);

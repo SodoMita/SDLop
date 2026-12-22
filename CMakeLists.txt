@@ -273,6 +273,10 @@ if(SDLOP_WEB_BUILD)
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_malloc.c
+    src/SDL_qsort.c
+    src/SDL_random.c
+    src/SDL_crc.c
     src/SDL_getenv.c
     src/SDL_string.c
     src/SDL_iconv.c
@@ -288,9 +292,13 @@ if(SDLOP_WEB_BUILD)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_tls.c
     src/SDL_atomic.c
     src/SDL_mutex.c
     src/SDL_misc.c
+    src/SDL_guid.c
+    src/SDL_power.c
+    src/SDL_assert.c
     src/SDL_messagebox.c
     src/SDL_dbus.c
     src/SDL_dbus_marshal.c
@@ -307,11 +315,13 @@ if(SDLOP_WEB_BUILD)
     src/sensor/SDL_sensor_windows.c
     src/sensor/SDL_sensor_web.c
     src/SDL_filesystem.c
+    src/SDL_filesystem_ops.c
     src/SDL_userfolders.c
     src/SDL_main.c
     src/internal/sdlop_platform.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_pixels_colorspace.c
     src/SDL_palette.c
     src/SDL_blit.c
     src/SDL_blit_float.c
@@ -319,12 +329,14 @@ if(SDLOP_WEB_BUILD)
     src/SDL_keyboard_web.c
     src/SDL_keynames.c
     src/SDL_mouse.c
+    src/SDL_cursor.c
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
     src/SDL_window.c
     src/SDL_display.c
     src/SDL_surface.c
+    src/SDL_window_surface.c
     src/SDL_surface_convert.c
     src/SDL_stretch.c
     src/SDL_fillrect.c
@@ -332,6 +344,9 @@ if(SDLOP_WEB_BUILD)
     src/SDL_gl.c
     src/SDL_vulkan.c
     src/video/web/sdlop_web.c
+    src/video/web/sdlop_web_events.c
+    src/video/web/sdlop_webgl.c
+    src/video/web/sdlop_web_framebuffer.c
     src/video/web/sdlop_webgpu.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
     src/video/dummy/sdlop_dummy.c
@@ -790,6 +805,10 @@ if(ANDROID)
   set(SDLop_ANDROID_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_malloc.c
+    src/SDL_qsort.c
+    src/SDL_random.c
+    src/SDL_crc.c
     src/SDL_getenv.c
     src/SDL_string.c
     src/SDL_iconv.c
@@ -805,9 +824,13 @@ if(ANDROID)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_tls.c
     src/SDL_atomic.c
     src/SDL_mutex.c
     src/SDL_misc.c
+    src/SDL_guid.c
+    src/SDL_power.c
+    src/SDL_assert.c
     src/SDL_messagebox.c
     src/SDL_joystick.c
     src/SDL_joystick_objects.c
@@ -830,10 +853,12 @@ if(ANDROID)
     src/sensor/SDL_sensor_windows.c
     src/sensor/SDL_sensor_web.c
     src/SDL_filesystem.c
+    src/SDL_filesystem_ops.c
     src/SDL_userfolders.c
     src/SDL_main.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_pixels_colorspace.c
     src/SDL_palette.c
     src/SDL_blit.c
     src/SDL_blit_float.c
@@ -842,6 +867,7 @@ if(ANDROID)
     src/SDL_keyboard_layout.c
     src/SDL_keynames.c
     src/SDL_mouse.c
+    src/SDL_cursor.c
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
@@ -857,6 +883,7 @@ if(ANDROID)
     src/internal/sdlop_evdev_poll.c
     src/internal/sdlop_dbus_stub_android.c
     src/SDL_surface.c
+    src/SDL_window_surface.c
     src/SDL_surface_convert.c
     src/SDL_stretch.c
     src/SDL_fillrect.c
@@ -870,6 +897,7 @@ if(ANDROID)
     src/video/sdlop_vk_offload_readback.c
     src/video/sdlop_vk_offload_wrap.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_probe.c
     src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_egl_dyn.c
@@ -1198,6 +1226,10 @@ endif()  # NOT WIN32: POSIX dependencies
 set(SDLop_SOURCES
   src/SDLop_core.c
   src/SDL_stdlib.c
+  src/SDL_malloc.c
+  src/SDL_qsort.c
+  src/SDL_random.c
+  src/SDL_crc.c
   src/SDL_getenv.c
   src/SDL_string.c
   src/SDL_iconv.c
@@ -1213,9 +1245,13 @@ set(SDLop_SOURCES
   src/SDL_clipboard.c
   src/SDL_dropevents.c
   src/SDL_thread.c
+  src/SDL_tls.c
   src/SDL_atomic.c
   src/SDL_mutex.c
   src/SDL_misc.c
+  src/SDL_guid.c
+  src/SDL_power.c
+  src/SDL_assert.c
   src/SDL_messagebox.c
   src/SDL_joystick.c
   src/SDL_joystick_objects.c
@@ -1227,10 +1263,12 @@ set(SDLop_SOURCES
   src/sensor/SDL_sensor_windows.c
   src/sensor/SDL_sensor_web.c
   src/SDL_filesystem.c
+  src/SDL_filesystem_ops.c
   src/SDL_userfolders.c
   src/SDL_main.c
   src/SDL_rect.c
   src/SDL_pixels.c
+  src/SDL_pixels_colorspace.c
   src/SDL_palette.c
   src/SDL_blit.c
   src/SDL_blit_float.c
@@ -1239,6 +1277,7 @@ set(SDLop_SOURCES
   src/SDL_keyboard_layout.c
   src/SDL_keynames.c
   src/SDL_mouse.c
+  src/SDL_cursor.c
   src/SDL_pen.c
   src/SDL_devices.c
   src/SDL_video.c
@@ -1251,6 +1290,7 @@ set(SDLop_SOURCES
   src/internal/sdlop_platform.c
   src/SDL_dialog.c
   src/SDL_surface.c
+  src/SDL_window_surface.c
   src/SDL_surface_convert.c
   src/SDL_stretch.c
   src/SDL_fillrect.c
@@ -1263,6 +1303,7 @@ set(SDLop_SOURCES
   src/internal/sdlop_evdev_poll.c
   src/sdlop_xkb_dyn.c
   src/video/sdlop_gl_offload.c
+  src/video/sdlop_gl_offload_probe.c
   src/video/sdlop_gl_offload_readback.c
   src/video/sdlop_gpu_select.c
   src/video/sdlop_vk_offload.c
@@ -1270,6 +1311,7 @@ set(SDLop_SOURCES
   src/video/sdlop_vk_offload_wrap.c
   src/video/sdlop_egl_dyn.c
   src/video/sdlop_xcursor.c
+  src/video/sdlop_xcursor_system.c
   src/video/dummy/sdlop_dummy.c
   src/video/offscreen/sdlop_offscreen.c
   src/video/offscreen/sdlop_offscreen_gl.c
@@ -1278,6 +1320,7 @@ set(SDLop_SOURCES
 if(SDL_WAYLAND)
   list(APPEND SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_xdg.c
     src/video/wayland/sdlop_wayland_keyboard.c
     src/video/wayland/sdlop_wayland_pointer.c
     src/video/wayland/sdlop_wayland_touch.c
@@ -1296,6 +1339,7 @@ endif()
 if(SDL_KMSDRM)
   list(APPEND SDLop_SOURCES
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_events.c
     src/video/kmsdrm/sdlop_kmsdrm_vt.c
     src/video/kmsdrm/sdlop_kmsdrm_display.c
     src/video/kmsdrm/sdlop_kmsdrm_scanout.c
@@ -1349,9 +1393,11 @@ endif()
 if(SDL_X11)
   list(APPEND SDLop_SOURCES
     src/video/x11/sdlop_x11.c
+    src/video/x11/sdlop_x11_framebuffer.c
     src/video/x11/sdlop_x11_keyboard.c
     src/video/x11/sdlop_x11_modes.c
     src/video/x11/sdlop_x11_window.c
+    src/video/x11/sdlop_x11_window_mgmt.c
     src/video/x11/sdlop_x11_mouse.c
     src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
@@ -1374,6 +1420,7 @@ if(WIN32)
     src/internal/sdlop_rawinput_win32.c
     src/SDL_win32_keymap.c
     src/video/windows/sdlop_windows.c
+    src/video/windows/sdlop_windows_clipboard.c
     src/video/windows/sdlop_windows_keyboard.c
     src/video/windows/sdlop_windows_msg.c
     src/video/windows/sdlop_windows_window.c
@@ -1387,6 +1434,7 @@ if(WIN32)
     src/internal/sdlop_dbus_stub_win32.c)
   list(REMOVE_ITEM SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_xdg.c
     src/video/wayland/sdlop_wayland_keyboard.c
     src/video/wayland/sdlop_wayland_pointer.c
     src/video/wayland/sdlop_wayland_touch.c
@@ -1402,6 +1450,7 @@ if(WIN32)
     src/video/wayland/sdlop_wayland_tablet.c
     src/video/wayland/sdlop_wayland_textinput.c
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_events.c
     src/video/kmsdrm/sdlop_kmsdrm_vt.c
     src/video/kmsdrm/sdlop_kmsdrm_display.c
     src/video/kmsdrm/sdlop_kmsdrm_scanout.c
@@ -1415,9 +1464,11 @@ if(WIN32)
     src/video/fbdev/sdlop_fbdev_paint.c
     src/video/fbdev/sdlop_fbdev_vt.c
     src/video/x11/sdlop_x11.c
+    src/video/x11/sdlop_x11_framebuffer.c
     src/video/x11/sdlop_x11_keyboard.c
     src/video/x11/sdlop_x11_modes.c
     src/video/x11/sdlop_x11_window.c
+    src/video/x11/sdlop_x11_window_mgmt.c
     src/video/x11/sdlop_x11_mouse.c
     src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
@@ -1431,6 +1482,7 @@ if(WIN32)
     src/video/x11/sdlop_x11_vulkan.c
     src/video/sdlop_evdev.c
     src/video/sdlop_xcursor.c
+    src/video/sdlop_xcursor_system.c
     src/internal/sdlop_evdev.c
     src/internal/sdlop_evdev_sensor.c
     src/internal/sdlop_evdev_worker.c
@@ -1438,6 +1490,7 @@ if(WIN32)
     src/sdlop_xkb_dyn.c
     src/video/sdlop_egl_dyn.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_probe.c
     src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_vk_offload.c

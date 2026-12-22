@@ -266,6 +266,7 @@ struct SDL_Cursor
     struct SDL_Cursor *next;
 };
 void SDLOP_MouseQuit(void);
+void SDLOP_CursorsQuit(void); /* free the cursor registry (SDL_cursor.c) */
 SDL_Cursor *SDLOP_GetCurrentCursor(void); /* NULL when hidden */
 bool SDLOP_CursorVisible(void);
 void SDLOP_RedrawCursor(void);         /* re-apply SDLOP_GetCurrentCursor() via ShowCursor */
