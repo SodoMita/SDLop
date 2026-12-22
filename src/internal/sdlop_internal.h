@@ -880,4 +880,12 @@ static inline void SDLOP_EvdevSensorsQuit(void) {}
 static inline void SDLOP_RawInputAddSensors(void) {}
 #endif
 
+/* Shared between the split driver TUs. */
+extern SDLOP_StaticMutex fs_lock;
+extern char *cached_user_folders[SDL_FOLDER_COUNT];
+extern char *cached_base_path;
+
+/* Shared between the split driver TUs. */
+char **child_environment(const char *const *extra);
+
 #endif /* sdlop_internal_h_ */

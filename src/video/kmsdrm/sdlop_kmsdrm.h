@@ -19,6 +19,7 @@
 
 #if !SDLOP_HAVE_EGL
 typedef void *EGLSurface;
+typedef void *EGLContext;
 #ifndef EGL_NO_SURFACE
 #define EGL_NO_SURFACE ((EGLSurface)0)
 #endif
@@ -212,6 +213,24 @@ typedef struct KMSDRM_DeviceData
     KMSDRM_Flip *flips;             /* all page flips the kernel may still signal */
 } KMSDRM_DeviceData;
 
+typedef struct SDLOP_GLOffloadContext SDLOP_GLOffloadContext;
+
+typedef struct kmsdrm_gl_context
+{
+    EGLContext ctx;
+    uint32_t api; /* EGL_OPENGL_API or EGL_OPENGL_ES_API */
+    bool is_offload;
+    SDLOP_GLOffloadContext *offload_ctx;
+} KMSDRMGLContext;
+
+typedef struct KMSDRM_PrimeFBInfo
+{
+    int drm_fd;
+    uint32_t fb_id;
+    uint32_t gem_handle;
+} KMSDRM_PrimeFBInfo;
+
+bool gl_is_permission_error(int err);
 extern KMSDRM_DeviceData kmsdrm;
 
 void KMSDRM_XCursorQuit(void);
@@ -335,5 +354,18 @@ int kmsdrm_vt_active_number(int fd);
 void kmsdrm_vt_check(void);
 void kmsdrm_vt_finish_acquire(KMSDRM_DeviceData *vid);
 void kmsdrm_vt_shutdown(void);
+
+/* Shared between the split driver TUs. */
+KMSDRM_DeviceData *vid(void);
+KMSDRM_PrimeFBInfo *kmsdrm_prime_fb_from_bo(int drm_fd, struct gbm_bo *bo);
+bool ensure_egl_display(void);
+bool kmsdrm_can_try_prime(KMSDRM_DeviceData *dev);
+bool kmsdrm_double_buffer(void);
+bool kmsdrm_gl_create_surfaces(SDLop_VideoDevice *device, SDL_Window *window);
+extern bool kmsdrm_offload_decided;
+extern bool kmsdrm_prime_disabled;
+extern bool kmsdrm_use_offload;
+extern int swap_interval;
+void kmsdrm_release_prime_bos(KMSDRM_WindowData *windata);
 
 #endif /* sdlop_kmsdrm_h_ */

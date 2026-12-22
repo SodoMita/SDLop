@@ -273,12 +273,14 @@ if(SDLOP_WEB_BUILD)
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_getenv.c
     src/SDL_string.c
     src/SDL_iconv.c
     src/SDL_error.c
     src/SDL_log.c
     src/SDL_timer.c
     src/SDL_events.c
+    src/SDL_events_queue.c
     src/SDL_properties.c
     src/SDL_hints.c
     src/SDL_events_desc.c
@@ -286,8 +288,12 @@ if(SDLOP_WEB_BUILD)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_atomic.c
+    src/SDL_mutex.c
     src/SDL_misc.c
+    src/SDL_messagebox.c
     src/SDL_dbus.c
+    src/SDL_dbus_marshal.c
     src/SDL_desktop.c
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
@@ -298,11 +304,15 @@ if(SDLOP_WEB_BUILD)
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
+    src/sensor/SDL_sensor_windows.c
+    src/sensor/SDL_sensor_web.c
     src/SDL_filesystem.c
+    src/SDL_userfolders.c
     src/SDL_main.c
     src/internal/sdlop_platform.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_palette.c
     src/SDL_blit.c
     src/SDL_blit_float.c
     src/SDL_rotate.c
@@ -315,6 +325,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_window.c
     src/SDL_display.c
     src/SDL_surface.c
+    src/SDL_surface_convert.c
     src/SDL_stretch.c
     src/SDL_fillrect.c
     src/SDL_surface_pixels.c
@@ -779,12 +790,14 @@ if(ANDROID)
   set(SDLop_ANDROID_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_getenv.c
     src/SDL_string.c
     src/SDL_iconv.c
     src/SDL_error.c
     src/SDL_log.c
     src/SDL_timer.c
     src/SDL_events.c
+    src/SDL_events_queue.c
     src/SDL_properties.c
     src/SDL_hints.c
     src/SDL_events_desc.c
@@ -792,7 +805,10 @@ if(ANDROID)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_atomic.c
+    src/SDL_mutex.c
     src/SDL_misc.c
+    src/SDL_messagebox.c
     src/SDL_joystick.c
     src/SDL_joystick_objects.c
     src/SDL_gamepad.c
@@ -811,14 +827,19 @@ if(ANDROID)
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
+    src/sensor/SDL_sensor_windows.c
+    src/sensor/SDL_sensor_web.c
     src/SDL_filesystem.c
+    src/SDL_userfolders.c
     src/SDL_main.c
     src/SDL_rect.c
     src/SDL_pixels.c
+    src/SDL_palette.c
     src/SDL_blit.c
     src/SDL_blit_float.c
     src/SDL_rotate.c
     src/SDL_keyboard.c
+    src/SDL_keyboard_layout.c
     src/SDL_keynames.c
     src/SDL_mouse.c
     src/SDL_pen.c
@@ -836,6 +857,7 @@ if(ANDROID)
     src/internal/sdlop_evdev_poll.c
     src/internal/sdlop_dbus_stub_android.c
     src/SDL_surface.c
+    src/SDL_surface_convert.c
     src/SDL_stretch.c
     src/SDL_fillrect.c
     src/SDL_surface_pixels.c
@@ -1176,12 +1198,14 @@ endif()  # NOT WIN32: POSIX dependencies
 set(SDLop_SOURCES
   src/SDLop_core.c
   src/SDL_stdlib.c
+  src/SDL_getenv.c
   src/SDL_string.c
   src/SDL_iconv.c
   src/SDL_error.c
   src/SDL_log.c
   src/SDL_timer.c
   src/SDL_events.c
+  src/SDL_events_queue.c
   src/SDL_properties.c
   src/SDL_hints.c
   src/SDL_events_desc.c
@@ -1189,7 +1213,10 @@ set(SDLop_SOURCES
   src/SDL_clipboard.c
   src/SDL_dropevents.c
   src/SDL_thread.c
+  src/SDL_atomic.c
+  src/SDL_mutex.c
   src/SDL_misc.c
+  src/SDL_messagebox.c
   src/SDL_joystick.c
   src/SDL_joystick_objects.c
   src/SDL_gamepad.c
@@ -1197,14 +1224,19 @@ set(SDLop_SOURCES
   src/SDL_haptic.c
   src/SDL_haptic_dummy.c
   src/sensor/SDL_sensor.c
+  src/sensor/SDL_sensor_windows.c
+  src/sensor/SDL_sensor_web.c
   src/SDL_filesystem.c
+  src/SDL_userfolders.c
   src/SDL_main.c
   src/SDL_rect.c
   src/SDL_pixels.c
+  src/SDL_palette.c
   src/SDL_blit.c
   src/SDL_blit_float.c
   src/SDL_rotate.c
   src/SDL_keyboard.c
+  src/SDL_keyboard_layout.c
   src/SDL_keynames.c
   src/SDL_mouse.c
   src/SDL_pen.c
@@ -1213,11 +1245,13 @@ set(SDLop_SOURCES
   src/SDL_window.c
   src/SDL_display.c
   src/SDL_dbus.c
+  src/SDL_dbus_marshal.c
   src/SDL_ime_dbus.c
   src/SDL_desktop.c
   src/internal/sdlop_platform.c
   src/SDL_dialog.c
   src/SDL_surface.c
+  src/SDL_surface_convert.c
   src/SDL_stretch.c
   src/SDL_fillrect.c
   src/SDL_surface_pixels.c
@@ -1269,6 +1303,7 @@ if(SDL_KMSDRM)
     src/video/kmsdrm/sdlop_kmsdrm_atomic.c
     src/video/kmsdrm/sdlop_kmsdrm_dyn.c
     src/video/kmsdrm/sdlop_kmsdrm_gl.c
+    src/video/kmsdrm/sdlop_kmsdrm_present.c
     src/video/kmsdrm/sdlop_kmsdrm_vulkan.c)
 endif()
 if(SDL_FBDEV)
@@ -1321,6 +1356,7 @@ if(SDL_X11)
     src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
     src/video/x11/sdlop_x11_gl.c
+    src/video/x11/sdlop_x11_glx.c
     src/video/x11/sdlop_x11_clipboard.c
     src/video/x11/sdlop_x11_dnd.c
     src/video/x11/sdlop_x11_xsettings.c
@@ -1373,6 +1409,7 @@ if(WIN32)
     src/video/kmsdrm/sdlop_kmsdrm_atomic.c
     src/video/kmsdrm/sdlop_kmsdrm_dyn.c
     src/video/kmsdrm/sdlop_kmsdrm_gl.c
+    src/video/kmsdrm/sdlop_kmsdrm_present.c
     src/video/kmsdrm/sdlop_kmsdrm_vulkan.c
     src/video/fbdev/sdlop_fbdev.c
     src/video/fbdev/sdlop_fbdev_paint.c
@@ -1385,6 +1422,7 @@ if(WIN32)
     src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
     src/video/x11/sdlop_x11_gl.c
+    src/video/x11/sdlop_x11_glx.c
     src/video/x11/sdlop_x11_clipboard.c
     src/video/x11/sdlop_x11_dnd.c
     src/video/x11/sdlop_x11_xsettings.c
