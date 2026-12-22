@@ -1397,6 +1397,7 @@ if(SDL_X11)
     src/video/x11/sdlop_x11_keyboard.c
     src/video/x11/sdlop_x11_modes.c
     src/video/x11/sdlop_x11_window.c
+    src/video/x11/sdlop_x11_window_mgmt.c
     src/video/x11/sdlop_x11_mouse.c
     src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
@@ -1467,6 +1468,7 @@ if(WIN32)
     src/video/x11/sdlop_x11_keyboard.c
     src/video/x11/sdlop_x11_modes.c
     src/video/x11/sdlop_x11_window.c
+    src/video/x11/sdlop_x11_window_mgmt.c
     src/video/x11/sdlop_x11_mouse.c
     src/video/x11/sdlop_x11_events.c
     src/video/x11/sdlop_x11_dyn.c
