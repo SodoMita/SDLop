@@ -336,6 +336,9 @@ if(SDLOP_WEB_BUILD)
     src/SDL_gl.c
     src/SDL_vulkan.c
     src/video/web/sdlop_web.c
+    src/video/web/sdlop_web_events.c
+    src/video/web/sdlop_webgl.c
+    src/video/web/sdlop_web_framebuffer.c
     src/video/web/sdlop_webgpu.c
     ${SDLOP_WEB_GENERATED}/webgl_glue.c
     src/video/dummy/sdlop_dummy.c
