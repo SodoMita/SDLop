@@ -12,9 +12,9 @@
 
 static void fbdev_vt_signal(int signum)
 {
-    if (signum == fbdev.vt.rel_sig) {
+    if (signum == sdlop_fbdev.vt.rel_sig) {
         fbdev_vt_rel_pending = 1;
-    } else if (signum == fbdev.vt.acq_sig) {
+    } else if (signum == sdlop_fbdev.vt.acq_sig) {
         fbdev_vt_acq_pending = 1;
     }
 }
@@ -61,47 +61,47 @@ static bool fbdev_vt_take_signals(void)
     action.sa_flags = SA_RESTART;
     sigemptyset(&action.sa_mask);
 
-    if (sigaction(fbdev.vt.rel_sig, &action, &fbdev.vt.old_rel) != 0) {
+    if (sigaction(sdlop_fbdev.vt.rel_sig, &action, &sdlop_fbdev.vt.old_rel) != 0) {
         return false;
     }
-    if (sigaction(fbdev.vt.acq_sig, &action, &fbdev.vt.old_acq) != 0) {
-        sigaction(fbdev.vt.rel_sig, &fbdev.vt.old_rel, NULL);
+    if (sigaction(sdlop_fbdev.vt.acq_sig, &action, &sdlop_fbdev.vt.old_acq) != 0) {
+        sigaction(sdlop_fbdev.vt.rel_sig, &sdlop_fbdev.vt.old_rel, NULL);
         return false;
     }
-    fbdev.vt.handlers_installed = true;
+    sdlop_fbdev.vt.handlers_installed = true;
 
     sigemptyset(&mask);
-    sigaddset(&mask, fbdev.vt.rel_sig);
-    sigaddset(&mask, fbdev.vt.acq_sig);
-    if (pthread_sigmask(SIG_BLOCK, &mask, &fbdev.vt.saved_mask) != 0) {
+    sigaddset(&mask, sdlop_fbdev.vt.rel_sig);
+    sigaddset(&mask, sdlop_fbdev.vt.acq_sig);
+    if (pthread_sigmask(SIG_BLOCK, &mask, &sdlop_fbdev.vt.saved_mask) != 0) {
         fbdev_log("cannot block the VT signals; falling back to handlers");
         return true; /* the handlers still work on their own */
     }
-    fbdev.vt.mask_saved = true;
+    sdlop_fbdev.vt.mask_saved = true;
 
-    fbdev.vt.signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (fbdev.vt.signal_fd < 0) {
+    sdlop_fbdev.vt.signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (sdlop_fbdev.vt.signal_fd < 0) {
         fbdev_log("signalfd failed (%s); using the handler flag", strerror(errno));
-        SDLOP_VTRestoreSignalMask(&fbdev.vt.saved_mask, fbdev.vt.rel_sig, fbdev.vt.acq_sig);
-        fbdev.vt.mask_saved = false;
+        SDLOP_VTRestoreSignalMask(&sdlop_fbdev.vt.saved_mask, sdlop_fbdev.vt.rel_sig, sdlop_fbdev.vt.acq_sig);
+        sdlop_fbdev.vt.mask_saved = false;
     }
     return true;
 }
 
 static void fbdev_vt_drop_signals(void)
 {
-    if (fbdev.vt.signal_fd >= 0) {
-        close(fbdev.vt.signal_fd);
-        fbdev.vt.signal_fd = -1;
+    if (sdlop_fbdev.vt.signal_fd >= 0) {
+        close(sdlop_fbdev.vt.signal_fd);
+        sdlop_fbdev.vt.signal_fd = -1;
     }
-    if (fbdev.vt.mask_saved) {
-        SDLOP_VTRestoreSignalMask(&fbdev.vt.saved_mask, fbdev.vt.rel_sig, fbdev.vt.acq_sig);
-        fbdev.vt.mask_saved = false;
+    if (sdlop_fbdev.vt.mask_saved) {
+        SDLOP_VTRestoreSignalMask(&sdlop_fbdev.vt.saved_mask, sdlop_fbdev.vt.rel_sig, sdlop_fbdev.vt.acq_sig);
+        sdlop_fbdev.vt.mask_saved = false;
     }
-    if (fbdev.vt.handlers_installed) {
-        sigaction(fbdev.vt.rel_sig, &fbdev.vt.old_rel, NULL);
-        sigaction(fbdev.vt.acq_sig, &fbdev.vt.old_acq, NULL);
-        fbdev.vt.handlers_installed = false;
+    if (sdlop_fbdev.vt.handlers_installed) {
+        sigaction(sdlop_fbdev.vt.rel_sig, &sdlop_fbdev.vt.old_rel, NULL);
+        sigaction(sdlop_fbdev.vt.acq_sig, &sdlop_fbdev.vt.old_acq, NULL);
+        sdlop_fbdev.vt.handlers_installed = false;
     }
 }
 
@@ -113,51 +113,51 @@ static void fbdev_vt_drop_signals(void)
    falls back to the kernel handler. */
 static void fbdev_console_take(void)
 {
-    if (fbdev.vt.fd < 0) {
+    if (sdlop_fbdev.vt.fd < 0) {
         return;
     }
     /* a VT switch while we were away switches the console back to text, so
        do not trust our own flag here */
     {
         int mode = -1;
-        if (ioctl(fbdev.vt.fd, KDGETMODE, &mode) == 0 && mode == KD_GRAPHICS) {
-            fbdev.vt.graphics = true;
+        if (ioctl(sdlop_fbdev.vt.fd, KDGETMODE, &mode) == 0 && mode == KD_GRAPHICS) {
+            sdlop_fbdev.vt.graphics = true;
             return; /* already ours: mode and keyboard are as we left them */
         }
     }
-    if (fbdev.vt.saved_kbmode < 0) {
+    if (sdlop_fbdev.vt.saved_kbmode < 0) {
         int kbmode = 0;
-        if (ioctl(fbdev.vt.fd, KDGKBMODE, &kbmode) == 0) {
-            fbdev.vt.saved_kbmode = kbmode;
+        if (ioctl(sdlop_fbdev.vt.fd, KDGKBMODE, &kbmode) == 0) {
+            sdlop_fbdev.vt.saved_kbmode = kbmode;
         }
     }
-    fbdev.vt.kb_off = fbdev.console_keys && SDLOP_RawInputHasKeyboard();
-    if (!fbdev.console_keys) {
+    sdlop_fbdev.vt.kb_off = sdlop_fbdev.console_keys && SDLOP_RawInputHasKeyboard();
+    if (!sdlop_fbdev.console_keys) {
         fbdev_log("console keyboard left alone (SDLOP_FBDEV_CONSOLE_KEYS=0)");
-    } else if (!fbdev.vt.kb_off) {
+    } else if (!sdlop_fbdev.vt.kb_off) {
         fbdev_log("no raw keyboard of our own (raw input off/unavailable): "
                   "leaving the console keyboard alone so Ctrl+Alt+Fn keeps working");
-    } else if (fbdev.vt.saved_kbmode >= 0 && ioctl(fbdev.vt.fd, KDSKBMODE, K_OFF) != 0) {
+    } else if (sdlop_fbdev.vt.saved_kbmode >= 0 && ioctl(sdlop_fbdev.vt.fd, KDSKBMODE, K_OFF) != 0) {
         fbdev_log("KDSKBMODE K_OFF failed: %s", strerror(errno));
-        fbdev.vt.kb_off = false;
+        sdlop_fbdev.vt.kb_off = false;
     } else {
-        fbdev.vt.kb_off = fbdev.vt.saved_kbmode >= 0;
+        sdlop_fbdev.vt.kb_off = sdlop_fbdev.vt.saved_kbmode >= 0;
     }
-    if (ioctl(fbdev.vt.fd, KDSETMODE, KD_GRAPHICS) != 0) {
+    if (ioctl(sdlop_fbdev.vt.fd, KDSETMODE, KD_GRAPHICS) != 0) {
         fbdev_log("KDSETMODE KD_GRAPHICS failed: %s", strerror(errno));
         return;
     }
-    fbdev.vt.graphics = true;
-    if (fbdev.vt.kb_off) {
+    sdlop_fbdev.vt.graphics = true;
+    if (sdlop_fbdev.vt.kb_off) {
         /* the console keyboard is in K_OFF, so raw input is the only way the
            application sees keys - and it has to forward Ctrl+Alt+Fn for us */
-        SDLOP_RawInputAttachConsole(fbdev.vt.fd);
-        fbdev.vt.raw_attached = true;
+        SDLOP_RawInputAttachConsole(sdlop_fbdev.vt.fd);
+        sdlop_fbdev.vt.raw_attached = true;
     }
     {
         int mode = -1;
-        if (ioctl(fbdev.vt.fd, KDGETMODE, &mode) == 0 && mode != KD_GRAPHICS) {
-            fbdev_log("VT %d reports mode %d right after KD_GRAPHICS", fbdev.vt.num, mode);
+        if (ioctl(sdlop_fbdev.vt.fd, KDGETMODE, &mode) == 0 && mode != KD_GRAPHICS) {
+            fbdev_log("VT %d reports mode %d right after KD_GRAPHICS", sdlop_fbdev.vt.num, mode);
         }
     }
 }
@@ -165,37 +165,37 @@ static void fbdev_console_take(void)
 /* Give the console back in text mode with its keyboard handler restored. */
 static void fbdev_console_release(void)
 {
-    if (fbdev.vt.fd < 0) {
+    if (sdlop_fbdev.vt.fd < 0) {
         return;
     }
     fbdev_cursor_erase();
-    if (fbdev.vt.raw_attached) {
+    if (sdlop_fbdev.vt.raw_attached) {
         SDLOP_RawInputDetachConsole();
-        fbdev.vt.raw_attached = false;
+        sdlop_fbdev.vt.raw_attached = false;
     }
-    if (fbdev.vt.graphics) {
-        if (ioctl(fbdev.vt.fd, KDSETMODE, KD_TEXT) != 0) {
+    if (sdlop_fbdev.vt.graphics) {
+        if (ioctl(sdlop_fbdev.vt.fd, KDSETMODE, KD_TEXT) != 0) {
             fbdev_log("KDSETMODE KD_TEXT failed: %s", strerror(errno));
         }
-        fbdev.vt.graphics = false;
+        sdlop_fbdev.vt.graphics = false;
     }
-    if (fbdev.vt.kb_off && fbdev.vt.saved_kbmode >= 0) {
-        if (ioctl(fbdev.vt.fd, KDSKBMODE, fbdev.vt.saved_kbmode) != 0) {
+    if (sdlop_fbdev.vt.kb_off && sdlop_fbdev.vt.saved_kbmode >= 0) {
+        if (ioctl(sdlop_fbdev.vt.fd, KDSKBMODE, sdlop_fbdev.vt.saved_kbmode) != 0) {
             fbdev_log("KDSKBMODE restore failed: %s", strerror(errno));
         }
     }
-    fbdev.vt.kb_off = false;
+    sdlop_fbdev.vt.kb_off = false;
 }
 
 /* VT switch requested by the kernel: hand the console over. */
 static void fbdev_vt_release(void)
 {
-    if (fbdev.vt.fd < 0) {
+    if (sdlop_fbdev.vt.fd < 0) {
         return;
     }
-    fbdev.vt.active = false;
+    sdlop_fbdev.vt.active = false;
     fbdev_console_release();
-    if (fbdev.vt.process_mode && ioctl(fbdev.vt.fd, VT_RELDISP, 1) != 0) {
+    if (sdlop_fbdev.vt.process_mode && ioctl(sdlop_fbdev.vt.fd, VT_RELDISP, 1) != 0) {
         fbdev_log("VT_RELDISP(1) failed: %s", strerror(errno));
     }
 }
@@ -203,12 +203,12 @@ static void fbdev_vt_release(void)
 /* Coming back: retake the console and repaint from the window surface. */
 static void fbdev_vt_acquire(void)
 {
-    if (fbdev.vt.fd < 0) {
+    if (sdlop_fbdev.vt.fd < 0) {
         return;
     }
-    fbdev.vt.active = true;
+    sdlop_fbdev.vt.active = true;
     fbdev_console_take();
-    if (fbdev.vt.process_mode && ioctl(fbdev.vt.fd, VT_RELDISP, VT_ACKACQ) != 0) {
+    if (sdlop_fbdev.vt.process_mode && ioctl(sdlop_fbdev.vt.fd, VT_RELDISP, VT_ACKACQ) != 0) {
         fbdev_log("VT_RELDISP(VT_ACKACQ) failed: %s", strerror(errno));
     }
     fbdev_refresh();
@@ -271,9 +271,9 @@ static bool fbdev_vt_open_target(void)
             fbdev_log("invalid $TTYNO '%s'; ignoring", ttyno);
         } else {
             SDL_snprintf(path, sizeof(path), "/dev/tty%lu", wanted);
-            fbdev.vt.fd = fbdev_open_vt(path, NULL);
-            if (fbdev.vt.fd >= 0) {
-                fbdev.vt.num = (int)wanted;
+            sdlop_fbdev.vt.fd = fbdev_open_vt(path, NULL);
+            if (sdlop_fbdev.vt.fd >= 0) {
+                sdlop_fbdev.vt.num = (int)wanted;
                 return true;
             }
             fbdev_log("$TTYNO console %s is not usable: %s", path, strerror(errno));
@@ -288,8 +288,8 @@ static bool fbdev_vt_open_target(void)
         unsigned int dev = 0;
         if (ioctl(controlling, TIOCGDEV, &dev) == 0 && major(dev) == 4 &&
             minor(dev) > 0 && minor(dev) <= 63) {
-            fbdev.vt.fd = controlling;
-            fbdev.vt.num = (int)minor(dev);
+            sdlop_fbdev.vt.fd = controlling;
+            sdlop_fbdev.vt.num = (int)minor(dev);
             return true;
         }
         close(controlling);
@@ -310,30 +310,30 @@ static bool fbdev_vt_open_target(void)
     if (active > 0) {
         char path_active[32];
         SDL_snprintf(path_active, sizeof(path_active), "/dev/tty%d", active);
-        fbdev.vt.fd = fbdev_open_vt(path_active, NULL);
-        if (fbdev.vt.fd >= 0) {
-            fbdev.vt.num = active;
+        sdlop_fbdev.vt.fd = fbdev_open_vt(path_active, NULL);
+        if (sdlop_fbdev.vt.fd >= 0) {
+            sdlop_fbdev.vt.num = active;
         } else {
             fbdev_log("cannot open the active VT %s: %s", path_active, strerror(errno));
         }
     }
-    if (fbdev.vt.fd < 0 && tty0 >= 0) {
+    if (sdlop_fbdev.vt.fd < 0 && tty0 >= 0) {
         /* /dev/tty0 works for the takeover even when the numbered node does
            not exist yet; the VT number is the one we just read */
-        fbdev.vt.fd = tty0;
-        fbdev.vt.num = active;
+        sdlop_fbdev.vt.fd = tty0;
+        sdlop_fbdev.vt.num = active;
     } else if (tty0 >= 0) {
         close(tty0);
     }
-    if (fbdev.vt.fd >= 0) {
+    if (sdlop_fbdev.vt.fd >= 0) {
         return true;
     }
 
     for (int n = 1; n <= 63; n++) {
         SDL_snprintf(path, sizeof(path), "/dev/tty%d", n);
-        fbdev.vt.fd = fbdev_open_vt(path, NULL);
-        if (fbdev.vt.fd >= 0) {
-            fbdev.vt.num = n;
+        sdlop_fbdev.vt.fd = fbdev_open_vt(path, NULL);
+        if (sdlop_fbdev.vt.fd >= 0) {
+            sdlop_fbdev.vt.num = n;
             return true;
         }
     }
@@ -344,9 +344,9 @@ static bool fbdev_vt_open_target(void)
         int free_vt = 0;
         if (ioctl(tty0b, VT_OPENQRY, &free_vt) == 0 && free_vt > 0 && free_vt <= 63) {
             SDL_snprintf(path, sizeof(path), "/dev/tty%d", free_vt);
-            fbdev.vt.fd = fbdev_open_vt(path, NULL);
-            if (fbdev.vt.fd >= 0) {
-                fbdev.vt.num = free_vt;
+            sdlop_fbdev.vt.fd = fbdev_open_vt(path, NULL);
+            if (sdlop_fbdev.vt.fd >= 0) {
+                sdlop_fbdev.vt.num = free_vt;
                 close(tty0b);
                 return true;
             }
@@ -360,12 +360,12 @@ static bool fbdev_vt_open_target(void)
    on the framebuffer, only VT switching is left to the kernel. */
  void fbdev_vt_setup(void)
 {
-    fbdev.vt.fd = -1;
-    fbdev.vt.saved_kbmode = -1;
-    fbdev.vt.signal_fd = -1;
-    fbdev.vt.active = true;
+    sdlop_fbdev.vt.fd = -1;
+    sdlop_fbdev.vt.saved_kbmode = -1;
+    sdlop_fbdev.vt.signal_fd = -1;
+    sdlop_fbdev.vt.active = true;
 
-    if (fbdev.dump) {
+    if (sdlop_fbdev.dump) {
         return;
     }
     if (!fbdev_replace8("SDLOP_FBDEV_TAKEOVER", true)) {
@@ -378,11 +378,11 @@ static bool fbdev_vt_open_target(void)
     }
 
     char kbtype = 0;
-    if (ioctl(fbdev.vt.fd, KDGKBTYPE, &kbtype) != 0 || (kbtype != KB_101 && kbtype != KB_84)) {
+    if (ioctl(sdlop_fbdev.vt.fd, KDGKBTYPE, &kbtype) != 0 || (kbtype != KB_101 && kbtype != KB_84)) {
         fbdev_log("%s is not a keyboard console; leaving VT_AUTO",
-                  fbdev.vt.num ? "the VT" : "/dev/tty");
-        close(fbdev.vt.fd);
-        fbdev.vt.fd = -1;
+                  sdlop_fbdev.vt.num ? "the VT" : "/dev/tty");
+        close(sdlop_fbdev.vt.fd);
+        sdlop_fbdev.vt.fd = -1;
         return;
     }
 
@@ -394,121 +394,121 @@ static bool fbdev_vt_open_target(void)
         int mode = -1;
         struct vt_mode existing;
         memset(&existing, 0, sizeof(existing));
-        if ((ioctl(fbdev.vt.fd, KDGETMODE, &mode) == 0 && mode == KD_GRAPHICS) ||
-            (ioctl(fbdev.vt.fd, VT_GETMODE, &existing) == 0 && existing.mode == VT_PROCESS)) {
-            fbdev.vt.refused = true;
+        if ((ioctl(sdlop_fbdev.vt.fd, KDGETMODE, &mode) == 0 && mode == KD_GRAPHICS) ||
+            (ioctl(sdlop_fbdev.vt.fd, VT_GETMODE, &existing) == 0 && existing.mode == VT_PROCESS)) {
+            sdlop_fbdev.vt.refused = true;
             fbdev_log("VT %d is already owned by another program (mode=%d vt_mode=%d); "
-                      "leaving console and scanout alone (SDLOP_FBDEV_TAKEOVER=0 overrides)", fbdev.vt.num, mode, (int)existing.mode);
-            close(fbdev.vt.fd);
-            fbdev.vt.fd = -1;
+                      "leaving console and scanout alone (SDLOP_FBDEV_TAKEOVER=0 overrides)", sdlop_fbdev.vt.num, mode, (int)existing.mode);
+            close(sdlop_fbdev.vt.fd);
+            sdlop_fbdev.vt.fd = -1;
             return;
         }
     }
 
-    if (fbdev.vt.num == 0) {
+    if (sdlop_fbdev.vt.num == 0) {
         struct vt_stat state;
         memset(&state, 0, sizeof(state));
-        if (ioctl(fbdev.vt.fd, VT_GETSTATE, &state) == 0) {
-            fbdev.vt.num = (int)state.v_active;
+        if (ioctl(sdlop_fbdev.vt.fd, VT_GETSTATE, &state) == 0) {
+            sdlop_fbdev.vt.num = (int)state.v_active;
         }
     }
 
-    fbdev.vt.rel_sig = fbdev_vt_find_signal(0);
-    fbdev.vt.acq_sig = fbdev_vt_find_signal(fbdev.vt.rel_sig);
-    if (!fbdev.vt.rel_sig || !fbdev.vt.acq_sig) {
+    sdlop_fbdev.vt.rel_sig = fbdev_vt_find_signal(0);
+    sdlop_fbdev.vt.acq_sig = fbdev_vt_find_signal(sdlop_fbdev.vt.rel_sig);
+    if (!sdlop_fbdev.vt.rel_sig || !sdlop_fbdev.vt.acq_sig) {
         fbdev_log("no free signals for VT switching; leaving VT_AUTO");
-        fbdev.vt.rel_sig = fbdev.vt.acq_sig = 0;
-        close(fbdev.vt.fd);
-        fbdev.vt.fd = -1;
+        sdlop_fbdev.vt.rel_sig = sdlop_fbdev.vt.acq_sig = 0;
+        close(sdlop_fbdev.vt.fd);
+        sdlop_fbdev.vt.fd = -1;
         return;
     }
     if (!fbdev_vt_take_signals()) {
         fbdev_log("cannot take the VT signals; leaving VT_AUTO");
         fbdev_vt_drop_signals();
-        fbdev.vt.rel_sig = fbdev.vt.acq_sig = 0;
-        close(fbdev.vt.fd);
-        fbdev.vt.fd = -1;
+        sdlop_fbdev.vt.rel_sig = sdlop_fbdev.vt.acq_sig = 0;
+        close(sdlop_fbdev.vt.fd);
+        sdlop_fbdev.vt.fd = -1;
         return;
     }
 
     struct vt_mode mode;
     memset(&mode, 0, sizeof(mode));
     mode.mode = VT_PROCESS;
-    mode.relsig = (short)fbdev.vt.rel_sig;
-    mode.acqsig = (short)fbdev.vt.acq_sig;
+    mode.relsig = (short)sdlop_fbdev.vt.rel_sig;
+    mode.acqsig = (short)sdlop_fbdev.vt.acq_sig;
     mode.frsig = 0;
-    if (ioctl(fbdev.vt.fd, VT_SETMODE, &mode) != 0) {
+    if (ioctl(sdlop_fbdev.vt.fd, VT_SETMODE, &mode) != 0) {
         fbdev_log("VT_SETMODE(VT_PROCESS) failed (%s); leaving VT_AUTO", strerror(errno));
         fbdev_vt_drop_signals();
-        fbdev.vt.rel_sig = fbdev.vt.acq_sig = 0;
-        close(fbdev.vt.fd);
-        fbdev.vt.fd = -1;
+        sdlop_fbdev.vt.rel_sig = sdlop_fbdev.vt.acq_sig = 0;
+        close(sdlop_fbdev.vt.fd);
+        sdlop_fbdev.vt.fd = -1;
         return;
     }
-    fbdev.vt.process_mode = true;
+    sdlop_fbdev.vt.process_mode = true;
 
     fbdev_console_take();
-    fbdev.vt.active = fbdev_vt_onscreen(fbdev.vt.fd, fbdev.vt.num);
+    sdlop_fbdev.vt.active = fbdev_vt_onscreen(sdlop_fbdev.vt.fd, sdlop_fbdev.vt.num);
 
     /* opt-in: switch to the VT we were asked to run on */
     const bool want_switch = fbdev_replace8("SDLOP_FBDEV_VT_SWITCH", false) ||
                              (SDL_GetHint("TTYNO") && *SDL_GetHint("TTYNO"));
-    if (want_switch && fbdev.vt.num > 0 && !fbdev.vt.active) {
-        if (ioctl(fbdev.vt.fd, VT_ACTIVATE, fbdev.vt.num) == 0) {
+    if (want_switch && sdlop_fbdev.vt.num > 0 && !sdlop_fbdev.vt.active) {
+        if (ioctl(sdlop_fbdev.vt.fd, VT_ACTIVATE, sdlop_fbdev.vt.num) == 0) {
             /* asynchronous on purpose: VT_WAITACTIVE would block until this
                process acknowledges the acquire from the event loop, which has
                not started yet */
-            fbdev_log("asked for VT %d", fbdev.vt.num);
+            fbdev_log("asked for VT %d", sdlop_fbdev.vt.num);
         } else {
-            fbdev_log("VT_ACTIVATE(%d) failed: %s", fbdev.vt.num, strerror(errno));
+            fbdev_log("VT_ACTIVATE(%d) failed: %s", sdlop_fbdev.vt.num, strerror(errno));
         }
     }
-    if (!fbdev.vt.active) {
-        fbdev_log("VT %d is not the one on screen; the picture appears when it is", fbdev.vt.num);
+    if (!sdlop_fbdev.vt.active) {
+        fbdev_log("VT %d is not the one on screen; the picture appears when it is", sdlop_fbdev.vt.num);
     }
-    fbdev_log("console on VT %d (relsig=%d acqsig=%d)", fbdev.vt.num,
-              fbdev.vt.rel_sig, fbdev.vt.acq_sig);
+    fbdev_log("console on VT %d (relsig=%d acqsig=%d)", sdlop_fbdev.vt.num,
+              sdlop_fbdev.vt.rel_sig, sdlop_fbdev.vt.acq_sig);
 }
 
 /* Undo everything fbdev_vt_setup did: text mode, keyboard back, VT_AUTO. */
  void fbdev_vt_shutdown(void)
 {
-    if (fbdev.vt.fd >= 0) {
+    if (sdlop_fbdev.vt.fd >= 0) {
         fbdev_console_release(); /* KD_TEXT, keyboard back, cursor gone */
-        if (fbdev.vt.process_mode) {
+        if (sdlop_fbdev.vt.process_mode) {
             struct vt_mode mode;
             memset(&mode, 0, sizeof(mode));
             mode.mode = VT_AUTO;
-            if (ioctl(fbdev.vt.fd, VT_SETMODE, &mode) != 0) {
+            if (ioctl(sdlop_fbdev.vt.fd, VT_SETMODE, &mode) != 0) {
                 fbdev_log("VT_SETMODE(VT_AUTO) failed: %s", strerror(errno));
             }
-            fbdev.vt.process_mode = false;
+            sdlop_fbdev.vt.process_mode = false;
         }
-        close(fbdev.vt.fd);
-        fbdev.vt.fd = -1;
+        close(sdlop_fbdev.vt.fd);
+        sdlop_fbdev.vt.fd = -1;
     }
     fbdev_vt_drop_signals();
-    fbdev.vt.rel_sig = fbdev.vt.acq_sig = 0;
+    sdlop_fbdev.vt.rel_sig = sdlop_fbdev.vt.acq_sig = 0;
 }
 
 /* Drain VT switch requests: signalfd first, handler flags as a fallback. */
  void fbdev_vt_pump(void)
 {
-    if (fbdev.vt.fd < 0) {
+    if (sdlop_fbdev.vt.fd < 0) {
         return;
     }
     bool release = false, acquire = false;
 
-    if (fbdev.vt.signal_fd >= 0) {
+    if (sdlop_fbdev.vt.signal_fd >= 0) {
         for (;;) {
             struct signalfd_siginfo info;
-            const ssize_t got = read(fbdev.vt.signal_fd, &info, sizeof(info));
+            const ssize_t got = read(sdlop_fbdev.vt.signal_fd, &info, sizeof(info));
             if (got != (ssize_t)sizeof(info)) {
                 break; /* EAGAIN, or a short read we cannot use */
             }
-            if (info.ssi_signo == (Uint32)fbdev.vt.rel_sig) {
+            if (info.ssi_signo == (Uint32)sdlop_fbdev.vt.rel_sig) {
                 release = true;
-            } else if (info.ssi_signo == (Uint32)fbdev.vt.acq_sig) {
+            } else if (info.ssi_signo == (Uint32)sdlop_fbdev.vt.acq_sig) {
                 acquire = true;
             }
         }

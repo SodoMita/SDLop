@@ -53,7 +53,7 @@ struct sdlop_drm_gem_close {
 
 static EGLDisplay egl_display = EGL_NO_DISPLAY;
 static bool egl_initialized;
- int swap_interval = 1; /* vsync by default (SDL3 behavior) */
+ int kmsdrm_swap_interval = 1; /* vsync by default (SDL3 behavior) */
  bool kmsdrm_offload_decided;
  bool kmsdrm_use_offload;
  bool kmsdrm_prime_disabled;
@@ -206,12 +206,12 @@ static uint32_t kmsdrm_gl_visual_id = GBM_FORMAT_ARGB8888; /* must match the GBM
  * small accessor instead of extern-ing the static */
 KMSDRM_DeviceData *KMSDRM_GetDevice(void);
 
- KMSDRM_DeviceData *vid(void)
+ KMSDRM_DeviceData *kmsdrm_vid(void)
 {
     return KMSDRM_GetDevice();
 }
 
- bool gl_is_permission_error(int err)
+ bool kmsdrm_gl_is_permission_error(int err)
 {
     return err == EPERM || err == EACCES;
 }
@@ -404,7 +404,7 @@ static bool ensure_gbm(KMSDRM_DeviceData *dev)
     return true;
 }
 
- bool ensure_egl_display(void)
+ bool kmsdrm_ensure_egl_display(void)
 {
     if (egl_initialized) {
         return true;
@@ -412,7 +412,7 @@ static bool ensure_gbm(KMSDRM_DeviceData *dev)
     if (!SDLOP_EGL_LoadSymbols()) {
         return false;
     }
-    KMSDRM_DeviceData *dev = vid();
+    KMSDRM_DeviceData *dev = kmsdrm_vid();
     if (!ensure_gbm(dev)) {
         return false;
     }
@@ -537,7 +537,7 @@ static EGLConfig config_for_context(KMSDRMGLContext *glctx)
  bool kmsdrm_gl_create_surfaces(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    KMSDRM_DeviceData *dev = vid();
+    KMSDRM_DeviceData *dev = kmsdrm_vid();
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     KMSDRM_DisplayData *dd = windata->display;
     uint32_t w = dd->mode.hdisplay, h = dd->mode.vdisplay;
@@ -546,7 +546,7 @@ static EGLConfig config_for_context(KMSDRMGLContext *glctx)
      * VT switch) may have destroyed gbm_dev and the EGL display. Lazy surface
      * recreation from KMSDRM_GL_SwapBuffers() must restore both before using
      * them: gbm_device_is_format_supported(NULL, ...) segfaults. */
-    if (!ensure_gbm(dev) || (!egl_initialized && !ensure_egl_display())) {
+    if (!ensure_gbm(dev) || (!egl_initialized && !kmsdrm_ensure_egl_display())) {
         return false;
     }
 
@@ -559,7 +559,7 @@ static EGLConfig config_for_context(KMSDRMGLContext *glctx)
      * The plane-format union (authoritative) filters the ladder.
      * The chosen format updates kmsdrm_gl_visual_id so the EGL config
      * lookup below binds to the right native visual. */
-    plane_union_load(vid()->drm_fd);
+    plane_union_load(kmsdrm_vid()->drm_fd);
     uint32_t candidates[sizeof(scanout_format_ladder) / sizeof(scanout_format_ladder[0]) + 1];
     int ncand = 0;
     candidates[ncand++] = kmsdrm_gl_visual_id;
@@ -695,7 +695,7 @@ void KMSDRM_DestroyGLSurfaces(KMSDRM_WindowData *windata)
 
 static void *kmsdrm_create_offload_context(SDLop_VideoDevice *device, SDL_Window *window, uint32_t api)
 {
-    KMSDRM_DeviceData *dev = vid();
+    KMSDRM_DeviceData *dev = kmsdrm_vid();
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     KMSDRM_DisplayData *dd = windata ? windata->display : NULL;
     if (!windata || !dd) {
@@ -825,7 +825,7 @@ void *KMSDRM_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
     }
     windata->gl_active = true;
 
-    if (!ensure_egl_display()) {
+    if (!kmsdrm_ensure_egl_display()) {
         if (!kmsdrm_offload_decided && policy != SDLOP_GL_OFFLOAD_NEVER &&
             SDLOP_GLOffload_HasHardwareGPU()) {
             kmsdrm_use_offload = true;
@@ -960,7 +960,7 @@ static void kmsdrm_native_gl_deinit(void)
         egl_display = EGL_NO_DISPLAY;
         SDLOP_EGL_UnloadSymbols();
     }
-    KMSDRM_DeviceData *dev = vid();
+    KMSDRM_DeviceData *dev = kmsdrm_vid();
     if (dev->gbm_dev) {
         /* Cursor BOs are created from this device but outlive GL contexts (they
          * are display state, not window state). Drop them before the device so
@@ -994,7 +994,7 @@ void KMSDRM_GL_Deinit(void)
     kmsdrm_offload_decided = false;
     kmsdrm_use_offload = false;
     kmsdrm_prime_disabled = false;
-    swap_interval = 1;
+    kmsdrm_swap_interval = 1;
 }
 
 /* SDL_EGL_GetCurrentDisplay / GetCurrentConfig / GetWindowSurface */

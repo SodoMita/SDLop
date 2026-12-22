@@ -164,7 +164,7 @@ char *SDL_GetGamepadMapping(SDL_Gamepad *gamepad)
     SDLop_GamepadMapping *stored;
 
     if (!SDLOP_GamepadValid(gamepad)) {
-        return (sdloP_bad_gamepad(gamepad), NULL);
+        return (SDLOP_bad_gamepad(gamepad), NULL);
     }
     stored = SDLOP_GamepadMappingForGUID(gamepad->joystick->guid);
     if (stored) {
@@ -188,7 +188,7 @@ void SDLOP_RefreshGamepadMappings(void)
         return;
     }
     SDL_LockJoysticks();
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         /* Virtual joysticks are excluded on purpose: their control tables come
          * from axis_mask/button_mask at attach time and nothing re-derives
          * them, so re-running setup (which starts by clearing both tables to
@@ -196,7 +196,7 @@ void SDLOP_RefreshGamepadMappings(void)
          * present -- triggered by a mapping for a completely unrelated GUID,
          * which is what loading gamecontrollerdb.txt at startup does. */
         if (j->is_gamepad && !j->virtual_device) {
-            sdloP_setup_gamepad(j);
+            SDLOP_setup_gamepad(j);
         }
     }
     SDL_UnlockJoysticks();
@@ -206,7 +206,7 @@ void SDLOP_RefreshGamepadMappings(void)
  * connected device through this, because `joysticks` is private here. */
 SDL_Joystick *SDLOP_JoystickForGUID(SDL_GUID guid)
 {
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (SDL_memcmp(&j->guid, &guid, sizeof(guid)) == 0) {
             return j;
         }
@@ -228,7 +228,7 @@ static SDL_Joystick *sdloP_gamepad_joystick(SDL_JoystickID instance_id)
 
 static SDL_Gamepad *sdloP_open_gamepad(SDL_Joystick *joystick)
 {
-    SDL_Gamepad *g = sdloP_gamepad_from_joystick(joystick);
+    SDL_Gamepad *g = SDLOP_gamepad_from_joystick(joystick);
     if (!g) {
         g = (SDL_Gamepad *)SDL_calloc(1, sizeof(*g));
         if (!g) {
@@ -237,8 +237,8 @@ static SDL_Gamepad *sdloP_open_gamepad(SDL_Joystick *joystick)
         }
         g->magic = SDLOP_GAMEPAD_MAGIC;
         g->joystick = joystick;
-        g->next = gamepads;
-        gamepads = g;
+        g->next = SDLOP_gamepads;
+        SDLOP_gamepads = g;
         ++joystick->gamepad_refs;
         ++joystick->ref_count; /* opening a gamepad opens its joystick */
     }
@@ -252,7 +252,7 @@ static SDL_Gamepad *sdloP_open_gamepad(SDL_Joystick *joystick)
 
 bool SDL_HasGamepad(void)
 {
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->connected && j->is_gamepad) return true;
     }
     return false;
@@ -261,7 +261,7 @@ bool SDL_HasGamepad(void)
 SDL_JoystickID *SDL_GetGamepads(int *count)
 {
     int n = 0;
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->connected && j->is_gamepad) ++n;
     }
     SDL_JoystickID *ids = (SDL_JoystickID *)SDL_calloc((size_t)n + 1, sizeof(SDL_JoystickID));
@@ -271,7 +271,7 @@ SDL_JoystickID *SDL_GetGamepads(int *count)
         return NULL;
     }
     int i = 0;
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->connected && j->is_gamepad) ids[i++] = j->instance_id;
     }
     if (count) *count = n;
@@ -305,7 +305,7 @@ int SDL_GetGamepadPlayerIndexForID(SDL_JoystickID instance_id)
 SDL_GUID SDL_GetGamepadGUIDForID(SDL_JoystickID instance_id)
 {
     SDL_Joystick *j = sdloP_gamepad_joystick(instance_id);
-    return j ? j->guid : zero_guid();
+    return j ? j->guid : SDLOP_zero_guid();
 }
 
 Uint16 SDL_GetGamepadVendorForID(SDL_JoystickID instance_id)
@@ -347,7 +347,7 @@ SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID instance_id)
 {
     SDL_Joystick *j = sdloP_gamepad_joystick(instance_id);
     if (!j || !j->connected) {
-        no_gamepad(instance_id);
+        SDLOP_no_gamepad(instance_id);
         return NULL;
     }
     return sdloP_open_gamepad(j);
@@ -355,7 +355,7 @@ SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID instance_id)
 
 SDL_Gamepad *SDL_GetGamepadFromID(SDL_JoystickID instance_id)
 {
-    for (SDL_Gamepad *g = gamepads; g; g = g->next) {
+    for (SDL_Gamepad *g = SDLOP_gamepads; g; g = g->next) {
         if (SDLOP_GamepadValid(g) && g->joystick->instance_id == instance_id) return g;
     }
     return NULL;
@@ -364,7 +364,7 @@ SDL_Gamepad *SDL_GetGamepadFromID(SDL_JoystickID instance_id)
 SDL_Gamepad *SDL_GetGamepadFromPlayerIndex(int player_index)
 {
     if (player_index < 0) return NULL;
-    for (SDL_Gamepad *g = gamepads; g; g = g->next) {
+    for (SDL_Gamepad *g = SDLOP_gamepads; g; g = g->next) {
         if (SDLOP_GamepadValid(g) && g->joystick->player_index == player_index) return g;
     }
     return NULL;
@@ -372,28 +372,28 @@ SDL_Gamepad *SDL_GetGamepadFromPlayerIndex(int player_index)
 
 SDL_PropertiesID SDL_GetGamepadProperties(SDL_Gamepad *gamepad)
 {
-    if (sdloP_bad_gamepad(gamepad)) return 0;
+    if (SDLOP_bad_gamepad(gamepad)) return 0;
     return SDL_SetError("Gamepad properties are not supported"), 0;
 }
 
 SDL_JoystickID SDL_GetGamepadID(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->instance_id : (sdloP_bad_gamepad(gamepad), 0);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->instance_id : (SDLOP_bad_gamepad(gamepad), 0);
 }
 
 const char *SDL_GetGamepadName(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->name : (sdloP_bad_gamepad(gamepad), NULL);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->name : (SDLOP_bad_gamepad(gamepad), NULL);
 }
 
 const char *SDL_GetGamepadPath(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->path : (sdloP_bad_gamepad(gamepad), NULL);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->path : (SDLOP_bad_gamepad(gamepad), NULL);
 }
 
 SDL_GamepadType SDL_GetGamepadType(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->gamepad_type : (sdloP_bad_gamepad(gamepad), SDL_GAMEPAD_TYPE_UNKNOWN);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->gamepad_type : (SDLOP_bad_gamepad(gamepad), SDL_GAMEPAD_TYPE_UNKNOWN);
 }
 
 SDL_GamepadType SDL_GetRealGamepadType(SDL_Gamepad *gamepad)
@@ -403,45 +403,45 @@ SDL_GamepadType SDL_GetRealGamepadType(SDL_Gamepad *gamepad)
 
 int SDL_GetGamepadPlayerIndex(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->player_index : (sdloP_bad_gamepad(gamepad), -1);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->player_index : (SDLOP_bad_gamepad(gamepad), -1);
 }
 
 bool SDL_SetGamepadPlayerIndex(SDL_Gamepad *gamepad, int player_index)
 {
-    if (sdloP_bad_gamepad(gamepad)) return false;
+    if (SDLOP_bad_gamepad(gamepad)) return false;
     gamepad->joystick->player_index = player_index;
     return true;
 }
 
 Uint16 SDL_GetGamepadVendor(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->vendor : (sdloP_bad_gamepad(gamepad), 0);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->vendor : (SDLOP_bad_gamepad(gamepad), 0);
 }
 
 Uint16 SDL_GetGamepadProduct(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->product : (sdloP_bad_gamepad(gamepad), 0);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->product : (SDLOP_bad_gamepad(gamepad), 0);
 }
 
 Uint16 SDL_GetGamepadProductVersion(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->version : (sdloP_bad_gamepad(gamepad), 0);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->version : (SDLOP_bad_gamepad(gamepad), 0);
 }
 
 Uint16 SDL_GetGamepadFirmwareVersion(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->firmware : (sdloP_bad_gamepad(gamepad), 0);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick->firmware : (SDLOP_bad_gamepad(gamepad), 0);
 }
 
 const char *SDL_GetGamepadSerial(SDL_Gamepad *gamepad)
 {
-    if (sdloP_bad_gamepad(gamepad)) return NULL;
+    if (SDLOP_bad_gamepad(gamepad)) return NULL;
     return NULL;
 }
 
 Uint64 SDL_GetGamepadSteamHandle(SDL_Gamepad *gamepad)
 {
-    return sdloP_bad_gamepad(gamepad), 0;
+    return SDLOP_bad_gamepad(gamepad), 0;
 }
 
 SDL_JoystickConnectionState SDL_GetGamepadConnectionState(SDL_Gamepad *gamepad)
@@ -464,23 +464,23 @@ bool SDL_GamepadConnected(SDL_Gamepad *gamepad)
 
 SDL_Joystick *SDL_GetGamepadJoystick(SDL_Gamepad *gamepad)
 {
-    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick : (sdloP_bad_gamepad(gamepad), NULL);
+    return SDLOP_GamepadValid(gamepad) ? gamepad->joystick : (SDLOP_bad_gamepad(gamepad), NULL);
 }
 
 void SDL_SetGamepadEventsEnabled(bool enabled)
 {
-    gamepad_events_enabled = enabled;
+    SDLOP_gamepad_events_enabled = enabled;
 }
 
 bool SDL_GamepadEventsEnabled(void)
 {
-    return gamepad_events_enabled;
+    return SDLOP_gamepad_events_enabled;
 }
 
 SDL_GamepadBinding **SDL_GetGamepadBindings(SDL_Gamepad *gamepad, int *count)
 {
     if (count) *count = 0;
-    if (sdloP_bad_gamepad(gamepad)) return NULL;
+    if (SDLOP_bad_gamepad(gamepad)) return NULL;
     return (SDL_GamepadBinding **)SDL_calloc(1, sizeof(SDL_GamepadBinding *));
 }
 
@@ -502,11 +502,11 @@ bool SDL_GamepadHasAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
 
 Sint16 SDL_GetGamepadAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
 {
-    if (sdloP_bad_gamepad(gamepad)) return 0;
+    if (SDLOP_bad_gamepad(gamepad)) return 0;
     if (axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT) return SDL_InvalidParamError("axis"), 0;
     {
         Sint16 value;
-        if (!sdloP_gamepad_axis_from_joystick(gamepad->joystick, axis, &value, true)) {
+        if (!SDLOP_gamepad_axis_from_joystick(gamepad->joystick, axis, &value, true)) {
             return 0;
         }
         return value;
@@ -536,7 +536,7 @@ bool SDL_GamepadHasButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
 
 bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
 {
-    if (sdloP_bad_gamepad(gamepad)) return false;
+    if (SDLOP_bad_gamepad(gamepad)) return false;
     if (button < 0 || button >= SDL_GAMEPAD_BUTTON_COUNT) return SDL_InvalidParamError("button"), false;
     SDL_Joystick *j = gamepad->joystick;
     static const struct { SDL_GamepadButton button; Uint8 bit; } dpad[] = {
@@ -592,17 +592,17 @@ SDL_GamepadButtonLabel SDL_GetGamepadButtonLabel(SDL_Gamepad *gamepad, SDL_Gamep
 
 int SDL_GetNumGamepadTouchpads(SDL_Gamepad *gamepad)
 {
-    return sdloP_bad_gamepad(gamepad) ? 0 : SDLOP_JoystickNumTouchpads(gamepad->joystick);
+    return SDLOP_bad_gamepad(gamepad) ? 0 : SDLOP_JoystickNumTouchpads(gamepad->joystick);
 }
 
 int SDL_GetNumGamepadTouchpadFingers(SDL_Gamepad *gamepad, int touchpad)
 {
-    return sdloP_bad_gamepad(gamepad) ? 0 : SDLOP_JoystickNumTouchpadFingers(gamepad->joystick, touchpad);
+    return SDLOP_bad_gamepad(gamepad) ? 0 : SDLOP_JoystickNumTouchpadFingers(gamepad->joystick, touchpad);
 }
 
 bool SDL_GetGamepadTouchpadFinger(SDL_Gamepad *gamepad, int touchpad, int finger, bool *down, float *x, float *y, float *pressure)
 {
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return false;
     }
     return SDLOP_JoystickTouchpadFinger(gamepad->joystick, touchpad, finger,
@@ -611,7 +611,7 @@ bool SDL_GetGamepadTouchpadFinger(SDL_Gamepad *gamepad, int touchpad, int finger
 
 bool SDL_GamepadHasSensor(SDL_Gamepad *gamepad, SDL_SensorType type)
 {
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return false;
     }
     return SDLOP_JoystickSensor(gamepad->joystick, type) != NULL;
@@ -621,7 +621,7 @@ bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type, bool
 {
     SDLop_JoystickSensorInfo *sensor;
 
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return false;
     }
     sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
@@ -645,7 +645,7 @@ bool SDL_GamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type)
 {
     SDLop_JoystickSensorInfo *sensor;
 
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return false;
     }
     sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
@@ -656,7 +656,7 @@ float SDL_GetGamepadSensorDataRate(SDL_Gamepad *gamepad, SDL_SensorType type)
 {
     SDLop_JoystickSensorInfo *sensor;
 
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return 0.0f;
     }
     sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
@@ -667,7 +667,7 @@ bool SDL_GetGamepadSensorData(SDL_Gamepad *gamepad, SDL_SensorType type, float *
 {
     SDLop_JoystickSensorInfo *sensor;
 
-    if (sdloP_bad_gamepad(gamepad) || !data) {
+    if (SDLOP_bad_gamepad(gamepad) || !data) {
         return false;
     }
     sensor = SDLOP_JoystickSensor(gamepad->joystick, type);
@@ -700,7 +700,7 @@ bool SDL_RumbleGamepadTriggers(SDL_Gamepad *gamepad, Uint16 left_rumble, Uint16 
 
 bool SDL_SetGamepadLED(SDL_Gamepad *gamepad, Uint8 red, Uint8 green, Uint8 blue)
 {
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return false;
     }
     return SDL_SetJoystickLED(gamepad->joystick, red, green, blue);
@@ -708,7 +708,7 @@ bool SDL_SetGamepadLED(SDL_Gamepad *gamepad, Uint8 red, Uint8 green, Uint8 blue)
 
 bool SDL_SendGamepadEffect(SDL_Gamepad *gamepad, const void *data, int size)
 {
-    if (sdloP_bad_gamepad(gamepad)) {
+    if (SDLOP_bad_gamepad(gamepad)) {
         return false;
     }
     return SDL_SendJoystickEffect(gamepad->joystick, data, size);
@@ -724,13 +724,13 @@ void SDL_CloseGamepad(SDL_Gamepad *gamepad)
         if (j->gamepad_refs > 0) --j->gamepad_refs;
     }
     if (gamepad->ref_count == 0) {
-        SDL_Gamepad **link = &gamepads;
+        SDL_Gamepad **link = &SDLOP_gamepads;
         while (*link && *link != gamepad) link = &(*link)->next;
         if (*link) *link = gamepad->next;
         gamepad->magic = 0;
         SDL_free(gamepad);
         if (j && j->ref_count == 0 && j->gamepad_refs == 0 && !j->connected) {
-            sdloP_destroy_joystick(j);
+            SDLOP_destroy_joystick(j);
         }
     }
 }

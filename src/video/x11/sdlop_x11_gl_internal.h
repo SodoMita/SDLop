@@ -21,12 +21,12 @@ typedef struct X11GLContext
     EGLenum api; /* EGL_OPENGL_API or EGL_OPENGL_ES_API */
 #endif
     /* GLX */
-    void *glx_ctx; /* GLXContext */
+    void *x11_glx_ctx; /* GLXContext */
 } X11GLContext;
 
 typedef struct _XDisplay XDisplay_;
 typedef void *GLXFBConfig_;
-extern XDisplay_ *xlib_display;
+extern XDisplay_ *sdlop_xlib_display;
 
 typedef unsigned long GLXDrawable_;
 typedef void *GLXContext_;
@@ -80,22 +80,22 @@ typedef struct X11GLXState
     int (*XFree)(void *);
 } X11GLXState;
 
-extern X11GLXState glx;
+extern X11GLXState x11_glx;
 
 /* Shared between the split driver TUs. */
-XDisplay_ *open_private_xlib_display(void);
-bool force_egl(void);
-bool glx_MakeCurrent(SDL_Window *window, X11GLContext *glctx);
-bool glx_SwapBuffers(SDL_Window *window);
-bool glx_init(void);
-bool glx_pick_config(xcb_visualid_t visual, GLXFBConfig_ *out, xcb_visualid_t *out_visual, bool prefer_argb);
-bool has_extension(const char *list, const char *ext);
-extern XDisplay_ *xlib_display;
-extern bool glx_no_match;
+XDisplay_ *x11_open_private_xlib_display(void);
+bool x11_force_egl(void);
+bool x11_glx_MakeCurrent(SDL_Window *window, X11GLContext *glctx);
+bool x11_glx_SwapBuffers(SDL_Window *window);
+bool x11_glx_init(void);
+bool x11_glx_pick_config(xcb_visualid_t visual, GLXFBConfig_ *out, xcb_visualid_t *out_visual, bool prefer_argb);
+bool x11_has_extension(const char *list, const char *ext);
+extern XDisplay_ *sdlop_xlib_display;
+extern bool x11_glx_no_match;
 extern int x11_swap_interval;
-extern void *xlib_handle;
-void *glx_CreateContext(xcb_visualid_t visual);
-void glx_DeleteContext(X11GLContext *glctx);
-void glx_Quit(void);
+extern void *sdlop_xlib_handle;
+void *x11_glx_CreateContext(xcb_visualid_t visual);
+void x11_glx_DeleteContext(X11GLContext *glctx);
+void x11_glx_Quit(void);
 
 #endif /* sdlop_x11_gl_internal_h_ */

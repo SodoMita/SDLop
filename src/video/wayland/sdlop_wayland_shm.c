@@ -83,7 +83,7 @@ static void rect_add(SDL_Rect *acc, const SDL_Rect *r)
 
 /* the clear colour as a buffer pixel: transparent windows start fully
  * transparent unless a colour was set (as on X11) */
- uint32_t window_clear_xrgb(SDL_Window *window)
+ uint32_t wayland_window_clear_xrgb(SDL_Window *window)
 {
     const WaylandWindowData *wd = (const WaylandWindowData *)window->driverdata;
     const uint32_t rgb = ((uint32_t)window->clear_r << 16) | ((uint32_t)window->clear_g << 8) | window->clear_b;
@@ -96,10 +96,10 @@ static void rect_add(SDL_Rect *acc, const SDL_Rect *r)
 /* the opaque region lets the compositor skip blending (stock: every
  * window but transparent or translucent ones). Parts outside the surface
  * are ignored by the compositor, so it needn't follow the size. */
- void window_update_opaque_region(SDL_Window *window, WaylandWindowData *wd)
+ void wayland_window_update_opaque_region(SDL_Window *window, WaylandWindowData *wd)
 {
     if (!wd->transparent && window->opacity >= 1.0f) {
-        struct wl_region *region = wl_compositor_create_region(wl_data.compositor);
+        struct wl_region *region = wl_compositor_create_region(wayland_data.compositor);
         wl_region_add(region, 0, 0, INT32_MAX, INT32_MAX);
         wl_surface_set_opaque_region(wd->surface, region);
         wl_region_destroy(region);
@@ -108,7 +108,7 @@ static void rect_add(SDL_Rect *acc, const SDL_Rect *r)
     }
 }
 
- void fill_xrgb(void *pixels, size_t npix, uint32_t color)
+ void wayland_fill_xrgb(void *pixels, size_t npix, uint32_t color)
 {
     uint32_t *p = (uint32_t *)pixels;
     if (color == 0) {
@@ -149,7 +149,7 @@ static struct wl_buffer *shm_create_wl_buffer(int w, int h, bool alpha, bool pop
         SDL_SetError("mmap failed: %s", strerror(errno));
         return NULL;
     }
-    struct wl_shm_pool *pool = wl_shm_create_pool(wl_data.shm, fd, (int32_t)size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wayland_data.shm, fd, (int32_t)size);
     struct wl_buffer *buffer = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride,
                                                                      alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888)
                                     : NULL;
@@ -195,7 +195,7 @@ static void shm_destroy_all(WaylandWindowData *wd)
 /* the cycle's buffers follow the window size: a new size retires their
  * wl_buffers (destroyed now, or on release when the compositor holds one)
  * but keeps their memory */
- void shm_set_size(WaylandWindowData *wd, int w, int h)
+ void wayland_shm_set_size(WaylandWindowData *wd, int w, int h)
 {
     if (wd->buffer_w == w && wd->buffer_h == h) {
         return;
@@ -267,7 +267,7 @@ static bool shm_buffer_prepare(WaylandWindowData *wd, WaylandShmBuffer *b)
             close(fd);
             return SDL_SetError("mmap failed: %s", strerror(errno));
         }
-        b->pool = wl_shm_create_pool(wl_data.shm, fd, (int32_t)size);
+        b->pool = wl_shm_create_pool(wayland_data.shm, fd, (int32_t)size);
         close(fd);
         if (!b->pool) {
             munmap(map, size);
@@ -281,7 +281,7 @@ static bool shm_buffer_prepare(WaylandWindowData *wd, WaylandShmBuffer *b)
     if (!b->buffer) {
         return SDL_SetError("wl_shm buffer creation failed");
     }
-    wl_proxy_set_queue((struct wl_proxy *)b->buffer, wl_data.shm_queue);
+    wl_proxy_set_queue((struct wl_proxy *)b->buffer, wayland_data.shm_queue);
     wl_buffer_add_listener(b->buffer, &shm_buffer_listener, b);
     b->stale.x = 0;
     b->stale.y = 0;
@@ -306,8 +306,8 @@ static WaylandShmBuffer *shm_add_buffer(WaylandWindowData *wd)
  * the next SDL_PumpEvents */
 static void shm_dispatch_releases(int timeout_ms)
 {
-    struct wl_display *display = wl_data.display;
-    struct wl_event_queue *queue = wl_data.shm_queue;
+    struct wl_display *display = wayland_data.display;
+    struct wl_event_queue *queue = wayland_data.shm_queue;
     while (wl_display_prepare_read_queue(display, queue) != 0) {
         wl_display_dispatch_queue_pending(display, queue);
     }
@@ -349,7 +349,7 @@ static WaylandShmBuffer *shm_pick_free(WaylandWindowData *wd)
 
 /* a buffer the compositor does not hold */
 static WaylandShmBuffer *shm_acquire_any(WaylandWindowData *wd);
- WaylandShmBuffer *shm_acquire(WaylandWindowData *wd)
+ WaylandShmBuffer *wayland_shm_acquire(WaylandWindowData *wd)
 {
     WaylandShmBuffer *b = shm_acquire_any(wd);
     return (b && shm_buffer_prepare(wd, b)) ? b : NULL;
@@ -375,7 +375,7 @@ static WaylandShmBuffer *shm_acquire_any(WaylandWindowData *wd)
         if ((b = shm_pick_free(wd)) != NULL) {
             return b;
         }
-        if (wl_display_get_error(wl_data.display)) {
+        if (wl_display_get_error(wayland_data.display)) {
             SDL_SetError("Wayland connection error while waiting for a window buffer");
             return NULL;
         }
@@ -455,7 +455,7 @@ static void viewport_set_dest(WaylandWindowData *wd, int w, int h)
  * have left a buffer scale or transform pending or committed (e.g. for its
  * own rendering), so both are set with every attach of ours: a 1x1 buffer at
  * scale 2 is even a protocol error (size not a multiple of the scale). */
- void surface_set_buffer_geometry(SDL_Window *window, WaylandWindowData *wd, int bw, int bh)
+ void wayland_surface_set_buffer_geometry(SDL_Window *window, WaylandWindowData *wd, int bw, int bh)
 {
     const int w = window->w > 0 ? window->w : 1;
     const int h = window->h > 0 ? window->h : 1;
@@ -472,22 +472,22 @@ static void viewport_set_dest(WaylandWindowData *wd, int w, int h)
             scale = 1;
         }
     }
-    if (wl_data.compositor_version >= 3) {
+    if (wayland_data.compositor_version >= 3) {
         wl_surface_set_buffer_scale(wd->surface, scale);
     }
-    if (wl_data.compositor_version >= 2) {
+    if (wayland_data.compositor_version >= 2) {
         wl_surface_set_buffer_transform(wd->surface, WL_OUTPUT_TRANSFORM_NORMAL);
     }
 }
 
 /* attach + damage + commit one buffer of the cycle */
- void shm_commit(WaylandWindowData *wd, WaylandShmBuffer *b, const SDL_Rect *rects, int numrects)
+ void wayland_shm_commit(WaylandWindowData *wd, WaylandShmBuffer *b, const SDL_Rect *rects, int numrects)
 {
     /* damage is relative to the previous buffer; after the clear colour (or
      * nothing) everything changed */
     const bool full = !wd->front || !rects || numrects <= 0;
     SDL_Window *window = wd->window;
-    surface_set_buffer_geometry(window, wd, wd->buffer_w, wd->buffer_h);
+    wayland_surface_set_buffer_geometry(window, wd, wd->buffer_w, wd->buffer_h);
     wl_surface_attach(wd->surface, b->buffer, 0, 0);
     if (full) {
         wl_surface_damage_buffer(wd->surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -500,19 +500,19 @@ static void viewport_set_dest(WaylandWindowData *wd, int w, int h)
     b->busy = true;
     wd->front = b;
     wd->mapped = true;
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
 }
 
 /* show the clear colour (no content presented at this size yet) */
 static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
 {
-    const uint32_t color = window_clear_xrgb(window);
+    const uint32_t color = wayland_window_clear_xrgb(window);
     const int w = window->w > 0 ? window->w : 1;
     const int h = window->h > 0 ? window->h : 1;
-    if (wl_data.compositor_version >= 3) {
+    if (wayland_data.compositor_version >= 3) {
         wl_surface_set_buffer_scale(wd->surface, 1);
     }
-    if (wl_data.compositor_version >= 2) {
+    if (wayland_data.compositor_version >= 2) {
         wl_surface_set_buffer_transform(wd->surface, WL_OUTPUT_TRANSFORM_NORMAL);
     }
     if (wd->viewport) {
@@ -537,16 +537,16 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     } else {
         int pw, ph;
         SDLOP_Wayland_GetWindowPixelSize(window, &pw, &ph);
-        shm_set_size(wd, pw, ph);
-        WaylandShmBuffer *b = shm_acquire(wd);
+        wayland_shm_set_size(wd, pw, ph);
+        WaylandShmBuffer *b = wayland_shm_acquire(wd);
         if (!b) {
             return false;
         }
-        fill_xrgb(b->map, (size_t)pw * (size_t)ph, color);
+        wayland_fill_xrgb(b->map, (size_t)pw * (size_t)ph, color);
         b->stale.x = b->stale.y = 0;
         b->stale.w = pw;
         b->stale.h = ph;
-        surface_set_buffer_geometry(window, wd, pw, ph);
+        wayland_surface_set_buffer_geometry(window, wd, pw, ph);
         wl_surface_attach(wd->surface, b->buffer, 0, 0);
         b->busy = true;
     }
@@ -562,7 +562,7 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
  * frames at the next swap, so a burst of configures costs nothing until
  * the application draws. Native EGL windows are resized right away
  * (wl_egl_window_resize only records the size for the next swap). */
- bool window_resize_buffers(SDL_Window *window, int w, int h)
+ bool wayland_window_resize_buffers(SDL_Window *window, int w, int h)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (!wd) {
@@ -572,21 +572,21 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     if (wd->gl_active && !wd->gl_offload_active) {
         /* native EGL buffers (resized above) get the same geometry with
          * EGL's next commit */
-        surface_set_buffer_geometry(window, wd, w, h);
+        wayland_surface_set_buffer_geometry(window, wd, w, h);
     }
     return true;
 }
 
 /* new pixel size after a size or scale change: resize the buffers and
  * report it (stock: PIXEL_SIZE_CHANGED only when the pixel size changed) */
- void window_update_pixel_size(SDL_Window *window, bool force_resize)
+ void wayland_window_update_pixel_size(SDL_Window *window, bool force_resize)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     int pw, ph;
     SDLOP_Wayland_GetWindowPixelSize(window, &pw, &ph);
     const bool changed = pw != wd->pixel_w || ph != wd->pixel_h;
     if (changed || force_resize) {
-        window_resize_buffers(window, pw, ph);
+        wayland_window_resize_buffers(window, pw, ph);
     }
     if (changed) {
         wd->pixel_w = pw;
@@ -596,8 +596,8 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
 }
 
 /* a new preferred scale for the window's surface */
- void window_commit(SDL_Window *window);
- void window_set_scale_factor(SDL_Window *window, double factor)
+ void wayland_window_commit(SDL_Window *window);
+ void wayland_window_set_scale_factor(SDL_Window *window, double factor)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (!wd || factor <= 0.0) {
@@ -614,16 +614,16 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, 0, 0);
     if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
         const int old_w = wd->pixel_w, old_h = wd->pixel_h;
-        window_update_pixel_size(window, false);
+        wayland_window_update_pixel_size(window, false);
         if ((wd->pixel_w != old_w || wd->pixel_h != old_h) && !(window->flags & SDL_WINDOW_HIDDEN)) {
-            window_commit(window); /* clear colour at the new size until the app presents */
+            wayland_window_commit(window); /* clear colour at the new size until the app presents */
         }
     }
 }
 
 /* without fractional scale / preferred_buffer_scale: the largest scale of
  * the outputs the surface is on (kept while it is on none) */
- void window_update_output_scale(SDL_Window *window)
+ void wayland_window_update_output_scale(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (!wd || wd->fractional || wd->buffer_scale_received || wd->num_entered == 0) {
@@ -634,10 +634,10 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
         const float s = wayland_output_scale(wd->entered[i]);
         scale = s > scale ? s : scale;
     }
-    window_set_scale_factor(window, scale);
+    wayland_window_set_scale_factor(window, scale);
 }
 
- void window_destroy_buffers(WaylandWindowData *wd)
+ void wayland_window_destroy_buffers(WaylandWindowData *wd)
 {
     shm_destroy_all(wd);
     if (wd->clear_buffer) {
@@ -652,7 +652,7 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
 
 /* (re)show the window's content: the last presented buffer, else the
  * software surface, else the clear colour */
- void window_commit(SDL_Window *window)
+ void wayland_window_commit(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (!wd || !wd->configured) {
@@ -667,15 +667,15 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
         /* contents are not modified while attached: re-attaching is fine */
         WaylandShmBuffer *b = wd->front;
         wd->front = NULL; /* full damage */
-        shm_commit(wd, b, NULL, 0);
+        wayland_shm_commit(wd, b, NULL, 0);
         return;
     }
     if (wd->shadow && wd->shadow_w == w && wd->shadow_h == h) {
-        shm_set_size(wd, w, h);
-        WaylandShmBuffer *b = shm_acquire(wd);
+        wayland_shm_set_size(wd, w, h);
+        WaylandShmBuffer *b = wayland_shm_acquire(wd);
         if (b) {
             shm_copy_from_shadow(wd, b);
-            shm_commit(wd, b, NULL, 0);
+            wayland_shm_commit(wd, b, NULL, 0);
             return;
         }
     }
@@ -698,7 +698,7 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     }
     int w, h;
     SDLOP_Wayland_GetWindowPixelSize(window, &w, &h);
-    shm_set_size(wd, w, h);
+    wayland_shm_set_size(wd, w, h);
     if (!wd->shadow || wd->shadow_w != w || wd->shadow_h != h) {
         size_t pixels, bytes;
         if (!SDL_size_mul_check_overflow((size_t)w, (size_t)h, &pixels) ||
@@ -709,7 +709,7 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
         if (!shadow) {
             return SDL_OutOfMemory();
         }
-        fill_xrgb(shadow, pixels, window_clear_xrgb(window));
+        wayland_fill_xrgb(shadow, pixels, wayland_window_clear_xrgb(window));
         free(wd->shadow);
         wd->shadow = shadow;
         wd->shadow_w = w;
@@ -748,7 +748,7 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     }
     /* drawn before a resize reached the surface: present it at the size it
      * was drawn at (the core resizes the surface right after) */
-    shm_set_size(wd, wd->shadow_w, wd->shadow_h);
+    wayland_shm_set_size(wd, wd->shadow_w, wd->shadow_h);
     const SDL_Rect all = { 0, 0, wd->buffer_w, wd->buffer_h };
     SDL_Rect damage = { 0, 0, 0, 0 };
     if (rects && numrects > 0) {
@@ -767,12 +767,12 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     for (int i = 0; i < wd->num_shm; i++) {
         rect_add(&wd->shm[i].stale, &damage);
     }
-    WaylandShmBuffer *b = shm_acquire(wd);
+    WaylandShmBuffer *b = wayland_shm_acquire(wd);
     if (!b) {
         return false;
     }
     shm_copy_from_shadow(wd, b);
-    shm_commit(wd, b, rects, numrects);
+    wayland_shm_commit(wd, b, rects, numrects);
     return true;
 }
 
@@ -804,7 +804,7 @@ static bool window_attach_clear(SDL_Window *window, WaylandWindowData *wd)
     if (!shadow) {
         return SDL_OutOfMemory();
     }
-    fill_xrgb(shadow, pixels, window_clear_xrgb(window));
+    wayland_fill_xrgb(shadow, pixels, wayland_window_clear_xrgb(window));
     free(wd->shadow);
     wd->shadow = shadow;
     wd->shadow_w = w;

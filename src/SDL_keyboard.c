@@ -48,7 +48,7 @@ static void build_tables(void)
     tables_ready = true;
 }
 
- Uint16 evdev_from_scancode(SDL_Scancode sc)
+ Uint16 sdlop_evdev_from_scancode(SDL_Scancode sc)
 {
     if (!tables_ready) {
         build_tables();
@@ -90,13 +90,13 @@ static SDL_Keymod modifier_bit_for(SDL_Scancode sc)
 static Uint32 ime_keysym(Uint16 rawcode, SDL_Scancode sc)
 {
 #if SDLOP_USE_XKB
-    if (xkb_st) {
-        return SDLOP_XKB_xkb_state_key_get_one_sym(xkb_st, (xkb_keycode_t)rawcode + 8);
+    if (SDLOP_xkb_st) {
+        return SDLOP_XKB_xkb_state_key_get_one_sym(SDLOP_xkb_st, (xkb_keycode_t)rawcode + 8);
     }
 #else
     (void)rawcode;
 #endif
-    const SDL_Keycode k = default_key_from_scancode(sc, sdlop.modstate);
+    const SDL_Keycode k = SDLOP_default_key_from_scancode(sc, sdlop.modstate);
     if (k >= 0x20 && k < 0x7f) {
         return (Uint32)k;
     }
@@ -149,7 +149,7 @@ void SDLOP_SendKeyboardKey(bool down, bool repeat, SDL_Scancode scancode, Uint16
 #ifdef _WIN32
     Uint16 xkb_raw = rawcode; /* (VK << 8) | scan, from the driver */
 #else
-    Uint16 xkb_raw = rawcode ? rawcode : evdev_from_scancode(scancode);
+    Uint16 xkb_raw = rawcode ? rawcode : sdlop_evdev_from_scancode(scancode);
 #endif
     SDL_Keymod mod = sdlop.modstate;
     SDL_Keymod modbit = modifier_bit_for(scancode);
@@ -176,7 +176,7 @@ void SDLOP_SendKeyboardKey(bool down, bool repeat, SDL_Scancode scancode, Uint16
      * the absolute lock state with every key event. */
     if (down && !repeat && !sdlop.locks_from_driver) {
 #else
-    if (!xkb_st && down && !repeat && !sdlop.locks_from_driver) {
+    if (!SDLOP_xkb_st && down && !repeat && !sdlop.locks_from_driver) {
         /* no xkb state to track the locks: toggle them here */
 #endif
         if (scancode == SDL_SCANCODE_CAPSLOCK) {
@@ -189,11 +189,11 @@ void SDLOP_SendKeyboardKey(bool down, bool repeat, SDL_Scancode scancode, Uint16
         sdlop.modstate = mod;
     }
 #if SDLOP_USE_XKB
-    if (xkb_st && xkb_raw && !repeat) {
-        SDLOP_XKB_xkb_state_update_key(xkb_st, (xkb_keycode_t)xkb_raw + 8,
+    if (SDLOP_xkb_st && xkb_raw && !repeat) {
+        SDLOP_XKB_xkb_state_update_key(SDLOP_xkb_st, (xkb_keycode_t)xkb_raw + 8,
                                        down ? XKB_KEY_DOWN : XKB_KEY_UP);
         sdlop_sync_mods_from_xkb();
-        check_layout_change();
+        SDLOP_check_layout_change();
         mod = sdlop.modstate;
     }
 #else
@@ -303,7 +303,7 @@ void SDL_ResetKeyboard(void)
             SDLOP_SendKeyboardKey(false, false, (SDL_Scancode)i,
                                   SDLOP_WIN32_RAWCODE(0, scan), 0);
 #else
-            SDLOP_SendKeyboardKey(false, false, (SDL_Scancode)i, evdev_from_scancode((SDL_Scancode)i), 0);
+            SDLOP_SendKeyboardKey(false, false, (SDL_Scancode)i, sdlop_evdev_from_scancode((SDL_Scancode)i), 0);
 #endif
         }
     }
@@ -352,17 +352,17 @@ SDL_Keycode SDL_GetKeyFromScancode(SDL_Scancode scancode, SDL_Keymod modstate, b
              * with no shifted entry uses its unshifted one. */
             return (SDL_Keycode)c;
         }
-        return default_key_from_scancode(scancode, key_event ? SDL_KMOD_NONE : modstate);
+        return SDLOP_default_key_from_scancode(scancode, key_event ? SDL_KMOD_NONE : modstate);
     }
 #elif !SDLOP_USE_XKB
     /* No layout keymap to consult: SDL3's built-in table is the default
      * mapping for a US layout, and key events ignore modifiers. */
-    return default_key_from_scancode(scancode, key_event ? SDL_KMOD_NONE : modstate);
+    return SDLOP_default_key_from_scancode(scancode, key_event ? SDL_KMOD_NONE : modstate);
 #else
     if (key_event) {
-        return event_keycode(scancode);
+        return SDLOP_event_keycode(scancode);
     }
-    return layout_keycode(scancode, modstate);
+    return SDLOP_layout_keycode(scancode, modstate);
 #endif
 }
 
@@ -392,18 +392,18 @@ SDL_Keycode SDLOP_KeyboardKeyNameCapital(SDL_Keycode key)
     }
     SDL_Scancode sc;
     SDL_Keymod mod;
-    const bool layout_keymap = keymap && (layout_flags & LAYOUT_LATIN_LETTERS) && !(layout_flags & LAYOUT_THAI);
-    if (!layout_keymap || !revtab_get(key, &sc, &mod)) {
+    const bool layout_keymap = SDLOP_keymap && (SDLOP_layout_flags & LAYOUT_LATIN_LETTERS) && !(SDLOP_layout_flags & LAYOUT_THAI);
+    if (!layout_keymap || !SDLOP_revtab_get(key, &sc, &mod)) {
         /* default (US) keymap */
         return (key >= 'a' && key <= 'z') ? key - 'a' + 'A' : key;
     }
     if (mod & (SDL_KMOD_SHIFT | SDL_KMOD_LEVEL5)) {
         return key;
     }
-    Uint16 evdev = evdev_from_scancode(sc);
-    xkb_keysym_t base = layout_keysym(evdev, mod & SDL_KMOD_MODE);
-    xkb_keysym_t shifted = layout_keysym(evdev, SDL_KMOD_SHIFT | (mod & SDL_KMOD_MODE));
-    SDL_Keycode capital = keycode_from_sym(shifted, sc);
+    Uint16 evdev = sdlop_evdev_from_scancode(sc);
+    xkb_keysym_t base = SDLOP_layout_keysym(evdev, mod & SDL_KMOD_MODE);
+    xkb_keysym_t shifted = SDLOP_layout_keysym(evdev, SDL_KMOD_SHIFT | (mod & SDL_KMOD_MODE));
+    SDL_Keycode capital = SDLOP_keycode_from_sym(shifted, sc);
     if (capital == key || capital == SDLK_UNKNOWN || (capital & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK))) {
         return key;
     }
@@ -435,7 +435,7 @@ SDL_Scancode SDL_GetScancodeFromKey(SDL_Keycode key, SDL_Keymod *modstate)
     SDL_Scancode sc;
     SDL_Keymod found_mod;
 #if SDLOP_USE_XKB
-    if (keymap && revtab_get(key, &sc, &found_mod)) {
+    if (SDLOP_keymap && SDLOP_revtab_get(key, &sc, &found_mod)) {
         if (modstate) {
             *modstate = found_mod;
         }
@@ -462,7 +462,7 @@ SDL_Scancode SDL_GetScancodeFromKey(SDL_Keycode key, SDL_Keymod *modstate)
             if (i == SDL_SCANCODE_NONUSHASH) {
                 continue;
             }
-            if (default_key_from_scancode((SDL_Scancode)i, m) == key) {
+            if (SDLOP_default_key_from_scancode((SDL_Scancode)i, m) == key) {
                 if (modstate) {
                     *modstate = m;
                 }
@@ -476,33 +476,33 @@ SDL_Scancode SDL_GetScancodeFromKey(SDL_Keycode key, SDL_Keymod *modstate)
 void SDLOP_KeyboardQuit(void)
 {
 #if SDLOP_USE_XKB
-    if (compose_st) {
-        SDLOP_XKB_xkb_compose_state_unref(compose_st);
-        compose_st = NULL;
+    if (SDLOP_compose_st) {
+        SDLOP_XKB_xkb_compose_state_unref(SDLOP_compose_st);
+        SDLOP_compose_st = NULL;
     }
-    if (compose_table) {
-        SDLOP_XKB_xkb_compose_table_unref(compose_table);
-        compose_table = NULL;
+    if (SDLOP_compose_table) {
+        SDLOP_XKB_xkb_compose_table_unref(SDLOP_compose_table);
+        SDLOP_compose_table = NULL;
     }
-    compose_tried = false;
-    cur_layout = 0;
-    layout_flags = 0;
-    memset(revtab, 0, sizeof(revtab));
-    if (xkb_st) {
-        SDLOP_XKB_xkb_state_unref(xkb_st);
-        xkb_st = NULL;
+    SDLOP_compose_tried = false;
+    SDLOP_cur_layout = 0;
+    SDLOP_layout_flags = 0;
+    memset(SDLOP_revtab, 0, sizeof(SDLOP_revtab));
+    if (SDLOP_xkb_st) {
+        SDLOP_XKB_xkb_state_unref(SDLOP_xkb_st);
+        SDLOP_xkb_st = NULL;
     }
-    if (xkb_st_clean) {
-        SDLOP_XKB_xkb_state_unref(xkb_st_clean);
-        xkb_st_clean = NULL;
+    if (SDLOP_xkb_st_clean) {
+        SDLOP_XKB_xkb_state_unref(SDLOP_xkb_st_clean);
+        SDLOP_xkb_st_clean = NULL;
     }
-    if (keymap) {
-        SDLOP_XKB_xkb_keymap_unref(keymap);
-        keymap = NULL;
+    if (SDLOP_keymap) {
+        SDLOP_XKB_xkb_keymap_unref(SDLOP_keymap);
+        SDLOP_keymap = NULL;
     }
-    if (xkb_ctx) {
-        SDLOP_XKB_xkb_context_unref(xkb_ctx);
-        xkb_ctx = NULL;
+    if (SDLOP_xkb_ctx) {
+        SDLOP_XKB_xkb_context_unref(SDLOP_xkb_ctx);
+        SDLOP_xkb_ctx = NULL;
     }
 #endif /* SDLOP_USE_XKB */
     sdlop.repeat_active = false;

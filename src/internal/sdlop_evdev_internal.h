@@ -156,11 +156,11 @@ typedef struct SDLOP_RawState
 #endif
 } SDLOP_RawState;
 
-extern SDLOP_RawState raw;
+extern SDLOP_RawState sdlop_evdev_raw;
 
 #ifdef SDLOP_THREADS_BACKEND
-#define SDLOP_PUBLISH_LOCK()   pthread_mutex_lock(&raw.publish_mutex)
-#define SDLOP_PUBLISH_UNLOCK() pthread_mutex_unlock(&raw.publish_mutex)
+#define SDLOP_PUBLISH_LOCK()   pthread_mutex_lock(&sdlop_evdev_raw.publish_mutex)
+#define SDLOP_PUBLISH_UNLOCK() pthread_mutex_unlock(&sdlop_evdev_raw.publish_mutex)
 #else
 #define SDLOP_PUBLISH_LOCK()   ((void)0)
 #define SDLOP_PUBLISH_UNLOCK() ((void)0)
@@ -174,7 +174,7 @@ typedef struct SDLOP_ChordState
     Uint16 fn_swallowed;     /* consumed Fn code; swallow its release too */
 } SDLOP_ChordState;
 
-extern SDLOP_ChordState chord;
+extern SDLOP_ChordState sdlop_evdev_chord;
 
 typedef struct SDLop_SensorCallbackSet
 {
@@ -198,17 +198,17 @@ typedef struct
 } SDLOP_AbsState;
 
 /* Shared between the split TUs. */
-extern SDLOP_AbsState abs_state[SDLOP_MAX_DEVICES];
-bool raw_input_init(bool sensors_on);
-bool raw_input_wanted(bool winsys, bool sensors_on);
-bool test_bit(const unsigned long *bits, unsigned int bit);
+extern SDLOP_AbsState sdlop_evdev_abs_state[SDLOP_MAX_DEVICES];
+bool sdlop_evdev_raw_input_init(bool sensors_on);
+bool sdlop_evdev_raw_input_wanted(bool winsys, bool sensors_on);
+bool sdlop_evdev_test_bit(const unsigned long *bits, unsigned int bit);
 extern SDLop_SensorCallbackSet * _Atomic sdlop_sensor_callbacks;
 extern pthread_mutex_t sdlop_sensor_cb_mutex;
-int open_input_devices(bool sensors_on);
-void *device_thread_main(void *arg);
-void *supervisor_main(void *arg);
-void *worker_main(void *arg);
-void device_snapshot(SDLOP_RawDevice *dev);
+int sdlop_evdev_open_input_devices(bool sensors_on);
+void *sdlop_evdev_device_thread_main(void *arg);
+void *sdlop_evdev_supervisor_main(void *arg);
+void *sdlop_evdev_worker_main(void *arg);
+void sdlop_evdev_device_snapshot(SDLOP_RawDevice *dev);
 void sdlop_pump_sensor(const SDLop_RawEvent *ev);
 void sdlop_sensor_record(SDLOP_RawDevice *dev, const struct input_event *ie);
 

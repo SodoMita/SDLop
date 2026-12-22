@@ -152,7 +152,7 @@ static void win32_handle_raw_keyboard(const RAWKEYBOARD *raw, Uint64 ts);
  * this function so they cannot disagree -- an earlier version had the two
  * conditions written separately and keys disappeared entirely.
  *
- * (Defined after the driver's own window_proc needs it, so it lives here as a
+ * (Defined after the driver's own win32_window_proc needs it, so it lives here as a
  * forward-declared helper next to the raw keyboard code.) */
 static bool win32_raw_keyboard_owns_keys(void)
 {
@@ -456,9 +456,9 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
     }
 }
 
- LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+ LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
-    SDL_Window *window = window_from_hwnd(hwnd);
+    SDL_Window *window = win32_window_from_hwnd(hwnd);
     MSG m;
     m.hwnd = hwnd;
     m.message = msg;
@@ -553,7 +553,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
                 }
             }
             if (!(window->flags & SDL_WINDOW_MOUSE_FOCUS)) {
-                set_mouse_focus(window, true);
+                win32_set_mouse_focus(window, true);
             }
             /* With the raw input worker running it is the single source of
              * pointer events (SDLOP_RAW_INPUT=1); letting this through too
@@ -561,7 +561,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
              * position on Linux: either the raw path supplies input or the
              * window system does, never both. */
             if (!SDLOP_RawInputIsSource()) {
-                send_mouse_motion(&m, false);
+                win32_send_mouse_motion(&m, false);
             }
         }
         return 0;
@@ -587,7 +587,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
                 SetFocus(hwnd);
             }
             if (!SDLOP_RawInputIsSource()) {
-                send_mouse_button(&m);
+                win32_send_mouse_button(&m);
             }
             if (msg == WM_XBUTTONUP || msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK) {
                 return TRUE; /* XBUTTON results must be returned */
@@ -604,9 +604,9 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
              * WHEEL_DELTA and maps to 1.0 */
             const float amount = (float)delta / (float)WHEEL_DELTA;
             if (msg == WM_MOUSEWHEEL) {
-                SDLOP_SendMouseWheel(0.0f, amount, timestamp_from_msg());
+                SDLOP_SendMouseWheel(0.0f, amount, win32_timestamp_from_msg());
             } else {
-                SDLOP_SendMouseWheel(-amount, 0.0f, timestamp_from_msg());
+                SDLOP_SendMouseWheel(-amount, 0.0f, win32_timestamp_from_msg());
             }
         }
         return 0;
@@ -616,18 +616,18 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
         if (window) {
             /* the request covers one leave; re-arm on the next move */
             ((SDLop_Win32WindowData *)window->driverdata)->mouse_leave_armed = false;
-            set_mouse_focus(window, false);
+            win32_set_mouse_focus(window, false);
         }
         return 0;
 
     case WM_SETFOCUS:
         if (window) {
-            set_focus(window, true);
+            win32_set_focus(window, true);
         }
         return 0;
     case WM_KILLFOCUS:
         if (window) {
-            set_focus(window, false);
+            win32_set_focus(window, false);
         }
         return 0;
 
@@ -675,7 +675,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
 
     case WM_SIZE:
         if (window) {
-            handle_size(window, wparam);
+            win32_handle_size(window, wparam);
         }
         return 0;
 
@@ -786,7 +786,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
 
     case WM_DISPLAYCHANGE:
         if (window) {
-            update_metrics(window);
+            win32_update_metrics(window);
         }
         return 0;
 
@@ -850,7 +850,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
                 return 0;
             }
             if (packet.header.dwType == RIM_TYPEMOUSE && window && sdlop_win32.want_relative_mouse) {
-                send_mouse_motion(&m, true);
+                win32_send_mouse_motion(&m, true);
                 return 0;
             }
         }
@@ -858,7 +858,7 @@ void win32_update_display_scale(SDL_Window *window, Uint32 dpi)
     }
 
     default:
-        if (msg == WM_TASKBARBUTTONCREATED) {
+        if (msg == win32_taskbar_button_created) {
             return 0;
         }
         break;

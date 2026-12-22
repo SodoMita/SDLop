@@ -22,9 +22,9 @@
 
 float wayland_output_scale(struct wl_output *output)
 {
-    for (int i = 0; i < wl_data.num_outputs; i++) {
-        if (wl_data.outputs[i].output == output) {
-            return (float)wl_data.outputs[i].scale;
+    for (int i = 0; i < wayland_data.num_outputs; i++) {
+        if (wayland_data.outputs[i].output == output) {
+            return (float)wayland_data.outputs[i].scale;
         }
     }
     return 1.0f;
@@ -32,14 +32,14 @@ float wayland_output_scale(struct wl_output *output)
 
 static void touch_finger_track(int32_t id, float *nx, float *ny, float *dx, float *dy, bool activate)
 {
-    for (int i = 0; i < (int)SDL_arraysize(wl_data.fingers); i++) {
-        if (wl_data.fingers[i].active && wl_data.fingers[i].id == (Uint64)id) {
-            *dx = *nx - wl_data.fingers[i].nx;
-            *dy = *ny - wl_data.fingers[i].ny;
-            wl_data.fingers[i].nx = *nx;
-            wl_data.fingers[i].ny = *ny;
+    for (int i = 0; i < (int)SDL_arraysize(wayland_data.fingers); i++) {
+        if (wayland_data.fingers[i].active && wayland_data.fingers[i].id == (Uint64)id) {
+            *dx = *nx - wayland_data.fingers[i].nx;
+            *dy = *ny - wayland_data.fingers[i].ny;
+            wayland_data.fingers[i].nx = *nx;
+            wayland_data.fingers[i].ny = *ny;
             if (!activate) {
-                wl_data.fingers[i].active = false;
+                wayland_data.fingers[i].active = false;
             }
             return;
         }
@@ -47,12 +47,12 @@ static void touch_finger_track(int32_t id, float *nx, float *ny, float *dx, floa
     *dx = 0.0f;
     *dy = 0.0f;
     if (activate) {
-        for (int i = 0; i < (int)SDL_arraysize(wl_data.fingers); i++) {
-            if (!wl_data.fingers[i].active) {
-                wl_data.fingers[i].active = true;
-                wl_data.fingers[i].id = (Uint64)id;
-                wl_data.fingers[i].nx = *nx;
-                wl_data.fingers[i].ny = *ny;
+        for (int i = 0; i < (int)SDL_arraysize(wayland_data.fingers); i++) {
+            if (!wayland_data.fingers[i].active) {
+                wayland_data.fingers[i].active = true;
+                wayland_data.fingers[i].id = (Uint64)id;
+                wayland_data.fingers[i].nx = *nx;
+                wayland_data.fingers[i].ny = *ny;
                 return;
             }
         }
@@ -66,7 +66,7 @@ static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint
     (void)touch;
     (void)serial;
     (void)time;
-    SDL_Window *window = window_from_surface(surface);
+    SDL_Window *window = wayland_window_from_surface(surface);
     if (!window || window->w <= 0 || window->h <= 0) {
         return;
     }
@@ -155,7 +155,7 @@ static void touch_orientation(void *data, struct wl_touch *touch, int32_t id, wl
     (void)data; (void)touch; (void)id; (void)orientation;
 }
 
- const struct wl_touch_listener touch_listener = {
+ const struct wl_touch_listener wayland_touch_listener = {
     touch_down,
     touch_up,
     touch_motion,

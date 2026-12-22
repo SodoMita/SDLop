@@ -29,7 +29,7 @@
 SDLop_Win32State sdlop_win32;
 
 /* Taskbar button created message (Application User Model IDs) */
- UINT WM_TASKBARBUTTONCREATED;
+ UINT win32_taskbar_button_created;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -41,7 +41,7 @@ Uint64 SDLOP_Win32Timestamp(void)
     return SDLOP_MonoToSDLTicks(SDLOP_MonotonicNS());
 }
 
- SDL_Window *window_from_hwnd(HWND hwnd)
+ SDL_Window *win32_window_from_hwnd(HWND hwnd)
 {
     if (!hwnd) {
         return NULL;
@@ -132,7 +132,7 @@ void SDLOP_Win32AdjustWindowRect(SDL_Window *window, RECT *rc)
 /* Convert a Win32 message time (ms since boot) to an SDL timestamp. Both are
  * monotonic, so a difference of two GetMessageTime() values is the same
  * interval as the QPC clock; anchor it at the current time. */
- Uint64 timestamp_from_msg(void)
+ Uint64 win32_timestamp_from_msg(void)
 {
     /* Messages are handled immediately; a small skew is invisible and keeps
      * this from needing a boot-time epoch. */
@@ -152,7 +152,7 @@ static bool win32_register_class(void)
     SDL_zero(wc);
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
-    wc.lpfnWndProc = window_proc;
+    wc.lpfnWndProc = win32_window_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = NULL; /* WM_ERASEBKGND paints the clear colour */
@@ -332,7 +332,7 @@ static void win32_declare_dpi_awareness(void)
 static bool win32_Init(SDLop_VideoDevice *device)
 {
     SDL_zero(sdlop_win32);
-    WM_TASKBARBUTTONCREATED = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    win32_taskbar_button_created = RegisterWindowMessageW(L"TaskbarButtonCreated");
     win32_declare_dpi_awareness();
     if (!win32_register_class()) {
         return false;

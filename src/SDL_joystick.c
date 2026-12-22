@@ -56,8 +56,8 @@ static void joystick_lock_init(void)
 {
     SDLOP_MUTEX_INIT_RECURSIVE(&joystick_lock);
 }
- bool joystick_events_enabled = true;
-bool gamepad_events_enabled = true;
+ bool SDLOP_joystick_events_enabled = true;
+bool SDLOP_gamepad_events_enabled = true;
 
 /* With no device there is no valid instance ID. Lookups and per-ID queries
  * (*ForID, *FromID, *FromPlayerIndex) just return the neutral value and
@@ -72,7 +72,7 @@ static bool no_joystick(SDL_JoystickID instance_id)
     return SDL_SetError("Joystick %" SDL_PRIu32 " not found", instance_id);
 }
 
- bool no_gamepad(SDL_JoystickID instance_id)
+ bool SDLOP_no_gamepad(SDL_JoystickID instance_id)
 {
     if (instance_id == 0) {
         return SDL_InvalidParamError("instance_id");
@@ -80,7 +80,7 @@ static bool no_joystick(SDL_JoystickID instance_id)
     return SDL_SetError("Gamepad %" SDL_PRIu32 " not found", instance_id);
 }
 
- SDL_GUID zero_guid(void)
+ SDL_GUID SDLOP_zero_guid(void)
 {
     SDL_GUID guid;
     memset(&guid, 0, sizeof(guid));
@@ -107,7 +107,7 @@ bool SDL_HasJoystick(void)
 {
     SDL_LockJoysticks();
     bool found = false;
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->connected) {
             found = true;
             break;
@@ -121,7 +121,7 @@ SDL_JoystickID *SDL_GetJoysticks(int *count)
 {
     SDL_LockJoysticks();
     int n = 0;
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->connected) ++n;
     }
     SDL_JoystickID *ids = (SDL_JoystickID *)SDL_calloc((size_t)n + 1, sizeof(SDL_JoystickID));
@@ -130,7 +130,7 @@ SDL_JoystickID *SDL_GetJoysticks(int *count)
         if (count) *count = 0;
     } else {
         int i = 0;
-        for (SDL_Joystick *j = joysticks; j; j = j->next) {
+        for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
             if (j->connected) ids[i++] = j->instance_id;
         }
         if (count) *count = n;
@@ -160,7 +160,7 @@ int SDL_GetJoystickPlayerIndexForID(SDL_JoystickID instance_id)
 SDL_GUID SDL_GetJoystickGUIDForID(SDL_JoystickID instance_id)
 {
     SDL_Joystick *j = SDLOP_JoystickFromInstanceID(instance_id);
-    return j ? j->guid : zero_guid();
+    return j ? j->guid : SDLOP_zero_guid();
 }
 
 Uint16 SDL_GetJoystickVendorForID(SDL_JoystickID instance_id)
@@ -207,7 +207,7 @@ SDL_Joystick *SDL_GetJoystickFromID(SDL_JoystickID instance_id)
 SDL_Joystick *SDL_GetJoystickFromPlayerIndex(int player_index)
 {
     if (player_index < 0) return NULL;
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->connected && j->player_index == player_index) return j;
     }
     return NULL;
@@ -218,7 +218,7 @@ SDL_Joystick *SDL_GetJoystickFromPlayerIndex(int player_index)
  * application-created, so a handful is the realistic case. */
 #define SDLOP_MAX_PENDING_UPDATES 32
 
-void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs)
+void SDLOP_free_virtual_state(SDLop_VirtualJoystickState *vs)
 {
     if (!vs) {
         return;
@@ -271,7 +271,7 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
 
     if (desc->ntouchpads > 0) {
         if (!desc->touchpads) {
-            sdloP_free_virtual_state(vs);
+            SDLOP_free_virtual_state(vs);
             return SDL_SetError("Virtual joystick has %u touchpads but no descriptions",
                                 (unsigned)desc->ntouchpads), 0;
         }
@@ -280,7 +280,7 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
         vs->pad_state = (SDLop_JoystickTouchpad *)SDL_calloc(
             desc->ntouchpads, sizeof(*vs->pad_state));
         if (!vs->touchpads || !vs->pad_state) {
-            sdloP_free_virtual_state(vs);
+            SDLOP_free_virtual_state(vs);
             return SDL_OutOfMemory(), 0;
         }
         SDL_memcpy(vs->touchpads, desc->touchpads,
@@ -292,7 +292,7 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
                 vs->pad_state[t].fingers = (struct SDLop_TouchpadFinger *)SDL_calloc(
                     vs->touchpads[t].nfingers, sizeof(struct SDLop_TouchpadFinger));
                 if (!vs->pad_state[t].fingers) {
-                    sdloP_free_virtual_state(vs);
+                    SDLOP_free_virtual_state(vs);
                     return SDL_OutOfMemory(), 0;
                 }
             }
@@ -301,14 +301,14 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
 
     if (desc->nsensors > 0) {
         if (!desc->sensors) {
-            sdloP_free_virtual_state(vs);
+            SDLOP_free_virtual_state(vs);
             return SDL_SetError("Virtual joystick has %u sensors but no descriptions",
                                 (unsigned)desc->nsensors), 0;
         }
         vs->sensor_descs = (SDL_VirtualJoystickSensorDesc *)SDL_calloc(
             desc->nsensors, sizeof(*vs->sensor_descs));
         if (!vs->sensor_descs) {
-            sdloP_free_virtual_state(vs);
+            SDLOP_free_virtual_state(vs);
             return SDL_OutOfMemory(), 0;
         }
         SDL_memcpy(vs->sensor_descs, desc->sensors,
@@ -338,7 +338,7 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
      * would never deliver gamepad events. */
     joystick = SDLOP_JoystickAddDevice(&d, NULL);
     if (!joystick) {
-        sdloP_free_virtual_state(vs);
+        SDLOP_free_virtual_state(vs);
         return 0;
     }
     joystick->virtual_state = vs;
@@ -349,7 +349,7 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc)
      * the mask says which of them are real, which is the answer for a device
      * with no device node and therefore no evdev codes to map from.
      *
-     * The add above already ran sdloP_apply_stored_mapping(), because an app is
+     * The add above already ran SDLOP_apply_stored_mapping(), because an app is
      * allowed to register a mapping for the GUID before attaching. That mapping
      * is the more specific statement of intent, so the mask only fills the
      * controls the mapping left alone; writing the mask over the whole table
@@ -425,7 +425,7 @@ bool SDL_DetachVirtualJoystick(SDL_JoystickID instance_id)
         if (vs->desc.Cleanup) {
             vs->desc.Cleanup(vs->desc.userdata);
         }
-        sdloP_free_virtual_state(vs);
+        SDLOP_free_virtual_state(vs);
     }
     return true;
 }
@@ -441,7 +441,7 @@ bool SDL_IsJoystickVirtual(SDL_JoystickID instance_id)
  * exactly as it did before this existed. */
 static bool sdloP_virtual_gate(SDL_Joystick *joystick, const char *what)
 {
-    if (sdloP_bad_joystick(joystick)) {
+    if (SDLOP_bad_joystick(joystick)) {
         return false;
     }
     if (!joystick->virtual_device || !joystick->virtual_state) {
@@ -476,7 +476,7 @@ bool SDL_SetJoystickVirtualBall(SDL_Joystick *joystick, int ball, Sint16 xrel, S
     }
     /* Balls are relative motion: every call is an event, with no stored state
      * to compare against, which is how SDL treats them too. */
-    if (joystick_events_enabled && (xrel || yrel)) {
+    if (SDLOP_joystick_events_enabled && (xrel || yrel)) {
         SDL_Event ev;
         SDL_zero(ev);
         ev.jball.type = SDL_EVENT_JOYSTICK_BALL_MOTION;
@@ -484,7 +484,7 @@ bool SDL_SetJoystickVirtualBall(SDL_Joystick *joystick, int ball, Sint16 xrel, S
         ev.jball.ball = (Uint8)ball;
         ev.jball.xrel = xrel;
         ev.jball.yrel = yrel;
-        sdloP_push_input(&ev);
+        SDLOP_push_input(&ev);
     }
     return true;
 }
@@ -557,28 +557,28 @@ bool SDL_SendJoystickVirtualSensorData(SDL_Joystick *joystick, SDL_SensorType ty
 
 SDL_PropertiesID SDL_GetJoystickProperties(SDL_Joystick *joystick)
 {
-    if (sdloP_bad_joystick(joystick)) return 0;
+    if (SDLOP_bad_joystick(joystick)) return 0;
     return SDL_SetError("Joystick properties are not supported"), 0;
 }
 
 const char *SDL_GetJoystickName(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->name : (sdloP_bad_joystick(joystick), NULL);
+    return SDLOP_JoystickValid(joystick) ? joystick->name : (SDLOP_bad_joystick(joystick), NULL);
 }
 
 const char *SDL_GetJoystickPath(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->path : (sdloP_bad_joystick(joystick), NULL);
+    return SDLOP_JoystickValid(joystick) ? joystick->path : (SDLOP_bad_joystick(joystick), NULL);
 }
 
 int SDL_GetJoystickPlayerIndex(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->player_index : (sdloP_bad_joystick(joystick), -1);
+    return SDLOP_JoystickValid(joystick) ? joystick->player_index : (SDLOP_bad_joystick(joystick), -1);
 }
 
 bool SDL_SetJoystickPlayerIndex(SDL_Joystick *joystick, int player_index)
 {
-    if (sdloP_bad_joystick(joystick)) return false;
+    if (SDLOP_bad_joystick(joystick)) return false;
     joystick->player_index = player_index;
     if (joystick->virtual_device && joystick->virtual_state &&
         joystick->virtual_state->desc.SetPlayerIndex) {
@@ -590,38 +590,38 @@ bool SDL_SetJoystickPlayerIndex(SDL_Joystick *joystick, int player_index)
 
 SDL_GUID SDL_GetJoystickGUID(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->guid : (sdloP_bad_joystick(joystick), zero_guid());
+    return SDLOP_JoystickValid(joystick) ? joystick->guid : (SDLOP_bad_joystick(joystick), SDLOP_zero_guid());
 }
 
 Uint16 SDL_GetJoystickVendor(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->vendor : (sdloP_bad_joystick(joystick), 0);
+    return SDLOP_JoystickValid(joystick) ? joystick->vendor : (SDLOP_bad_joystick(joystick), 0);
 }
 
 Uint16 SDL_GetJoystickProduct(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->product : (sdloP_bad_joystick(joystick), 0);
+    return SDLOP_JoystickValid(joystick) ? joystick->product : (SDLOP_bad_joystick(joystick), 0);
 }
 
 Uint16 SDL_GetJoystickProductVersion(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->version : (sdloP_bad_joystick(joystick), 0);
+    return SDLOP_JoystickValid(joystick) ? joystick->version : (SDLOP_bad_joystick(joystick), 0);
 }
 
 Uint16 SDL_GetJoystickFirmwareVersion(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->firmware : (sdloP_bad_joystick(joystick), 0);
+    return SDLOP_JoystickValid(joystick) ? joystick->firmware : (SDLOP_bad_joystick(joystick), 0);
 }
 
 const char *SDL_GetJoystickSerial(SDL_Joystick *joystick)
 {
-    if (sdloP_bad_joystick(joystick)) return NULL;
+    if (SDLOP_bad_joystick(joystick)) return NULL;
     return NULL;
 }
 
 SDL_JoystickType SDL_GetJoystickType(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->type : (sdloP_bad_joystick(joystick), SDL_JOYSTICK_TYPE_UNKNOWN);
+    return SDLOP_JoystickValid(joystick) ? joystick->type : (SDLOP_bad_joystick(joystick), SDL_JOYSTICK_TYPE_UNKNOWN);
 }
 
 void SDL_GetJoystickGUIDInfo(SDL_GUID guid, Uint16 *vendor, Uint16 *product, Uint16 *version, Uint16 *crc16)
@@ -657,37 +657,37 @@ bool SDL_JoystickConnected(SDL_Joystick *joystick)
 
 SDL_JoystickID SDL_GetJoystickID(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->instance_id : (sdloP_bad_joystick(joystick), 0);
+    return SDLOP_JoystickValid(joystick) ? joystick->instance_id : (SDLOP_bad_joystick(joystick), 0);
 }
 
 int SDL_GetNumJoystickAxes(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->num_axes : (sdloP_bad_joystick(joystick), -1);
+    return SDLOP_JoystickValid(joystick) ? joystick->num_axes : (SDLOP_bad_joystick(joystick), -1);
 }
 
 int SDL_GetNumJoystickBalls(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->num_balls : (sdloP_bad_joystick(joystick), -1);
+    return SDLOP_JoystickValid(joystick) ? joystick->num_balls : (SDLOP_bad_joystick(joystick), -1);
 }
 
 int SDL_GetNumJoystickHats(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->num_hats : (sdloP_bad_joystick(joystick), -1);
+    return SDLOP_JoystickValid(joystick) ? joystick->num_hats : (SDLOP_bad_joystick(joystick), -1);
 }
 
 int SDL_GetNumJoystickButtons(SDL_Joystick *joystick)
 {
-    return SDLOP_JoystickValid(joystick) ? joystick->num_buttons : (sdloP_bad_joystick(joystick), -1);
+    return SDLOP_JoystickValid(joystick) ? joystick->num_buttons : (SDLOP_bad_joystick(joystick), -1);
 }
 
 void SDL_SetJoystickEventsEnabled(bool enabled)
 {
-    joystick_events_enabled = enabled;
+    SDLOP_joystick_events_enabled = enabled;
 }
 
 bool SDL_JoystickEventsEnabled(void)
 {
-    return joystick_events_enabled;
+    return SDLOP_joystick_events_enabled;
 }
 
 void SDL_UpdateJoysticks(void)
@@ -709,7 +709,7 @@ void SDL_UpdateJoysticks(void)
     int num_pending = 0;
 
     SDL_LockJoysticks();
-    for (SDL_Joystick *j = joysticks; j && num_pending < SDLOP_MAX_PENDING_UPDATES; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j && num_pending < SDLOP_MAX_PENDING_UPDATES; j = j->next) {
         if (j->connected && j->virtual_device && j->virtual_state &&
             j->virtual_state->desc.Update) {
             pending[num_pending++] = j->instance_id;
@@ -735,7 +735,7 @@ void SDL_UpdateJoysticks(void)
 
 Sint16 SDL_GetJoystickAxis(SDL_Joystick *joystick, int axis)
 {
-    if (sdloP_bad_joystick(joystick)) return 0;
+    if (SDLOP_bad_joystick(joystick)) return 0;
     if (axis < 0 || axis >= joystick->num_axes) {
         SDL_InvalidParamError("axis");
         return 0;
@@ -745,7 +745,7 @@ Sint16 SDL_GetJoystickAxis(SDL_Joystick *joystick, int axis)
 
 bool SDL_GetJoystickAxisInitialState(SDL_Joystick *joystick, int axis, Sint16 *state)
 {
-    if (sdloP_bad_joystick(joystick)) return false;
+    if (SDLOP_bad_joystick(joystick)) return false;
     if (axis < 0 || axis >= joystick->num_axes) {
         return SDL_InvalidParamError("axis");
     }
@@ -756,7 +756,7 @@ bool SDL_GetJoystickAxisInitialState(SDL_Joystick *joystick, int axis, Sint16 *s
 bool SDL_GetJoystickBall(SDL_Joystick *joystick, int ball, int *dx, int *dy)
 {
     (void)ball;
-    if (sdloP_bad_joystick(joystick)) return false;
+    if (SDLOP_bad_joystick(joystick)) return false;
     if (dx) *dx = 0;
     if (dy) *dy = 0;
     return SDL_SetError("Joystick has no trackballs");
@@ -764,7 +764,7 @@ bool SDL_GetJoystickBall(SDL_Joystick *joystick, int ball, int *dx, int *dy)
 
 Uint8 SDL_GetJoystickHat(SDL_Joystick *joystick, int hat)
 {
-    if (sdloP_bad_joystick(joystick)) return SDL_HAT_CENTERED;
+    if (SDLOP_bad_joystick(joystick)) return SDL_HAT_CENTERED;
     if (hat < 0 || hat >= joystick->num_hats) {
         SDL_InvalidParamError("hat");
         return SDL_HAT_CENTERED;
@@ -774,7 +774,7 @@ Uint8 SDL_GetJoystickHat(SDL_Joystick *joystick, int hat)
 
 bool SDL_GetJoystickButton(SDL_Joystick *joystick, int button)
 {
-    if (sdloP_bad_joystick(joystick)) return false;
+    if (SDLOP_bad_joystick(joystick)) return false;
     if (button < 0 || button >= joystick->num_buttons) {
         SDL_InvalidParamError("button");
         return false;
@@ -784,7 +784,7 @@ bool SDL_GetJoystickButton(SDL_Joystick *joystick, int button)
 
 bool SDL_RumbleJoystick(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble, Uint32 duration_ms)
 {
-    if (sdloP_bad_joystick(joystick)) {
+    if (SDLOP_bad_joystick(joystick)) {
         return false;
     }
     return SDLOP_JoystickRumble(joystick, low_frequency_rumble, high_frequency_rumble, duration_ms);
@@ -792,7 +792,7 @@ bool SDL_RumbleJoystick(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uin
 
 bool SDL_RumbleJoystickTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble, Uint32 duration_ms)
 {
-    if (sdloP_bad_joystick(joystick)) {
+    if (SDLOP_bad_joystick(joystick)) {
         return false;
     }
     return SDLOP_JoystickRumbleTriggers(joystick, left_rumble, right_rumble, duration_ms);
@@ -800,7 +800,7 @@ bool SDL_RumbleJoystickTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint
 
 bool SDL_SetJoystickLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
 {
-    if (sdloP_bad_joystick(joystick)) {
+    if (SDLOP_bad_joystick(joystick)) {
         return false;
     }
     return SDLOP_JoystickSetLED(joystick, red, green, blue);
@@ -808,7 +808,7 @@ bool SDL_SetJoystickLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 bl
 
 bool SDL_SendJoystickEffect(SDL_Joystick *joystick, const void *data, int size)
 {
-    if (sdloP_bad_joystick(joystick)) {
+    if (SDLOP_bad_joystick(joystick)) {
         return false;
     }
     if (!data || size <= 0) {
@@ -820,7 +820,7 @@ bool SDL_SendJoystickEffect(SDL_Joystick *joystick, const void *data, int size)
 void SDL_CloseJoystick(SDL_Joystick *joystick)
 {
     if (SDLOP_JoystickValid(joystick)) {
-        sdloP_release_joystick(joystick);
+        SDLOP_release_joystick(joystick);
     }
 }
 

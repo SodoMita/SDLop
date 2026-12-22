@@ -19,15 +19,15 @@
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_evdev_internal.h"
 
-SDLOP_RawState raw;
-SDLOP_ChordState chord = { .vt_fd = -1 };
-SDLOP_AbsState abs_state[SDLOP_MAX_DEVICES];
+SDLOP_RawState sdlop_evdev_raw;
+SDLOP_ChordState sdlop_evdev_chord = { .vt_fd = -1 };
+SDLOP_AbsState sdlop_evdev_abs_state[SDLOP_MAX_DEVICES];
 
 /* ------------------------------------------------------------------ */
 /* Device discovery                                                    */
 /* ------------------------------------------------------------------ */
 
- bool test_bit(const unsigned long *bits, unsigned int bit)
+ bool sdlop_evdev_test_bit(const unsigned long *bits, unsigned int bit)
 {
     return (bits[bit / (8 * sizeof(unsigned long))] >> (bit % (8 * sizeof(unsigned long)))) & 1ul;
 }
@@ -36,15 +36,15 @@ SDLOP_AbsState abs_state[SDLOP_MAX_DEVICES];
  * teardown paths, including cold-open failures that never started a worker. */
 static void close_all_devices(void)
 {
-    for (int i = 0; i < raw.num_devices; ++i) {
-        close(raw.devices[i].fd);
-        SDL_free(raw.devices[i].sensor_name);
-        raw.devices[i].sensor_name = NULL;
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        close(sdlop_evdev_raw.devices[i].fd);
+        SDL_free(sdlop_evdev_raw.devices[i].sensor_name);
+        sdlop_evdev_raw.devices[i].sensor_name = NULL;
     }
-    raw.num_devices = 0;
+    sdlop_evdev_raw.num_devices = 0;
 }
 
- int open_input_devices(bool sensors_on)
+ int sdlop_evdev_open_input_devices(bool sensors_on)
 {
     DIR *dir = opendir("/dev/input");
     if (!dir) {
@@ -52,7 +52,7 @@ static void close_all_devices(void)
     }
     struct dirent *ent;
     int count = 0;
-    while ((ent = readdir(dir)) != NULL && raw.num_devices < SDLOP_MAX_DEVICES) {
+    while ((ent = readdir(dir)) != NULL && sdlop_evdev_raw.num_devices < SDLOP_MAX_DEVICES) {
         if (strncmp(ent->d_name, "event", 5) != 0) {
             continue;
         }
@@ -83,8 +83,8 @@ static void close_all_devices(void)
             have_devnum = true;
         }
         bool already_open = false;
-        for (int i = 0; have_devnum && i < raw.num_devices; ++i) {
-            if (raw.devices[i].devnum == devnum && !raw.devices[i].dead_fd) {
+        for (int i = 0; have_devnum && i < sdlop_evdev_raw.num_devices; ++i) {
+            if (sdlop_evdev_raw.devices[i].devnum == devnum && !sdlop_evdev_raw.devices[i].dead_fd) {
                 already_open = true;
                 break;
             }
@@ -106,7 +106,7 @@ static void close_all_devices(void)
             continue;
         }
 
-        SDLOP_RawDevice *dev = &raw.devices[raw.num_devices];
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[sdlop_evdev_raw.num_devices];
         memset(dev, 0, sizeof(*dev)); /* a previous rejected fd may have used this slot */
         atomic_init(&dev->disconnected, false);
         atomic_init(&dev->snapshot_ready, false);
@@ -114,43 +114,43 @@ static void close_all_devices(void)
         atomic_store_explicit(&dev->is_sensor, false, memory_order_relaxed);
         dev->sensor_non_portable = -1;
         dev->fd = fd;
-        dev->index = (Uint32)raw.num_devices;
+        dev->index = (Uint32)sdlop_evdev_raw.num_devices;
         dev->clock_monotonic = clock_monotonic;
         dev->devnum = devnum;
         dev->is_keyboard = dev->is_pointer = false;
 
         bool pointer_button = false, touchpad = false, has_btn_left = false;
-        if (test_bit(evbits, EV_KEY)) {
+        if (sdlop_evdev_test_bit(evbits, EV_KEY)) {
             unsigned long keybits[KEY_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
             if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0) {
-                pointer_button = test_bit(keybits, BTN_LEFT) || test_bit(keybits, BTN_TOOL_PEN);
-                touchpad = test_bit(keybits, BTN_TOOL_FINGER);
-                has_btn_left = test_bit(keybits, BTN_LEFT);
-                if (test_bit(keybits, KEY_W) || test_bit(keybits, KEY_A)) {
+                pointer_button = sdlop_evdev_test_bit(keybits, BTN_LEFT) || sdlop_evdev_test_bit(keybits, BTN_TOOL_PEN);
+                touchpad = sdlop_evdev_test_bit(keybits, BTN_TOOL_FINGER);
+                has_btn_left = sdlop_evdev_test_bit(keybits, BTN_LEFT);
+                if (sdlop_evdev_test_bit(keybits, KEY_W) || sdlop_evdev_test_bit(keybits, KEY_A)) {
                     dev->is_keyboard = true;
                 }
             }
         }
-        if (test_bit(evbits, EV_REL)) {
+        if (sdlop_evdev_test_bit(evbits, EV_REL)) {
             unsigned long relbits[REL_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
             if (ioctl(fd, EVIOCGBIT(EV_REL, sizeof(relbits)), relbits) >= 0) {
-                dev->wheel_highres_x = test_bit(relbits, REL_HWHEEL_HI_RES);
-                dev->wheel_highres_y = test_bit(relbits, REL_WHEEL_HI_RES);
-                if (test_bit(relbits, REL_X) && test_bit(relbits, REL_Y)) {
+                dev->wheel_highres_x = sdlop_evdev_test_bit(relbits, REL_HWHEEL_HI_RES);
+                dev->wheel_highres_y = sdlop_evdev_test_bit(relbits, REL_WHEEL_HI_RES);
+                if (sdlop_evdev_test_bit(relbits, REL_X) && sdlop_evdev_test_bit(relbits, REL_Y)) {
                     dev->is_pointer = true;
                 }
             }
         }
 
-        if (test_bit(evbits, EV_ABS) && pointer_button && !touchpad) {
+        if (sdlop_evdev_test_bit(evbits, EV_ABS) && pointer_button && !touchpad) {
             unsigned long props[INPUT_PROP_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
             /* Legacy devices may not implement EVIOCGPROP. Direct touch
              * surfaces need a touch translator, not mouse emulation here. */
             (void)ioctl(fd, EVIOCGPROP(sizeof(props)), props);
             unsigned long bits[ABS_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
             if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(bits)), bits) >= 0 &&
-                test_bit(bits, ABS_X) && test_bit(bits, ABS_Y) &&
-                !test_bit(bits, ABS_MT_POSITION_X) && !test_bit(props, INPUT_PROP_DIRECT)) { /* not a multitouch translator */
+                sdlop_evdev_test_bit(bits, ABS_X) && sdlop_evdev_test_bit(bits, ABS_Y) &&
+                !sdlop_evdev_test_bit(bits, ABS_MT_POSITION_X) && !sdlop_evdev_test_bit(props, INPUT_PROP_DIRECT)) { /* not a multitouch translator */
                 bool valid = true;
                 for (int axis = 0; axis < 2; axis++) {
                     int result;
@@ -183,16 +183,16 @@ static void close_all_devices(void)
         int sensor_axis_base = ABS_X;
         int sensor_axes = 0, sensor_axis_count = 0;
         char sensor_name[256] = "evdev sensor";
-        if (sensors_on && test_bit(evbits, EV_ABS)) {
+        if (sensors_on && sdlop_evdev_test_bit(evbits, EV_ABS)) {
             unsigned long props[INPUT_PROP_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
             (void)ioctl(fd, EVIOCGPROP(sizeof(props)), props);
             unsigned long absbits[ABS_MAX / (8 * sizeof(unsigned long)) + 1] = { 0 };
             if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) >= 0) {
-                bool accel = test_bit(props, INPUT_PROP_ACCELEROMETER) ||
-                             (test_bit(absbits, ABS_X) && test_bit(absbits, ABS_Y) && test_bit(absbits, ABS_Z) &&
-                              !pointer_button && !touchpad && !test_bit(absbits, ABS_MT_POSITION_X) &&
-                              !test_bit(evbits, EV_KEY));
-                bool gyro = !accel && test_bit(absbits, ABS_RX) && test_bit(absbits, ABS_RY) && test_bit(absbits, ABS_RZ);
+                bool accel = sdlop_evdev_test_bit(props, INPUT_PROP_ACCELEROMETER) ||
+                             (sdlop_evdev_test_bit(absbits, ABS_X) && sdlop_evdev_test_bit(absbits, ABS_Y) && sdlop_evdev_test_bit(absbits, ABS_Z) &&
+                              !pointer_button && !touchpad && !sdlop_evdev_test_bit(absbits, ABS_MT_POSITION_X) &&
+                              !sdlop_evdev_test_bit(evbits, EV_KEY));
+                bool gyro = !accel && sdlop_evdev_test_bit(absbits, ABS_RX) && sdlop_evdev_test_bit(absbits, ABS_RY) && sdlop_evdev_test_bit(absbits, ABS_RZ);
                 if (accel || gyro) {
                     is_sensor = true;
                     sensor_type = accel ? SDL_SENSOR_ACCEL : SDL_SENSOR_GYRO;
@@ -203,7 +203,7 @@ static void close_all_devices(void)
                      * data[0], regardless of which ABS range the driver uses. */
                     sensor_axis_base = accel ? ABS_X : ABS_RX;
                     for (int axis = 0; axis < 3; ++axis) {
-                        if (test_bit(absbits, (unsigned int)(sensor_axis_base + axis))) {
+                        if (sdlop_evdev_test_bit(absbits, (unsigned int)(sensor_axis_base + axis))) {
                             sensor_axes |= 1 << axis;
                             sensor_axis_count++;
                         }
@@ -232,7 +232,7 @@ static void close_all_devices(void)
         }
 
 #ifdef __ANDROID__
-        /* A sensors_on-triggered scan on Android (see raw_input_wanted())
+        /* A sensors_on-triggered scan on Android (see sdlop_evdev_raw_input_wanted())
          * is only ever reached through SDLOP_EvdevSensorsInit() - never
          * through the keyboard/mouse raw-input entry points console
          * drivers use - so it must never surface as a second keyboard or
@@ -260,7 +260,7 @@ static void close_all_devices(void)
         struct epoll_event ev;
         ev.events = EPOLLIN;
         ev.data.u32 = dev->index;
-        if (epoll_ctl(raw.epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        if (epoll_ctl(sdlop_evdev_raw.epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
             close(fd);
             if (is_sensor && dev->sensor_name) {
                 SDL_free(dev->sensor_name);
@@ -270,9 +270,9 @@ static void close_all_devices(void)
             continue;
         }
 #endif
-        raw.have_keyboard |= dev->is_keyboard;
-        raw.have_pointer |= dev->is_pointer;
-        raw.num_devices++;
+        sdlop_evdev_raw.have_keyboard |= dev->is_keyboard;
+        sdlop_evdev_raw.have_pointer |= dev->is_pointer;
+        sdlop_evdev_raw.num_devices++;
         count++;
     }
     closedir(dir);
@@ -313,12 +313,12 @@ static bool video_has_window_system_input(void)
    SELinux denies app-UID processes directory access outright, so detection
    collapses to zero sensors found, exactly like today. An explicit
    SDLOP_RAW_INPUT=0 (or SDLOP_DISABLE_RAW_INPUT=1, checked above) still
-   opts out entirely. open_input_devices() keeps this sensors-only: see its
+   opts out entirely. sdlop_evdev_open_input_devices() keeps this sensors-only: see its
    is_keyboard/is_pointer rejection under __ANDROID__ below, which stops a
    rooted device's USB/OTG keyboard or mouse from also being classified and
    leaking into event dispatch through this path - only real sensors come
    out of an Android-triggered scan. */
- bool raw_input_wanted(bool winsys, bool sensors_on)
+ bool sdlop_evdev_raw_input_wanted(bool winsys, bool sensors_on)
 {
     if (SDLOP_HintFlag("SDLOP_DISABLE_RAW_INPUT", false)) {
         return SDL_SetError("disabled by SDLOP_DISABLE_RAW_INPUT");
@@ -343,263 +343,263 @@ static bool video_has_window_system_input(void)
 #ifdef SDLOP_THREADS_BACKEND
 static bool spawn_device_thread(int index)
 {
-    raw.devices[index].thread_started = false;
-    if (pthread_create(&raw.devices[index].thread, NULL, device_thread_main,
+    sdlop_evdev_raw.devices[index].thread_started = false;
+    if (pthread_create(&sdlop_evdev_raw.devices[index].thread, NULL, sdlop_evdev_device_thread_main,
                        (void *)(intptr_t)index) != 0) {
         return false;
     }
-    raw.devices[index].thread_started = true;
+    sdlop_evdev_raw.devices[index].thread_started = true;
     return true;
 }
 #endif
 
-bool raw_input_init(bool sensors_on)
+bool sdlop_evdev_raw_input_init(bool sensors_on)
 {
     const bool winsys = video_has_window_system_input();
-    if (raw.running) {
-        if (raw.winsys == winsys) {
+    if (sdlop_evdev_raw.running) {
+        if (sdlop_evdev_raw.winsys == winsys) {
             return true;
         }
         /* a console driver probed the keyboard, then failed and a window
            system took over: re-decide under the window-system policy */
         SDLOP_RawInputQuit();
     }
-    if (!raw_input_wanted(winsys, sensors_on)) {
+    if (!sdlop_evdev_raw_input_wanted(winsys, sensors_on)) {
         return false;
     }
-    memset(&raw, 0, sizeof(raw));
-    raw.sensors_on = sensors_on;
-    raw.hotplug_fd = -1;
-    atomic_init(&raw.running, false);
-    atomic_init(&raw.callbacks, NULL);
-    atomic_init(&raw.sensor_rescan_request, false);
-    atomic_init(&raw.event_count, 0);
-    atomic_init(&raw.sdl_dropped, 0);
-    atomic_init(&raw.poll_dropped, 0);
-    atomic_init(&raw.resync_requests, 0);
-    raw.winsys = winsys;
+    memset(&sdlop_evdev_raw, 0, sizeof(sdlop_evdev_raw));
+    sdlop_evdev_raw.sensors_on = sensors_on;
+    sdlop_evdev_raw.hotplug_fd = -1;
+    atomic_init(&sdlop_evdev_raw.running, false);
+    atomic_init(&sdlop_evdev_raw.callbacks, NULL);
+    atomic_init(&sdlop_evdev_raw.sensor_rescan_request, false);
+    atomic_init(&sdlop_evdev_raw.event_count, 0);
+    atomic_init(&sdlop_evdev_raw.sdl_dropped, 0);
+    atomic_init(&sdlop_evdev_raw.poll_dropped, 0);
+    atomic_init(&sdlop_evdev_raw.resync_requests, 0);
+    sdlop_evdev_raw.winsys = winsys;
     for (unsigned code = 0; code <= SDLOP_EVDEV_KEY_MAX; code++) {
         SDL_Scancode sc = (SDL_Scancode)sdlop_evdev_to_scancode[code];
         if (sc != SDL_SCANCODE_UNKNOWN) {
-            raw.alias_next[code] = raw.alias_head[sc];
-            raw.alias_head[sc] = (Uint16)(code + 1);
+            sdlop_evdev_raw.alias_next[code] = sdlop_evdev_raw.alias_head[sc];
+            sdlop_evdev_raw.alias_head[sc] = (Uint16)(code + 1);
         }
     }
-    pthread_mutex_init(&raw.cb_mutex, NULL);
+    pthread_mutex_init(&sdlop_evdev_raw.cb_mutex, NULL);
 #ifdef SDLOP_THREADS_BACKEND
-    pthread_mutex_init(&raw.publish_mutex, NULL);
+    pthread_mutex_init(&sdlop_evdev_raw.publish_mutex, NULL);
     {
         struct timespec mono, real;
         clock_gettime(CLOCK_MONOTONIC, &mono);
         clock_gettime(CLOCK_REALTIME, &real);
         Uint64 m = (Uint64)mono.tv_sec * 1000000000ull + (Uint64)mono.tv_nsec;
         Uint64 r = (Uint64)real.tv_sec * 1000000000ull + (Uint64)real.tv_nsec;
-        raw.rt_offset_ns = r - m;
+        sdlop_evdev_raw.rt_offset_ns = r - m;
     }
 #endif
 
-    SDLOP_RingInit(&raw.sdl_ring, raw.sdl_ring_storage, SDLOP_SDL_RING_SIZE, sizeof(SDLop_RawEvent));
-    SDLOP_RingInit(&raw.poll_ring, raw.poll_ring_storage, SDLOP_POLL_RING_SIZE, sizeof(SDLop_RawEvent));
+    SDLOP_RingInit(&sdlop_evdev_raw.sdl_ring, sdlop_evdev_raw.sdl_ring_storage, SDLOP_SDL_RING_SIZE, sizeof(SDLop_RawEvent));
+    SDLOP_RingInit(&sdlop_evdev_raw.poll_ring, sdlop_evdev_raw.poll_ring_storage, SDLOP_POLL_RING_SIZE, sizeof(SDLop_RawEvent));
 
     if (sdlop.wake_fd < 0) {
         sdlop.wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     }
 
 #ifndef SDLOP_THREADS_BACKEND
-    raw.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (raw.epoll_fd < 0) {
-        pthread_mutex_destroy(&raw.cb_mutex);
+    sdlop_evdev_raw.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (sdlop_evdev_raw.epoll_fd < 0) {
+        pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("epoll_create1 failed: %s", strerror(errno));
     }
 
-    raw.control_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (raw.control_fd < 0) {
-        close(raw.epoll_fd);
-        raw.epoll_fd = -1;
-        pthread_mutex_destroy(&raw.cb_mutex);
+    sdlop_evdev_raw.control_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (sdlop_evdev_raw.control_fd < 0) {
+        close(sdlop_evdev_raw.epoll_fd);
+        sdlop_evdev_raw.epoll_fd = -1;
+        pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("eventfd failed: %s", strerror(errno));
     }
     {
         struct epoll_event ev;
         ev.events = EPOLLIN;
         ev.data.u32 = 0xFFFFFFFFu; /* control channel */
-        if (epoll_ctl(raw.epoll_fd, EPOLL_CTL_ADD, raw.control_fd, &ev) < 0) {
-            close(raw.control_fd);
-            close(raw.epoll_fd);
-            raw.control_fd = raw.epoll_fd = -1;
-            pthread_mutex_destroy(&raw.cb_mutex);
+        if (epoll_ctl(sdlop_evdev_raw.epoll_fd, EPOLL_CTL_ADD, sdlop_evdev_raw.control_fd, &ev) < 0) {
+            close(sdlop_evdev_raw.control_fd);
+            close(sdlop_evdev_raw.epoll_fd);
+            sdlop_evdev_raw.control_fd = sdlop_evdev_raw.epoll_fd = -1;
+            pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
             return SDL_SetError("epoll_ctl failed: %s", strerror(errno));
         }
     }
     /* evdev hotplug: inotify on /dev/input, handled on the worker. Best
      * effort: no hotplug source simply means no runtime re-scan. */
-    raw.hotplug_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (raw.hotplug_fd >= 0) {
+    sdlop_evdev_raw.hotplug_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (sdlop_evdev_raw.hotplug_fd >= 0) {
         uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB;
-        if (inotify_add_watch(raw.hotplug_fd, "/dev/input", mask) < 0) {
-            close(raw.hotplug_fd);
-            raw.hotplug_fd = -1;
+        if (inotify_add_watch(sdlop_evdev_raw.hotplug_fd, "/dev/input", mask) < 0) {
+            close(sdlop_evdev_raw.hotplug_fd);
+            sdlop_evdev_raw.hotplug_fd = -1;
         } else {
             struct epoll_event ev;
             ev.events = EPOLLIN;
             ev.data.u32 = 0xFFFFFFFEu; /* hotplug channel */
-            if (epoll_ctl(raw.epoll_fd, EPOLL_CTL_ADD, raw.hotplug_fd, &ev) < 0) {
-                close(raw.hotplug_fd);
-                raw.hotplug_fd = -1;
+            if (epoll_ctl(sdlop_evdev_raw.epoll_fd, EPOLL_CTL_ADD, sdlop_evdev_raw.hotplug_fd, &ev) < 0) {
+                close(sdlop_evdev_raw.hotplug_fd);
+                sdlop_evdev_raw.hotplug_fd = -1;
             }
         }
     }
 #endif /* !SDLOP_THREADS_BACKEND */
 
-    if (open_input_devices(sensors_on) == 0) {
-        close(raw.control_fd);
-        close(raw.epoll_fd);
-        raw.control_fd = raw.epoll_fd = -1;
-        if (raw.hotplug_fd >= 0) { close(raw.hotplug_fd); raw.hotplug_fd = -1; }
-        pthread_mutex_destroy(&raw.cb_mutex);
+    if (sdlop_evdev_open_input_devices(sensors_on) == 0) {
+        close(sdlop_evdev_raw.control_fd);
+        close(sdlop_evdev_raw.epoll_fd);
+        sdlop_evdev_raw.control_fd = sdlop_evdev_raw.epoll_fd = -1;
+        if (sdlop_evdev_raw.hotplug_fd >= 0) { close(sdlop_evdev_raw.hotplug_fd); sdlop_evdev_raw.hotplug_fd = -1; }
+        pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("No readable /dev/input devices (need root or the 'input' group); falling back to window-system input");
     }
 
 #ifdef __ANDROID__
-    /* The sensors_on-on-Android path (see raw_input_wanted()) never takes
-       over keyboard/mouse - open_input_devices() already refuses to
+    /* The sensors_on-on-Android path (see sdlop_evdev_raw_input_wanted()) never takes
+       over keyboard/mouse - sdlop_evdev_open_input_devices() already refuses to
        classify/keep anything but sensor devices for it below - so
        have_keyboard and have_pointer are always false here and the
        "never mix" rule below would otherwise unconditionally (and
        incorrectly) shut sensor-only discovery down. */
-    if (winsys && !sensors_on && !(raw.have_keyboard && raw.have_pointer)) {
+    if (winsys && !sensors_on && !(sdlop_evdev_raw.have_keyboard && sdlop_evdev_raw.have_pointer)) {
 #else
-    if (winsys && !(raw.have_keyboard && raw.have_pointer)) {
+    if (winsys && !(sdlop_evdev_raw.have_keyboard && sdlop_evdev_raw.have_pointer)) {
 #endif
         /* never mix: evdev replaces the window system's keyboard *and* mouse
            or neither of them */
-        const bool kb = raw.have_keyboard;
+        const bool kb = sdlop_evdev_raw.have_keyboard;
         close_all_devices();
-        close(raw.control_fd);
-        close(raw.epoll_fd);
-        raw.control_fd = raw.epoll_fd = -1;
-        if (raw.hotplug_fd >= 0) { close(raw.hotplug_fd); raw.hotplug_fd = -1; }
-        pthread_mutex_destroy(&raw.cb_mutex);
+        close(sdlop_evdev_raw.control_fd);
+        close(sdlop_evdev_raw.epoll_fd);
+        sdlop_evdev_raw.control_fd = sdlop_evdev_raw.epoll_fd = -1;
+        if (sdlop_evdev_raw.hotplug_fd >= 0) { close(sdlop_evdev_raw.hotplug_fd); sdlop_evdev_raw.hotplug_fd = -1; }
+        pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("SDLOP_RAW_INPUT needs a readable keyboard and pointer (no %s); using window-system input",
                             kb ? "pointer" : "keyboard");
     }
 
-    raw.running = true;
+    sdlop_evdev_raw.running = true;
 #ifdef SDLOP_THREADS_BACKEND
-    for (int i = 0; i < raw.num_devices; ++i) {
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
         if (!spawn_device_thread(i)) {
-            raw.running = false;
+            sdlop_evdev_raw.running = false;
             for (int j = 0; j < i; ++j) {
-                pthread_cancel(raw.devices[j].thread);
-                pthread_join(raw.devices[j].thread, NULL);
-                raw.devices[j].thread_started = false;
+                pthread_cancel(sdlop_evdev_raw.devices[j].thread);
+                pthread_join(sdlop_evdev_raw.devices[j].thread, NULL);
+                sdlop_evdev_raw.devices[j].thread_started = false;
             }
             close_all_devices();
-            pthread_mutex_destroy(&raw.publish_mutex);
-            pthread_mutex_destroy(&raw.cb_mutex);
+            pthread_mutex_destroy(&sdlop_evdev_raw.publish_mutex);
+            pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
             return SDL_SetError("Could not start device input threads");
         }
     }
-    raw.supervisor_fd = eventfd(0, EFD_CLOEXEC);
-    if (raw.supervisor_fd < 0 ||
-        pthread_create(&raw.supervisor_thread, NULL, supervisor_main, NULL) != 0) {
-        raw.running = false;
-        for (int j = 0; j < raw.num_devices; ++j) {
-            pthread_cancel(raw.devices[j].thread);
-            pthread_join(raw.devices[j].thread, NULL);
-            raw.devices[j].thread_started = false;
+    sdlop_evdev_raw.supervisor_fd = eventfd(0, EFD_CLOEXEC);
+    if (sdlop_evdev_raw.supervisor_fd < 0 ||
+        pthread_create(&sdlop_evdev_raw.supervisor_thread, NULL, sdlop_evdev_supervisor_main, NULL) != 0) {
+        sdlop_evdev_raw.running = false;
+        for (int j = 0; j < sdlop_evdev_raw.num_devices; ++j) {
+            pthread_cancel(sdlop_evdev_raw.devices[j].thread);
+            pthread_join(sdlop_evdev_raw.devices[j].thread, NULL);
+            sdlop_evdev_raw.devices[j].thread_started = false;
         }
-        if (raw.supervisor_fd >= 0) {
-            close(raw.supervisor_fd);
-            raw.supervisor_fd = -1;
+        if (sdlop_evdev_raw.supervisor_fd >= 0) {
+            close(sdlop_evdev_raw.supervisor_fd);
+            sdlop_evdev_raw.supervisor_fd = -1;
         }
         close_all_devices();
-        pthread_mutex_destroy(&raw.publish_mutex);
-        pthread_mutex_destroy(&raw.cb_mutex);
+        pthread_mutex_destroy(&sdlop_evdev_raw.publish_mutex);
+        pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("Could not start input supervisor thread");
     }
-    raw.supervisor_started = true;
+    sdlop_evdev_raw.supervisor_started = true;
 #else
-    if (pthread_create(&raw.thread, NULL, worker_main, NULL) != 0) {
-        raw.running = false;
+    if (pthread_create(&sdlop_evdev_raw.thread, NULL, sdlop_evdev_worker_main, NULL) != 0) {
+        sdlop_evdev_raw.running = false;
         close_all_devices();
-        close(raw.control_fd);
-        close(raw.epoll_fd);
-        raw.control_fd = raw.epoll_fd = -1;
-        pthread_mutex_destroy(&raw.cb_mutex);
+        close(sdlop_evdev_raw.control_fd);
+        close(sdlop_evdev_raw.epoll_fd);
+        sdlop_evdev_raw.control_fd = sdlop_evdev_raw.epoll_fd = -1;
+        pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("Could not start input worker thread");
     }
 #endif
 
     SDL_LogInfo(SDL_LOG_CATEGORY_INPUT,
                 "SDLop raw input: %d device(s)%s%s%s",
-                raw.num_devices,
-                raw.have_keyboard ? " [keyboard]" : "",
-                raw.have_pointer ? " [pointer]" : "",
+                sdlop_evdev_raw.num_devices,
+                sdlop_evdev_raw.have_keyboard ? " [keyboard]" : "",
+                sdlop_evdev_raw.have_pointer ? " [pointer]" : "",
                 winsys ? ", replacing window-system keyboard and mouse" : "");
     return true;
 }
 
 bool SDLOP_RawInputInit(void)
 {
-    return raw_input_init(raw.sensors_on);
+    return sdlop_evdev_raw_input_init(sdlop_evdev_raw.sensors_on);
 }
 
 void SDLOP_RawInputQuit(void)
 {
-    if (!raw.running) {
+    if (!sdlop_evdev_raw.running) {
         return;
     }
-    raw.running = false;
+    sdlop_evdev_raw.running = false;
 #ifdef SDLOP_THREADS_BACKEND
-    if (raw.supervisor_started) {
+    if (sdlop_evdev_raw.supervisor_started) {
         uint64_t one = 1;
         ssize_t result;
         do {
-            result = write(raw.supervisor_fd, &one, sizeof(one));
+            result = write(sdlop_evdev_raw.supervisor_fd, &one, sizeof(one));
         } while (result < 0 && errno == EINTR);
-        pthread_join(raw.supervisor_thread, NULL); /* cancels + joins readers */
-        raw.supervisor_started = false;
+        pthread_join(sdlop_evdev_raw.supervisor_thread, NULL); /* cancels + joins readers */
+        sdlop_evdev_raw.supervisor_started = false;
     }
-    if (raw.supervisor_fd >= 0) {
-        close(raw.supervisor_fd);
-        raw.supervisor_fd = -1;
+    if (sdlop_evdev_raw.supervisor_fd >= 0) {
+        close(sdlop_evdev_raw.supervisor_fd);
+        sdlop_evdev_raw.supervisor_fd = -1;
     }
 #else
     /* wake the worker via its control eventfd, then join */
-    if (raw.control_fd >= 0) {
+    if (sdlop_evdev_raw.control_fd >= 0) {
         uint64_t one = 1;
         ssize_t result;
         do {
-            result = write(raw.control_fd, &one, sizeof(one));
+            result = write(sdlop_evdev_raw.control_fd, &one, sizeof(one));
         } while (result < 0 && errno == EINTR);
     }
-    pthread_join(raw.thread, NULL);
+    pthread_join(sdlop_evdev_raw.thread, NULL);
 #endif
     close_all_devices();
-    if (raw.control_fd >= 0) {
-        close(raw.control_fd);
-        raw.control_fd = -1;
+    if (sdlop_evdev_raw.control_fd >= 0) {
+        close(sdlop_evdev_raw.control_fd);
+        sdlop_evdev_raw.control_fd = -1;
     }
-    if (raw.epoll_fd >= 0) {
-        close(raw.epoll_fd);
-        raw.epoll_fd = -1;
+    if (sdlop_evdev_raw.epoll_fd >= 0) {
+        close(sdlop_evdev_raw.epoll_fd);
+        sdlop_evdev_raw.epoll_fd = -1;
     }
-    if (raw.hotplug_fd >= 0) {
-        close(raw.hotplug_fd);
-        raw.hotplug_fd = -1;
+    if (sdlop_evdev_raw.hotplug_fd >= 0) {
+        close(sdlop_evdev_raw.hotplug_fd);
+        sdlop_evdev_raw.hotplug_fd = -1;
     }
-    raw.winsys = false;
-    SDLOP_CallbackSet *set = atomic_load_explicit(&raw.callbacks, memory_order_relaxed);
+    sdlop_evdev_raw.winsys = false;
+    SDLOP_CallbackSet *set = atomic_load_explicit(&sdlop_evdev_raw.callbacks, memory_order_relaxed);
     while (set) {
         SDLOP_CallbackSet *previous = set->previous;
         free(set);
         set = previous;
     }
-    atomic_store_explicit(&raw.callbacks, NULL, memory_order_relaxed);
-    pthread_mutex_destroy(&raw.cb_mutex);
+    atomic_store_explicit(&sdlop_evdev_raw.callbacks, NULL, memory_order_relaxed);
+    pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
 #ifdef SDLOP_THREADS_BACKEND
-    pthread_mutex_destroy(&raw.publish_mutex);
+    pthread_mutex_destroy(&sdlop_evdev_raw.publish_mutex);
 #endif
 }
 
@@ -608,21 +608,21 @@ void SDLOP_RawInputAttachConsole(int console_fd)
     /* called once the console keyboard belongs to us (K_OFF was set because a
        raw keyboard exists): from here on key events are ours to deliver and
        Ctrl+Alt+Fn is ours to forward */
-    chord.vt_fd = console_fd;
-    chord.kb_owns_off = (console_fd >= 0);
-    chord.modifiers = 0;
-    chord.fn_swallowed = 0;
+    sdlop_evdev_chord.vt_fd = console_fd;
+    sdlop_evdev_chord.kb_owns_off = (console_fd >= 0);
+    sdlop_evdev_chord.modifiers = 0;
+    sdlop_evdev_chord.fn_swallowed = 0;
 }
 
 void SDLOP_RawInputDetachConsole(void)
 {
     /* the console is not ours any more: no key events, no chord handling */
-    if (chord.kb_owns_off) {
+    if (sdlop_evdev_chord.kb_owns_off) {
         SDL_ResetKeyboard(); /* key releases may happen on the other VT */
     }
-    chord.kb_owns_off = false;
-    chord.vt_fd = -1;
-    chord.modifiers = 0;
+    sdlop_evdev_chord.kb_owns_off = false;
+    sdlop_evdev_chord.vt_fd = -1;
+    sdlop_evdev_chord.modifiers = 0;
 }
 
 /* Console drivers ask before setting K_OFF. Start the worker here so we
@@ -630,17 +630,17 @@ void SDLOP_RawInputDetachConsole(void)
    The driver's VT signal mask is already installed and inherited by it. */
 bool SDLOP_RawInputHasKeyboard(void)
 {
-    if (!raw.running && !raw_input_init(raw.sensors_on)) {
+    if (!sdlop_evdev_raw.running && !sdlop_evdev_raw_input_init(sdlop_evdev_raw.sensors_on)) {
         SDL_ClearError(); /* optional: leave the console keyboard usable */
         return false;
     }
-    return raw.have_keyboard;
+    return sdlop_evdev_raw.have_keyboard;
 }
 
 bool SDLOP_RawInputIsSource(void)
 {
     /* only ever set with both a keyboard and a pointer (see Init) */
-    return raw.running && raw.winsys && !raw.source_lost;
+    return sdlop_evdev_raw.running && sdlop_evdev_raw.winsys && !sdlop_evdev_raw.source_lost;
 }
 
 /* ------------------------------------------------------------------ */
@@ -652,16 +652,16 @@ bool SDLop_RegisterRawEventCallback(SDLop_RawEventCallback cb, void *userdata)
     if (!cb) {
         return SDL_SetError("NULL callback");
     }
-    pthread_mutex_lock(&raw.cb_mutex);
-    SDLOP_CallbackSet *old = atomic_load_explicit(&raw.callbacks, memory_order_relaxed);
+    pthread_mutex_lock(&sdlop_evdev_raw.cb_mutex);
+    SDLOP_CallbackSet *old = atomic_load_explicit(&sdlop_evdev_raw.callbacks, memory_order_relaxed);
     int count = old ? old->count : 0;
     if (count >= SDLOP_MAX_CALLBACKS) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("Too many raw event callbacks (max %d)", SDLOP_MAX_CALLBACKS);
     }
     SDLOP_CallbackSet *set = (SDLOP_CallbackSet *)calloc(1, sizeof(*set));
     if (!set) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_evdev_raw.cb_mutex);
         return SDL_OutOfMemory();
     }
     if (old) {
@@ -671,16 +671,16 @@ bool SDLop_RegisterRawEventCallback(SDLop_RawEventCallback cb, void *userdata)
     set->entries[count].userdata = userdata;
     set->count = count + 1;
     set->previous = old;
-    atomic_store_explicit(&raw.callbacks, set, memory_order_release);
-    pthread_mutex_unlock(&raw.cb_mutex);
+    atomic_store_explicit(&sdlop_evdev_raw.callbacks, set, memory_order_release);
+    pthread_mutex_unlock(&sdlop_evdev_raw.cb_mutex);
     /* Old versions remain alive for in-flight worker readers until join. */
     return true;
 }
 
 void SDLop_UnregisterRawEventCallback(SDLop_RawEventCallback cb)
 {
-    pthread_mutex_lock(&raw.cb_mutex);
-    SDLOP_CallbackSet *old = atomic_load_explicit(&raw.callbacks, memory_order_relaxed);
+    pthread_mutex_lock(&sdlop_evdev_raw.cb_mutex);
+    SDLOP_CallbackSet *old = atomic_load_explicit(&sdlop_evdev_raw.callbacks, memory_order_relaxed);
     bool found = false;
     for (int i = 0; old && i < old->count; i++) {
         if (old->entries[i].cb == cb) {
@@ -689,12 +689,12 @@ void SDLop_UnregisterRawEventCallback(SDLop_RawEventCallback cb)
         }
     }
     if (!found) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_evdev_raw.cb_mutex);
         return; /* no change: no allocation, publication or retained snapshot */
     }
     SDLOP_CallbackSet *set = (SDLOP_CallbackSet *)calloc(1, sizeof(*set));
     if (!set) {
-        pthread_mutex_unlock(&raw.cb_mutex);
+        pthread_mutex_unlock(&sdlop_evdev_raw.cb_mutex);
         return;
     }
     set->count = 0;
@@ -704,8 +704,8 @@ void SDLop_UnregisterRawEventCallback(SDLop_RawEventCallback cb)
         }
     }
     set->previous = old;
-    atomic_store_explicit(&raw.callbacks, set, memory_order_release);
-    pthread_mutex_unlock(&raw.cb_mutex);
+    atomic_store_explicit(&sdlop_evdev_raw.callbacks, set, memory_order_release);
+    pthread_mutex_unlock(&sdlop_evdev_raw.cb_mutex);
 }
 
 bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata)
@@ -774,17 +774,17 @@ int SDLop_PollRawEvents(SDLop_RawEvent *events, int max_events)
     if (!events || max_events <= 0) {
         return -1;
     }
-    return (int)SDLOP_RingPopBatch(&raw.poll_ring, events, (uint32_t)max_events);
+    return (int)SDLOP_RingPopBatch(&sdlop_evdev_raw.poll_ring, events, (uint32_t)max_events);
 }
 
 bool SDLop_RawInputAvailable(void)
 {
-    return raw.running;
+    return sdlop_evdev_raw.running;
 }
 
 Uint64 SDLop_GetRawEventCount(void)
 {
-    return atomic_load_explicit(&raw.event_count, memory_order_relaxed);
+    return atomic_load_explicit(&sdlop_evdev_raw.event_count, memory_order_relaxed);
 }
 
 bool SDLop_GetRawInputStats(SDLop_RawInputStats *stats)
@@ -794,9 +794,9 @@ bool SDLop_GetRawInputStats(SDLop_RawInputStats *stats)
     }
     stats->version = SDLOP_RAW_INPUT_STATS_VERSION;
     stats->size = (Uint32)sizeof(*stats);
-    stats->events_seen = atomic_load_explicit(&raw.event_count, memory_order_relaxed);
-    stats->sdl_ring_dropped = atomic_load_explicit(&raw.sdl_dropped, memory_order_acquire);
-    stats->poll_ring_dropped = atomic_load_explicit(&raw.poll_dropped, memory_order_relaxed);
+    stats->events_seen = atomic_load_explicit(&sdlop_evdev_raw.event_count, memory_order_relaxed);
+    stats->sdl_ring_dropped = atomic_load_explicit(&sdlop_evdev_raw.sdl_dropped, memory_order_acquire);
+    stats->poll_ring_dropped = atomic_load_explicit(&sdlop_evdev_raw.poll_dropped, memory_order_relaxed);
     return true;
 }
 

@@ -60,7 +60,7 @@ bool wayland_rgb_pitch(int w, int *pitch)
     return true;
 }
 
-WaylandDeviceData wl_data;
+WaylandDeviceData wayland_data;
 
 /* ------------------------------------------------------------------ */
 /* internals shared with the GL/Vulkan modules                         */
@@ -70,12 +70,12 @@ uint32_t SDLOP_Wayland_GetSelectionSerial(void)
 {
     /* set_selection wants the serial of a recent input event; compositors
      * accept the keyboard focus serial too */
-    return wl_data.input_serial ? wl_data.input_serial : wl_data.keyboard_serial;
+    return wayland_data.input_serial ? wayland_data.input_serial : wayland_data.keyboard_serial;
 }
 
 struct wl_display *SDLOP_Wayland_GetDisplay(void)
 {
-    return wl_data.display;
+    return wayland_data.display;
 }
 
 struct wl_surface *SDLOP_Wayland_GetWindowSurfaceHandle(SDL_Window *window)
@@ -94,7 +94,7 @@ void SDLOP_Wayland_SetGLActive(SDL_Window *window, bool active)
              * geometry with EGL's next commit */
             int pw, ph;
             SDLOP_Wayland_GetWindowPixelSize(window, &pw, &ph);
-            surface_set_buffer_geometry(window, wd, pw, ph);
+            wayland_surface_set_buffer_geometry(window, wd, pw, ph);
         }
     }
 }
@@ -139,7 +139,7 @@ void *SDLOP_Wayland_GetGLOffloadContextSlot(SDL_Window *window)
 
 bool SDLOP_Wayland_CompositorHasHardwareBuffers(void)
 {
-    return wl_data.has_dmabuf || wl_data.has_wl_drm;
+    return wayland_data.has_dmabuf || wayland_data.has_wl_drm;
 }
 
 /* GL offload without dmabuf: frames are read back into a buffer of the same
@@ -154,11 +154,11 @@ bool SDLOP_Wayland_AcquireOffloadShm(SDL_Window *window, void **pixels_out, int 
     }
     int w, h;
     SDLOP_Wayland_GetWindowPixelSize(window, &w, &h);
-    shm_set_size(wd, w, h);
+    wayland_shm_set_size(wd, w, h);
     if (pixels_out) {
         WaylandShmBuffer *b = wd->offload_buf;
         if (!b) {
-            b = shm_acquire(wd);
+            b = wayland_shm_acquire(wd);
             if (!b) {
                 return false;
             }
@@ -199,7 +199,7 @@ bool SDLOP_Wayland_PresentOffloadShm(SDL_Window *window)
         wd->front = b;
         return true;
     }
-    shm_commit(wd, b, NULL, 0);
+    wayland_shm_commit(wd, b, NULL, 0);
     return true;
 }
 
@@ -213,7 +213,7 @@ static void wm_base_ping(void *data, struct xdg_wm_base *wm_base, uint32_t seria
     xdg_wm_base_pong(wm_base, serial);
 }
 
- const struct xdg_wm_base_listener wm_base_listener = {
+ const struct xdg_wm_base_listener wayland_wm_base_listener = {
     wm_base_ping,
 };
 
@@ -315,7 +315,7 @@ static void window_apply_configure(SDL_Window *window, uint32_t serial, bool for
         window->h = wd->pending_h;
         resized = true;
         SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
-        window_update_pixel_size(window, true);
+        wayland_window_update_pixel_size(window, true);
         /* Stock 3.2.10 sends SAFE_AREA_CHANGED with every size change on
          * Wayland (measured: 4 SAFE for 4 resizes) and exactly one
          * MOVED(0,0) per window once a size is applied. The previous guard
@@ -337,16 +337,16 @@ static void window_apply_configure(SDL_Window *window, uint32_t serial, bool for
             /* redraw now: the application's frame answers the ack */
             SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_EXPOSED, 0, 0);
             if (!force_commit && (wd->front || wd->gl_active)) {
-                wl_display_flush(wl_data.display);
+                wl_display_flush(wayland_data.display);
                 return;
             }
         }
     }
-    window_commit(window);
+    wayland_window_commit(window);
 }
 
 /* a configure kept waiting by an interactive resize for too long */
- void window_check_resize_stall(SDL_Window *window)
+ void wayland_window_check_resize_stall(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (wd && wd->ack_pending && wd->xsurface &&
@@ -439,7 +439,7 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
 
  bool wayland_Init(SDLop_VideoDevice *device)
 {
-    memset(&wl_data, 0, sizeof(wl_data));
+    memset(&wayland_data, 0, sizeof(wayland_data));
 
     const char *display_name = getenv("WAYLAND_DISPLAY");
     if (!display_name && !SDL_GetHint(SDL_HINT_VIDEO_DRIVER)) {
@@ -452,32 +452,32 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
         return false;
     }
 
-    wl_data.display = wl_display_connect(NULL);
-    if (!wl_data.display) {
+    wayland_data.display = wl_display_connect(NULL);
+    if (!wayland_data.display) {
         return SDL_SetError("Could not connect to Wayland display");
     }
-    wl_data.registry = wl_display_get_registry(wl_data.display);
-    wl_registry_add_listener(wl_data.registry, &registry_listener, &wl_data);
-    if (wl_display_roundtrip(wl_data.display) < 0) {
+    wayland_data.registry = wl_display_get_registry(wayland_data.display);
+    wl_registry_add_listener(wayland_data.registry, &wayland_registry_listener, &wayland_data);
+    if (wl_display_roundtrip(wayland_data.display) < 0) {
         SDLOP_Wayland_Clipboard_Quit();
         SDLOP_Wayland_TextInput_Quit();
         SDLOP_Wayland_Tablet_Quit();
-        wl_display_disconnect(wl_data.display);
-        wl_data.display = NULL;
+        wl_display_disconnect(wayland_data.display);
+        wayland_data.display = NULL;
         return SDL_SetError("Wayland registry roundtrip failed");
     }
-    if (!wl_data.compositor || !wl_data.wm_base || !wl_data.shm) {
+    if (!wayland_data.compositor || !wayland_data.wm_base || !wayland_data.shm) {
         SDLOP_Wayland_Clipboard_Quit();
         SDLOP_Wayland_TextInput_Quit();
         SDLOP_Wayland_Tablet_Quit();
-        wl_display_disconnect(wl_data.display);
-        wl_data.display = NULL;
+        wl_display_disconnect(wayland_data.display);
+        wayland_data.display = NULL;
         return SDL_SetError("Wayland compositor missing required globals (wl_compositor/xdg_wm_base/wl_shm)");
     }
     /* second roundtrip so seat capabilities (keyboard/pointer) arrive */
-    wl_display_roundtrip(wl_data.display);
-    wl_data.shm_queue = wl_display_create_queue(wl_data.display);
-    if (!wl_data.shm_queue) {
+    wl_display_roundtrip(wayland_data.display);
+    wayland_data.shm_queue = wl_display_create_queue(wayland_data.display);
+    if (!wayland_data.shm_queue) {
         wayland_Quit(device);
         return SDL_SetError("wl_display_create_queue failed");
     }
@@ -487,8 +487,8 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
     const bool clip = SDLOP_Wayland_Clipboard_Available();
     const bool prim = SDLOP_Wayland_PrimarySelection_Available();
     device->GetWindowSizeInPixels = wayland_GetWindowSizeInPixels;
-    device->SetWindowIcon = wl_data.toplevel_icon_manager ? wayland_SetWindowIcon : NULL;
-    device->SetWindowOpacity = wl_data.alpha_modifier ? wayland_SetWindowOpacity : NULL;
+    device->SetWindowIcon = wayland_data.toplevel_icon_manager ? wayland_SetWindowIcon : NULL;
+    device->SetWindowOpacity = wayland_data.alpha_modifier ? wayland_SetWindowOpacity : NULL;
     device->StartTextInput = wayland_StartTextInput;
     device->StopTextInput = wayland_StopTextInput;
     device->UpdateTextInputArea = wayland_UpdateTextInputArea;
@@ -512,111 +512,111 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
     SDLOP_Wayland_TextInput_Quit();
     SDLOP_Wayland_Tablet_Quit();
     wayland_release_pointer_lock();
-    if (wl_data.confined_pointer) {
-        zwp_confined_pointer_v1_destroy(wl_data.confined_pointer);
+    if (wayland_data.confined_pointer) {
+        zwp_confined_pointer_v1_destroy(wayland_data.confined_pointer);
     }
     wayland_cursor_quit();
-    if (wl_data.decoration_manager) {
-        zxdg_decoration_manager_v1_destroy(wl_data.decoration_manager);
+    if (wayland_data.decoration_manager) {
+        zxdg_decoration_manager_v1_destroy(wayland_data.decoration_manager);
     }
-    if (wl_data.idle_inhibit_manager) {
-        zwp_idle_inhibit_manager_v1_destroy(wl_data.idle_inhibit_manager);
+    if (wayland_data.idle_inhibit_manager) {
+        zwp_idle_inhibit_manager_v1_destroy(wayland_data.idle_inhibit_manager);
     }
-    if (wl_data.shortcuts_inhibit_manager) {
-        zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(wl_data.shortcuts_inhibit_manager);
+    if (wayland_data.shortcuts_inhibit_manager) {
+        zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(wayland_data.shortcuts_inhibit_manager);
     }
-    if (wl_data.activation) {
-        xdg_activation_v1_destroy(wl_data.activation);
+    if (wayland_data.activation) {
+        xdg_activation_v1_destroy(wayland_data.activation);
     }
-    if (wl_data.pointer_constraints) {
-        zwp_pointer_constraints_v1_destroy(wl_data.pointer_constraints);
+    if (wayland_data.pointer_constraints) {
+        zwp_pointer_constraints_v1_destroy(wayland_data.pointer_constraints);
     }
-    if (wl_data.relative_manager) {
-        zwp_relative_pointer_manager_v1_destroy(wl_data.relative_manager);
+    if (wayland_data.relative_manager) {
+        zwp_relative_pointer_manager_v1_destroy(wayland_data.relative_manager);
     }
-    if (wl_data.keyboard) {
-        wl_keyboard_destroy(wl_data.keyboard);
+    if (wayland_data.keyboard) {
+        wl_keyboard_destroy(wayland_data.keyboard);
     }
-    for (size_t i = 0; i < SDL_arraysize(hit_test_cursors); i++) {
-        free_cursor_data(hit_test_cursors[i]);
-        hit_test_cursors[i] = NULL;
+    for (size_t i = 0; i < SDL_arraysize(wayland_hit_test_cursors); i++) {
+        wayland_free_cursor_data(wayland_hit_test_cursors[i]);
+        wayland_hit_test_cursors[i] = NULL;
     }
-    if (wl_data.cursor_shape_device) {
-        wp_cursor_shape_device_v1_destroy(wl_data.cursor_shape_device);
+    if (wayland_data.cursor_shape_device) {
+        wp_cursor_shape_device_v1_destroy(wayland_data.cursor_shape_device);
     }
-    if (wl_data.cursor_shape_manager) {
-        wp_cursor_shape_manager_v1_destroy(wl_data.cursor_shape_manager);
+    if (wayland_data.cursor_shape_manager) {
+        wp_cursor_shape_manager_v1_destroy(wayland_data.cursor_shape_manager);
     }
-    if (wl_data.toplevel_icon_manager) {
-        xdg_toplevel_icon_manager_v1_destroy(wl_data.toplevel_icon_manager);
+    if (wayland_data.toplevel_icon_manager) {
+        xdg_toplevel_icon_manager_v1_destroy(wayland_data.toplevel_icon_manager);
     }
-    if (wl_data.exporter) {
-        zxdg_exporter_v2_destroy(wl_data.exporter);
+    if (wayland_data.exporter) {
+        zxdg_exporter_v2_destroy(wayland_data.exporter);
     }
-    if (wl_data.wm_dialog) {
-        xdg_wm_dialog_v1_destroy(wl_data.wm_dialog);
+    if (wayland_data.wm_dialog) {
+        xdg_wm_dialog_v1_destroy(wayland_data.wm_dialog);
     }
-    if (wl_data.alpha_modifier) {
-        wp_alpha_modifier_v1_destroy(wl_data.alpha_modifier);
+    if (wayland_data.alpha_modifier) {
+        wp_alpha_modifier_v1_destroy(wayland_data.alpha_modifier);
     }
-    if (wl_data.pointer_warp) {
-        wp_pointer_warp_v1_destroy(wl_data.pointer_warp);
+    if (wayland_data.pointer_warp) {
+        wp_pointer_warp_v1_destroy(wayland_data.pointer_warp);
     }
-    destroy_pinch_gesture();
-    if (wl_data.pointer_gestures) {
-        if (zwp_pointer_gestures_v1_get_version(wl_data.pointer_gestures) >=
+    wayland_destroy_pinch_gesture();
+    if (wayland_data.pointer_gestures) {
+        if (zwp_pointer_gestures_v1_get_version(wayland_data.pointer_gestures) >=
             ZWP_POINTER_GESTURES_V1_RELEASE_SINCE_VERSION) {
-            zwp_pointer_gestures_v1_release(wl_data.pointer_gestures);
+            zwp_pointer_gestures_v1_release(wayland_data.pointer_gestures);
         } else {
-            zwp_pointer_gestures_v1_destroy(wl_data.pointer_gestures);
+            zwp_pointer_gestures_v1_destroy(wayland_data.pointer_gestures);
         }
     }
-    if (wl_data.pointer) {
-        wl_pointer_destroy(wl_data.pointer);
+    if (wayland_data.pointer) {
+        wl_pointer_destroy(wayland_data.pointer);
     }
-    for (int i = 0; i < wl_data.num_outputs; i++) {
-        if (wl_data.outputs[i].display_id) {
-            SDLOP_DelDisplay(wl_data.outputs[i].display_id, false);
-            wl_data.outputs[i].display_id = 0;
+    for (int i = 0; i < wayland_data.num_outputs; i++) {
+        if (wayland_data.outputs[i].display_id) {
+            SDLOP_DelDisplay(wayland_data.outputs[i].display_id, false);
+            wayland_data.outputs[i].display_id = 0;
         }
-        wl_output_destroy(wl_data.outputs[i].output);
-        wl_data.outputs[i].output = NULL;
+        wl_output_destroy(wayland_data.outputs[i].output);
+        wayland_data.outputs[i].output = NULL;
     }
-    wl_data.num_outputs = 0;
-    if (wl_data.seat) {
-        if (wl_data.touch) {
-            wl_touch_destroy(wl_data.touch);
-            wl_data.touch = NULL;
+    wayland_data.num_outputs = 0;
+    if (wayland_data.seat) {
+        if (wayland_data.touch) {
+            wl_touch_destroy(wayland_data.touch);
+            wayland_data.touch = NULL;
         }
-        wl_seat_destroy(wl_data.seat);
-        wl_data.seat = NULL;
+        wl_seat_destroy(wayland_data.seat);
+        wayland_data.seat = NULL;
     }
-    if (wl_data.wm_base) {
-        xdg_wm_base_destroy(wl_data.wm_base);
+    if (wayland_data.wm_base) {
+        xdg_wm_base_destroy(wayland_data.wm_base);
     }
-    if (wl_data.fractional_manager) {
-        wp_fractional_scale_manager_v1_destroy(wl_data.fractional_manager);
+    if (wayland_data.fractional_manager) {
+        wp_fractional_scale_manager_v1_destroy(wayland_data.fractional_manager);
     }
-    if (wl_data.viewporter) {
-        wp_viewporter_destroy(wl_data.viewporter);
+    if (wayland_data.viewporter) {
+        wp_viewporter_destroy(wayland_data.viewporter);
     }
-    if (wl_data.shm_queue) {
-        wl_event_queue_destroy(wl_data.shm_queue);
+    if (wayland_data.shm_queue) {
+        wl_event_queue_destroy(wayland_data.shm_queue);
     }
-    if (wl_data.shm) {
-        wl_shm_destroy(wl_data.shm);
+    if (wayland_data.shm) {
+        wl_shm_destroy(wayland_data.shm);
     }
-    if (wl_data.compositor) {
-        wl_compositor_destroy(wl_data.compositor);
+    if (wayland_data.compositor) {
+        wl_compositor_destroy(wayland_data.compositor);
     }
-    if (wl_data.registry) {
-        wl_registry_destroy(wl_data.registry);
+    if (wayland_data.registry) {
+        wl_registry_destroy(wayland_data.registry);
     }
-    if (wl_data.display) {
-        wl_display_flush(wl_data.display);
-        wl_display_disconnect(wl_data.display);
+    if (wayland_data.display) {
+        wl_display_flush(wayland_data.display);
+        wl_display_disconnect(wayland_data.display);
     }
-    memset(&wl_data, 0, sizeof(wl_data));
+    memset(&wayland_data, 0, sizeof(wayland_data));
     SDLOP_Wayland_UnloadSymbols();
 }
 
@@ -628,7 +628,7 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
  * configured" otherwise). */
 /* xdg_toplevel min/max size: SDL limits, or the fixed size of a
  * non-resizable window */
- void apply_size_limits(SDL_Window *window)
+ void wayland_apply_size_limits(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (!wd || !wd->toplevel) {
@@ -661,7 +661,7 @@ static void wayland_update_window_props(SDL_Window *window)
     if (!props) {
         return;
     }
-    SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, wd ? wl_data.display : NULL);
+    SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, wd ? wayland_data.display : NULL);
     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, wd ? wd->surface : NULL);
     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_VIEWPORT_POINTER, wd ? wd->viewport : NULL);
     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_XDG_SURFACE_POINTER, wd ? wd->xsurface : NULL);
@@ -712,7 +712,7 @@ static bool wayland_SetWindowIcon(SDLop_VideoDevice *device, SDL_Window *window,
         SDL_free(images);
         return SDL_OutOfMemory();
     }
-    wd->icon = xdg_toplevel_icon_manager_v1_create_icon(wl_data.toplevel_icon_manager);
+    wd->icon = xdg_toplevel_icon_manager_v1_create_icon(wayland_data.toplevel_icon_manager);
     const int base = SDL_max(icon->w, icon->h);
     bool ok = base > 0;
     for (int i = 0; ok && i < count; i++) {
@@ -726,7 +726,7 @@ static bool wayland_SetWindowIcon(SDLop_VideoDevice *device, SDL_Window *window,
                              : SDL_ConvertSurface(images[i], SDL_PIXELFORMAT_ARGB8888);
         struct wl_buffer *b = NULL;
         if (s) {
-            b = create_shm_argb_buffer((const uint32_t *)s->pixels, s->w, s->h, s->pitch / 4, size, size,
+            b = wayland_create_shm_argb_buffer((const uint32_t *)s->pixels, s->w, s->h, s->pitch / 4, size, size,
                                        (size - s->w) / 2, (size - s->h) / 2);
             if (s != images[i]) {
                 SDL_DestroySurface(s);
@@ -745,9 +745,9 @@ static bool wayland_SetWindowIcon(SDLop_VideoDevice *device, SDL_Window *window,
         return false;
     }
     if (wd->toplevel) {
-        xdg_toplevel_icon_manager_v1_set_icon(wl_data.toplevel_icon_manager, wd->toplevel, wd->icon);
+        xdg_toplevel_icon_manager_v1_set_icon(wayland_data.toplevel_icon_manager, wd->toplevel, wd->icon);
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
@@ -756,12 +756,12 @@ static bool wayland_SetWindowIcon(SDLop_VideoDevice *device, SDL_Window *window,
 static void apply_modal(SDL_Window *window, bool modal)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (!wd || !wd->toplevel || !wl_data.wm_dialog) {
+    if (!wd || !wd->toplevel || !wayland_data.wm_dialog) {
         return;
     }
     if (modal) {
         if (!wd->dialog) {
-            wd->dialog = xdg_wm_dialog_v1_get_xdg_dialog(wl_data.wm_dialog, wd->toplevel);
+            wd->dialog = xdg_wm_dialog_v1_get_xdg_dialog(wayland_data.wm_dialog, wd->toplevel);
         }
         xdg_dialog_v1_set_modal(wd->dialog);
     } else if (wd->dialog) {
@@ -773,7 +773,7 @@ static void apply_modal(SDL_Window *window, bool modal)
 {
     (void)device;
     apply_modal(window, modal);
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
@@ -788,19 +788,19 @@ static bool wayland_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *wind
         return SDL_SetError("Invalid window");
     }
     if (!wd->alpha) {
-        wd->alpha = wp_alpha_modifier_v1_get_surface(wl_data.alpha_modifier, wd->surface);
+        wd->alpha = wp_alpha_modifier_v1_get_surface(wayland_data.alpha_modifier, wd->surface);
     }
     wp_alpha_modifier_surface_v1_set_multiplier(wd->alpha, (uint32_t)((double)UINT32_MAX * (double)opacity));
     window->opacity = opacity; /* the region follows it now */
-    window_update_opaque_region(window, wd);
+    wayland_window_update_opaque_region(window, wd);
     if (wd->configured) {
         if (wd->gl_active && !wd->gl_offload_active) {
             wl_surface_commit(wd->surface);
         } else {
-            window_commit(window);
+            wayland_window_commit(window);
         }
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
@@ -902,7 +902,7 @@ static bool create_popup_role(SDL_Window *window)
         wd->xsurface = NULL;
         return SDL_SetError("Popup parent window is not mapped");
     }
-    struct xdg_positioner *pos = xdg_wm_base_create_positioner(wl_data.wm_base);
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(wayland_data.wm_base);
     xdg_positioner_set_size(pos, window->w, window->h);
     xdg_positioner_set_anchor_rect(pos, window->popup_offset_x, window->popup_offset_y, 1, 1);
     xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
@@ -923,12 +923,12 @@ static bool create_popup_role(SDL_Window *window)
     wd->moved_reported = true; /* popup positions come from popup_configure */
     if (window->flags & SDL_WINDOW_TOOLTIP) {
         /* tooltips never take input */
-        struct wl_region *empty = wl_compositor_create_region(wl_data.compositor);
+        struct wl_region *empty = wl_compositor_create_region(wayland_data.compositor);
         wl_surface_set_input_region(wd->surface, empty);
         wl_region_destroy(empty);
-    } else if (wl_data.seat && wl_data.input_serial && !(window->flags & SDL_WINDOW_NOT_FOCUSABLE)) {
+    } else if (wayland_data.seat && wayland_data.input_serial && !(window->flags & SDL_WINDOW_NOT_FOCUSABLE)) {
         /* popup menus take the keyboard and are dismissed on outside clicks */
-        xdg_popup_grab(wd->popup, wl_data.seat, wl_data.input_serial);
+        xdg_popup_grab(wd->popup, wayland_data.seat, wayland_data.input_serial);
     }
     wl_surface_commit(wd->surface);
     return true;
@@ -937,7 +937,7 @@ static bool create_popup_role(SDL_Window *window)
 static bool wayland_create_role_objects_raw(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    wd->xsurface = xdg_wm_base_get_xdg_surface(wl_data.wm_base, wd->surface);
+    wd->xsurface = xdg_wm_base_get_xdg_surface(wayland_data.wm_base, wd->surface);
     if (!wd->xsurface) {
         return SDL_SetError("xdg_wm_base_get_xdg_surface failed");
     }
@@ -956,19 +956,19 @@ static bool wayland_create_role_objects_raw(SDL_Window *window)
     xdg_toplevel_set_app_id(wd->toplevel, SDLOP_GetAppID());
     if (wd->icon) {
         /* re-shown window: a fresh toplevel (an icon can be set on many) */
-        xdg_toplevel_icon_manager_v1_set_icon(wl_data.toplevel_icon_manager, wd->toplevel, wd->icon);
+        xdg_toplevel_icon_manager_v1_set_icon(wayland_data.toplevel_icon_manager, wd->toplevel, wd->icon);
     }
-    if (wl_data.decoration_manager) {
-        wd->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(wl_data.decoration_manager, wd->toplevel);
+    if (wayland_data.decoration_manager) {
+        wd->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(wayland_data.decoration_manager, wd->toplevel);
         zxdg_toplevel_decoration_v1_set_mode(wd->decoration, (window->flags & SDL_WINDOW_BORDERLESS)
                                                                  ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
                                                                  : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     }
-    if (wl_data.exporter) {
-        wd->exported = zxdg_exporter_v2_export_toplevel(wl_data.exporter, wd->surface);
+    if (wayland_data.exporter) {
+        wd->exported = zxdg_exporter_v2_export_toplevel(wayland_data.exporter, wd->surface);
         zxdg_exported_v2_add_listener(wd->exported, &exported_listener, window);
     }
-    apply_size_limits(window);
+    wayland_apply_size_limits(window);
     if (window->parent && window->parent->driverdata &&
         ((WaylandWindowData *)window->parent->driverdata)->toplevel) {
         xdg_toplevel_set_parent(wd->toplevel, ((WaylandWindowData *)window->parent->driverdata)->toplevel);
@@ -1002,27 +1002,27 @@ static bool wayland_create_role_objects(SDL_Window *window)
     if (!wd) {
         return SDL_OutOfMemory();
     }
-    wd->surface = wl_compositor_create_surface(wl_data.compositor);
+    wd->surface = wl_compositor_create_surface(wayland_data.compositor);
     if (!wd->surface) {
         free(wd);
         return SDL_SetError("wl_compositor_create_surface failed");
     }
-    wl_surface_add_listener(wd->surface, &surface_listener, window);
+    wl_surface_add_listener(wd->surface, &wayland_surface_listener, window);
     wd->window = window;
     wd->dest_w = wd->dest_h = -1;
     wd->transparent = (window->flags & SDL_WINDOW_TRANSPARENT) != 0;
-    window->driverdata = wd; /* window_clear_xrgb() needs it from here on */
-    window_update_opaque_region(window, wd);
+    window->driverdata = wd; /* wayland_window_clear_xrgb() needs it from here on */
+    wayland_window_update_opaque_region(window, wd);
     if (wd->transparent && sdlop_glattrs.alpha_size == 0) {
         sdlop_glattrs.alpha_size = 8; /* an EGL config with alpha (stock) */
     }
-    if (wl_data.viewporter) {
-        wd->viewport = wp_viewporter_get_viewport(wl_data.viewporter, wd->surface);
+    if (wayland_data.viewporter) {
+        wd->viewport = wp_viewporter_get_viewport(wayland_data.viewporter, wd->surface);
     }
     /* fractional scales need the viewport (stock) */
-    if (wl_data.fractional_manager && wd->viewport) {
-        wd->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(wl_data.fractional_manager, wd->surface);
-        wp_fractional_scale_v1_add_listener(wd->fractional, &fractional_listener, window);
+    if (wayland_data.fractional_manager && wd->viewport) {
+        wd->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(wayland_data.fractional_manager, wd->surface);
+        wp_fractional_scale_v1_add_listener(wd->fractional, &wayland_fractional_listener, window);
     }
     /* initial scale until the compositor tells (stock): the parent's for
      * popups, else the largest output scale */
@@ -1030,9 +1030,9 @@ static bool wayland_create_role_objects(SDL_Window *window)
     if (SDLOP_WINDOW_IS_POPUP(window) && window->parent && window->parent->driverdata) {
         wd->scale_factor = ((WaylandWindowData *)window->parent->driverdata)->scale_factor;
     } else {
-        for (int i = 0; i < wl_data.num_outputs; i++) {
-            if (wl_data.outputs[i].scale > wd->scale_factor) {
-                wd->scale_factor = wl_data.outputs[i].scale;
+        for (int i = 0; i < wayland_data.num_outputs; i++) {
+            if (wayland_data.outputs[i].scale > wd->scale_factor) {
+                wd->scale_factor = wayland_data.outputs[i].scale;
             }
         }
     }
@@ -1052,11 +1052,11 @@ static bool wayland_create_role_objects(SDL_Window *window)
         free(wd);
         return false;
     }
-    if (sdlop.suspend_screensaver && wl_data.idle_inhibit_manager) {
-        wd->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl_data.idle_inhibit_manager, wd->surface);
+    if (sdlop.suspend_screensaver && wayland_data.idle_inhibit_manager) {
+        wd->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wayland_data.idle_inhibit_manager, wd->surface);
     }
     wayland_update_window_props(window);
-    wl_display_roundtrip(wl_data.display);
+    wl_display_roundtrip(wayland_data.display);
     return true;
 }
 
@@ -1068,17 +1068,17 @@ static bool wayland_create_role_objects(SDL_Window *window)
         return;
     }
     window_cancel_frame(wd);
-    if (wl_data.pointer_focus == window) {
-        wl_data.pointer_focus = NULL;
+    if (wayland_data.pointer_focus == window) {
+        wayland_data.pointer_focus = NULL;
     }
-    if (wl_data.relative_lock_window == window) {
+    if (wayland_data.relative_lock_window == window) {
         wayland_release_pointer_lock();
-        wl_data.relative_lock_window = NULL;
+        wayland_data.relative_lock_window = NULL;
     }
-    if (wl_data.confine_window == window) {
-        zwp_confined_pointer_v1_destroy(wl_data.confined_pointer);
-        wl_data.confined_pointer = NULL;
-        wl_data.confine_window = NULL;
+    if (wayland_data.confine_window == window) {
+        zwp_confined_pointer_v1_destroy(wayland_data.confined_pointer);
+        wayland_data.confined_pointer = NULL;
+        wayland_data.confine_window = NULL;
     }
     if (wd->idle_inhibitor) {
         zwp_idle_inhibitor_v1_destroy(wd->idle_inhibitor);
@@ -1089,8 +1089,8 @@ static bool wayland_create_role_objects(SDL_Window *window)
     SDLOP_Wayland_GL_WindowDestroyed(window);
     SDLOP_Wayland_TextInput_WindowDestroyed(window);
     SDLOP_Wayland_Tablet_WindowDestroyed(window);
-    if (wl_data.pinch_focus == window) {
-        wl_data.pinch_focus = NULL;
+    if (wayland_data.pinch_focus == window) {
+        wayland_data.pinch_focus = NULL;
     }
     if (window->surface) {
         SDL_DestroySurface(window->surface);
@@ -1110,7 +1110,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     if (wd->surface) {
         wl_surface_destroy(wd->surface);
     }
-    window_destroy_buffers(wd);
+    wayland_window_destroy_buffers(wd);
     free(wd);
     window->driverdata = NULL;
     wayland_update_window_props(window);
@@ -1127,12 +1127,12 @@ static bool wayland_create_role_objects(SDL_Window *window)
         /* remap after hide: fresh role objects + configure handshake;
          * xsurface_configure attaches the buffer */
         if (wayland_create_role_objects(window)) {
-            wl_display_flush(wl_data.display);
+            wl_display_flush(wayland_data.display);
         }
         return;
     }
-    window_commit(window);
-    wl_display_flush(wl_data.display);
+    wayland_window_commit(window);
+    wl_display_flush(wayland_data.display);
 }
 
  void wayland_HideWindow(SDLop_VideoDevice *device, SDL_Window *window)
@@ -1155,7 +1155,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     wd->mapped = false;
     wd->pending_w = 0;
     wd->pending_h = 0;
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
 }
 
  bool wayland_SetWindowTitle(SDLop_VideoDevice *device, SDL_Window *window)
@@ -1164,7 +1164,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (wd && wd->toplevel) {
         xdg_toplevel_set_title(wd->toplevel, window->title);
-        wl_display_flush(wl_data.display);
+        wl_display_flush(wayland_data.display);
     }
     return true;
 }
@@ -1177,10 +1177,10 @@ static bool wayland_create_role_objects(SDL_Window *window)
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     int pw, ph;
     SDLOP_Wayland_GetWindowPixelSize(window, &pw, &ph);
-    window_resize_buffers(window, pw, ph);
-    apply_size_limits(window);
-    window_commit(window);
-    wl_display_flush(wl_data.display);
+    wayland_window_resize_buffers(window, pw, ph);
+    wayland_apply_size_limits(window);
+    wayland_window_commit(window);
+    wl_display_flush(wayland_data.display);
     SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, window->w, window->h);
     if (wd) {
         wd->pixel_w = pw;
@@ -1209,7 +1209,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
             if (!wayland_create_role_objects(window)) {
                 return false;
             }
-            wl_display_flush(wl_data.display);
+            wl_display_flush(wayland_data.display);
         }
         return true;
     }
@@ -1222,7 +1222,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (wd && wd->toplevel) {
         xdg_toplevel_set_minimized(wd->toplevel);
-        wl_display_flush(wl_data.display);
+        wl_display_flush(wayland_data.display);
         window->flags |= SDL_WINDOW_MINIMIZED;
         SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_MINIMIZED, 0, 0);
     }
@@ -1234,7 +1234,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (wd && wd->toplevel) {
         xdg_toplevel_set_maximized(wd->toplevel);
-        wl_display_flush(wl_data.display);
+        wl_display_flush(wayland_data.display);
     }
 }
 
@@ -1245,7 +1245,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     if (wd && wd->toplevel) {
         xdg_toplevel_unset_maximized(wd->toplevel);
         xdg_toplevel_unset_fullscreen(wd->toplevel);
-        wl_display_flush(wl_data.display);
+        wl_display_flush(wayland_data.display);
     }
 }
 
@@ -1261,7 +1261,7 @@ static bool wayland_create_role_objects(SDL_Window *window)
     } else {
         xdg_toplevel_unset_fullscreen(wd->toplevel);
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
@@ -1271,8 +1271,8 @@ static void activation_done(void *data, struct xdg_activation_token_v1 *token, c
 {
     SDL_Window *window = (SDL_Window *)data;
     WaylandWindowData *wd = SDLOP_WindowValid(window) ? (WaylandWindowData *)window->driverdata : NULL;
-    if (wd && wd->surface && wl_data.activation) {
-        xdg_activation_v1_activate(wl_data.activation, token_str, wd->surface);
+    if (wd && wd->surface && wayland_data.activation) {
+        xdg_activation_v1_activate(wayland_data.activation, token_str, wd->surface);
     }
     xdg_activation_token_v1_destroy(token);
 }
@@ -1281,26 +1281,26 @@ static const struct xdg_activation_token_v1_listener activation_token_listener =
     activation_done,
 };
 
- void request_activation(SDL_Window *window)
+ void wayland_request_activation(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (!wd || !wl_data.activation) {
+    if (!wd || !wayland_data.activation) {
         return;
     }
-    struct xdg_activation_token_v1 *token = xdg_activation_v1_get_activation_token(wl_data.activation);
+    struct xdg_activation_token_v1 *token = xdg_activation_v1_get_activation_token(wayland_data.activation);
     xdg_activation_token_v1_add_listener(token, &activation_token_listener, window);
-    if (wl_data.seat && wl_data.pointer_serial) {
-        xdg_activation_token_v1_set_serial(token, wl_data.pointer_serial, wl_data.seat);
+    if (wayland_data.seat && wayland_data.pointer_serial) {
+        xdg_activation_token_v1_set_serial(token, wayland_data.pointer_serial, wayland_data.seat);
     }
     xdg_activation_token_v1_set_surface(token, wd->surface);
     xdg_activation_token_v1_commit(token);
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
 }
 
  void wayland_RaiseWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    request_activation(window);
+    wayland_request_activation(window);
 }
 
  void wayland_SetWindowClearColor(SDLop_VideoDevice *device, SDL_Window *window)
@@ -1315,11 +1315,11 @@ static const struct xdg_activation_token_v1_listener activation_token_listener =
     }
     if (wd->shadow) {
         /* as on X11: the software surface is cleared and presented */
-        fill_xrgb(wd->shadow, (size_t)wd->shadow_w * (size_t)wd->shadow_h, window_clear_xrgb(window));
+        wayland_fill_xrgb(wd->shadow, (size_t)wd->shadow_w * (size_t)wd->shadow_h, wayland_window_clear_xrgb(window));
         wayland_UpdateWindowFramebuffer(device, window, NULL, 0);
     } else if (!wd->front && !(window->flags & SDL_WINDOW_HIDDEN)) {
         /* still showing the clear colour: show the new one */
-        window_commit(window);
+        wayland_window_commit(window);
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
 }

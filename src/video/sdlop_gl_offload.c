@@ -27,7 +27,7 @@
 #include "sdlop_gl_offload_internal.h"
 
 #if SDLOP_HAVE_EGL
-SDLOP_GLOffloadState offload = { .render_fd = -1 };
+SDLOP_GLOffloadState sdlop_gl_offload = { .render_fd = -1 };
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -102,7 +102,7 @@ bool SDLOP_GLOffload_IsSoftwareRenderer(const char *renderer)
 
 #if SDLOP_HAVE_EGL
 
-SDL_FunctionPointer lookup_gl_proc(const char *proc)
+SDL_FunctionPointer SDLOP_lookup_gl_proc(const char *proc)
 {
     if (!proc) {
         return NULL;
@@ -117,8 +117,8 @@ SDL_FunctionPointer lookup_gl_proc(const char *proc)
     if (sym) {
         return (SDL_FunctionPointer)(uintptr_t)sym;
     }
-    if (!offload.gl_fallback_tried) {
-        offload.gl_fallback_tried = true;
+    if (!sdlop_gl_offload.gl_fallback_tried) {
+        sdlop_gl_offload.gl_fallback_tried = true;
         static const char *const candidates[] = {
             "libGLESv2.so.2",
             "libGLESv2.so",
@@ -126,14 +126,14 @@ SDL_FunctionPointer lookup_gl_proc(const char *proc)
             "libGL.so",
         };
         for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-            offload.gl_fallback_lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
-            if (offload.gl_fallback_lib) {
+            sdlop_gl_offload.gl_fallback_lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+            if (sdlop_gl_offload.gl_fallback_lib) {
                 break;
             }
         }
     }
-    if (offload.gl_fallback_lib) {
-        sym = dlsym(offload.gl_fallback_lib, proc);
+    if (sdlop_gl_offload.gl_fallback_lib) {
+        sym = dlsym(sdlop_gl_offload.gl_fallback_lib, proc);
         if (sym) {
             return (SDL_FunctionPointer)(uintptr_t)sym;
         }
@@ -143,13 +143,13 @@ SDL_FunctionPointer lookup_gl_proc(const char *proc)
 
 SDL_FunctionPointer SDLOP_GLOffload_GetProcAddress(const char *proc)
 {
-    return lookup_gl_proc(proc);
+    return SDLOP_lookup_gl_proc(proc);
 }
 
 const char *SDLOP_GLOffload_QueryCurrentRenderer(void)
 {
     SDLOP_PFN_glGetString p_glGetString =
-        (SDLOP_PFN_glGetString)lookup_gl_proc("glGetString");
+        (SDLOP_PFN_glGetString)SDLOP_lookup_gl_proc("glGetString");
     if (!p_glGetString) {
         return NULL;
     }
@@ -242,16 +242,16 @@ static EGLConfig config_for_offload_context(SDLOP_GLOffloadContext *ctx)
 {
     EGLConfig cfg = NULL;
     EGLint id = 0;
-    if (SDLOP_EGL_eglQueryContext(offload.dpy, ctx->egl_ctx, EGL_CONFIG_ID, &id)) {
+    if (SDLOP_EGL_eglQueryContext(sdlop_gl_offload.dpy, ctx->egl_ctx, EGL_CONFIG_ID, &id)) {
         EGLint attribs[3] = { EGL_CONFIG_ID, id, EGL_NONE };
         EGLConfig cfgs[1];
         EGLint num = 0;
-        if (SDLOP_EGL_eglChooseConfig(offload.dpy, attribs, cfgs, 1, &num) && num == 1) {
+        if (SDLOP_EGL_eglChooseConfig(sdlop_gl_offload.dpy, attribs, cfgs, 1, &num) && num == 1) {
             return cfgs[0];
         }
     }
-    uint32_t vis = offload.is_pbuffer ? 0 : offload.gbm_visual_id;
-    if (pick_offload_config(offload.dpy, ctx->api, offload.is_pbuffer, vis,
+    uint32_t vis = sdlop_gl_offload.is_pbuffer ? 0 : sdlop_gl_offload.gbm_visual_id;
+    if (pick_offload_config(sdlop_gl_offload.dpy, ctx->api, sdlop_gl_offload.is_pbuffer, vis,
                             sdlop_glattrs.red_size, sdlop_glattrs.green_size,
                             sdlop_glattrs.blue_size, sdlop_glattrs.alpha_size,
                             sdlop_glattrs.depth_size, sdlop_glattrs.stencil_size,
@@ -265,7 +265,7 @@ static EGLConfig config_for_offload_context(SDLOP_GLOffloadContext *ctx)
 /* Hardware GPU detection                                              */
 /* ------------------------------------------------------------------ */
 
-void save_egl_state(SavedEGLState *s)
+void SDLOP_save_egl_state(SavedEGLState *s)
 {
     s->dpy = SDLOP_EGL_eglGetCurrentDisplay ? SDLOP_EGL_eglGetCurrentDisplay() : EGL_NO_DISPLAY;
     s->ctx = SDLOP_EGL_eglGetCurrentContext ? SDLOP_EGL_eglGetCurrentContext() : EGL_NO_CONTEXT;
@@ -274,7 +274,7 @@ void save_egl_state(SavedEGLState *s)
     s->api = SDLOP_EGL_eglQueryAPI ? SDLOP_EGL_eglQueryAPI() : EGL_OPENGL_ES_API;
 }
 
-void restore_egl_state(const SavedEGLState *s)
+void SDLOP_restore_egl_state(const SavedEGLState *s)
 {
     if (SDLOP_EGL_eglBindAPI && s->api) {
         SDLOP_EGL_eglBindAPI(s->api);
@@ -306,7 +306,7 @@ static EGLDisplay get_platform_display(EGLenum platform, void *native_display)
 static bool probe_pbuffer_display_is_hw(EGLDisplay dpy, char *renderer_out, size_t renderer_cap)
 {
     SavedEGLState saved;
-    save_egl_state(&saved);
+    SDLOP_save_egl_state(&saved);
 
     bool is_hw = false;
     static const struct { uint32_t api; EGLint bit; } apis[] = {
@@ -362,7 +362,7 @@ static bool probe_pbuffer_display_is_hw(EGLDisplay dpy, char *renderer_out, size
         SDLOP_EGL_eglDestroySurface(dpy, surf);
     }
 
-    restore_egl_state(&saved);
+    SDLOP_restore_egl_state(&saved);
     return is_hw;
 }
 
@@ -413,12 +413,12 @@ static bool probe_egl_devices(void)
                 }
             }
             if (node && *node) {
-                snprintf(offload.desc, sizeof(offload.desc), "%s (%s)", renderer, node);
+                snprintf(sdlop_gl_offload.desc, sizeof(sdlop_gl_offload.desc), "%s (%s)", renderer, node);
             } else {
-                snprintf(offload.desc, sizeof(offload.desc), "%s", renderer);
+                snprintf(sdlop_gl_offload.desc, sizeof(sdlop_gl_offload.desc), "%s", renderer);
             }
-            offload.dpy = dpy;
-            offload.is_pbuffer = true;
+            sdlop_gl_offload.dpy = dpy;
+            sdlop_gl_offload.is_pbuffer = true;
             return true;
         }
         SDLOP_EGL_eglTerminate(dpy);
@@ -434,12 +434,12 @@ static bool probe_gbm_display_is_hw(EGLDisplay dpy,
                                     size_t renderer_cap)
 {
     SavedEGLState saved;
-    save_egl_state(&saved);
+    SDLOP_save_egl_state(&saved);
 
     bool is_hw = false;
     struct gbm_surface *gs = SDLOP_GBM_gbm_surface_create(gbm, 16, 16, visual_id, GBM_BO_USE_RENDERING);
     if (!gs) {
-        restore_egl_state(&saved);
+        SDLOP_restore_egl_state(&saved);
         return false;
     }
 
@@ -486,7 +486,7 @@ static bool probe_gbm_display_is_hw(EGLDisplay dpy,
     }
 
     SDLOP_GBM_gbm_surface_destroy(gs);
-    restore_egl_state(&saved);
+    SDLOP_restore_egl_state(&saved);
     return is_hw;
 }
 
@@ -531,7 +531,7 @@ static bool probe_gbm_render_nodes(void)
     if (!SDLOP_GBM_LoadSymbols()) {
         return false;
     }
-    offload.gbm_ref_held = true;
+    sdlop_gl_offload.gbm_ref_held = true;
 
     for (int i = 0; i < count; i++) {
         char path[64];
@@ -575,12 +575,12 @@ static bool probe_gbm_render_nodes(void)
 
         char renderer[112] = { 0 };
         if (probe_gbm_display_is_hw(dpy, gbm, vis, renderer, sizeof(renderer))) {
-            snprintf(offload.desc, sizeof(offload.desc), "%s (%s)", renderer, path);
-            offload.dpy = dpy;
-            offload.gbm_dev = gbm;
-            offload.render_fd = fd;
-            offload.gbm_visual_id = vis;
-            offload.is_pbuffer = false;
+            snprintf(sdlop_gl_offload.desc, sizeof(sdlop_gl_offload.desc), "%s (%s)", renderer, path);
+            sdlop_gl_offload.dpy = dpy;
+            sdlop_gl_offload.gbm_dev = gbm;
+            sdlop_gl_offload.render_fd = fd;
+            sdlop_gl_offload.gbm_visual_id = vis;
+            sdlop_gl_offload.is_pbuffer = false;
             return true;
         }
         SDLOP_EGL_eglTerminate(dpy);
@@ -589,20 +589,20 @@ static bool probe_gbm_render_nodes(void)
     }
 
     SDLOP_GBM_UnloadSymbols();
-    offload.gbm_ref_held = false;
+    sdlop_gl_offload.gbm_ref_held = false;
     return false;
 }
 #endif
 
 void SDLOP_GLOffload_SetPreferGBM(bool prefer)
 {
-    offload.prefer_gbm = prefer;
+    sdlop_gl_offload.prefer_gbm = prefer;
 }
 
 bool SDLOP_GLOffload_HasGBM(void)
 {
 #ifdef SDLop_VIDEO_KMSDRM
-    return offload.available && !offload.is_pbuffer && offload.gbm_dev != NULL;
+    return sdlop_gl_offload.available && !sdlop_gl_offload.is_pbuffer && sdlop_gl_offload.gbm_dev != NULL;
 #else
     return false;
 #endif
@@ -610,52 +610,52 @@ bool SDLOP_GLOffload_HasGBM(void)
 
 bool SDLOP_GLOffload_HasHardwareGPU(void)
 {
-    if (offload.probed) {
-        return offload.available;
+    if (sdlop_gl_offload.probed) {
+        return sdlop_gl_offload.available;
     }
-    offload.probed = true;
-    offload.available = false;
+    sdlop_gl_offload.probed = true;
+    sdlop_gl_offload.available = false;
 
     if (!SDLOP_EGL_LoadSymbols()) {
         return false;
     }
-    offload.egl_ref_held = true;
+    sdlop_gl_offload.egl_ref_held = true;
 
 #ifdef SDLop_VIDEO_KMSDRM
-    if (offload.prefer_gbm) {
+    if (sdlop_gl_offload.prefer_gbm) {
         if (probe_gbm_render_nodes()) {
-            offload.available = true;
+            sdlop_gl_offload.available = true;
             return true;
         }
         if (probe_egl_devices()) {
-            offload.available = true;
+            sdlop_gl_offload.available = true;
             return true;
         }
         SDLOP_EGL_UnloadSymbols();
-        offload.egl_ref_held = false;
+        sdlop_gl_offload.egl_ref_held = false;
         return false;
     }
 #endif
 
     if (probe_egl_devices()) {
-        offload.available = true;
+        sdlop_gl_offload.available = true;
         return true;
     }
 #ifdef SDLop_VIDEO_KMSDRM
     if (probe_gbm_render_nodes()) {
-        offload.available = true;
+        sdlop_gl_offload.available = true;
         return true;
     }
 #endif
 
     SDLOP_EGL_UnloadSymbols();
-    offload.egl_ref_held = false;
+    sdlop_gl_offload.egl_ref_held = false;
     return false;
 }
 
 const char *SDLOP_GLOffload_GetGPUDescription(void)
 {
-    return offload.available ? offload.desc : NULL;
+    return sdlop_gl_offload.available ? sdlop_gl_offload.desc : NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -729,8 +729,8 @@ SDLOP_GLOffloadContext *SDLOP_GLOffload_CreateContext(uint32_t egl_api,
     }
 
     EGLConfig config = NULL;
-    uint32_t vis = offload.is_pbuffer ? 0 : offload.gbm_visual_id;
-    if (!pick_offload_config(offload.dpy, egl_api, offload.is_pbuffer, vis,
+    uint32_t vis = sdlop_gl_offload.is_pbuffer ? 0 : sdlop_gl_offload.gbm_visual_id;
+    if (!pick_offload_config(sdlop_gl_offload.dpy, egl_api, sdlop_gl_offload.is_pbuffer, vis,
                             sdlop_glattrs.red_size, sdlop_glattrs.green_size,
                             sdlop_glattrs.blue_size, sdlop_glattrs.alpha_size,
                             sdlop_glattrs.depth_size, sdlop_glattrs.stencil_size,
@@ -755,14 +755,14 @@ SDLOP_GLOffloadContext *SDLOP_GLOffload_CreateContext(uint32_t egl_api,
     for (int i = 0; i < n; i++) {
         ctx_attribs[i] = (EGLint)base_attribs[i];
     }
-    n = SDLOP_EGL_AppendUserAttribs(true, offload.dpy, config, ctx_attribs, n,
+    n = SDLOP_EGL_AppendUserAttribs(true, sdlop_gl_offload.dpy, config, ctx_attribs, n,
                                     (int)(sizeof(ctx_attribs) / sizeof(ctx_attribs[0])));
     if (n < 0) {
         return NULL;
     }
 
     EGLContext share = share_ctx ? share_ctx->egl_ctx : EGL_NO_CONTEXT;
-    EGLContext egl_ctx = SDLOP_EGL_eglCreateContext(offload.dpy, config, share, ctx_attribs);
+    EGLContext egl_ctx = SDLOP_EGL_eglCreateContext(sdlop_gl_offload.dpy, config, share, ctx_attribs);
     if (egl_ctx == EGL_NO_CONTEXT) {
         SDL_SetError("Offload eglCreateContext failed: 0x%x", SDLOP_EGL_eglGetError());
         return NULL;
@@ -770,7 +770,7 @@ SDLOP_GLOffloadContext *SDLOP_GLOffload_CreateContext(uint32_t egl_api,
 
     SDLOP_GLOffloadContext *ctx = (SDLOP_GLOffloadContext *)calloc(1, sizeof(*ctx));
     if (!ctx) {
-        SDLOP_EGL_eglDestroyContext(offload.dpy, egl_ctx);
+        SDLOP_EGL_eglDestroyContext(sdlop_gl_offload.dpy, egl_ctx);
         SDL_OutOfMemory();
         return NULL;
     }
@@ -779,22 +779,22 @@ SDLOP_GLOffloadContext *SDLOP_GLOffload_CreateContext(uint32_t egl_api,
 
     /* Update reported channel/buffer sizes from the chosen GPU config. */
     EGLint val = 0;
-    if (SDLOP_EGL_eglGetConfigAttrib(offload.dpy, config, EGL_RED_SIZE, &val)) {
+    if (SDLOP_EGL_eglGetConfigAttrib(sdlop_gl_offload.dpy, config, EGL_RED_SIZE, &val)) {
         sdlop_glattrs.red_size = val;
     }
-    if (SDLOP_EGL_eglGetConfigAttrib(offload.dpy, config, EGL_GREEN_SIZE, &val)) {
+    if (SDLOP_EGL_eglGetConfigAttrib(sdlop_gl_offload.dpy, config, EGL_GREEN_SIZE, &val)) {
         sdlop_glattrs.green_size = val;
     }
-    if (SDLOP_EGL_eglGetConfigAttrib(offload.dpy, config, EGL_BLUE_SIZE, &val)) {
+    if (SDLOP_EGL_eglGetConfigAttrib(sdlop_gl_offload.dpy, config, EGL_BLUE_SIZE, &val)) {
         sdlop_glattrs.blue_size = val;
     }
-    if (SDLOP_EGL_eglGetConfigAttrib(offload.dpy, config, EGL_ALPHA_SIZE, &val)) {
+    if (SDLOP_EGL_eglGetConfigAttrib(sdlop_gl_offload.dpy, config, EGL_ALPHA_SIZE, &val)) {
         sdlop_glattrs.alpha_size = val;
     }
-    if (SDLOP_EGL_eglGetConfigAttrib(offload.dpy, config, EGL_DEPTH_SIZE, &val)) {
+    if (SDLOP_EGL_eglGetConfigAttrib(sdlop_gl_offload.dpy, config, EGL_DEPTH_SIZE, &val)) {
         sdlop_glattrs.depth_size = val;
     }
-    if (SDLOP_EGL_eglGetConfigAttrib(offload.dpy, config, EGL_STENCIL_SIZE, &val)) {
+    if (SDLOP_EGL_eglGetConfigAttrib(sdlop_gl_offload.dpy, config, EGL_STENCIL_SIZE, &val)) {
         sdlop_glattrs.stencil_size = val;
     }
     sdlop_glattrs.accelerated_visual = 1;
@@ -818,19 +818,19 @@ void SDLOP_GLOffload_DeleteContext(SDLOP_GLOffloadContext *ctx)
     if (!ctx) {
         return;
     }
-    if (offload.available && offload.dpy != EGL_NO_DISPLAY) {
+    if (sdlop_gl_offload.available && sdlop_gl_offload.dpy != EGL_NO_DISPLAY) {
         if (SDLOP_EGL_eglGetCurrentContext &&
             SDLOP_EGL_eglGetCurrentContext() == ctx->egl_ctx) {
-            SDLOP_EGL_eglMakeCurrent(offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            SDLOP_EGL_eglMakeCurrent(sdlop_gl_offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
-        SDLOP_EGL_eglDestroyContext(offload.dpy, ctx->egl_ctx);
+        SDLOP_EGL_eglDestroyContext(sdlop_gl_offload.dpy, ctx->egl_ctx);
     }
     free(ctx);
 }
 
 SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreateSurface(SDLOP_GLOffloadContext *ctx, int w, int h)
 {
-    if (!offload.available || offload.dpy == EGL_NO_DISPLAY || !ctx) {
+    if (!sdlop_gl_offload.available || sdlop_gl_offload.dpy == EGL_NO_DISPLAY || !ctx) {
         SDL_SetError("Offload display/context not initialized");
         return NULL;
     }
@@ -854,15 +854,15 @@ SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreateSurface(SDLOP_GLOffloadContext *ct
     }
     surf->w = w;
     surf->h = h;
-    surf->is_pbuffer = offload.is_pbuffer;
+    surf->is_pbuffer = sdlop_gl_offload.is_pbuffer;
 
-    if (offload.is_pbuffer) {
+    if (sdlop_gl_offload.is_pbuffer) {
         EGLint pb_attribs[] = {
             EGL_WIDTH,  w,
             EGL_HEIGHT, h,
             EGL_NONE
         };
-        surf->egl_surface = SDLOP_EGL_eglCreatePbufferSurface(offload.dpy, config, pb_attribs);
+        surf->egl_surface = SDLOP_EGL_eglCreatePbufferSurface(sdlop_gl_offload.dpy, config, pb_attribs);
         if (surf->egl_surface == EGL_NO_SURFACE) {
             SDL_SetError("Offload eglCreatePbufferSurface(%dx%d) failed: 0x%x",
                          w, h, SDLOP_EGL_eglGetError());
@@ -871,14 +871,14 @@ SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreateSurface(SDLOP_GLOffloadContext *ct
         }
     } else {
 #ifdef SDLop_VIDEO_KMSDRM
-        surf->gbm_surf = SDLOP_GBM_gbm_surface_create(offload.gbm_dev, (uint32_t)w, (uint32_t)h,
-                                                      offload.gbm_visual_id, GBM_BO_USE_RENDERING);
+        surf->gbm_surf = SDLOP_GBM_gbm_surface_create(sdlop_gl_offload.gbm_dev, (uint32_t)w, (uint32_t)h,
+                                                      sdlop_gl_offload.gbm_visual_id, GBM_BO_USE_RENDERING);
         if (!surf->gbm_surf) {
             SDL_SetError("Offload gbm_surface_create(%dx%d) failed", w, h);
             free(surf);
             return NULL;
         }
-        surf->egl_surface = SDLOP_EGL_eglCreateWindowSurface(offload.dpy, config,
+        surf->egl_surface = SDLOP_EGL_eglCreateWindowSurface(sdlop_gl_offload.dpy, config,
                                                              (EGLNativeWindowType)surf->gbm_surf, NULL);
         if (surf->egl_surface == EGL_NO_SURFACE) {
             SDL_SetError("Offload eglCreateWindowSurface(%dx%d) failed: 0x%x",
@@ -888,7 +888,7 @@ SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreateSurface(SDLOP_GLOffloadContext *ct
             return NULL;
         }
         if (SDLOP_EGL_eglSurfaceAttrib) {
-            SDLOP_EGL_eglSurfaceAttrib(offload.dpy, surf->egl_surface,
+            SDLOP_EGL_eglSurfaceAttrib(sdlop_gl_offload.dpy, surf->egl_surface,
                                        EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED);
         }
 #else
@@ -905,14 +905,14 @@ void SDLOP_GLOffload_DestroySurface(SDLOP_GLOffloadSurface *surf)
     if (!surf) {
         return;
     }
-    if (offload.available && offload.dpy != EGL_NO_DISPLAY) {
+    if (sdlop_gl_offload.available && sdlop_gl_offload.dpy != EGL_NO_DISPLAY) {
         if (SDLOP_EGL_eglGetCurrentSurface &&
             (SDLOP_EGL_eglGetCurrentSurface(EGL_DRAW) == surf->egl_surface ||
              SDLOP_EGL_eglGetCurrentSurface(EGL_READ) == surf->egl_surface)) {
-            SDLOP_EGL_eglMakeCurrent(offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            SDLOP_EGL_eglMakeCurrent(sdlop_gl_offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
         if (surf->egl_surface != EGL_NO_SURFACE) {
-            SDLOP_EGL_eglDestroySurface(offload.dpy, surf->egl_surface);
+            SDLOP_EGL_eglDestroySurface(sdlop_gl_offload.dpy, surf->egl_surface);
         }
     }
 #ifdef SDLop_VIDEO_KMSDRM
@@ -969,8 +969,8 @@ bool SDLOP_GLOffload_ResizeSurface(SDLOP_GLOffloadContext *ctx,
 SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreatePrimeSurface(SDLOP_GLOffloadContext *ctx, int w, int h)
 {
 #ifdef SDLop_VIDEO_KMSDRM
-    if (!offload.available || offload.dpy == EGL_NO_DISPLAY || offload.is_pbuffer ||
-        !offload.gbm_dev || !ctx) {
+    if (!sdlop_gl_offload.available || sdlop_gl_offload.dpy == EGL_NO_DISPLAY || sdlop_gl_offload.is_pbuffer ||
+        !sdlop_gl_offload.gbm_dev || !ctx) {
         return NULL;
     }
     if (w < 1) {
@@ -990,16 +990,16 @@ SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreatePrimeSurface(SDLOP_GLOffloadContex
     };
 
     for (int ui = 0; ui < 2; ui++) {
-        if (!SDLOP_GBM_gbm_device_is_format_supported(offload.gbm_dev, offload.gbm_visual_id, usages[ui])) {
+        if (!SDLOP_GBM_gbm_device_is_format_supported(sdlop_gl_offload.gbm_dev, sdlop_gl_offload.gbm_visual_id, usages[ui])) {
             continue;
         }
-        struct gbm_surface *gs = SDLOP_GBM_gbm_surface_create(offload.gbm_dev,
+        struct gbm_surface *gs = SDLOP_GBM_gbm_surface_create(sdlop_gl_offload.gbm_dev,
                                                               (uint32_t)w, (uint32_t)h,
-                                                              offload.gbm_visual_id, usages[ui]);
+                                                              sdlop_gl_offload.gbm_visual_id, usages[ui]);
         if (!gs) {
             continue;
         }
-        EGLSurface es = SDLOP_EGL_eglCreateWindowSurface(offload.dpy, config,
+        EGLSurface es = SDLOP_EGL_eglCreateWindowSurface(sdlop_gl_offload.dpy, config,
                                                          (EGLNativeWindowType)gs, NULL);
         if (es == EGL_NO_SURFACE) {
             SDLOP_GBM_gbm_surface_destroy(gs);
@@ -1007,7 +1007,7 @@ SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreatePrimeSurface(SDLOP_GLOffloadContex
         }
         SDLOP_GLOffloadSurface *surf = (SDLOP_GLOffloadSurface *)calloc(1, sizeof(*surf));
         if (!surf) {
-            SDLOP_EGL_eglDestroySurface(offload.dpy, es);
+            SDLOP_EGL_eglDestroySurface(sdlop_gl_offload.dpy, es);
             SDLOP_GBM_gbm_surface_destroy(gs);
             SDL_OutOfMemory();
             return NULL;
@@ -1019,7 +1019,7 @@ SDLOP_GLOffloadSurface *SDLOP_GLOffload_CreatePrimeSurface(SDLOP_GLOffloadContex
         surf->gbm_surf = gs;
         surf->egl_surface = es;
         if (SDLOP_EGL_eglSurfaceAttrib) {
-            SDLOP_EGL_eglSurfaceAttrib(offload.dpy, surf->egl_surface,
+            SDLOP_EGL_eglSurfaceAttrib(sdlop_gl_offload.dpy, surf->egl_surface,
                                        EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED);
         }
         return surf;
@@ -1042,7 +1042,7 @@ struct gbm_bo *SDLOP_GLOffload_SwapAndLockPrimeBO(SDLOP_GLOffloadContext *ctx,
                                                   SDLOP_GLOffloadSurface *surf)
 {
 #ifdef SDLop_VIDEO_KMSDRM
-    if (!offload.available || offload.dpy == EGL_NO_DISPLAY || !ctx || !surf ||
+    if (!sdlop_gl_offload.available || sdlop_gl_offload.dpy == EGL_NO_DISPLAY || !ctx || !surf ||
         !surf->is_prime || !surf->gbm_surf || surf->egl_surface == EGL_NO_SURFACE) {
         return NULL;
     }
@@ -1054,7 +1054,7 @@ struct gbm_bo *SDLOP_GLOffload_SwapAndLockPrimeBO(SDLOP_GLOffloadContext *ctx,
             return NULL;
         }
     }
-    if (!SDLOP_EGL_eglSwapBuffers(offload.dpy, surf->egl_surface)) {
+    if (!SDLOP_EGL_eglSwapBuffers(sdlop_gl_offload.dpy, surf->egl_surface)) {
         SDL_SetError("Offload eglSwapBuffers failed: 0x%x", SDLOP_EGL_eglGetError());
         return NULL;
     }
@@ -1094,18 +1094,18 @@ void SDLOP_GLOffload_GetSurfaceSize(const SDLOP_GLOffloadSurface *surf, int *w, 
 
 bool SDLOP_GLOffload_MakeCurrent(SDLOP_GLOffloadContext *ctx, SDLOP_GLOffloadSurface *surf)
 {
-    if (!offload.available || offload.dpy == EGL_NO_DISPLAY) {
+    if (!sdlop_gl_offload.available || sdlop_gl_offload.dpy == EGL_NO_DISPLAY) {
         return SDL_SetError("Offload EGL display not initialized");
     }
     if (!ctx) {
-        SDLOP_EGL_eglMakeCurrent(offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        SDLOP_EGL_eglMakeCurrent(sdlop_gl_offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         return true;
     }
     if (!SDLOP_EGL_eglBindAPI(ctx->api)) {
         return SDL_SetError("Offload eglBindAPI failed: 0x%x", SDLOP_EGL_eglGetError());
     }
     EGLSurface egl_surf = surf ? surf->egl_surface : EGL_NO_SURFACE;
-    if (!SDLOP_EGL_eglMakeCurrent(offload.dpy, egl_surf, egl_surf, ctx->egl_ctx)) {
+    if (!SDLOP_EGL_eglMakeCurrent(sdlop_gl_offload.dpy, egl_surf, egl_surf, ctx->egl_ctx)) {
         return SDL_SetError("Offload eglMakeCurrent failed: 0x%x", SDLOP_EGL_eglGetError());
     }
     return true;
@@ -1113,48 +1113,48 @@ bool SDLOP_GLOffload_MakeCurrent(SDLOP_GLOffloadContext *ctx, SDLOP_GLOffloadSur
 
 void SDLOP_GLOffload_Shutdown(void)
 {
-    if (offload.dpy != EGL_NO_DISPLAY && SDLOP_EGL_eglTerminate) {
+    if (sdlop_gl_offload.dpy != EGL_NO_DISPLAY && SDLOP_EGL_eglTerminate) {
         if (SDLOP_EGL_eglMakeCurrent) {
-            SDLOP_EGL_eglMakeCurrent(offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            SDLOP_EGL_eglMakeCurrent(sdlop_gl_offload.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
-        SDLOP_EGL_eglTerminate(offload.dpy);
-        offload.dpy = EGL_NO_DISPLAY;
+        SDLOP_EGL_eglTerminate(sdlop_gl_offload.dpy);
+        sdlop_gl_offload.dpy = EGL_NO_DISPLAY;
     }
 #ifdef SDLop_VIDEO_KMSDRM
-    if (offload.gbm_dev && SDLOP_GBM_gbm_device_destroy) {
-        SDLOP_GBM_gbm_device_destroy(offload.gbm_dev);
-        offload.gbm_dev = NULL;
+    if (sdlop_gl_offload.gbm_dev && SDLOP_GBM_gbm_device_destroy) {
+        SDLOP_GBM_gbm_device_destroy(sdlop_gl_offload.gbm_dev);
+        sdlop_gl_offload.gbm_dev = NULL;
     }
-    if (offload.gbm_ref_held) {
+    if (sdlop_gl_offload.gbm_ref_held) {
         SDLOP_GBM_UnloadSymbols();
-        offload.gbm_ref_held = false;
+        sdlop_gl_offload.gbm_ref_held = false;
     }
 #endif
-    if (offload.render_fd >= 0) {
-        close(offload.render_fd);
-        offload.render_fd = -1;
+    if (sdlop_gl_offload.render_fd >= 0) {
+        close(sdlop_gl_offload.render_fd);
+        sdlop_gl_offload.render_fd = -1;
     }
-    if (offload.egl_ref_held) {
+    if (sdlop_gl_offload.egl_ref_held) {
         SDLOP_EGL_UnloadSymbols();
-        offload.egl_ref_held = false;
+        sdlop_gl_offload.egl_ref_held = false;
     }
-    if (offload.gl_fallback_lib) {
-        dlclose(offload.gl_fallback_lib);
-        offload.gl_fallback_lib = NULL;
+    if (sdlop_gl_offload.gl_fallback_lib) {
+        dlclose(sdlop_gl_offload.gl_fallback_lib);
+        sdlop_gl_offload.gl_fallback_lib = NULL;
     }
-    free(offload.staging);
-    offload.staging = NULL;
-    offload.staging_cap = 0;
+    free(sdlop_gl_offload.staging);
+    sdlop_gl_offload.staging = NULL;
+    sdlop_gl_offload.staging_cap = 0;
 
-    offload.probed = false;
-    offload.available = false;
-    offload.prefer_gbm = false;
-    offload.is_pbuffer = false;
-    offload.gbm_visual_id = 0;
-    offload.gl_fallback_tried = false;
-    offload.read_format_checked = false;
-    offload.read_format = 0;
-    offload.desc[0] = '\0';
+    sdlop_gl_offload.probed = false;
+    sdlop_gl_offload.available = false;
+    sdlop_gl_offload.prefer_gbm = false;
+    sdlop_gl_offload.is_pbuffer = false;
+    sdlop_gl_offload.gbm_visual_id = 0;
+    sdlop_gl_offload.gl_fallback_tried = false;
+    sdlop_gl_offload.read_format_checked = false;
+    sdlop_gl_offload.read_format = 0;
+    sdlop_gl_offload.desc[0] = '\0';
 }
 
 #else /* !SDLOP_HAVE_EGL */

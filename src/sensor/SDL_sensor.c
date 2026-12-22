@@ -126,7 +126,7 @@ static SDL_SensorDriver SDL_EVDEV_SensorDriver = {
 /* where /dev/input is actually readable, though, the real evdev node       */
 /* (when present) IS preferred over this bridge - see                      */
 /* SDL_ANDROID_SensorGetCount()'s SDLOP_EvdevHasAccelerometer() check and   */
-/* raw_input_wanted()'s sensors_on carve-out in sdlop_evdev.c - since real  */
+/* sdlop_evdev_raw_input_wanted()'s sensors_on carve-out in sdlop_evdev.c - since real  */
 /* evdev data skips the JNI hop and avoids reporting the same physical      */
 /* sensor twice. GetCount()/Open() otherwise only report real presence     */
 /* (SDLOP_AndroidState.has_accel, set once from Java before this subsystem */
@@ -146,7 +146,7 @@ static int SDL_ANDROID_SensorGetCount(void)
 {
     /* Prefer a real evdev accelerometer when the device is rooted enough to
      * make /dev/input readable (SDLOP_EvdevSensorsInit always attempts this,
-     * including on Android - see raw_input_wanted()'s sensors_on carve-out
+     * including on Android - see sdlop_evdev_raw_input_wanted()'s sensors_on carve-out
      * in sdlop_evdev.c - and silently finds nothing without root, the same
      * as every other Linux evdev consumer). Real evdev data skips the
      * SensorManager JNI hop entirely, and suppressing this driver's count

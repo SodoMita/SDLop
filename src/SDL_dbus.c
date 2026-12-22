@@ -180,14 +180,14 @@ void SDLOP_DBus_SetNoReply(SDLop_DBusMsg *m)
 
 static void header_field(WBuf *w, Uint8 code, char type, const char *s, Uint32 u)
 {
-    w_pad(w, 8);
-    w_raw(w, &code, 1);
+    SDLOP_w_pad(w, 8);
+    SDLOP_w_raw(w, &code, 1);
     const char sig[2] = { type, '\0' };
-    w_string(w, sig, true);
+    SDLOP_w_string(w, sig, true);
     if (type == 'u') {
-        w_u32(w, u);
+        SDLOP_w_u32(w, u);
     } else {
-        w_string(w, s, type == 'g');
+        SDLOP_w_string(w, s, type == 'g');
     }
 }
 
@@ -200,10 +200,10 @@ Uint8 *SDLOP_DBus_Serialize(SDLop_DBusMsg *m, Uint32 serial, size_t *len)
     }
     m->serial = serial;
     const Uint8 fixed[4] = { 'l', m->type, m->flags, 1 };
-    w_raw(&w, fixed, 4);
-    w_u32(&w, (Uint32)m->body_len);
-    w_u32(&w, serial);
-    w_u32(&w, 0); /* header fields array length */
+    SDLOP_w_raw(&w, fixed, 4);
+    SDLOP_w_u32(&w, (Uint32)m->body_len);
+    SDLOP_w_u32(&w, serial);
+    SDLOP_w_u32(&w, 0); /* header fields array length */
     const size_t fields_start = w.len;
     if (m->path) {
         header_field(&w, 1, 'o', m->path, 0);
@@ -230,8 +230,8 @@ Uint8 *SDLOP_DBus_Serialize(SDLop_DBusMsg *m, Uint32 serial, size_t *len)
         header_field(&w, 8, 'g', m->sig, 0);
     }
     const Uint32 flen = (Uint32)(w.len - fields_start);
-    w_pad(&w, 8);
-    w_raw(&w, m->body, m->body_len);
+    SDLOP_w_pad(&w, 8);
+    SDLOP_w_raw(&w, m->body, m->body_len);
     if (w.oom) {
         free(w.buf);
         return NULL;
@@ -255,12 +255,12 @@ int SDLOP_DBus_Parse(const Uint8 *buf, size_t len, SDLop_DBusMsg **out, size_t *
     SDLop_DBusIter it;
     memset(&it, 0, sizeof(it));
     it.swap = buf[0] == 'B';
-    const Uint32 body_len = rd32(&it, buf + 4);
-    const Uint32 fields_len = rd32(&it, buf + 12);
+    const Uint32 body_len = SDLOP_rd32(&it, buf + 4);
+    const Uint32 fields_len = SDLOP_rd32(&it, buf + 12);
     if (body_len > DBUS_MAX_MESSAGE || fields_len > DBUS_MAX_MESSAGE) {
         return -1;
     }
-    const size_t body_off = align_up(16 + (size_t)fields_len, 8);
+    const size_t body_off = SDLOP_align_up(16 + (size_t)fields_len, 8);
     const size_t total = body_off + body_len;
     if (len < total) {
         return 0;
@@ -271,7 +271,7 @@ int SDLOP_DBus_Parse(const Uint8 *buf, size_t len, SDLop_DBusMsg **out, size_t *
     }
     m->type = buf[1];
     m->flags = buf[2];
-    m->serial = rd32(&it, buf + 8);
+    m->serial = SDLOP_rd32(&it, buf + 8);
     m->swap = it.swap;
     /* header fields: a(yv) starting at offset 12 */
     it.data = buf;
@@ -326,7 +326,7 @@ int SDLOP_DBus_Parse(const Uint8 *buf, size_t len, SDLop_DBusMsg **out, size_t *
         } else if (code == 5 && SDLOP_DBus_IterGetU32(&var, &u)) {
             m->reply_serial = u;
         }
-        ok = skip_value(&arr);
+        ok = SDLOP_skip_value(&arr);
     }
     if (!ok) {
         SDLOP_DBus_FreeMessage(m);

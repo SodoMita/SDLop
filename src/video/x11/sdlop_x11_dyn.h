@@ -6,7 +6,7 @@
   pointers. libxcb itself is required; every other module is optional and
   the driver degrades feature by feature when one is missing (no MIT-SHM ->
   xcb_put_image, no XInput2 -> warp-based relative mouse, no RandR -> one
-  display the size of the root window, no xkbcommon-x11 -> keymap from
+  display the size of the root window, no xkbcommon-sdlop_x11 -> keymap from
   _XKB_RULES_NAMES).
 
   Library names can be overridden per module (SDLOP_LIB_XCB,
@@ -115,7 +115,7 @@ xcb_void_cookie_t xcb_sync_set_counter(xcb_connection_t *c, xcb_sync_counter_t c
 #endif
 /* always there: xcb/xinput.h includes xfixes.h, which includes shape.h */
 #include <xcb/shape.h>
-#include <xkbcommon/xkbcommon-x11.h>
+#include <xkbcommon/xkbcommon-sdlop_x11.h>
 
 #ifdef __cplusplus
 extern "C" {

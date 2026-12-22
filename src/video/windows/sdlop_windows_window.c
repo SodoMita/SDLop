@@ -153,7 +153,7 @@ static void win32_AdjustWindowSize(SDL_Window *window, RECT *rc)
      * a different monitor (WM_DPICHANGED), and every size in points on a
      * scaled display is reported unscaled. */
     win32_update_display_scale(window, SDLOP_GetDpiForWindow(hwnd));
-    update_metrics(window);
+    win32_update_metrics(window);
     /* A window created with SDL_WINDOW_FULLSCREEN never goes through
      * SDL_SetWindowFullscreen() (the flag is already set), so apply the
      * borderless/monitor geometry here. */
@@ -164,7 +164,7 @@ static void win32_AdjustWindowSize(SDL_Window *window, RECT *rc)
     return true;
 }
 
- void destroy_dib(SDLop_Win32WindowData *data)
+ void win32_destroy_dib(SDLop_Win32WindowData *data)
 {
     if (data->surface) {
         /* Created by SDL_CreateSurfaceFrom: SDL_DestroySurface frees the
@@ -198,7 +198,7 @@ void win32_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
         sdlop.mouse_focus = NULL;
     }
     SDLOP_MUTEX_LOCK(&data->surfacelock);
-    destroy_dib(data);
+    win32_destroy_dib(data);
     SDLOP_MUTEX_UNLOCK(&data->surfacelock);
     if (data->hwnd) {
         if (data->hdc) {
@@ -207,7 +207,7 @@ void win32_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
         }
         /* A grabbed/clipped window that is destroyed would otherwise leave the
          * OS cursor confined to a rect that no longer exists. */
-        release_cursor_clip(data);
+        win32_release_cursor_clip(data);
         if (data->icon) {
             DestroyIcon(data->icon);
             data->icon = NULL;
@@ -318,7 +318,7 @@ static void win32_apply_style_keeping_client(SDL_Window *window, DWORD style, DW
                      SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
     }
     /* the client rect is authoritative; report it back */
-    update_metrics(window);
+    win32_update_metrics(window);
     return true;
 }
 
@@ -484,7 +484,7 @@ bool win32_SetWindowFullscreen(SDLop_VideoDevice *device, SDL_Window *window)
                      SWP_NOCOPYBITS | SWP_SHOWWINDOW);
         SDLOP_SendWindowEvent(window, SDL_EVENT_WINDOW_LEAVE_FULLSCREEN, 0, 0);
     }
-    update_metrics(window);
+    win32_update_metrics(window);
     return true;
 }
 
@@ -576,7 +576,7 @@ static void sdlop_relative_hide_cursor(bool hide);
         sdlop_relative_hide_cursor(true);
     } else {
         if (data) {
-            release_cursor_clip(data);
+            win32_release_cursor_clip(data);
         }
         ReleaseCapture();
         sdlop_relative_hide_cursor(false);
@@ -734,7 +734,7 @@ static void sdlop_relative_hide_cursor(bool hide)
                      constrained.right - constrained.left,
                      constrained.bottom - constrained.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        update_metrics(window);
+        win32_update_metrics(window);
     }
 }
 

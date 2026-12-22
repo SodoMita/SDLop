@@ -23,9 +23,9 @@ static bool raw_console_foreground(void)
 {
     struct vt_stat state;
     unsigned int dev = 0;
-    return chord.kb_owns_off && chord.vt_fd >= 0 &&
-           ioctl(chord.vt_fd, TIOCGDEV, &dev) == 0 && major(dev) == 4 &&
-           ioctl(chord.vt_fd, VT_GETSTATE, &state) == 0 && state.v_active == minor(dev);
+    return sdlop_evdev_chord.kb_owns_off && sdlop_evdev_chord.vt_fd >= 0 &&
+           ioctl(sdlop_evdev_chord.vt_fd, TIOCGDEV, &dev) == 0 && major(dev) == 4 &&
+           ioctl(sdlop_evdev_chord.vt_fd, VT_GETSTATE, &state) == 0 && state.v_active == minor(dev);
 }
 
 /* Ctrl+Alt+Fn: the kernel's own VT switch chord, but the console keyboard is
@@ -46,30 +46,30 @@ static bool sdlop_vt_handle_chord(const SDLop_RawEvent *ev, bool allow_switch)
     }
     if (modifier) {
         if (ev->value) {
-            chord.modifiers |= modifier;
+            sdlop_evdev_chord.modifiers |= modifier;
         } else {
-            chord.modifiers &= ~modifier;
+            sdlop_evdev_chord.modifiers &= ~modifier;
         }
         return false;
     }
-    if (chord.fn_swallowed == ev->code) {
+    if (sdlop_evdev_chord.fn_swallowed == ev->code) {
         if (ev->value == 0) {
-            chord.fn_swallowed = 0;
+            sdlop_evdev_chord.fn_swallowed = 0;
         }
         return true;
     }
     const int fn = (ev->code == KEY_F11) ? 11 : (ev->code == KEY_F12) ? 12 :
                    (ev->code >= KEY_F1 && ev->code <= KEY_F10) ? (int)ev->code - (int)KEY_F1 + 1 : 0;
-    if (!allow_switch || !fn || !(chord.modifiers & 3) || !(chord.modifiers & 12) || ev->value != 1) {
+    if (!allow_switch || !fn || !(sdlop_evdev_chord.modifiers & 3) || !(sdlop_evdev_chord.modifiers & 12) || ev->value != 1) {
         return false;
     }
-    chord.fn_swallowed = ev->code;
+    sdlop_evdev_chord.fn_swallowed = ev->code;
     /* The kernel owns the switch protocol: we are in VT_PROCESS, so this
        request makes the kernel send the release signal to us and remember the
        target. The driver releases the console (master, mode, keyboard) and
        acknowledges; the switch then completes. */
     SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "SDLop raw input: Ctrl+Alt+F%d -> VT %d", fn, fn);
-    if (ioctl(chord.vt_fd, VT_ACTIVATE, fn) != 0) {
+    if (ioctl(sdlop_evdev_chord.vt_fd, VT_ACTIVATE, fn) != 0) {
         SDL_LogWarn(SDL_LOG_CATEGORY_INPUT,
                     "SDLop raw input: VT_ACTIVATE(%d) failed: %s", fn, strerror(errno));
     }
@@ -101,14 +101,14 @@ static bool winsys_keyboard_focus(void)
 
 void SDLOP_RawInputResetPointerFrame(void)
 {
-    for (int i = 0; i < raw.num_devices; i++) {
-        raw.devices[i].hi_res_x = raw.devices[i].hi_res_y = 0;
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
+        sdlop_evdev_raw.devices[i].hi_res_x = sdlop_evdev_raw.devices[i].hi_res_y = 0;
     }
 }
 
 bool SDLOP_RawInputKeyboardAllowed(void)
 {
-    return !raw.running || raw.source_lost || (raw.winsys ? (!raw.fallback_pending && winsys_keyboard_focus()) : raw_console_foreground());
+    return !sdlop_evdev_raw.running || sdlop_evdev_raw.source_lost || (sdlop_evdev_raw.winsys ? (!sdlop_evdev_raw.fallback_pending && winsys_keyboard_focus()) : raw_console_foreground());
 }
 
 /* absolute pointers, per device (main thread) */
@@ -143,7 +143,7 @@ static void desktop_size(float *w, float *h)
 
 static void abs_motion(const SDLOP_RawDevice *dev, Uint64 timestamp_ns, bool winsys)
 {
-    SDLOP_AbsState *st = &abs_state[dev->index];
+    SDLOP_AbsState *st = &sdlop_evdev_abs_state[dev->index];
     if (!st->dirty || !st->has_cur[0] || !st->has_cur[1]) {
         return;
     }
@@ -202,13 +202,13 @@ static void abs_motion(const SDLOP_RawDevice *dev, Uint64 timestamp_ns, bool win
 int SDLOP_RawInputTestAddDevice(bool keyboard, bool pointer, bool absolute, int min_x, int max_x, int min_y, int max_y,
                                 bool touch_is_left)
 {
-    if (raw.running || raw.num_devices >= SDLOP_MAX_DEVICES) {
+    if (sdlop_evdev_raw.running || sdlop_evdev_raw.num_devices >= SDLOP_MAX_DEVICES) {
         return -1;
     }
-    SDLOP_RawDevice *dev = &raw.devices[raw.num_devices];
+    SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[sdlop_evdev_raw.num_devices];
     memset(dev, 0, sizeof(*dev));
     dev->fd = -1;
-    dev->index = (Uint32)raw.num_devices;
+    dev->index = (Uint32)sdlop_evdev_raw.num_devices;
     dev->is_keyboard = keyboard;
     dev->is_pointer = pointer || absolute;
     dev->has_abs = absolute;
@@ -219,15 +219,15 @@ int SDLOP_RawInputTestAddDevice(bool keyboard, bool pointer, bool absolute, int 
     dev->abs_min[1] = min_y;
     dev->abs_max[1] = max_y;
     dev->abs_range[1] = max_y - min_y;
-    return (int)raw.num_devices++;
+    return (int)sdlop_evdev_raw.num_devices++;
 }
 
 static void pump_event(const SDLop_RawEvent *ev, bool recovering);
 
 static void pump_event(const SDLop_RawEvent *ev, bool recovering)
 {
-    SDLOP_RawDevice *dev = &raw.devices[ev->device];
-    const bool winsys = raw.winsys;
+    SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[ev->device];
+    const bool winsys = sdlop_evdev_raw.winsys;
 
     switch (ev->type) {
     case SDLop_EV_KEY: {
@@ -335,9 +335,9 @@ static void pump_event(const SDLop_RawEvent *ev, bool recovering)
     case SDLop_EV_ABS:
         if (dev->has_abs && (ev->code == ABS_X || ev->code == ABS_Y)) {
             const int axis = ev->code - ABS_X;
-            abs_state[dev->index].cur[axis] = ev->value;
-            abs_state[dev->index].has_cur[axis] = true;
-            abs_state[dev->index].dirty = true;
+            sdlop_evdev_abs_state[dev->index].cur[axis] = ev->value;
+            sdlop_evdev_abs_state[dev->index].has_cur[axis] = true;
+            sdlop_evdev_abs_state[dev->index].dirty = true;
         }
         break;
     case SDLop_EV_SYN:
@@ -359,10 +359,10 @@ static void pump_event(const SDLop_RawEvent *ev, bool recovering)
  * keyboard must not release a key still held on another keyboard. */
 void SDLOP_RawInputTestFeed(const SDLop_RawEvent *ev, bool winsys)
 {
-    const bool saved = raw.winsys;
-    raw.winsys = winsys;
+    const bool saved = sdlop_evdev_raw.winsys;
+    sdlop_evdev_raw.winsys = winsys;
     pump_event(ev, false);
-    raw.winsys = saved;
+    sdlop_evdev_raw.winsys = saved;
 }
 
 static void pump_key(const SDLop_RawEvent *ev, bool recovering)
@@ -370,8 +370,8 @@ static void pump_key(const SDLop_RawEvent *ev, bool recovering)
     if (ev->code > KEY_MAX) {
         return;
     }
-    SDLOP_RawDevice *dev = &raw.devices[ev->device];
-    bool was_down = test_bit(dev->keys, ev->code);
+    SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[ev->device];
+    bool was_down = sdlop_evdev_test_bit(dev->keys, ev->code);
     if (ev->value == 2) {
         if (was_down) {
             pump_event(ev, recovering);
@@ -391,19 +391,19 @@ static void pump_key(const SDLop_RawEvent *ev, bool recovering)
     }
     SDL_Scancode sc = ev->code <= SDLOP_EVDEV_KEY_MAX ?
         (SDL_Scancode)sdlop_evdev_to_scancode[ev->code] : SDL_SCANCODE_UNKNOWN;
-    Uint16 head = sc != SDL_SCANCODE_UNKNOWN ? raw.alias_head[sc] : 0;
-    bool aliases = head && raw.alias_next[head - 1];
-    for (int i = 0; i < raw.num_devices; i++) {
-        bool held = (Uint32)i != ev->device && test_bit(raw.devices[i].keys, ev->code);
+    Uint16 head = sc != SDL_SCANCODE_UNKNOWN ? sdlop_evdev_raw.alias_head[sc] : 0;
+    bool aliases = head && sdlop_evdev_raw.alias_next[head - 1];
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
+        bool held = (Uint32)i != ev->device && sdlop_evdev_test_bit(sdlop_evdev_raw.devices[i].keys, ev->code);
         if (mouse_button_from_btn(ev->code) == SDL_BUTTON_LEFT) {
-            held |= (ev->code != BTN_LEFT || (Uint32)i != ev->device) && test_bit(raw.devices[i].keys, BTN_LEFT);
-            held |= (ev->code != BTN_TOUCH || (Uint32)i != ev->device) && test_bit(raw.devices[i].keys, BTN_TOUCH);
+            held |= (ev->code != BTN_LEFT || (Uint32)i != ev->device) && sdlop_evdev_test_bit(sdlop_evdev_raw.devices[i].keys, BTN_LEFT);
+            held |= (ev->code != BTN_TOUCH || (Uint32)i != ev->device) && sdlop_evdev_test_bit(sdlop_evdev_raw.devices[i].keys, BTN_TOUCH);
         }
         if (aliases) {
-            for (Uint16 link = head; link; link = raw.alias_next[link - 1]) {
+            for (Uint16 link = head; link; link = sdlop_evdev_raw.alias_next[link - 1]) {
                 unsigned code = link - 1;
                 if ((Uint32)i != ev->device || code != ev->code) {
-                    held |= test_bit(raw.devices[i].keys, code);
+                    held |= sdlop_evdev_test_bit(sdlop_evdev_raw.devices[i].keys, code);
                 }
             }
         }
@@ -421,8 +421,8 @@ static void pump_key(const SDLop_RawEvent *ev, bool recovering)
     }
     if (aliases && !mouse_button_from_btn(ev->code)) {
         SDLop_RawEvent logical = *ev;
-        if (down && !sdlop.keystate[sc]) { raw.delivered_code[sc] = ev->code; }
-        if (!down) { logical.code = raw.delivered_code[sc]; }
+        if (down && !sdlop.keystate[sc]) { sdlop_evdev_raw.delivered_code[sc] = ev->code; }
+        if (!down) { logical.code = sdlop_evdev_raw.delivered_code[sc]; }
         pump_event(&logical, recovering);
     } else {
         pump_event(ev, recovering);
@@ -438,7 +438,7 @@ static void begin_sync(SDLOP_RawDevice *dev, bool wait_report)
     dev->retry_ns = 0;
     dev->hi_res_x = dev->hi_res_y = 0.0f; /* damaged partial wheel frame */
     dev->abs_recovered = false;
-    raw.have_sync = true;
+    sdlop_evdev_raw.have_sync = true;
     sdlop.repeat_active = false; /* don't repeat uncertain key state */
 }
 
@@ -448,16 +448,16 @@ static void request_snapshot(SDLOP_RawDevice *dev)
     dev->requested = true;
     dev->abs_recovered = false;
     atomic_store_explicit(&dev->snapshot_ready, false, memory_order_relaxed);
-    atomic_fetch_or_explicit(&raw.resync_requests, 1u << dev->index, memory_order_release);
+    atomic_fetch_or_explicit(&sdlop_evdev_raw.resync_requests, 1u << dev->index, memory_order_release);
 #ifdef SDLOP_THREADS_BACKEND
     /* Readers are blocked in read(); query kernel state on the main thread
      * instead of interrupting them. */
-    device_snapshot(dev);
+    sdlop_evdev_device_snapshot(dev);
 #else
     uint64_t one = 1;
     ssize_t result;
     do {
-        result = write(raw.control_fd, &one, sizeof(one));
+        result = write(sdlop_evdev_raw.control_fd, &one, sizeof(one));
     } while (result < 0 && errno == EINTR);
 #endif
 }
@@ -469,17 +469,17 @@ static void request_snapshot(SDLOP_RawDevice *dev)
 static void pump_recovery(void)
 {
     bool any = false;
-    uint64_t tail = atomic_load_explicit(&raw.sdl_ring.tail, memory_order_relaxed);
-    for (int i = 0; i < raw.num_devices; i++) {
-        SDLOP_RawDevice *dev = &raw.devices[i];
-        if ((raw.fallback_pending || atomic_load_explicit(&dev->disconnected, memory_order_acquire)) &&
+    uint64_t tail = atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.tail, memory_order_relaxed);
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+        if ((sdlop_evdev_raw.fallback_pending || atomic_load_explicit(&dev->disconnected, memory_order_acquire)) &&
             !dev->removal_done) {
             dev->hi_res_x = dev->hi_res_y = 0;
             /* a slot being reused must not keep the old device's absolute
              * baseline, or the first sample of the new one makes a delta */
-            SDL_zero(abs_state[dev->index]);
+            SDL_zero(sdlop_evdev_abs_state[dev->index]);
             for (unsigned code = 0; code <= KEY_MAX; code++) {
-                if (!test_bit(dev->keys, code)) { continue; }
+                if (!sdlop_evdev_test_bit(dev->keys, code)) { continue; }
                 SDLop_RawEvent up = { .device = dev->index, .type = EV_KEY, .code = (Uint16)code };
                 pump_key(&up, true);
             }
@@ -491,7 +491,7 @@ static void pump_recovery(void)
         }
         if (dev->requested && atomic_load_explicit(&dev->snapshot_ready, memory_order_acquire)) {
             if (dev->request_generation != dev->sync_generation ||
-                dev->snapshot_dropped < raw.observed_dropped || !dev->snapshot_ok) {
+                dev->snapshot_dropped < sdlop_evdev_raw.observed_dropped || !dev->snapshot_ok) {
                 /* Never turn a failed query into an all-keys-up snapshot.
                  * Retry failures at most every 100ms while pumping. */
                 bool failed = !dev->snapshot_ok;
@@ -506,7 +506,7 @@ static void pump_recovery(void)
                      * motion baseline: the deltas lost while SYN_DROPPED are
                      * unknown, so the next sample re-anchors rather than
                      * manufacturing one jump across the gap. */
-                    SDLOP_AbsState *st = &abs_state[dev->index];
+                    SDLOP_AbsState *st = &sdlop_evdev_abs_state[dev->index];
                     for (int axis = 0; axis < 2; axis++) {
                         dev->abs_min[axis] = dev->snapshot_abs[axis].minimum;
                         dev->abs_max[axis] = dev->snapshot_abs[axis].maximum;
@@ -521,13 +521,13 @@ static void pump_recovery(void)
                     }
                     st->has_last = false;
                     st->dirty = true;
-                    abs_motion(dev, 0, raw.winsys);
+                    abs_motion(dev, 0, sdlop_evdev_raw.winsys);
                     dev->abs_recovered = true;
                 }
                 while (dev->sync_code <= KEY_MAX) {
                     unsigned int code = dev->sync_code;
-                    bool down = test_bit(dev->snapshot_keys, code);
-                    if (down != test_bit(dev->keys, code)) {
+                    bool down = sdlop_evdev_test_bit(dev->snapshot_keys, code);
+                    if (down != sdlop_evdev_test_bit(dev->keys, code)) {
                         SDLop_RawEvent ev = { .device = dev->index, .type = EV_KEY,
                                              .code = (Uint16)code, .value = down };
                         pump_key(&ev, true);
@@ -546,45 +546,45 @@ static void pump_recovery(void)
             }
         }
     }
-    raw.have_sync = any;
-    if (raw.fallback_pending) {
+    sdlop_evdev_raw.have_sync = any;
+    if (sdlop_evdev_raw.fallback_pending) {
         bool done = true;
-        for (int i = 0; i < raw.num_devices; i++) { done &= raw.devices[i].removal_done; }
+        for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) { done &= sdlop_evdev_raw.devices[i].removal_done; }
         if (done) {
             sdlop.repeat_active = false;
-            raw.source_lost = true; /* enable seat keyboard+mouse only after ALL raw releases */
+            sdlop_evdev_raw.source_lost = true; /* enable seat keyboard+mouse only after ALL raw releases */
         }
     }
 }
 
 void SDLOP_RawInputPump(void)
 {
-    if (!raw.running) {
+    if (!sdlop_evdev_raw.running) {
         return;
     }
-    if (!raw.source_lost) {
+    if (!sdlop_evdev_raw.source_lost) {
         bool keyboard = false, pointer = false, removed = false;
-        for (int i = 0; i < raw.num_devices; i++) {
-            SDLOP_RawDevice *dev = &raw.devices[i];
+        for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
+            SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
             bool dead = atomic_load_explicit(&dev->disconnected, memory_order_acquire);
             removed |= dead && !dev->removal_done;
             keyboard |= !dead && dev->is_keyboard;
             pointer |= !dead && dev->is_pointer;
         }
-        raw.have_keyboard = keyboard;
-        raw.have_pointer = pointer;
+        sdlop_evdev_raw.have_keyboard = keyboard;
+        sdlop_evdev_raw.have_pointer = pointer;
         if (removed) {
-            raw.have_sync = true;
-            raw.fallback_pending |= raw.winsys && !(keyboard && pointer);
+            sdlop_evdev_raw.have_sync = true;
+            sdlop_evdev_raw.fallback_pending |= sdlop_evdev_raw.winsys && !(keyboard && pointer);
         }
     }
-    uint64_t dropped = atomic_load_explicit(&raw.sdl_dropped, memory_order_acquire);
-    if (dropped != raw.observed_dropped) {
-        raw.observed_dropped = dropped;
+    uint64_t dropped = atomic_load_explicit(&sdlop_evdev_raw.sdl_dropped, memory_order_acquire);
+    if (dropped != sdlop_evdev_raw.observed_dropped) {
+        sdlop_evdev_raw.observed_dropped = dropped;
         /* The missing records have no device identity in a full ring. Recover
          * every device, without modifying any already-published ring entry. */
-        for (int i = 0; i < raw.num_devices; i++) {
-            begin_sync(&raw.devices[i], false);
+        for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
+            begin_sync(&sdlop_evdev_raw.devices[i], false);
         }
     }
     SDLop_RawEvent ev;
@@ -592,22 +592,22 @@ void SDLOP_RawInputPump(void)
     /* Always consume and translate native records. Input senders update SDL
      * state first, then drop notifications if the bounded queue lacks room. */
     for (;;) {
-        if (raw.have_sync) {
+        if (sdlop_evdev_raw.have_sync) {
             /* Acquire head BEFORE checking snapshot readiness. Any record
              * published after a snapshot boundary then also makes ready
              * visible before we decide whether to discard that record. Do
              * not pop a newer record if this head snapshot was empty. */
-            uint64_t head = atomic_load_explicit(&raw.sdl_ring.head, memory_order_acquire);
+            uint64_t head = atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.head, memory_order_acquire);
             pump_recovery();
-            if (atomic_load_explicit(&raw.sdl_ring.tail, memory_order_relaxed) == head) {
+            if (atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.tail, memory_order_relaxed) == head) {
                 break;
             }
         }
-        if (!SDLOP_RingPop(&raw.sdl_ring, &ev)) {
+        if (!SDLOP_RingPop(&sdlop_evdev_raw.sdl_ring, &ev)) {
             break;
         }
-        SDLOP_RawDevice *dev = &raw.devices[ev.device];
-        if (raw.fallback_pending || dev->removal_done) {
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[ev.device];
+        if (sdlop_evdev_raw.fallback_pending || dev->removal_done) {
             /* Native callbacks/poll ring stay global; no SDL source mixing. */
         } else if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
             begin_sync(dev, true);

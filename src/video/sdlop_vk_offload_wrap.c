@@ -16,14 +16,14 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
                                                  uint32_t *pPhysicalDeviceCount,
                                                  VkPhysicalDevice_ *pPhysicalDevices)
 {
-    if (!vk_offload.real_gipa) {
+    if (!sdlop_vk_offload.real_gipa) {
         return -1;
     }
     if (instance) {
-        vk_offload.instance = instance;
+        sdlop_vk_offload.instance = instance;
     }
     PFN_vkEnumeratePhysicalDevices_ p_real =
-        VK_CAST(PFN_vkEnumeratePhysicalDevices_, vk_offload.real_gipa(instance, "vkEnumeratePhysicalDevices"));
+        VK_CAST(PFN_vkEnumeratePhysicalDevices_, sdlop_vk_offload.real_gipa(instance, "vkEnumeratePhysicalDevices"));
     if (!p_real) {
         return -1;
     }
@@ -53,12 +53,12 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
                 VkPhysicalDevice_ stack_devs[32];
                 const uint32_t cap = *pPhysicalDeviceCount;
                 uint32_t cn = cap;
-                if (resolve_device_list(instance, stack_devs, stack_names, &cn) &&
+                if (SDLOP_resolve_device_list(instance, stack_devs, stack_names, &cn) &&
                     cn == cap) {
                     for (uint32_t i = 0; i < cn; i++) {
                         stack_info[i].name = stack_names[i];
                         stack_info[i].is_software =
-                            !is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, stack_devs[i]));
+                            !SDLOP_is_hardware_device_type(SDLOP_query_gpu_device_type(sdlop_vk_offload.real_gipa, instance, stack_devs[i]));
                         stack_info[i].handle = (void *)stack_devs[i];
                     }
                     int dummy = -1;
@@ -72,7 +72,7 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
         return res;
     }
     for (uint32_t i = 0; i < *pPhysicalDeviceCount; i++) {
-        track_gpu_instance(pPhysicalDevices[i], instance);
+        SDLOP_track_gpu_instance(pPhysicalDevices[i], instance);
     }
     if (*pPhysicalDeviceCount == 0) {
         return res;
@@ -87,12 +87,12 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
     }
     uint32_t out = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, pPhysicalDevices[i]))) {
+        if (SDLOP_is_hardware_device_type(SDLOP_query_gpu_device_type(sdlop_vk_offload.real_gipa, instance, pPhysicalDevices[i]))) {
             sorted[out++] = pPhysicalDevices[i];
         }
     }
     for (uint32_t i = 0; i < n; i++) {
-        if (!is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, pPhysicalDevices[i]))) {
+        if (!SDLOP_is_hardware_device_type(SDLOP_query_gpu_device_type(sdlop_vk_offload.real_gipa, instance, pPhysicalDevices[i]))) {
             sorted[out++] = pPhysicalDevices[i];
         }
     }
@@ -109,10 +109,10 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
         char(*names)[160] = (char(*)[160])calloc(n, 160);
         if (info && names) {
             for (uint32_t i = 0; i < n; i++) {
-                info[i].name = query_gpu_name(vk_offload.real_gipa, instance, sorted[i],
+                info[i].name = SDLOP_query_gpu_name(sdlop_vk_offload.real_gipa, instance, sorted[i],
                                               names[i], sizeof(names[i]));
                 info[i].is_software =
-                    !is_hardware_device_type(query_gpu_device_type(vk_offload.real_gipa, instance, sorted[i]));
+                    !SDLOP_is_hardware_device_type(SDLOP_query_gpu_device_type(sdlop_vk_offload.real_gipa, instance, sorted[i]));
                 info[i].handle = (void *)sorted[i];
             }
             int chosen = -1;
@@ -156,20 +156,20 @@ static VkResult_ wrap_vkEnumeratePhysicalDevices(VkInstance_ instance,
  * surface-support query (e.g. a mock loader). */
 static int real_surface_supported(VkPhysicalDevice_ gpu, VkSurfaceKHR_ surface)
 {
-    VkInstance_ inst = resolve_instance_for_gpu(gpu);
-    if (!vk_offload.real_gipa || !inst || !gpu) {
+    VkInstance_ inst = SDLOP_resolve_instance_for_gpu(gpu);
+    if (!sdlop_vk_offload.real_gipa || !inst || !gpu) {
         return -1;
     }
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR_ p_support =
         VK_CAST(PFN_vkGetPhysicalDeviceSurfaceSupportKHR_,
-                vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+                sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR"));
     if (!p_support) {
         return -1;
     }
     uint32_t qfc = 0;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties_ p_qf =
         VK_CAST(PFN_vkGetPhysicalDeviceQueueFamilyProperties_,
-                vk_offload.real_gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
+                sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
     if (p_qf) {
         p_qf(gpu, &qfc, NULL);
     }
@@ -196,15 +196,15 @@ static VkResult_ wrap_vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice_ gpu
      * emulated by the readback wrapper, so every graphics queue can present.
      * Answer before asking the ICD -- NVIDIA 470 reports VK_FALSE here even
      * though its queues are perfectly usable for headless rendering. */
-    if (find_surface(surface)) {
+    if (SDLOP_find_surface(surface)) {
         if (pSupported) {
             *pSupported = VK_TRUE;
         }
         return VK_SUCCESS;
     }
-    VkInstance_ inst = resolve_instance_for_gpu(gpu);
-    PFN_vkGetPhysicalDeviceSurfaceSupportKHR_ p_real = (vk_offload.real_gipa && inst) ?
-        VK_CAST(PFN_vkGetPhysicalDeviceSurfaceSupportKHR_, vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR")) : NULL;
+    VkInstance_ inst = SDLOP_resolve_instance_for_gpu(gpu);
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR_ p_real = (sdlop_vk_offload.real_gipa && inst) ?
+        VK_CAST(PFN_vkGetPhysicalDeviceSurfaceSupportKHR_, sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR")) : NULL;
     return p_real ? p_real(gpu, queueFamilyIndex, surface, pSupported) : -1;
 }
 
@@ -212,11 +212,11 @@ static VkResult_ wrap_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice
                                                                   VkSurfaceKHR_ surface,
                                                                   VkSurfaceCapabilitiesKHR_ *pCapabilities)
 {
-    TrackedSurface *ts = find_surface(surface);
+    TrackedSurface *ts = SDLOP_find_surface(surface);
     int supported = ts ? real_surface_supported(gpu, surface) : 1;
-    VkInstance_ inst = resolve_instance_for_gpu(gpu);
-    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ p_real = (supported != 0 && vk_offload.real_gipa && inst) ?
-        VK_CAST(PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_, vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) : NULL;
+    VkInstance_ inst = SDLOP_resolve_instance_for_gpu(gpu);
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ p_real = (supported != 0 && sdlop_vk_offload.real_gipa && inst) ?
+        VK_CAST(PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_, sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) : NULL;
     if (p_real) {
         VkResult_ res = p_real(gpu, surface, pCapabilities);
         if (res == VK_SUCCESS) {
@@ -266,11 +266,11 @@ static VkResult_ wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice_ gpu
                                                              uint32_t *pSurfaceFormatCount,
                                                              VkSurfaceFormatKHR_ *pSurfaceFormats)
 {
-    TrackedSurface *ts = find_surface(surface);
+    TrackedSurface *ts = SDLOP_find_surface(surface);
     int supported = ts ? real_surface_supported(gpu, surface) : 1;
-    VkInstance_ inst = resolve_instance_for_gpu(gpu);
-    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR_ p_real = (supported != 0 && vk_offload.real_gipa && inst) ?
-        VK_CAST(PFN_vkGetPhysicalDeviceSurfaceFormatsKHR_, vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR")) : NULL;
+    VkInstance_ inst = SDLOP_resolve_instance_for_gpu(gpu);
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR_ p_real = (supported != 0 && sdlop_vk_offload.real_gipa && inst) ?
+        VK_CAST(PFN_vkGetPhysicalDeviceSurfaceFormatsKHR_, sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR")) : NULL;
     if (p_real) {
         VkResult_ res = p_real(gpu, surface, pSurfaceFormatCount, pSurfaceFormats);
         if (res == VK_SUCCESS && (!ts || !pSurfaceFormatCount || *pSurfaceFormatCount > 0)) {
@@ -298,11 +298,11 @@ static VkResult_ wrap_vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice
                                                                  uint32_t *pPresentModeCount,
                                                                  uint32_t *pPresentModes)
 {
-    TrackedSurface *ts = find_surface(surface);
+    TrackedSurface *ts = SDLOP_find_surface(surface);
     int supported = ts ? real_surface_supported(gpu, surface) : 1;
-    VkInstance_ inst = resolve_instance_for_gpu(gpu);
-    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR_ p_real = (supported != 0 && vk_offload.real_gipa && inst) ?
-        VK_CAST(PFN_vkGetPhysicalDeviceSurfacePresentModesKHR_, vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR")) : NULL;
+    VkInstance_ inst = SDLOP_resolve_instance_for_gpu(gpu);
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR_ p_real = (supported != 0 && sdlop_vk_offload.real_gipa && inst) ?
+        VK_CAST(PFN_vkGetPhysicalDeviceSurfacePresentModesKHR_, sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR")) : NULL;
     if (p_real) {
         VkResult_ res = p_real(gpu, surface, pPresentModeCount, pPresentModes);
         if (res == VK_SUCCESS && (!ts || !pPresentModeCount || *pPresentModeCount > 0)) {
@@ -329,16 +329,16 @@ static VkResult_ wrap_vkCreateSwapchainKHR(VkDevice_ device,
                                             const void *pAllocator,
                                             VkSwapchainKHR_ *pSwapchain)
 {
-    TrackedDevice *td = find_device(device);
+    TrackedDevice *td = SDLOP_find_device(device);
     if (!td || !pCreateInfo || !pSwapchain) {
         return -1;
     }
-    TrackedSurface *ts = find_surface(pCreateInfo->surface);
-    VkInstance_ inst = td->instance ? td->instance : resolve_instance_for_gpu(td->gpu);
+    TrackedSurface *ts = SDLOP_find_surface(pCreateInfo->surface);
+    VkInstance_ inst = td->instance ? td->instance : SDLOP_resolve_instance_for_gpu(td->gpu);
     PFN_vkCreateSwapchainKHR_ p_real =
-        (vk_offload.real_gipa && inst)
+        (sdlop_vk_offload.real_gipa && inst)
             ? VK_CAST(PFN_vkCreateSwapchainKHR_,
-                      vk_offload.real_gipa(inst, "vkCreateSwapchainKHR"))
+                      sdlop_vk_offload.real_gipa(inst, "vkCreateSwapchainKHR"))
             : td->real_create_swapchain;
 
     /* Prefer the driver's real headless swapchain when it advertises support.
@@ -346,10 +346,10 @@ static VkResult_ wrap_vkCreateSwapchainKHR(VkDevice_ device,
      * the capability query) fall through to the emulated swapchain below. */
     bool real_caps_ok = false;
     if (ts && real_surface_supported(td->gpu, pCreateInfo->surface) != 0 &&
-        vk_offload.real_gipa && inst && td->gpu) {
+        sdlop_vk_offload.real_gipa && inst && td->gpu) {
         PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ p_caps =
             VK_CAST(PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_,
-                    vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+                    sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
         if (p_caps) {
             VkSurfaceCapabilitiesKHR_ caps;
             memset(&caps, 0, sizeof(caps));
@@ -396,8 +396,8 @@ static VkResult_ wrap_vkCreateSwapchainKHR(VkDevice_ device,
                         }
                     }
                 }
-                real_sc->next = vk_offload.swapchains;
-                vk_offload.swapchains = real_sc;
+                real_sc->next = sdlop_vk_offload.swapchains;
+                sdlop_vk_offload.swapchains = real_sc;
             }
             return res;
         }
@@ -465,7 +465,7 @@ static VkResult_ wrap_vkCreateSwapchainKHR(VkDevice_ device,
         VkMemoryRequirements_ req;
         memset(&req, 0, sizeof(req));
         td->p_get_image_mem_req(td->device, sc->images[created], &req);
-        int mtype = find_device_mem_type(td, req.memoryTypeBits);
+        int mtype = SDLOP_find_device_mem_type(td, req.memoryTypeBits);
         if (mtype < 0) {
             break;
         }
@@ -518,8 +518,8 @@ static VkResult_ wrap_vkCreateSwapchainKHR(VkDevice_ device,
     }
 
     sc->swapchain = (VkSwapchainKHR_)(uintptr_t)sc;
-    sc->next = vk_offload.swapchains;
-    vk_offload.swapchains = sc;
+    sc->next = sdlop_vk_offload.swapchains;
+    sdlop_vk_offload.swapchains = sc;
     *pSwapchain = sc->swapchain;
     return VK_SUCCESS;
 }
@@ -529,7 +529,7 @@ static VkResult_ wrap_vkGetSwapchainImagesKHR(VkDevice_ device,
                                                uint32_t *pSwapchainImageCount,
                                                VkImage_ *pSwapchainImages)
 {
-    TrackedSwapchain *sc = find_swapchain(swapchain);
+    TrackedSwapchain *sc = SDLOP_find_swapchain(swapchain);
     if (sc && sc->emulated) {
         if (!pSwapchainImageCount) {
             return VK_SUCCESS;
@@ -542,7 +542,7 @@ static VkResult_ wrap_vkGetSwapchainImagesKHR(VkDevice_ device,
         *pSwapchainImageCount = sc->image_count;
         return VK_SUCCESS;
     }
-    TrackedDevice *td = find_device(device);
+    TrackedDevice *td = SDLOP_find_device(device);
     if (td && td->real_get_swapchain_images) {
         return td->real_get_swapchain_images(device, swapchain, pSwapchainImageCount, pSwapchainImages);
     }
@@ -554,19 +554,19 @@ static void wrap_vkDestroySwapchainKHR(VkDevice_ device,
                                        const void *pAllocator)
 {
     bool emulated = false;
-    TrackedSwapchain **pp = &vk_offload.swapchains;
+    TrackedSwapchain **pp = &sdlop_vk_offload.swapchains;
     while (*pp) {
         TrackedSwapchain *sc = *pp;
         if (sc->swapchain == swapchain) {
             emulated = sc->emulated;
             *pp = sc->next;
-            free_tracked_swapchain(sc);
+            SDLOP_free_tracked_swapchain(sc);
             break;
         }
         pp = &sc->next;
     }
     if (!emulated) {
-        TrackedDevice *td = find_device(device);
+        TrackedDevice *td = SDLOP_find_device(device);
         if (td && td->real_destroy_swapchain) {
             td->real_destroy_swapchain(device, swapchain, pAllocator);
         }
@@ -581,9 +581,9 @@ static VkResult_ wrap_vkAcquireNextImageKHR(VkDevice_ device,
                                             uint32_t *pImageIndex)
 {
     (void)timeout;
-    TrackedSwapchain *sc = find_swapchain(swapchain);
+    TrackedSwapchain *sc = SDLOP_find_swapchain(swapchain);
     if (!sc || !sc->emulated) {
-        TrackedDevice *td = find_device(device);
+        TrackedDevice *td = SDLOP_find_device(device);
         if (td && td->real_acquire_next_image) {
             return td->real_acquire_next_image(device, swapchain, timeout, semaphore, fence, pImageIndex);
         }
@@ -596,7 +596,7 @@ static VkResult_ wrap_vkAcquireNextImageKHR(VkDevice_ device,
     *pImageIndex = sc->acquire_index % sc->image_count;
     sc->acquire_index++;
 
-    VkQueue_ queue = pick_acquire_queue(sc->dev);
+    VkQueue_ queue = SDLOP_pick_acquire_queue(sc->dev);
     if ((semaphore || fence) && queue && sc->dev && sc->dev->p_queue_submit) {
         VkSubmitInfo_ si;
         memset(&si, 0, sizeof(si));
@@ -619,19 +619,19 @@ static VkResult_ wrap_vkQueuePresentKHR(VkQueue_ queue, const VkPresentInfoKHR_ 
 {
     PFN_vkQueuePresentKHR_ p_present = NULL;
     if (pPresentInfo && pPresentInfo->swapchainCount > 0 && pPresentInfo->pSwapchains) {
-        TrackedSwapchain *sc0 = find_swapchain(pPresentInfo->pSwapchains[0]);
+        TrackedSwapchain *sc0 = SDLOP_find_swapchain(pPresentInfo->pSwapchains[0]);
         if (sc0 && sc0->dev) {
             p_present = sc0->dev->real_queue_present;
         }
     }
-    if (!p_present && vk_offload.devices) {
-        p_present = vk_offload.devices->real_queue_present;
+    if (!p_present && sdlop_vk_offload.devices) {
+        p_present = sdlop_vk_offload.devices->real_queue_present;
     }
     bool all_emulated = pPresentInfo && pPresentInfo->swapchainCount > 0 &&
                         pPresentInfo->pSwapchains;
     if (all_emulated) {
         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-            TrackedSwapchain *sc = find_swapchain(pPresentInfo->pSwapchains[i]);
+            TrackedSwapchain *sc = SDLOP_find_swapchain(pPresentInfo->pSwapchains[i]);
             if (!sc || !sc->emulated) {
                 all_emulated = false;
                 break;
@@ -656,10 +656,10 @@ static VkResult_ wrap_vkQueuePresentKHR(VkQueue_ queue, const VkPresentInfoKHR_ 
     VkSemaphore_ chained_sem = 0;
 
     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-        TrackedSwapchain *sc = find_swapchain(pPresentInfo->pSwapchains[i]);
+        TrackedSwapchain *sc = SDLOP_find_swapchain(pPresentInfo->pSwapchains[i]);
         if (sc && sc->window) {
             VkSemaphore_ out_sem = 0;
-            if (readback_swapchain_to_window_fb(sc, pPresentInfo->pImageIndices[i], queue,
+            if (SDLOP_readback_swapchain_to_window_fb(sc, pPresentInfo->pImageIndices[i], queue,
                                                 cur_wait_count, cur_wait_sems, &out_sem)) {
                 chained_sem = out_sem;
                 cur_wait_count = 1;
@@ -689,11 +689,11 @@ static void wrap_vkGetDeviceQueue(VkDevice_ device,
                                   uint32_t queueIndex,
                                   VkQueue_ *pQueue)
 {
-    TrackedDevice *td = find_device(device);
+    TrackedDevice *td = SDLOP_find_device(device);
     if (td && td->real_get_device_queue) {
         td->real_get_device_queue(device, queueFamilyIndex, queueIndex, pQueue);
         if (pQueue && *pQueue) {
-            track_device_queue(td, *pQueue, queueFamilyIndex);
+            SDLOP_track_device_queue(td, *pQueue, queueFamilyIndex);
         }
     }
 }
@@ -702,11 +702,11 @@ static void wrap_vkGetDeviceQueue2(VkDevice_ device,
                                    const VkDeviceQueueInfo2_ *pQueueInfo,
                                    VkQueue_ *pQueue)
 {
-    TrackedDevice *td = find_device(device);
+    TrackedDevice *td = SDLOP_find_device(device);
     if (td && td->real_get_device_queue2) {
         td->real_get_device_queue2(device, pQueueInfo, pQueue);
         if (pQueue && *pQueue && pQueueInfo) {
-            track_device_queue(td, *pQueue, pQueueInfo->queueFamilyIndex);
+            SDLOP_track_device_queue(td, *pQueue, pQueueInfo->queueFamilyIndex);
         }
     }
 }
@@ -724,19 +724,19 @@ static void free_tracked_device_fields(TrackedDevice *td)
 
 static void wrap_vkDestroyDevice(VkDevice_ device, const void *pAllocator)
 {
-    TrackedSwapchain **spp = &vk_offload.swapchains;
+    TrackedSwapchain **spp = &sdlop_vk_offload.swapchains;
     while (*spp) {
         TrackedSwapchain *sc = *spp;
         if (sc->dev && sc->dev->device == device) {
             *spp = sc->next;
-            free_tracked_swapchain(sc);
+            SDLOP_free_tracked_swapchain(sc);
         } else {
             spp = &sc->next;
         }
     }
 
     TrackedDevice *td = NULL;
-    TrackedDevice **dpp = &vk_offload.devices;
+    TrackedDevice **dpp = &sdlop_vk_offload.devices;
     while (*dpp) {
         if ((*dpp)->device == device) {
             td = *dpp;
@@ -761,12 +761,12 @@ static PFN_vkVoid_ wrap_vkGetDeviceProcAddr(VkDevice_ device, const char *pName)
     if (!pName) {
         return NULL;
     }
-    TrackedDevice *td = find_device(device);
+    TrackedDevice *td = SDLOP_find_device(device);
     if (!td || !td->real_gdpa) {
-        VkInstance_ inst = (td && td->instance) ? td->instance : vk_offload.instance;
-        return (vk_offload.real_gipa && inst) ? vk_offload.real_gipa(inst, pName) : NULL;
+        VkInstance_ inst = (td && td->instance) ? td->instance : sdlop_vk_offload.instance;
+        return (sdlop_vk_offload.real_gipa && inst) ? sdlop_vk_offload.real_gipa(inst, pName) : NULL;
     }
-    if (vk_offload.active) {
+    if (sdlop_vk_offload.active) {
         if (strcmp(pName, "vkGetDeviceQueue") == 0 && td->real_get_device_queue) {
             return VK_VOID(wrap_vkGetDeviceQueue);
         }
@@ -799,33 +799,33 @@ static VkResult_ wrap_vkCreateInstance(const void *pCreateInfo,
                                        const void *pAllocator,
                                        VkInstance_ *pInstance)
 {
-    if (!vk_offload.real_gipa) {
+    if (!sdlop_vk_offload.real_gipa) {
         return -1;
     }
     PFN_vkCreateInstance_ p_real =
-        VK_CAST(PFN_vkCreateInstance_, vk_offload.real_gipa(NULL, "vkCreateInstance"));
+        VK_CAST(PFN_vkCreateInstance_, sdlop_vk_offload.real_gipa(NULL, "vkCreateInstance"));
     if (!p_real) {
         return -1;
     }
     VkResult_ res = p_real(pCreateInfo, pAllocator, pInstance);
     if (res == VK_SUCCESS && pInstance && *pInstance) {
-        vk_offload.instance = *pInstance;
+        sdlop_vk_offload.instance = *pInstance;
     }
     return res;
 }
 
 static void wrap_vkDestroyInstance(VkInstance_ instance, const void *pAllocator)
 {
-    if (vk_offload.real_gipa && instance) {
+    if (sdlop_vk_offload.real_gipa && instance) {
         PFN_vkDestroyInstance_ p_real =
-            VK_CAST(PFN_vkDestroyInstance_, vk_offload.real_gipa(instance, "vkDestroyInstance"));
+            VK_CAST(PFN_vkDestroyInstance_, sdlop_vk_offload.real_gipa(instance, "vkDestroyInstance"));
         if (p_real) {
             p_real(instance, pAllocator);
         }
     }
-    untrack_gpus_for_instance(instance);
-    if (vk_offload.instance == instance) {
-        vk_offload.instance = NULL;
+    SDLOP_untrack_gpus_for_instance(instance);
+    if (sdlop_vk_offload.instance == instance) {
+        sdlop_vk_offload.instance = NULL;
     }
 }
 
@@ -834,12 +834,12 @@ static VkResult_ wrap_vkCreateDevice(VkPhysicalDevice_ physicalDevice,
                                      const void *pAllocator,
                                      VkDevice_ *pDevice)
 {
-    VkInstance_ inst = resolve_instance_for_gpu(physicalDevice);
-    if (!vk_offload.real_gipa || !inst) {
+    VkInstance_ inst = SDLOP_resolve_instance_for_gpu(physicalDevice);
+    if (!sdlop_vk_offload.real_gipa || !inst) {
         return -1;
     }
     PFN_vkCreateDevice_ p_real =
-        VK_CAST(PFN_vkCreateDevice_, vk_offload.real_gipa(inst, "vkCreateDevice"));
+        VK_CAST(PFN_vkCreateDevice_, sdlop_vk_offload.real_gipa(inst, "vkCreateDevice"));
     if (!p_real) {
         return -1;
     }
@@ -858,7 +858,7 @@ static VkResult_ wrap_vkCreateDevice(VkPhysicalDevice_ physicalDevice,
 
     PFN_vkGetPhysicalDeviceQueueFamilyProperties_ p_qf_props =
         VK_CAST(PFN_vkGetPhysicalDeviceQueueFamilyProperties_,
-                vk_offload.real_gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
+                sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
     if (p_qf_props) {
         uint32_t qfc = 0;
         p_qf_props(physicalDevice, &qfc, NULL);
@@ -879,7 +879,7 @@ static VkResult_ wrap_vkCreateDevice(VkPhysicalDevice_ physicalDevice,
         }
     }
 
-    td->real_gdpa = VK_CAST(PFN_vkGetDeviceProcAddr_, vk_offload.real_gipa(inst, "vkGetDeviceProcAddr"));
+    td->real_gdpa = VK_CAST(PFN_vkGetDeviceProcAddr_, sdlop_vk_offload.real_gipa(inst, "vkGetDeviceProcAddr"));
     PFN_vkGetDeviceProcAddr_ gdpa = td->real_gdpa;
     if (gdpa) {
         td->real_destroy_device = VK_CAST(PFN_vkDestroyDevice_, gdpa(*pDevice, "vkDestroyDevice"));
@@ -930,7 +930,7 @@ static VkResult_ wrap_vkCreateDevice(VkPhysicalDevice_ physicalDevice,
         uint32_t chosen_flags = 0;
         for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
             uint32_t qf = pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex;
-            bool ok = (qf < td->qf_count) ? is_transfer_capable_flags(td->qf_flags[qf]) : true;
+            bool ok = (qf < td->qf_count) ? SDLOP_is_transfer_capable_flags(td->qf_flags[qf]) : true;
             if (ok && pCreateInfo->pQueueCreateInfos[i].queueCount > 0) {
                 td->transfer_qf = qf;
                 td->has_transfer_qf = true;
@@ -953,25 +953,25 @@ static VkResult_ wrap_vkCreateDevice(VkPhysicalDevice_ physicalDevice,
                 td->real_get_device_queue2(*pDevice, &qi2, &td->transfer_queue);
             }
             if (td->transfer_queue) {
-                track_device_queue(td, td->transfer_queue, td->transfer_qf);
+                SDLOP_track_device_queue(td, td->transfer_queue, td->transfer_qf);
             }
         }
     }
 
-    td->next = vk_offload.devices;
-    vk_offload.devices = td;
+    td->next = sdlop_vk_offload.devices;
+    sdlop_vk_offload.devices = td;
     return res;
 }
 
 static PFN_vkVoid_ wrapped_vkGetInstanceProcAddr(VkInstance_ instance, const char *pName)
 {
-    if (!vk_offload.real_gipa || !pName) {
+    if (!sdlop_vk_offload.real_gipa || !pName) {
         return NULL;
     }
     if (instance) {
-        vk_offload.instance = instance;
+        sdlop_vk_offload.instance = instance;
     }
-    if (vk_offload.active) {
+    if (sdlop_vk_offload.active) {
         if (strcmp(pName, "vkGetInstanceProcAddr") == 0) {
             return VK_VOID(wrapped_vkGetInstanceProcAddr);
         }
@@ -982,7 +982,7 @@ static PFN_vkVoid_ wrapped_vkGetInstanceProcAddr(VkInstance_ instance, const cha
             if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0 ||
                 strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0 ||
                 strcmp(pName, "vkEnumerateInstanceVersion") == 0) {
-                return vk_offload.real_gipa(NULL, pName);
+                return sdlop_vk_offload.real_gipa(NULL, pName);
             }
             return NULL;
         }
@@ -1035,12 +1035,12 @@ static PFN_vkVoid_ wrapped_vkGetInstanceProcAddr(VkInstance_ instance, const cha
             return VK_VOID(wrap_vkQueuePresentKHR);
         }
     }
-    return vk_offload.real_gipa(instance, pName);
+    return sdlop_vk_offload.real_gipa(instance, pName);
 }
 
 SDL_FunctionPointer SDLOP_VulkanOffload_WrapGetInstanceProcAddr(SDL_FunctionPointer real_gipa)
 {
-    vk_offload.real_gipa = VK_CAST(PFN_vkGetInstanceProcAddr_, real_gipa);
+    sdlop_vk_offload.real_gipa = VK_CAST(PFN_vkGetInstanceProcAddr_, real_gipa);
     if (!real_gipa) {
         return NULL;
     }
@@ -1049,31 +1049,31 @@ SDL_FunctionPointer SDLOP_VulkanOffload_WrapGetInstanceProcAddr(SDL_FunctionPoin
 
 void SDLOP_VulkanOffload_Shutdown(void)
 {
-    while (vk_offload.swapchains) {
-        TrackedSwapchain *sc = vk_offload.swapchains;
-        vk_offload.swapchains = sc->next;
-        free_tracked_swapchain(sc);
+    while (sdlop_vk_offload.swapchains) {
+        TrackedSwapchain *sc = sdlop_vk_offload.swapchains;
+        sdlop_vk_offload.swapchains = sc->next;
+        SDLOP_free_tracked_swapchain(sc);
     }
-    while (vk_offload.devices) {
-        TrackedDevice *td = vk_offload.devices;
-        vk_offload.devices = td->next;
+    while (sdlop_vk_offload.devices) {
+        TrackedDevice *td = sdlop_vk_offload.devices;
+        sdlop_vk_offload.devices = td->next;
         free_tracked_device_fields(td);
         free(td);
     }
-    while (vk_offload.gpus) {
-        TrackedPhysicalDevice *g = vk_offload.gpus;
-        vk_offload.gpus = g->next;
+    while (sdlop_vk_offload.gpus) {
+        TrackedPhysicalDevice *g = sdlop_vk_offload.gpus;
+        sdlop_vk_offload.gpus = g->next;
         free(g);
     }
-    while (vk_offload.surfaces) {
-        TrackedSurface *ts = vk_offload.surfaces;
-        vk_offload.surfaces = ts->next;
+    while (sdlop_vk_offload.surfaces) {
+        TrackedSurface *ts = sdlop_vk_offload.surfaces;
+        sdlop_vk_offload.surfaces = ts->next;
         free(ts);
     }
-    vk_offload.instance = NULL;
-    vk_offload.active = false;
-    vk_offload.probed = false;
-    vk_offload.cached_policy = SDLOP_VK_OFFLOAD_AUTO;
-    vk_offload.cached_video = NULL;
-    vk_offload.cached_decision = false;
+    sdlop_vk_offload.instance = NULL;
+    sdlop_vk_offload.active = false;
+    sdlop_vk_offload.probed = false;
+    sdlop_vk_offload.cached_policy = SDLOP_VK_OFFLOAD_AUTO;
+    sdlop_vk_offload.cached_video = NULL;
+    sdlop_vk_offload.cached_decision = false;
 }

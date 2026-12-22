@@ -96,7 +96,7 @@ static void fbdev_store(const FBDEV_PixelLayout *l, Uint8 *p, Uint32 packed)
 static SDL_Rect fbdev_clip(SDL_Rect rect)
 {
     /* coordinates are window/shadow space; the scanout starts at the pan */
-    const SDL_Rect bounds = { 0, 0, fbdev.scanout.w, fbdev.scanout.h };
+    const SDL_Rect bounds = { 0, 0, sdlop_fbdev.scanout.w, sdlop_fbdev.scanout.h };
     SDL_Rect out = { 0, 0, 0, 0 };
 
     if (!SDL_GetRectIntersection(&rect, &bounds, &out)) {
@@ -107,7 +107,7 @@ static SDL_Rect fbdev_clip(SDL_Rect rect)
 
  bool fbdev_frame_ready(void)
 {
-    return fbdev_scanout_ready() && fbdev.frame != NULL;
+    return fbdev_scanout_ready() && sdlop_fbdev.frame != NULL;
 }
 
 /* Track the smallest rectangle that has to be copied to the card. Keeping
@@ -119,32 +119,32 @@ static void fbdev_dirty_add(SDL_Rect rect)
     if (rect.w <= 0 || rect.h <= 0) {
         return;
     }
-    if (!fbdev.dirty_live) {
-        fbdev.dirty = rect;
-        fbdev.dirty_live = true;
+    if (!sdlop_fbdev.dirty_live) {
+        sdlop_fbdev.dirty = rect;
+        sdlop_fbdev.dirty_live = true;
         return;
     }
-    const int left = SDL_min(fbdev.dirty.x, rect.x);
-    const int top = SDL_min(fbdev.dirty.y, rect.y);
-    const int right = SDL_max(fbdev.dirty.x + fbdev.dirty.w, rect.x + rect.w);
-    const int bottom = SDL_max(fbdev.dirty.y + fbdev.dirty.h, rect.y + rect.h);
-    fbdev.dirty = (SDL_Rect){ left, top, right - left, bottom - top };
+    const int left = SDL_min(sdlop_fbdev.dirty.x, rect.x);
+    const int top = SDL_min(sdlop_fbdev.dirty.y, rect.y);
+    const int right = SDL_max(sdlop_fbdev.dirty.x + sdlop_fbdev.dirty.w, rect.x + rect.w);
+    const int bottom = SDL_max(sdlop_fbdev.dirty.y + sdlop_fbdev.dirty.h, rect.y + rect.h);
+    sdlop_fbdev.dirty = (SDL_Rect){ left, top, right - left, bottom - top };
 }
 
 /* Wait for vertical blank before touching the card. Not every fbdev driver
  * implements FBIO_WAITFORVSYNC, and a failure must never stop presentation. */
 static void fbdev_wait_vsync(void)
 {
-    if (fbdev.fd < 0 || !fbdev_console_visible()) {
+    if (sdlop_fbdev.fd < 0 || !fbdev_console_visible()) {
         return;
     }
-    if (fbdev.vsync_tried && !fbdev.vsync_supported) {
+    if (sdlop_fbdev.vsync_tried && !sdlop_fbdev.vsync_supported) {
         return;
     }
     int crt = 0;
-    fbdev.vsync_tried = true;
-    if (ioctl(fbdev.fd, FBIO_WAITFORVSYNC, &crt) == 0) {
-        fbdev.vsync_supported = true;
+    sdlop_fbdev.vsync_tried = true;
+    if (ioctl(sdlop_fbdev.fd, FBIO_WAITFORVSYNC, &crt) == 0) {
+        sdlop_fbdev.vsync_supported = true;
     }
 }
 
@@ -161,24 +161,24 @@ static void fbdev_present(SDL_Rect rect)
 
     fbdev_wait_vsync();
 
-    const FBDEV_PixelLayout *l = &fbdev.layout;
-    const size_t pitch = fbdev.scanout.pitch;
+    const FBDEV_PixelLayout *l = &sdlop_fbdev.layout;
+    const size_t pitch = sdlop_fbdev.scanout.pitch;
     const size_t row_bytes = (size_t)rect.w * (size_t)l->bytes;
     for (int y = 0; y < rect.h; y++) {
-        const size_t offset = (size_t)(fbdev.pan_y + rect.y + y) * pitch +
-                              (size_t)(fbdev.pan_x + rect.x) * (size_t)l->bytes;
-        memcpy(fbdev.scanout.pixels + offset, fbdev.frame + offset, row_bytes);
+        const size_t offset = (size_t)(sdlop_fbdev.pan_y + rect.y + y) * pitch +
+                              (size_t)(sdlop_fbdev.pan_x + rect.x) * (size_t)l->bytes;
+        memcpy(sdlop_fbdev.scanout.pixels + offset, sdlop_fbdev.frame + offset, row_bytes);
     }
 }
 
  void fbdev_present_dirty(void)
 {
-    if (!fbdev.dirty_live) {
+    if (!sdlop_fbdev.dirty_live) {
         return;
     }
-    fbdev_present(fbdev.dirty);
-    fbdev.dirty = (SDL_Rect){ 0, 0, 0, 0 };
-    fbdev.dirty_live = false;
+    fbdev_present(sdlop_fbdev.dirty);
+    sdlop_fbdev.dirty = (SDL_Rect){ 0, 0, 0, 0 };
+    sdlop_fbdev.dirty_live = false;
 }
 
 /* Copy a rectangle of the window surface into the composited frame. */
@@ -192,15 +192,15 @@ static void fbdev_blit(SDL_Surface *surface, SDL_Rect rect)
         return;
     }
 
-    const FBDEV_PixelLayout *l = &fbdev.layout;
+    const FBDEV_PixelLayout *l = &sdlop_fbdev.layout;
     const size_t src_pitch = (size_t)surface->pitch;
-    const size_t dst_pitch = fbdev.scanout.pitch;
+    const size_t dst_pitch = sdlop_fbdev.scanout.pitch;
 
     for (int y = 0; y < rect.h; y++) {
         const Uint8 *src_row = (const Uint8 *)surface->pixels +
                                (size_t)(rect.y + y) * src_pitch + (size_t)rect.x * 4u;
-        Uint8 *dst_row = fbdev.frame + (size_t)(fbdev.pan_y + rect.y + y) * dst_pitch +
-                         (size_t)(fbdev.pan_x + rect.x) * (size_t)l->bytes;
+        Uint8 *dst_row = sdlop_fbdev.frame + (size_t)(sdlop_fbdev.pan_y + rect.y + y) * dst_pitch +
+                         (size_t)(sdlop_fbdev.pan_x + rect.x) * (size_t)l->bytes;
         if (l->native) {
             memcpy(dst_row, src_row, (size_t)rect.w * 4u);
             continue;
@@ -220,11 +220,11 @@ static void fbdev_fill(SDL_Rect rect, Uint32 xrgb)
     if (rect.w <= 0 || rect.h <= 0 || !fbdev_frame_ready()) {
         return;
     }
-    const FBDEV_PixelLayout *l = &fbdev.layout;
+    const FBDEV_PixelLayout *l = &sdlop_fbdev.layout;
     const Uint32 packed = fbdev_pack(l, xrgb);
     for (int y = 0; y < rect.h; y++) {
-        Uint8 *row = fbdev.frame + (size_t)(fbdev.pan_y + rect.y + y) * fbdev.scanout.pitch +
-                     (size_t)(fbdev.pan_x + rect.x) * (size_t)l->bytes;
+        Uint8 *row = sdlop_fbdev.frame + (size_t)(sdlop_fbdev.pan_y + rect.y + y) * sdlop_fbdev.scanout.pitch +
+                     (size_t)(sdlop_fbdev.pan_x + rect.x) * (size_t)l->bytes;
         for (int x = 0; x < rect.w; x++) {
             fbdev_store(l, row + (size_t)x * (size_t)l->bytes, packed);
         }
@@ -238,18 +238,18 @@ static void fbdev_fill(SDL_Rect rect, Uint32 xrgb)
         return NULL;
     }
     for (int i = 0; i < FBDEV_MAX_WINDOWS; i++) {
-        if (fbdev.windows[i].window == window) {
-            return &fbdev.windows[i];
+        if (sdlop_fbdev.windows[i].window == window) {
+            return &sdlop_fbdev.windows[i];
         }
     }
     if (!create) {
         return NULL;
     }
     for (int i = 0; i < FBDEV_MAX_WINDOWS; i++) {
-        if (!fbdev.windows[i].window) {
-            fbdev.windows[i].window = window;
-            fbdev.windows[i].visible = false;
-            return &fbdev.windows[i];
+        if (!sdlop_fbdev.windows[i].window) {
+            sdlop_fbdev.windows[i].window = window;
+            sdlop_fbdev.windows[i].visible = false;
+            return &sdlop_fbdev.windows[i];
         }
     }
     return NULL;
@@ -268,8 +268,8 @@ static void fbdev_fill(SDL_Rect rect, Uint32 xrgb)
         }
     }
     for (int i = 0; i < FBDEV_MAX_WINDOWS; i++) {
-        SDL_Window *w = fbdev.windows[i].window;
-        if (w && fbdev.windows[i].visible && w->surface) {
+        SDL_Window *w = sdlop_fbdev.windows[i].window;
+        if (w && sdlop_fbdev.windows[i].visible && w->surface) {
             return w;
         }
     }
@@ -283,7 +283,7 @@ static void fbdev_fill(SDL_Rect rect, Uint32 xrgb)
         return;
     }
     if (!window || !window->surface) {
-        fbdev_fill((SDL_Rect){ 0, 0, fbdev.scanout.w, fbdev.scanout.h }, 0x000000);
+        fbdev_fill((SDL_Rect){ 0, 0, sdlop_fbdev.scanout.w, sdlop_fbdev.scanout.h }, 0x000000);
         return;
     }
     if (rects && numrects > 0) {
@@ -292,7 +292,7 @@ static void fbdev_fill(SDL_Rect rect, Uint32 xrgb)
         }
         return;
     }
-    fbdev_blit(window->surface, (SDL_Rect){ 0, 0, fbdev.scanout.w, fbdev.scanout.h });
+    fbdev_blit(window->surface, (SDL_Rect){ 0, 0, sdlop_fbdev.scanout.w, sdlop_fbdev.scanout.h });
 }
 
 /* ---- software cursor ---- */
@@ -301,30 +301,30 @@ bool fbdev_console_visible(void)
 {
     /* An explicit no-takeover request permits direct framebuffer writes.
        Refusing an already-owned VT is different: keep frames in RAM. */
-    return !fbdev.vt.refused && (fbdev.vt.fd < 0 || fbdev.vt.active);
+    return !sdlop_fbdev.vt.refused && (sdlop_fbdev.vt.fd < 0 || sdlop_fbdev.vt.active);
 }
 
  void fbdev_cursor_erase(void)
 {
-    if (SDL_RectEmpty(&fbdev.cursor_rect)) {
+    if (SDL_RectEmpty(&sdlop_fbdev.cursor_rect)) {
         return;
     }
     /* restore the covered pixels from the window surface: the scanout is a
        pure function of that surface, so nothing may go stale */
-    fbdev_repaint(fbdev_onscreen_window(), &fbdev.cursor_rect, 1);
-    fbdev.cursor_rect = (SDL_Rect){ 0, 0, 0, 0 };
+    fbdev_repaint(fbdev_onscreen_window(), &sdlop_fbdev.cursor_rect, 1);
+    sdlop_fbdev.cursor_rect = (SDL_Rect){ 0, 0, 0, 0 };
 }
 
  void fbdev_cursor_release_image(void)
 {
-    SDL_free(fbdev.cursor_image_owned);
-    fbdev.cursor_image_owned = NULL;
-    fbdev.cursor_image = NULL;
-    fbdev.cursor_image_ready = false;
-    fbdev.cursor_w = 0;
-    fbdev.cursor_h = 0;
-    fbdev.cursor_hot_x = 0;
-    fbdev.cursor_hot_y = 0;
+    SDL_free(sdlop_fbdev.cursor_image_owned);
+    sdlop_fbdev.cursor_image_owned = NULL;
+    sdlop_fbdev.cursor_image = NULL;
+    sdlop_fbdev.cursor_image_ready = false;
+    sdlop_fbdev.cursor_w = 0;
+    sdlop_fbdev.cursor_h = 0;
+    sdlop_fbdev.cursor_hot_x = 0;
+    sdlop_fbdev.cursor_hot_y = 0;
 }
 
 /* Resolve the pointer to the same premultiplied ARGB8888 bitmap KMSDRM uses.
@@ -345,55 +345,55 @@ bool fbdev_console_visible(void)
                                               &bm, &owned)) {
             return;
         }
-        fbdev.cursor_image_owned = owned;
-        fbdev.cursor_image = bm.pixels;
-        fbdev.cursor_w = bm.w;
-        fbdev.cursor_h = bm.h;
-        fbdev.cursor_hot_x = bm.hot_x;
-        fbdev.cursor_hot_y = bm.hot_y;
-        fbdev.cursor_image_ready = true;
+        sdlop_fbdev.cursor_image_owned = owned;
+        sdlop_fbdev.cursor_image = bm.pixels;
+        sdlop_fbdev.cursor_w = bm.w;
+        sdlop_fbdev.cursor_h = bm.h;
+        sdlop_fbdev.cursor_hot_x = bm.hot_x;
+        sdlop_fbdev.cursor_hot_y = bm.hot_y;
+        sdlop_fbdev.cursor_image_ready = true;
         return;
     }
 
     const struct sdlop_cursor_bitmap *bm =
-        sdlop_system_cursor_bitmap_fit(cursor->system_id, fbdev.scanout.w, fbdev.scanout.h);
+        sdlop_system_cursor_bitmap_fit(cursor->system_id, sdlop_fbdev.scanout.w, sdlop_fbdev.scanout.h);
     if (!bm) {
         return;
     }
-    fbdev.cursor_image = bm->pixels;
-    fbdev.cursor_w = bm->w;
-    fbdev.cursor_h = bm->h;
-    fbdev.cursor_hot_x = bm->hot_x;
-    fbdev.cursor_hot_y = bm->hot_y;
-    fbdev.cursor_image_ready = true;
+    sdlop_fbdev.cursor_image = bm->pixels;
+    sdlop_fbdev.cursor_w = bm->w;
+    sdlop_fbdev.cursor_h = bm->h;
+    sdlop_fbdev.cursor_hot_x = bm->hot_x;
+    sdlop_fbdev.cursor_hot_y = bm->hot_y;
+    sdlop_fbdev.cursor_image_ready = true;
 }
 
  void fbdev_cursor_draw(void)
 {
     /* NULL means "hidden" to ShowCursor: that is the only signal we act on,
        and SDL_CursorVisible() is the core's own flag */
-    if (!fbdev.cursor_enabled || !fbdev.shadow_live || !fbdev_frame_ready() ||
+    if (!sdlop_fbdev.cursor_enabled || !sdlop_fbdev.shadow_live || !fbdev_frame_ready() ||
         !fbdev_console_visible()) {
         return;
     }
-    if (!fbdev.cursor && !SDLOP_CursorVisible()) {
+    if (!sdlop_fbdev.cursor && !SDLOP_CursorVisible()) {
         return; /* SDL_HideCursor() with no cursor object installed */
     }
 
     int w, h, hot_x, hot_y;
     const uint32_t *pixels;
-    if (fbdev.cursor_image_ready && fbdev.cursor_image) {
-        w = fbdev.cursor_w;
-        h = fbdev.cursor_h;
-        hot_x = fbdev.cursor_hot_x;
-        hot_y = fbdev.cursor_hot_y;
-        pixels = fbdev.cursor_image;
+    if (sdlop_fbdev.cursor_image_ready && sdlop_fbdev.cursor_image) {
+        w = sdlop_fbdev.cursor_w;
+        h = sdlop_fbdev.cursor_h;
+        hot_x = sdlop_fbdev.cursor_hot_x;
+        hot_y = sdlop_fbdev.cursor_hot_y;
+        pixels = sdlop_fbdev.cursor_image;
     } else {
         /* No cursor object yet, but the core still reports a visible pointer:
            use the same default bitmap as KMSDRM. */
         const struct sdlop_cursor_bitmap *bm =
             sdlop_system_cursor_bitmap_fit(SDL_SYSTEM_CURSOR_DEFAULT,
-                                           fbdev.scanout.w, fbdev.scanout.h);
+                                           sdlop_fbdev.scanout.w, sdlop_fbdev.scanout.h);
         if (!bm) {
             return;
         }
@@ -403,18 +403,18 @@ bool fbdev_console_visible(void)
         hot_y = bm->hot_y;
         pixels = bm->pixels;
     }
-    if (w <= 0 || h <= 0 || w > fbdev.scanout.w || h > fbdev.scanout.h) {
+    if (w <= 0 || h <= 0 || w > sdlop_fbdev.scanout.w || h > sdlop_fbdev.scanout.h) {
         return;
     }
 
-    const int x = SDL_clamp((int)sdlop.mouse_x - hot_x, 0, fbdev.scanout.w - w);
-    const int y = SDL_clamp((int)sdlop.mouse_y - hot_y, 0, fbdev.scanout.h - h);
-    const FBDEV_PixelLayout *l = &fbdev.layout;
+    const int x = SDL_clamp((int)sdlop.mouse_x - hot_x, 0, sdlop_fbdev.scanout.w - w);
+    const int y = SDL_clamp((int)sdlop.mouse_y - hot_y, 0, sdlop_fbdev.scanout.h - h);
+    const FBDEV_PixelLayout *l = &sdlop_fbdev.layout;
 
     for (int row = 0; row < h; row++) {
         const uint32_t *src = pixels + (size_t)row * (size_t)w;
-        Uint8 *dst = fbdev.frame + (size_t)(fbdev.pan_y + y + row) * fbdev.scanout.pitch +
-                     (size_t)(fbdev.pan_x + x) * (size_t)l->bytes;
+        Uint8 *dst = sdlop_fbdev.frame + (size_t)(sdlop_fbdev.pan_y + y + row) * sdlop_fbdev.scanout.pitch +
+                     (size_t)(sdlop_fbdev.pan_x + x) * (size_t)l->bytes;
         for (int col = 0; col < w; col++) {
             const uint32_t s = src[col];
             const Uint32 a = (s >> 24) & 0xFFu;
@@ -434,49 +434,49 @@ bool fbdev_console_visible(void)
             fbdev_store(l, out, fbdev_pack(l, value));
         }
     }
-    fbdev.cursor_rect = (SDL_Rect){ x, y, w, h };
-    fbdev.cursor_drawn_x = sdlop.mouse_x;
-    fbdev.cursor_drawn_y = sdlop.mouse_y;
-    fbdev_dirty_add(fbdev.cursor_rect);
+    sdlop_fbdev.cursor_rect = (SDL_Rect){ x, y, w, h };
+    sdlop_fbdev.cursor_drawn_x = sdlop.mouse_x;
+    sdlop_fbdev.cursor_drawn_y = sdlop.mouse_y;
+    fbdev_dirty_add(sdlop_fbdev.cursor_rect);
 }
 
 /* Write the scanout as binary PPM (P6). Image IO is not linked into SDLop, so
    the encoder lives here; the dump path is a test affordance. */
  void fbdev_dump_frame(void)
 {
-    if (!fbdev.dump || !fbdev.dump_path[0] || !fbdev_scanout_ready()) {
+    if (!sdlop_fbdev.dump || !sdlop_fbdev.dump_path[0] || !fbdev_scanout_ready()) {
         return;
     }
-    FILE *f = fopen(fbdev.dump_path, "wb");
+    FILE *f = fopen(sdlop_fbdev.dump_path, "wb");
     if (!f) {
-        fbdev_log("cannot write %s: %s", fbdev.dump_path, strerror(errno));
+        fbdev_log("cannot write %s: %s", sdlop_fbdev.dump_path, strerror(errno));
         return;
     }
-    fprintf(f, "P6\n%d %d\n255\n", fbdev.scanout.w, fbdev.scanout.h);
-    for (int y = 0; y < fbdev.scanout.h; y++) {
-        const Uint8 *row = fbdev.scanout.pixels +
-                           (size_t)(fbdev.pan_y + y) * fbdev.scanout.pitch +
-                           (size_t)fbdev.pan_x * fbdev.layout.bytes;
-        for (int x = 0; x < fbdev.scanout.w; x++) {
-            const Uint32 xrgb = fbdev_unpack(&fbdev.layout,
-                                             fbdev_load(&fbdev.layout, row + (size_t)x * (size_t)fbdev.layout.bytes));
+    fprintf(f, "P6\n%d %d\n255\n", sdlop_fbdev.scanout.w, sdlop_fbdev.scanout.h);
+    for (int y = 0; y < sdlop_fbdev.scanout.h; y++) {
+        const Uint8 *row = sdlop_fbdev.scanout.pixels +
+                           (size_t)(sdlop_fbdev.pan_y + y) * sdlop_fbdev.scanout.pitch +
+                           (size_t)sdlop_fbdev.pan_x * sdlop_fbdev.layout.bytes;
+        for (int x = 0; x < sdlop_fbdev.scanout.w; x++) {
+            const Uint32 xrgb = fbdev_unpack(&sdlop_fbdev.layout,
+                                             fbdev_load(&sdlop_fbdev.layout, row + (size_t)x * (size_t)sdlop_fbdev.layout.bytes));
             const Uint8 rgb[3] = { (Uint8)((xrgb >> 16) & 0xFF), (Uint8)((xrgb >> 8) & 0xFF), (Uint8)(xrgb & 0xFF) };
             if (fwrite(rgb, 1, sizeof(rgb), f) != sizeof(rgb)) {
-                fbdev_log("short write to %s", fbdev.dump_path);
+                fbdev_log("short write to %s", sdlop_fbdev.dump_path);
                 fclose(f);
                 return;
             }
         }
     }
     fclose(f);
-    fbdev.dump_frames++;
+    sdlop_fbdev.dump_frames++;
 }
 
 /* Repaint everything from the window surface, cursor on top. Used on show,
    after a VT switch back, and once at init. */
  void fbdev_refresh(void)
 {
-    if (!fbdev.shadow_live) {
+    if (!sdlop_fbdev.shadow_live) {
         return; /* nothing drawn yet: do not put black over the console */
     }
     fbdev_cursor_erase();

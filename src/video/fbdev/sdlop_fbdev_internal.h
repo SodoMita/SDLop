@@ -134,7 +134,7 @@ typedef struct FBDEV_DeviceData
     FBDEV_WindowRecord windows[FBDEV_MAX_WINDOWS];
 } FBDEV_DeviceData;
 
-extern FBDEV_DeviceData fbdev;
+extern FBDEV_DeviceData sdlop_fbdev;
 
 /* set by the signal handlers when no signalfd could be created */
 extern volatile sig_atomic_t fbdev_vt_rel_pending;

@@ -378,7 +378,7 @@ bool SDL_OpenURL(const char *url)
                 dup2(devnull, STDIN_FILENO);
                 close(devnull);
             }
-            char **env = child_environment(NULL);
+            char **env = SDLOP_child_environment(NULL);
             const char *argv[] = { opener, url, NULL };
             if (env) {
                 environ = env;

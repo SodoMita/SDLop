@@ -157,9 +157,9 @@ static wchar_t *fs_utf8_dir_to_wide(const char *path)
 }
 #endif
 
-SDLOP_STATIC_MUTEX(fs_lock);
- char *cached_base_path;
-char *cached_user_folders[SDL_FOLDER_COUNT];
+SDLOP_STATIC_MUTEX(SDLOP_fs_lock);
+ char *SDLOP_cached_base_path;
+char *SDLOP_cached_user_folders[SDL_FOLDER_COUNT];
 
 /* ------------------------------------------------------------------ */
 /* Base / pref path                                                    */
@@ -402,22 +402,22 @@ char *SDLOP_ReadExePath(void)
 
 const char *SDL_GetBasePath(void)
 {
-    SDLOP_MUTEX_LOCK(SDLOP_SM(&fs_lock));
-    if (!cached_base_path) {
+    SDLOP_MUTEX_LOCK(SDLOP_SM(&SDLOP_fs_lock));
+    if (!SDLOP_cached_base_path) {
         char *path = SDLOP_ReadExePath();
         if (path) {
             char *slash = strrchr(path, '/');
             if (slash) {
                 slash[1] = '\0'; /* keep the trailing '/', as stock SDL */
-                cached_base_path = path;
+                SDLOP_cached_base_path = path;
             } else {
                 SDL_free(path);
                 SDL_SetError("Executable path is not absolute");
             }
         }
     }
-    const char *result = cached_base_path;
-    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&fs_lock));
+    const char *result = SDLOP_cached_base_path;
+    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_fs_lock));
     return result;
 }
 

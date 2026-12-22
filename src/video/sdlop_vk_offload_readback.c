@@ -14,12 +14,12 @@
 
 static int find_host_mem_type(TrackedDevice *dev, uint32_t type_bits, bool *is_coherent_out)
 {
-    VkInstance_ inst = dev->instance ? dev->instance : resolve_instance_for_gpu(dev->gpu);
-    if (!vk_offload.real_gipa || !dev->gpu || !inst) {
+    VkInstance_ inst = dev->instance ? dev->instance : SDLOP_resolve_instance_for_gpu(dev->gpu);
+    if (!sdlop_vk_offload.real_gipa || !dev->gpu || !inst) {
         return -1;
     }
     PFN_vkGetPhysicalDeviceMemoryProperties_ p_memprops =
-        VK_CAST(PFN_vkGetPhysicalDeviceMemoryProperties_, vk_offload.real_gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
+        VK_CAST(PFN_vkGetPhysicalDeviceMemoryProperties_, sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
     if (!p_memprops) {
         return -1;
     }
@@ -50,14 +50,14 @@ static int find_host_mem_type(TrackedDevice *dev, uint32_t type_bits, bool *is_c
     return -1;
 }
 
-int find_device_mem_type(TrackedDevice *dev, uint32_t type_bits)
+int SDLOP_find_device_mem_type(TrackedDevice *dev, uint32_t type_bits)
 {
-    VkInstance_ inst = dev->instance ? dev->instance : resolve_instance_for_gpu(dev->gpu);
-    if (!vk_offload.real_gipa || !dev->gpu || !inst) {
+    VkInstance_ inst = dev->instance ? dev->instance : SDLOP_resolve_instance_for_gpu(dev->gpu);
+    if (!sdlop_vk_offload.real_gipa || !dev->gpu || !inst) {
         return -1;
     }
     PFN_vkGetPhysicalDeviceMemoryProperties_ p_memprops =
-        VK_CAST(PFN_vkGetPhysicalDeviceMemoryProperties_, vk_offload.real_gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
+        VK_CAST(PFN_vkGetPhysicalDeviceMemoryProperties_, sdlop_vk_offload.real_gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
     if (!p_memprops) {
         return -1;
     }
@@ -172,7 +172,7 @@ static bool ensure_swapchain_staging(TrackedSwapchain *sc,
         bool is_coherent = true;
         int mtype = find_host_mem_type(d, req.memoryTypeBits, &is_coherent);
         if (mtype < 0) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
@@ -185,18 +185,18 @@ static bool ensure_swapchain_staging(TrackedSwapchain *sc,
         mai.memoryTypeIndex = (uint32_t)mtype;
 
         if (d->p_alloc_mem(d->device, &mai, NULL, &sc->staging_mem) != VK_SUCCESS || !sc->staging_mem) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
         if (d->p_bind_buf_mem(d->device, sc->staging_buf, sc->staging_mem, 0) != VK_SUCCESS) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
         if (d->p_map_mem(d->device, sc->staging_mem, 0, bytes, 0, &sc->staging_mapped) != VK_SUCCESS ||
             !sc->staging_mapped) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
@@ -205,7 +205,7 @@ static bool ensure_swapchain_staging(TrackedSwapchain *sc,
         memset(&fci, 0, sizeof(fci));
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         if (d->p_create_fence(d->device, &fci, NULL, &sc->fence) != VK_SUCCESS || !sc->fence) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
@@ -214,14 +214,14 @@ static bool ensure_swapchain_staging(TrackedSwapchain *sc,
         sc->staging_init = true;
     }
 
-    if (!ensure_readback_sems(sc)) {
-        destroy_swapchain_staging(sc);
+    if (!SDLOP_ensure_readback_sems(sc)) {
+        SDLOP_destroy_swapchain_staging(sc);
         sc->staging_failed = true;
         return false;
     }
 
     if (!ensure_cmd_pool_and_bufs(d, readback_qf, &sc->cmd_pool, &sc->cmd_pool_qf, 1, &sc->cmd_buf)) {
-        destroy_swapchain_staging(sc);
+        SDLOP_destroy_swapchain_staging(sc);
         sc->staging_failed = true;
         return false;
     }
@@ -229,7 +229,7 @@ static bool ensure_swapchain_staging(TrackedSwapchain *sc,
     if (need_qfot) {
         VkCommandBuffer_ pres_bufs[2] = { sc->pres_rel_cb, sc->pres_acq_cb };
         if (!ensure_cmd_pool_and_bufs(d, present_qf, &sc->pres_cmd_pool, &sc->pres_cmd_pool_qf, 2, pres_bufs)) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
@@ -241,13 +241,13 @@ static bool ensure_swapchain_staging(TrackedSwapchain *sc,
         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         if (!sc->qfot_rel_sem &&
             (d->p_create_sem(d->device, &sci, NULL, &sc->qfot_rel_sem) != VK_SUCCESS || !sc->qfot_rel_sem)) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
         if (!sc->qfot_acq_sem &&
             (d->p_create_sem(d->device, &sci, NULL, &sc->qfot_acq_sem) != VK_SUCCESS || !sc->qfot_acq_sem)) {
-            destroy_swapchain_staging(sc);
+            SDLOP_destroy_swapchain_staging(sc);
             sc->staging_failed = true;
             return false;
         }
@@ -286,7 +286,7 @@ static void copy_vk_pixels_to_xrgb8888(const uint8_t *src,
     }
 }
 
-VkQueue_ pick_acquire_queue(TrackedDevice *d)
+VkQueue_ SDLOP_pick_acquire_queue(TrackedDevice *d)
 {
     if (!d) {
         return NULL;
@@ -296,14 +296,14 @@ VkQueue_ pick_acquire_queue(TrackedDevice *d)
     }
     for (TrackedQueue *q = d->queues; q; q = q->next) {
         if (q->family < d->qf_count &&
-            is_transfer_capable_flags(d->qf_flags[q->family])) {
+            SDLOP_is_transfer_capable_flags(d->qf_flags[q->family])) {
             return q->queue;
         }
     }
     if (d->real_get_device_queue && d->qf_count > 0) {
         uint32_t qf = d->has_transfer_qf ? d->transfer_qf : 0;
         for (uint32_t i = 0; i < d->qf_count; i++) {
-            if (is_transfer_capable_flags(d->qf_flags[i])) {
+            if (SDLOP_is_transfer_capable_flags(d->qf_flags[i])) {
                 qf = i;
                 break;
             }
@@ -311,7 +311,7 @@ VkQueue_ pick_acquire_queue(TrackedDevice *d)
         VkQueue_ q = NULL;
         d->real_get_device_queue(d->device, qf, 0, &q);
         if (q) {
-            track_device_queue(d, q, qf);
+            SDLOP_track_device_queue(d, q, qf);
         }
         return q;
     }
@@ -323,10 +323,10 @@ static bool choose_readback_queue(TrackedDevice *d, TrackedSwapchain *sc, VkQueu
                                   VkQueue_ *readback_queue_out, bool *need_qfot_out)
 {
     uint32_t present_qf = 0;
-    bool know_present_qf = find_device_queue_family(d, present_queue, &present_qf);
+    bool know_present_qf = SDLOP_find_device_queue_family(d, present_queue, &present_qf);
     if (know_present_qf) {
         bool present_can_transfer = (present_qf < d->qf_count)
-            ? is_transfer_capable_flags(d->qf_flags[present_qf])
+            ? SDLOP_is_transfer_capable_flags(d->qf_flags[present_qf])
             : true;
         if (present_can_transfer) {
             *present_qf_out = present_qf;
@@ -352,7 +352,7 @@ static bool choose_readback_queue(TrackedDevice *d, TrackedSwapchain *sc, VkQueu
     return false;
 }
 
-bool readback_swapchain_to_window_fb(TrackedSwapchain *sc, uint32_t image_index,
+bool SDLOP_readback_swapchain_to_window_fb(TrackedSwapchain *sc, uint32_t image_index,
                                             VkQueue_ present_queue,
                                             uint32_t in_wait_count,
                                             const VkSemaphore_ *in_wait_sems,

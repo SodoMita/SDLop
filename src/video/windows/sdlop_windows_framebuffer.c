@@ -54,7 +54,7 @@ static bool create_dib(SDLop_Win32WindowData *data, int w, int h)
         return SDL_SetError("Window has no HWND");
     }
     SDLOP_MUTEX_LOCK(&data->surfacelock);
-    destroy_dib(data);
+    win32_destroy_dib(data);
     if (!create_dib(data, window->w, window->h)) {
         SDLOP_MUTEX_UNLOCK(&data->surfacelock);
         return false;
@@ -63,7 +63,7 @@ static bool create_dib(SDLop_Win32WindowData *data, int w, int h)
     SDL_Surface *s = SDL_CreateSurfaceFrom(window->w, window->h, SDL_PIXELFORMAT_XRGB8888,
                                            data->pixels, window->w * 4);
     if (!s) {
-        destroy_dib(data);
+        win32_destroy_dib(data);
         SDLOP_MUTEX_UNLOCK(&data->surfacelock);
         return false;
     }
@@ -146,7 +146,7 @@ static bool create_dib(SDLop_Win32WindowData *data, int w, int h)
     SDLop_Win32WindowData *data = (SDLop_Win32WindowData *)window->driverdata;
     if (data) {
         SDLOP_MUTEX_LOCK(&data->surfacelock);
-        destroy_dib(data);
+        win32_destroy_dib(data);
         SDLOP_MUTEX_UNLOCK(&data->surfacelock);
     }
 }
