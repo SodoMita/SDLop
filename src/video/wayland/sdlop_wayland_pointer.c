@@ -103,10 +103,10 @@ static uint32_t system_cursor_shape(SDL_SystemCursor id)
 /* premultiplied ARGB8888 wl_shm buffer of bw x bh holding the w x h
  * straight-alpha image at (ox, oy), transparent elsewhere (the pool is
  * released right away; the buffer keeps the memory alive) */
- struct wl_buffer *create_shm_argb_buffer(const uint32_t *argb, int w, int h, int pitch_px, int bw, int bh,
+ struct wl_buffer *wayland_create_shm_argb_buffer(const uint32_t *argb, int w, int h, int pitch_px, int bw, int bh,
                                                 int ox, int oy)
 {
-    if (!wl_data.shm) {
+    if (!wayland_data.shm) {
         return NULL;
     }
     size_t pixels, size;
@@ -137,7 +137,7 @@ static uint32_t system_cursor_shape(SDL_SystemCursor id)
                 ((p & 0xff) * a / 255);
         }
     }
-    struct wl_shm_pool *pool = wl_shm_create_pool(wl_data.shm, fd, (int32_t)size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wayland_data.shm, fd, (int32_t)size);
     struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, bw, bh, pitch, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     munmap(map, size);
@@ -147,7 +147,7 @@ static uint32_t system_cursor_shape(SDL_SystemCursor id)
 
 static struct wl_buffer *create_shm_cursor_buffer(const uint32_t *argb, int w, int h, int pitch_px)
 {
-    return create_shm_argb_buffer(argb, w, h, pitch_px, w, h, 0, 0);
+    return wayland_create_shm_argb_buffer(argb, w, h, pitch_px, w, h, 0, 0);
 }
 
 static bool builtin_arrow_pixels(uint32_t *pix)
@@ -163,8 +163,8 @@ static bool builtin_arrow_pixels(uint32_t *pix)
 
 static struct sdlop_xcursor_theme *wayland_cursor_theme(void)
 {
-    if (!wl_data.cursor_theme_tried) {
-        wl_data.cursor_theme_tried = true;
+    if (!wayland_data.cursor_theme_tried) {
+        wayland_data.cursor_theme_tried = true;
         int size = 24;
         const char *ss = getenv("XCURSOR_SIZE");
         if (ss) {
@@ -173,9 +173,9 @@ static struct sdlop_xcursor_theme *wayland_cursor_theme(void)
                 size = (int)v;
             }
         }
-        wl_data.cursor_theme = sdlop_xcursor_theme_load(getenv("XCURSOR_THEME"), size);
+        wayland_data.cursor_theme = sdlop_xcursor_theme_load(getenv("XCURSOR_THEME"), size);
     }
-    return wl_data.cursor_theme;
+    return wayland_data.cursor_theme;
 }
 
 /* surface: ARGB8888 custom cursor, else the system cursor system_id */
@@ -193,7 +193,7 @@ static WaylandCursor *make_cursor(const SDL_Surface *surface, int hot_x, int hot
         wc->h = s->h;
         wc->hot_x = hot_x;
         wc->hot_y = hot_y;
-    } else if (wl_data.cursor_shape_manager) {
+    } else if (wayland_data.cursor_shape_manager) {
         /* stock: the compositor draws system cursors (theme, scale) */
         wc->shape = system_cursor_shape(system_id);
     } else {
@@ -235,7 +235,7 @@ static WaylandCursor *make_cursor(const SDL_Surface *surface, int hot_x, int hot
     return wc;
 }
 
- void free_cursor_data(WaylandCursor *wc)
+ void wayland_free_cursor_data(WaylandCursor *wc)
 {
     if (wc) {
         if (wc->buffer) {
@@ -257,7 +257,7 @@ static WaylandCursor *make_cursor(const SDL_Surface *surface, int hot_x, int hot
 }
 
 /* resize cursors shown over SDL_HITTEST_RESIZE_* areas (stock) */
-WaylandCursor *hit_test_cursors[SDL_HITTEST_RESIZE_LEFT + 1];
+WaylandCursor *wayland_hit_test_cursors[SDL_HITTEST_RESIZE_LEFT + 1];
 
 static WaylandCursor *hit_test_cursor(int result)
 {
@@ -269,10 +269,10 @@ static WaylandCursor *hit_test_cursor(int result)
     if (result < SDL_HITTEST_RESIZE_TOPLEFT || result > SDL_HITTEST_RESIZE_LEFT) {
         return NULL;
     }
-    if (!hit_test_cursors[result]) {
-        hit_test_cursors[result] = make_cursor(NULL, 0, 0, ids[result - SDL_HITTEST_RESIZE_TOPLEFT]);
+    if (!wayland_hit_test_cursors[result]) {
+        wayland_hit_test_cursors[result] = make_cursor(NULL, 0, 0, ids[result - SDL_HITTEST_RESIZE_TOPLEFT]);
     }
-    return hit_test_cursors[result];
+    return wayland_hit_test_cursors[result];
 }
 
  void wayland_FreeCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor)
@@ -280,7 +280,7 @@ static WaylandCursor *hit_test_cursor(int result)
     (void)device;
     WaylandCursor *wc = (WaylandCursor *)cursor->internal;
     if (wc) {
-        if (wc->buffer && wl_data.display) {
+        if (wc->buffer && wayland_data.display) {
             wl_buffer_destroy(wc->buffer);
         }
         free(wc);
@@ -289,37 +289,37 @@ static WaylandCursor *hit_test_cursor(int result)
 }
 
 /* show SDL's current cursor (NULL = hidden) on the focused surface */
- void apply_cursor(uint32_t serial)
+ void wayland_apply_cursor(uint32_t serial)
 {
-    if (!wl_data.pointer || !wl_data.pointer_focus) {
+    if (!wayland_data.pointer || !wayland_data.pointer_focus) {
         return;
     }
     SDL_Cursor *cursor = SDLOP_GetCurrentCursor();
     WaylandCursor *wc = cursor ? (WaylandCursor *)cursor->internal : NULL;
-    const WaylandWindowData *fd = (const WaylandWindowData *)wl_data.pointer_focus->driverdata;
-    if (wc && fd && wl_data.pointer_focus->hit_test) {
+    const WaylandWindowData *fd = (const WaylandWindowData *)wayland_data.pointer_focus->driverdata;
+    if (wc && fd && wayland_data.pointer_focus->hit_test) {
         WaylandCursor *edge = hit_test_cursor(fd->hit_test_result);
         if (edge) {
             wc = edge;
         }
     }
     if (!wc || (!wc->buffer && !wc->shape) ||
-        (wl_data.locked_pointer && wl_data.relative_lock_window == wl_data.pointer_focus)) {
-        wl_pointer_set_cursor(wl_data.pointer, serial, NULL, 0, 0);
+        (wayland_data.locked_pointer && wayland_data.relative_lock_window == wayland_data.pointer_focus)) {
+        wl_pointer_set_cursor(wayland_data.pointer, serial, NULL, 0, 0);
         return;
     }
     if (wc->shape) {
-        if (!wl_data.cursor_shape_device && wl_data.cursor_shape_manager) {
-            wl_data.cursor_shape_device =
-                wp_cursor_shape_manager_v1_get_pointer(wl_data.cursor_shape_manager, wl_data.pointer);
+        if (!wayland_data.cursor_shape_device && wayland_data.cursor_shape_manager) {
+            wayland_data.cursor_shape_device =
+                wp_cursor_shape_manager_v1_get_pointer(wayland_data.cursor_shape_manager, wayland_data.pointer);
         }
-        if (wl_data.cursor_shape_device) {
-            wp_cursor_shape_device_v1_set_shape(wl_data.cursor_shape_device, serial, wc->shape);
+        if (wayland_data.cursor_shape_device) {
+            wp_cursor_shape_device_v1_set_shape(wayland_data.cursor_shape_device, serial, wc->shape);
         }
         return;
     }
-    if (!cursor_surface && wl_data.compositor) {
-        cursor_surface = wl_compositor_create_surface(wl_data.compositor);
+    if (!cursor_surface && wayland_data.compositor) {
+        cursor_surface = wl_compositor_create_surface(wayland_data.compositor);
     }
     if (!cursor_surface) {
         return;
@@ -327,16 +327,16 @@ static WaylandCursor *hit_test_cursor(int result)
     wl_surface_attach(cursor_surface, wc->buffer, 0, 0);
     wl_surface_damage_buffer(cursor_surface, 0, 0, wc->w, wc->h);
     wl_surface_commit(cursor_surface);
-    wl_pointer_set_cursor(wl_data.pointer, serial, cursor_surface, wc->hot_x, wc->hot_y);
+    wl_pointer_set_cursor(wayland_data.pointer, serial, cursor_surface, wc->hot_x, wc->hot_y);
 }
 
  bool wayland_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor)
 {
     (void)device;
     (void)cursor; /* == SDLOP_GetCurrentCursor() */
-    apply_cursor(wl_data.pointer_serial);
-    if (wl_data.display) {
-        wl_display_flush(wl_data.display);
+    wayland_apply_cursor(wayland_data.pointer_serial);
+    if (wayland_data.display) {
+        wl_display_flush(wayland_data.display);
     }
     return true;
 }
@@ -347,14 +347,14 @@ static WaylandCursor *hit_test_cursor(int result)
         wl_surface_destroy(cursor_surface);
         cursor_surface = NULL;
     }
-    if (wl_data.cursor_theme) {
-        sdlop_xcursor_theme_destroy(wl_data.cursor_theme);
-        wl_data.cursor_theme = NULL;
+    if (wayland_data.cursor_theme) {
+        sdlop_xcursor_theme_destroy(wayland_data.cursor_theme);
+        wayland_data.cursor_theme = NULL;
     }
-    wl_data.cursor_theme_tried = false;
+    wayland_data.cursor_theme_tried = false;
 }
 
- SDL_Window *window_from_surface(struct wl_surface *surface)
+ SDL_Window *wayland_window_from_surface(struct wl_surface *surface)
 {
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
         WaylandWindowData *wd = (WaylandWindowData *)w->driverdata;
@@ -367,12 +367,12 @@ static WaylandCursor *hit_test_cursor(int result)
 
 SDL_Window *SDLOP_Wayland_WindowFromSurface(struct wl_surface *surface)
 {
-    return window_from_surface(surface);
+    return wayland_window_from_surface(surface);
 }
 
 struct wp_cursor_shape_manager_v1 *SDLOP_Wayland_GetCursorShapeManager(void)
 {
-    return wl_data.cursor_shape_manager;
+    return wayland_data.cursor_shape_manager;
 }
 
 /* SDL_SetWindowHitTest (stock): evaluated on pointer motion while no
@@ -387,7 +387,7 @@ struct wp_cursor_shape_manager_v1 *SDLOP_Wayland_GetCursorShapeManager(void)
     const int rc = (int)window->hit_test(window, &p, window->hit_test_data);
     if (rc != wd->hit_test_result) {
         wd->hit_test_result = rc;
-        apply_cursor(wl_data.pointer_serial);
+        wayland_apply_cursor(wayland_data.pointer_serial);
     }
 }
 
@@ -401,24 +401,24 @@ static bool process_hit_test(SDL_Window *window, uint32_t serial)
         XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT,  XDG_TOPLEVEL_RESIZE_EDGE_LEFT
     };
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (!wd || !window->hit_test || !wd->toplevel || !wl_data.seat || wl_data.locked_pointer) {
+    if (!wd || !window->hit_test || !wd->toplevel || !wayland_data.seat || wayland_data.locked_pointer) {
         return false;
     }
     if (wd->hit_test_result == SDL_HITTEST_DRAGGABLE) {
-        xdg_toplevel_move(wd->toplevel, wl_data.seat, serial);
+        xdg_toplevel_move(wd->toplevel, wayland_data.seat, serial);
     } else if (wd->hit_test_result >= SDL_HITTEST_RESIZE_TOPLEFT && wd->hit_test_result <= SDL_HITTEST_RESIZE_LEFT) {
-        xdg_toplevel_resize(wd->toplevel, wl_data.seat, serial, edges[wd->hit_test_result - SDL_HITTEST_RESIZE_TOPLEFT]);
+        xdg_toplevel_resize(wd->toplevel, wayland_data.seat, serial, edges[wd->hit_test_result - SDL_HITTEST_RESIZE_TOPLEFT]);
     } else {
         return false;
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface, wl_fixed_t surface_x, wl_fixed_t surface_y)
 {
     WaylandDeviceData *d = (WaylandDeviceData *)data;
-    SDL_Window *window = window_from_surface(surface);
+    SDL_Window *window = wayland_window_from_surface(surface);
     if (!window) {
         return;
     }
@@ -444,7 +444,7 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
     }
 
     if (sdlop.relative_mode_window == window) {
-        if (!wl_data.locked_pointer) {
+        if (!wayland_data.locked_pointer) {
             wayland_arm_pointer_lock(window); /* re-arm after policy unlock */
         } else {
             wl_pointer_set_cursor(pointer, serial, NULL, 0, 0); /* hide */
@@ -455,7 +455,7 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
             wd->hit_test_result = SDL_HITTEST_NORMAL;
         }
         wayland_update_hit_test(window, (float)wl_fixed_to_double(surface_x), (float)wl_fixed_to_double(surface_y));
-        apply_cursor(serial);
+        wayland_apply_cursor(serial);
     }
 }
 
@@ -469,9 +469,9 @@ static void pinch_begin(void *data, struct zwp_pointer_gesture_pinch_v1 *pinch, 
     (void)serial;
     (void)time;
     (void)fingers;
-    SDL_Window *window = surface ? window_from_surface(surface) : NULL;
+    SDL_Window *window = surface ? wayland_window_from_surface(surface) : NULL;
     if (window) {
-        wl_data.pinch_focus = window;
+        wayland_data.pinch_focus = window;
         SDLOP_SendPinch(SDL_EVENT_PINCH_BEGIN, 0, window, 0.0f);
     }
 }
@@ -485,8 +485,8 @@ static void pinch_update(void *data, struct zwp_pointer_gesture_pinch_v1 *pinch,
     (void)dx;
     (void)dy;
     (void)rotation;
-    if (wl_data.pinch_focus) {
-        SDLOP_SendPinch(SDL_EVENT_PINCH_UPDATE, 0, wl_data.pinch_focus, (float)wl_fixed_to_double(scale));
+    if (wayland_data.pinch_focus) {
+        SDLOP_SendPinch(SDL_EVENT_PINCH_UPDATE, 0, wayland_data.pinch_focus, (float)wl_fixed_to_double(scale));
     }
 }
 
@@ -498,9 +498,9 @@ static void pinch_end(void *data, struct zwp_pointer_gesture_pinch_v1 *pinch, ui
     (void)serial;
     (void)time;
     (void)cancelled;
-    if (wl_data.pinch_focus) {
-        SDLOP_SendPinch(SDL_EVENT_PINCH_END, 0, wl_data.pinch_focus, 0.0f);
-        wl_data.pinch_focus = NULL;
+    if (wayland_data.pinch_focus) {
+        SDLOP_SendPinch(SDL_EVENT_PINCH_END, 0, wayland_data.pinch_focus, 0.0f);
+        wayland_data.pinch_focus = NULL;
     }
 }
 
@@ -511,28 +511,28 @@ static const struct zwp_pointer_gesture_pinch_v1_listener pinch_listener = {
 };
 
 /* once both the gestures global and the pointer exist (either can come first) */
- void ensure_pinch_gesture(void)
+ void wayland_ensure_pinch_gesture(void)
 {
-    if (wl_data.pointer_gestures && wl_data.pointer && !wl_data.gesture_pinch) {
-        wl_data.gesture_pinch = zwp_pointer_gestures_v1_get_pinch_gesture(wl_data.pointer_gestures, wl_data.pointer);
-        zwp_pointer_gesture_pinch_v1_add_listener(wl_data.gesture_pinch, &pinch_listener, NULL);
+    if (wayland_data.pointer_gestures && wayland_data.pointer && !wayland_data.gesture_pinch) {
+        wayland_data.gesture_pinch = zwp_pointer_gestures_v1_get_pinch_gesture(wayland_data.pointer_gestures, wayland_data.pointer);
+        zwp_pointer_gesture_pinch_v1_add_listener(wayland_data.gesture_pinch, &pinch_listener, NULL);
     }
 }
 
- void destroy_pinch_gesture(void)
+ void wayland_destroy_pinch_gesture(void)
 {
-    if (wl_data.pinch_focus) {
-        SDLOP_SendPinch(SDL_EVENT_PINCH_END, 0, wl_data.pinch_focus, 0.0f); /* stock: end active gestures */
-        wl_data.pinch_focus = NULL;
+    if (wayland_data.pinch_focus) {
+        SDLOP_SendPinch(SDL_EVENT_PINCH_END, 0, wayland_data.pinch_focus, 0.0f); /* stock: end active gestures */
+        wayland_data.pinch_focus = NULL;
     }
-    if (wl_data.gesture_pinch) {
-        if (zwp_pointer_gesture_pinch_v1_get_version(wl_data.gesture_pinch) >=
+    if (wayland_data.gesture_pinch) {
+        if (zwp_pointer_gesture_pinch_v1_get_version(wayland_data.gesture_pinch) >=
             ZWP_POINTER_GESTURE_PINCH_V1_DESTROY_SINCE_VERSION) {
-            zwp_pointer_gesture_pinch_v1_destroy(wl_data.gesture_pinch);
+            zwp_pointer_gesture_pinch_v1_destroy(wayland_data.gesture_pinch);
         } else {
-            wl_proxy_destroy((struct wl_proxy *)wl_data.gesture_pinch);
+            wl_proxy_destroy((struct wl_proxy *)wayland_data.gesture_pinch);
         }
-        wl_data.gesture_pinch = NULL;
+        wayland_data.gesture_pinch = NULL;
     }
 }
 
@@ -603,11 +603,11 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
     (void)pointer;
     (void)time;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        wl_data.input_serial = serial; /* implicit grab serial (popups, menus, move) */
+        wayland_data.input_serial = serial; /* implicit grab serial (popups, menus, move) */
     }
     Uint8 btn = wl_button_to_sdl(button);
-    if (btn == SDL_BUTTON_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED && wl_data.pointer_focus &&
-        process_hit_test(wl_data.pointer_focus, serial)) {
+    if (btn == SDL_BUTTON_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED && wayland_data.pointer_focus &&
+        process_hit_test(wayland_data.pointer_focus, serial)) {
         return; /* not passed on to the app (stock) */
     }
     if (SDLOP_RawInputIsSource()) {
@@ -661,8 +661,8 @@ static void pointer_axis_common(WaylandDeviceData *d, Uint8 type, uint32_t axis,
     }
 }
 
- void flush_pointer_frame(WaylandDeviceData *d);
- bool pointer_has_frames(const WaylandDeviceData *d);
+ void wayland_flush_pointer_frame(WaylandDeviceData *d);
+ bool wayland_pointer_has_frames(const WaylandDeviceData *d);
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value)
 {
@@ -670,8 +670,8 @@ static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, 
     (void)time;
     WaylandDeviceData *d = (WaylandDeviceData *)data;
     pointer_axis_common(d, AXIS_CONTINUOUS, axis, wl_fixed_to_double(value));
-    if (!pointer_has_frames(d)) {
-        flush_pointer_frame(d);
+    if (!wayland_pointer_has_frames(d)) {
+        wayland_flush_pointer_frame(d);
     }
 }
 
@@ -688,7 +688,7 @@ static float axis_units(float acc, Uint8 type)
 }
 
 /* deliver what a wl_pointer frame accumulated */
- void flush_pointer_frame(WaylandDeviceData *d)
+ void wayland_flush_pointer_frame(WaylandDeviceData *d)
 {
     if (d->axis_x_acc != 0.0f || d->axis_y_acc != 0.0f) { /* accumulators stay empty under raw input */
         SDLOP_SendMouseWheelDirection(axis_units(d->axis_x_acc, d->axis_x_type), axis_units(d->axis_y_acc, d->axis_y_type),
@@ -710,11 +710,11 @@ static float axis_units(float acc, Uint8 type)
 static void pointer_frame(void *data, struct wl_pointer *pointer)
 {
     (void)pointer;
-    flush_pointer_frame((WaylandDeviceData *)data);
+    wayland_flush_pointer_frame((WaylandDeviceData *)data);
 }
 
 /* wl_pointer before v5 has no frame event: every event is a frame */
- bool pointer_has_frames(const WaylandDeviceData *d)
+ bool wayland_pointer_has_frames(const WaylandDeviceData *d)
 {
     return d->pointer && wl_pointer_get_version(d->pointer) >= WL_POINTER_FRAME_SINCE_VERSION;
 }
@@ -755,7 +755,7 @@ static void pointer_axis_relative_direction(void *data, struct wl_pointer *point
         direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED ? SDL_MOUSEWHEEL_FLIPPED : SDL_MOUSEWHEEL_NORMAL;
 }
 
- const struct wl_pointer_listener pointer_listener = {
+ const struct wl_pointer_listener wayland_pointer_listener = {
     pointer_enter,
     pointer_leave,
     pointer_motion,

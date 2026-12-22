@@ -66,7 +66,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
-KMSDRM_DeviceData kmsdrm;
+KMSDRM_DeviceData sdlop_kmsdrm;
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -97,13 +97,13 @@ static int env_int(const char *name, int fallback)
     SDL_LogMessage(SDL_LOG_CATEGORY_VIDEO, SDL_LOG_PRIORITY_INFO, "%s", buf);
 }
 
- int flip_timeout_ms(void)
+ int kmsdrm_flip_timeout_ms(void)
 {
     int t = env_int("SDLOP_KMSDRM_FLIP_TIMEOUT_MS", 1500);
     return t < 50 ? 50 : t;
 }
 
- bool is_permission_error(int err)
+ bool kmsdrm_is_permission_error(int err)
 {
     return err == EPERM || err == EACCES;
 }
@@ -413,7 +413,7 @@ static char *kmsdrm_find_device(void)
  bool kmsdrm_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     /* Pick the first live display; slot 0 may be retired after a hotplug. */
     KMSDRM_DisplayData *dd = NULL;
     for (int i = 0; i < vid->num_displays; i++) {
@@ -533,7 +533,7 @@ static char *kmsdrm_find_device(void)
 static void kmsdrm_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     if (!windata) {
         return;
@@ -571,7 +571,7 @@ static void kmsdrm_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window)
 static void kmsdrm_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
 
     sdlop.keyboard_focus = window;
@@ -617,7 +617,7 @@ static bool kmsdrm_SetWindowTitle(SDLop_VideoDevice *device, SDL_Window *window)
  * to its mode, like every KMS window). */
 static bool kmsdrm_SetWindowPosition(SDLop_VideoDevice *device, SDL_Window *window)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     if (!windata || !windata->display) {
         return true; /* window was created before any display? */
@@ -825,7 +825,7 @@ static void kmsdrm_RaiseWindow(SDLop_VideoDevice *device, SDL_Window *window)
 static void kmsdrm_SetWindowClearColor(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     if (!windata) {
         return;
@@ -908,7 +908,7 @@ static void kmsdrm_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 {
     (void)device;
     (void)timeout_ms;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     /* connector hotplug (netlink uevents); no-op when nothing changed.
      * Never reconfigure CRTCs while another VT owns the screen. */
@@ -966,7 +966,7 @@ static int kmsdrm_GetEventFD(SDLop_VideoDevice *device)
     (void)device;
     /* VT requests and DRM flip completions are both registered on this epoll
      * fd; input arrives via the evdev worker's wake fd. */
-    return kmsdrm.event_fd >= 0 ? kmsdrm.event_fd : kmsdrm_vt_pipe[0];
+    return sdlop_kmsdrm.event_fd >= 0 ? sdlop_kmsdrm.event_fd : kmsdrm_vt_pipe[0];
 }
 
 /* ------------------------------------------------------------------ */
@@ -988,10 +988,10 @@ static bool kmsdrm_CreateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window
         return SDL_SetError("OpenGL is active: window surface is not presentable");
     }
     if ((window->flags & SDL_WINDOW_VULKAN) && !windata->sw_active) {
-        if (!kmsdrm_ensure_master(&kmsdrm)) {
+        if (!kmsdrm_ensure_master(&sdlop_kmsdrm)) {
             SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
                         "KMSDRM: cannot re-acquire DRM master on %s; modesetting will fail",
-                        kmsdrm.devpath);
+                        sdlop_kmsdrm.devpath);
         }
         bool fullscreen = (window->flags & SDL_WINDOW_FULLSCREEN) != 0;
         dd->mode = kmsdrm_select_mode_for_window(window, dd, fullscreen);
@@ -1030,7 +1030,7 @@ static bool kmsdrm_UpdateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window
     if (windata->gl_active) {
         return SDL_SetError("OpenGL is active: window surface is not presentable");
     }
-    return kmsdrm_present_sw(&kmsdrm, window);
+    return kmsdrm_present_sw(&sdlop_kmsdrm, window);
 }
 
 static void kmsdrm_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window)
@@ -1042,7 +1042,7 @@ static void kmsdrm_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Windo
     }
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     if (windata) {
-        kmsdrm_destroy_dumb(&kmsdrm, windata);
+        kmsdrm_destroy_dumb(&sdlop_kmsdrm, windata);
     }
 }
 
@@ -1053,7 +1053,7 @@ static void kmsdrm_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Windo
  bool kmsdrm_Init(SDLop_VideoDevice *device)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     memset(vid, 0, sizeof(*vid));
     vid->drm_fd = -1;
@@ -1179,7 +1179,7 @@ failed:
 static void kmsdrm_Quit(SDLop_VideoDevice *device)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     if (vid->hotplug_fd >= 0) {
         close(vid->hotplug_fd);

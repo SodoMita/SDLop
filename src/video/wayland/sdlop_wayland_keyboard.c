@@ -104,7 +104,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t seri
     (void)data;
     (void)keyboard;
     (void)time;
-    wl_data.input_serial = serial;
+    wayland_data.input_serial = serial;
 
     /* SDLOP_RAW_INPUT: evdev delivers every key; never mix the two. The
      * modifiers/keymap/repeat events below still keep the layout state. */
@@ -141,7 +141,7 @@ static void keyboard_repeat_info(void *data, struct wl_keyboard *keyboard, int32
     }
 }
 
- const struct wl_keyboard_listener keyboard_listener = {
+ const struct wl_keyboard_listener wayland_keyboard_listener = {
     keyboard_keymap,
     keyboard_enter,
     keyboard_leave,

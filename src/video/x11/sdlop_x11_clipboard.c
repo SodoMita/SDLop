@@ -1,7 +1,7 @@
 /*
   SDLop - X11 clipboard and primary selection (ICCCM selections over xcb).
 
-  Same model as stock SDL3 (src/video/x11/SDL_x11clipboard.c): an unmapped
+  Same model as stock SDL3 (src/video/sdlop_x11/SDL_x11clipboard.c): an unmapped
   InputOnly window owns CLIPBOARD / PRIMARY and answers SelectionRequest
   events from the application's offer (SDL_SetClipboardData callback, kept
   in SDL_clipboard.c); reading another client's selection converts it into

@@ -12,7 +12,7 @@
 /* Window procedure                                                    */
 /* ------------------------------------------------------------------ */
 
- void update_metrics(SDL_Window *window)
+ void win32_update_metrics(SDL_Window *window)
 {
     SDLop_Win32WindowData *data = (SDLop_Win32WindowData *)window->driverdata;
     if (!data || !data->hwnd) {
@@ -38,7 +38,7 @@
 
 /* Drop the cursor clip, but only if we are the ones who set it: another
  * window (or another application) may own it right now. */
- void release_cursor_clip(SDLop_Win32WindowData *data)
+ void win32_release_cursor_clip(SDLop_Win32WindowData *data)
 {
     RECT current;
     if (GetClipCursor(&current) && EqualRect(&current, &data->cursor_clipped_rect)) {
@@ -59,7 +59,7 @@ static void restore_cursor_clip(SDL_Window *window)
         GetClientRect(data->hwnd, &rc);
         MapWindowPoints(data->hwnd, NULL, (POINT *)&rc, 2);
         ClipCursor(&rc);
-        /* Record it, or release_cursor_clip() compares against an all-zero
+        /* Record it, or win32_release_cursor_clip() compares against an all-zero
          * rect, never matches, and leaves the OS cursor trapped after focus
          * is lost. */
         data->cursor_clipped_rect = rc;
@@ -82,7 +82,7 @@ static void restore_cursor_clip(SDL_Window *window)
     }
 }
 
- void set_focus(SDL_Window *window, bool focused)
+ void win32_set_focus(SDL_Window *window, bool focused)
 {
     SDLop_Win32WindowData *data = (SDLop_Win32WindowData *)window->driverdata;
     if (focused) {
@@ -110,12 +110,12 @@ static void restore_cursor_clip(SDL_Window *window)
         /* Never leave the pointer trapped in an inactive window (SDL3 does
          * the same in WIN_UpdateFocus). */
         if (data) {
-            release_cursor_clip(data);
+            win32_release_cursor_clip(data);
         }
     }
 }
 
- void set_mouse_focus(SDL_Window *window, bool focused)
+ void win32_set_mouse_focus(SDL_Window *window, bool focused)
 {
     if (focused) {
         if (sdlop.mouse_focus != window) {
@@ -168,7 +168,7 @@ static bool is_button_down_msg(const MSG *msg)
     }
 }
 
- void send_mouse_button(const MSG *msg)
+ void win32_send_mouse_button(const MSG *msg)
 {
     const Uint8 button = mouse_button_from_msg(msg);
     if (!button) {
@@ -176,10 +176,10 @@ static bool is_button_down_msg(const MSG *msg)
     }
     const float x = (float)GET_X_LPARAM(msg->lParam);
     const float y = (float)GET_Y_LPARAM(msg->lParam);
-    SDLOP_SendMouseButton(is_button_down_msg(msg), button, x, y, timestamp_from_msg());
+    SDLOP_SendMouseButton(is_button_down_msg(msg), button, x, y, win32_timestamp_from_msg());
 }
 
- void send_mouse_motion(const MSG *msg, bool relative)
+ void win32_send_mouse_motion(const MSG *msg, bool relative)
 {
     if (relative) {
         RAWMOUSE *raw = NULL;
@@ -193,7 +193,7 @@ static bool is_button_down_msg(const MSG *msg)
             if ((raw->usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (raw->lLastX || raw->lLastY)) {
                 const float xrel = (float)raw->lLastX;
                 const float yrel = (float)raw->lLastY;
-                SDLOP_SendMouseMotion(SDLOP_NO_POS, SDLOP_NO_POS, xrel, yrel, timestamp_from_msg());
+                SDLOP_SendMouseMotion(SDLOP_NO_POS, SDLOP_NO_POS, xrel, yrel, win32_timestamp_from_msg());
             }
         }
         if (buf != stackbuf) {
@@ -202,14 +202,14 @@ static bool is_button_down_msg(const MSG *msg)
         return;
     }
     SDLOP_SendMouseMotion((float)GET_X_LPARAM(msg->lParam), (float)GET_Y_LPARAM(msg->lParam),
-                          0.0f, 0.0f, timestamp_from_msg());
+                          0.0f, 0.0f, win32_timestamp_from_msg());
 }
 
- void handle_size(SDL_Window *window, WPARAM wparam)
+ void win32_handle_size(SDL_Window *window, WPARAM wparam)
 {
     SDLop_Win32WindowData *data = (SDLop_Win32WindowData *)window->driverdata;
     SDLOP_MUTEX_LOCK(&data->surfacelock);
-    update_metrics(window);
+    win32_update_metrics(window);
     /* the DIB belongs to the old size; SDL3 recreates it lazily */
     if (data->surface) {
         data->surface_dirty = true;

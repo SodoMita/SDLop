@@ -349,24 +349,24 @@ void SDLOP_GamepadMappingsQuit(void);
 
 /* State and helpers shared by SDL_joystick.c and SDL_gamepad.c (the split
  * follows SDL3's src/joystick layout). Defined in SDL_joystick.c. */
-extern SDL_Joystick *joysticks;
-extern SDL_Gamepad *gamepads;
-extern bool gamepad_events_enabled;
-bool no_gamepad(SDL_JoystickID instance_id);
-SDL_GUID zero_guid(void);
-void sdloP_destroy_joystick(SDL_Joystick *joystick);
-SDL_Gamepad *sdloP_gamepad_from_joystick(SDL_Joystick *joystick);
-void sdloP_setup_gamepad(SDL_Joystick *j);
-bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half);
-bool sdloP_bad_gamepad(SDL_Gamepad *gamepad);
+extern SDL_Joystick *SDLOP_joysticks;
+extern SDL_Gamepad *SDLOP_gamepads;
+extern bool SDLOP_gamepad_events_enabled;
+bool SDLOP_no_gamepad(SDL_JoystickID instance_id);
+SDL_GUID SDLOP_zero_guid(void);
+void SDLOP_destroy_joystick(SDL_Joystick *joystick);
+SDL_Gamepad *SDLOP_gamepad_from_joystick(SDL_Joystick *joystick);
+void SDLOP_setup_gamepad(SDL_Joystick *j);
+bool SDLOP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half);
+bool SDLOP_bad_gamepad(SDL_Gamepad *gamepad);
 
 /* Shared between the split driver TUs. */
-bool sdloP_bad_joystick(SDL_Joystick *joystick);
-extern bool joystick_events_enabled;
-void sdloP_apply_stored_mapping(SDL_Joystick *j);
-void sdloP_push_input(SDL_Event *event);
-void sdloP_release_joystick(SDL_Joystick *joystick);
+bool SDLOP_bad_joystick(SDL_Joystick *joystick);
+extern bool SDLOP_joystick_events_enabled;
+void SDLOP_apply_stored_mapping(SDL_Joystick *j);
+void SDLOP_push_input(SDL_Event *event);
+void SDLOP_release_joystick(SDL_Joystick *joystick);
 
 #endif /* sdloP_joystick_internal_h_ */
 
-void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs);
+void SDLOP_free_virtual_state(SDLop_VirtualJoystickState *vs);

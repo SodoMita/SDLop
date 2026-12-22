@@ -32,13 +32,13 @@ static void commit_if_configured(SDL_Window *window)
     if (wd && wd->configured) {
         wl_surface_commit(wd->surface);
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
 }
 
 static void wayland_UpdateSizeLimits(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    apply_size_limits(window);
+    wayland_apply_size_limits(window);
     commit_if_configured(window);
 }
 
@@ -55,7 +55,7 @@ static bool wayland_SetWindowParent(SDLop_VideoDevice *device, SDL_Window *windo
     WaylandWindowData *pd = parent ? (WaylandWindowData *)parent->driverdata : NULL;
     if (wd && wd->toplevel) {
         xdg_toplevel_set_parent(wd->toplevel, pd ? pd->toplevel : NULL);
-        wl_display_flush(wl_data.display);
+        wl_display_flush(wayland_data.display);
     }
     return true;
 }
@@ -75,33 +75,33 @@ static void wayland_SetWindowBordered(SDLop_VideoDevice *device, SDL_Window *win
 static void update_confinement(SDL_Window *window)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (wl_data.confine_window == window) {
-        zwp_confined_pointer_v1_destroy(wl_data.confined_pointer);
-        wl_data.confined_pointer = NULL;
-        wl_data.confine_window = NULL;
+    if (wayland_data.confine_window == window) {
+        zwp_confined_pointer_v1_destroy(wayland_data.confined_pointer);
+        wayland_data.confined_pointer = NULL;
+        wayland_data.confine_window = NULL;
     }
     const bool want = (window->flags & SDL_WINDOW_INPUT_FOCUS) &&
                       ((window->flags & SDL_WINDOW_MOUSE_GRABBED) || !SDL_RectEmpty(&window->mouse_rect));
-    if (!want || !wd || !wl_data.pointer || !wl_data.pointer_constraints || wl_data.relative_lock_window == window) {
+    if (!want || !wd || !wayland_data.pointer || !wayland_data.pointer_constraints || wayland_data.relative_lock_window == window) {
         return;
     }
-    if (wl_data.confined_pointer) {
+    if (wayland_data.confined_pointer) {
         /* another window held it */
-        zwp_confined_pointer_v1_destroy(wl_data.confined_pointer);
-        wl_data.confined_pointer = NULL;
+        zwp_confined_pointer_v1_destroy(wayland_data.confined_pointer);
+        wayland_data.confined_pointer = NULL;
     }
     struct wl_region *region = NULL;
     if (!SDL_RectEmpty(&window->mouse_rect)) {
-        region = wl_compositor_create_region(wl_data.compositor);
+        region = wl_compositor_create_region(wayland_data.compositor);
         wl_region_add(region, window->mouse_rect.x, window->mouse_rect.y, window->mouse_rect.w, window->mouse_rect.h);
     }
-    wl_data.confined_pointer = zwp_pointer_constraints_v1_confine_pointer(
-        wl_data.pointer_constraints, wd->surface, wl_data.pointer, region, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
-    wl_data.confine_window = window;
+    wayland_data.confined_pointer = zwp_pointer_constraints_v1_confine_pointer(
+        wayland_data.pointer_constraints, wd->surface, wayland_data.pointer, region, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+    wayland_data.confine_window = window;
     if (region) {
         wl_region_destroy(region);
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
 }
 
 /* Pointer warps (stock): wp_pointer_warp_v1, else the pointer-constraints
@@ -112,25 +112,25 @@ static void update_confinement(SDL_Window *window)
 static bool warp_pointer(SDL_Window *window, float x, float y)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (!wd || !wl_data.pointer || wl_data.pointer_focus != window) {
+    if (!wd || !wayland_data.pointer || wayland_data.pointer_focus != window) {
         return false;
     }
-    if (wl_data.pointer_warp) {
+    if (wayland_data.pointer_warp) {
         /* a position outside the surface is a protocol error */
         const double cx = SDL_clamp((double)x, 0.0, (double)window->w);
         const double cy = SDL_clamp((double)y, 0.0, (double)window->h);
-        wp_pointer_warp_v1_warp_pointer(wl_data.pointer_warp, wd->surface, wl_data.pointer, wl_fixed_from_double(cx),
-                                        wl_fixed_from_double(cy), wl_data.pointer_serial);
-    } else if (wl_data.pointer_constraints && !wl_data.locked_pointer) {
-        const bool reconfine = wl_data.confined_pointer != NULL;
+        wp_pointer_warp_v1_warp_pointer(wayland_data.pointer_warp, wd->surface, wayland_data.pointer, wl_fixed_from_double(cx),
+                                        wl_fixed_from_double(cy), wayland_data.pointer_serial);
+    } else if (wayland_data.pointer_constraints && !wayland_data.locked_pointer) {
+        const bool reconfine = wayland_data.confined_pointer != NULL;
         if (reconfine) {
-            zwp_confined_pointer_v1_destroy(wl_data.confined_pointer);
-            wl_data.confined_pointer = NULL;
+            zwp_confined_pointer_v1_destroy(wayland_data.confined_pointer);
+            wayland_data.confined_pointer = NULL;
         }
-        SDL_Window *confined = wl_data.confine_window;
-        wl_data.confine_window = NULL;
+        SDL_Window *confined = wayland_data.confine_window;
+        wayland_data.confine_window = NULL;
         struct zwp_locked_pointer_v1 *lock = zwp_pointer_constraints_v1_lock_pointer(
-            wl_data.pointer_constraints, wd->surface, wl_data.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+            wayland_data.pointer_constraints, wd->surface, wayland_data.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
         zwp_locked_pointer_v1_set_cursor_position_hint(lock, wl_fixed_from_double(x), wl_fixed_from_double(y));
         wl_surface_commit(wd->surface); /* the hint is double-buffered */
         zwp_locked_pointer_v1_destroy(lock);
@@ -140,7 +140,7 @@ static bool warp_pointer(SDL_Window *window, float x, float y)
     } else {
         return false;
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
@@ -158,12 +158,12 @@ static bool wayland_WarpMouseGlobal(SDLop_VideoDevice *device, float x, float y)
      * saying "done" would be a lie the caller cannot see through (stock SDL3
      * returns the same error). Both weston and sway advertise pointer
      * constraints, so this only triggers on a bare compositor. */
-    if (!wl_data.pointer_warp && !wl_data.pointer_constraints) {
+    if (!wayland_data.pointer_warp && !wayland_data.pointer_constraints) {
         return SDL_SetError("wayland: mouse warp failed; compositor lacks support for the required "
                             "wp_pointer_warp_v1 or zwp_pointer_confinement_v1 protocol");
     }
     /* only within the window that has the pointer (stock) */
-    SDL_Window *window = wl_data.pointer_focus;
+    SDL_Window *window = wayland_data.pointer_focus;
     if (!window) {
         return true;
     }
@@ -182,12 +182,12 @@ static bool wayland_SetWindowHitTest(SDLop_VideoDevice *device, SDL_Window *wind
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     if (wd) {
         wd->hit_test_result = SDL_HITTEST_NORMAL;
-        if (enabled && wl_data.pointer_focus == window) {
+        if (enabled && wayland_data.pointer_focus == window) {
             wayland_update_hit_test(window, sdlop.mouse_x, sdlop.mouse_y);
         }
-        if (wl_data.pointer_focus == window) {
-            apply_cursor(wl_data.pointer_serial);
-            wl_display_flush(wl_data.display);
+        if (wayland_data.pointer_focus == window) {
+            wayland_apply_cursor(wayland_data.pointer_serial);
+            wl_display_flush(wayland_data.display);
         }
     }
     return true;
@@ -198,9 +198,9 @@ static void wayland_ShowWindowSystemMenu(SDLop_VideoDevice *device, SDL_Window *
 {
     (void)device;
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (wd && wd->toplevel && wl_data.seat && wl_data.input_serial) {
-        xdg_toplevel_show_window_menu(wd->toplevel, wl_data.seat, wl_data.input_serial, x, y);
-        wl_display_flush(wl_data.display);
+    if (wd && wd->toplevel && wayland_data.seat && wayland_data.input_serial) {
+        xdg_toplevel_show_window_menu(wd->toplevel, wayland_data.seat, wayland_data.input_serial, x, y);
+        wl_display_flush(wayland_data.display);
     }
 }
 
@@ -208,7 +208,7 @@ static bool wayland_SetWindowMouseGrab(SDLop_VideoDevice *device, SDL_Window *wi
 {
     (void)device;
     (void)grabbed; /* derived from the window flags, like the mouse rect */
-    if (!wl_data.pointer_constraints) {
+    if (!wayland_data.pointer_constraints) {
         return SDL_SetError("Wayland compositor lacks pointer-constraints support");
     }
     update_confinement(window);
@@ -218,7 +218,7 @@ static bool wayland_SetWindowMouseGrab(SDLop_VideoDevice *device, SDL_Window *wi
 static bool wayland_SetWindowMouseRect(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    if (!wl_data.pointer_constraints) {
+    if (!wayland_data.pointer_constraints) {
         return SDL_SetError("Wayland compositor lacks pointer-constraints support");
     }
     update_confinement(window);
@@ -229,24 +229,24 @@ static bool wayland_SetWindowKeyboardGrab(SDLop_VideoDevice *device, SDL_Window 
 {
     (void)device;
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
-    if (!wl_data.shortcuts_inhibit_manager || !wl_data.seat) {
+    if (!wayland_data.shortcuts_inhibit_manager || !wayland_data.seat) {
         return SDL_SetError("Wayland compositor lacks keyboard-shortcuts-inhibit support");
     }
     if (grabbed && !wd->shortcuts_inhibitor) {
         wd->shortcuts_inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(
-            wl_data.shortcuts_inhibit_manager, wd->surface, wl_data.seat);
+            wayland_data.shortcuts_inhibit_manager, wd->surface, wayland_data.seat);
     } else if (!grabbed && wd->shortcuts_inhibitor) {
         zwp_keyboard_shortcuts_inhibitor_v1_destroy(wd->shortcuts_inhibitor);
         wd->shortcuts_inhibitor = NULL;
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
 static bool wayland_SuspendScreenSaver(SDLop_VideoDevice *device)
 {
     (void)device;
-    if (!wl_data.idle_inhibit_manager) {
+    if (!wayland_data.idle_inhibit_manager) {
         return SDL_Unsupported();
     }
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
@@ -255,13 +255,13 @@ static bool wayland_SuspendScreenSaver(SDLop_VideoDevice *device)
             continue;
         }
         if (sdlop.suspend_screensaver && !wd->idle_inhibitor) {
-            wd->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl_data.idle_inhibit_manager, wd->surface);
+            wd->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wayland_data.idle_inhibit_manager, wd->surface);
         } else if (!sdlop.suspend_screensaver && wd->idle_inhibitor) {
             zwp_idle_inhibitor_v1_destroy(wd->idle_inhibitor);
             wd->idle_inhibitor = NULL;
         }
     }
-    wl_display_flush(wl_data.display);
+    wl_display_flush(wayland_data.display);
     return true;
 }
 
@@ -271,7 +271,7 @@ static bool wayland_FlashWindow(SDLop_VideoDevice *device, SDL_Window *window, S
     /* SDL3: xdg-activation is the attention request on Wayland; there is
      * nothing to cancel */
     if (operation != SDL_FLASH_CANCEL) {
-        request_activation(window);
+        wayland_request_activation(window);
     }
     return true;
 }
@@ -280,9 +280,9 @@ static bool wayland_SyncWindow(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
     (void)window;
-    if (wl_data.display) {
-        wl_display_roundtrip(wl_data.display);
-        wl_display_dispatch_pending(wl_data.display);
+    if (wayland_data.display) {
+        wl_display_roundtrip(wayland_data.display);
+        wl_display_dispatch_pending(wayland_data.display);
     }
     return true;
 }
@@ -304,10 +304,10 @@ static void relative_pointer_motion(void *data, struct zwp_relative_pointer_v1 *
     (void)dy;
     /* accumulated and flushed on the wl_pointer frame; unaccelerated
      * deltas match SDL3's wayland behavior */
-    wl_data.rel_x_acc += (float)wl_fixed_to_double(dx_unaccel);
-    wl_data.rel_y_acc += (float)wl_fixed_to_double(dy_unaccel);
-    if (!pointer_has_frames(&wl_data)) {
-        flush_pointer_frame(&wl_data); /* no frame will follow */
+    wayland_data.rel_x_acc += (float)wl_fixed_to_double(dx_unaccel);
+    wayland_data.rel_y_acc += (float)wl_fixed_to_double(dy_unaccel);
+    if (!wayland_pointer_has_frames(&wayland_data)) {
+        wayland_flush_pointer_frame(&wayland_data); /* no frame will follow */
     }
 }
 
@@ -319,7 +319,7 @@ static void locked_pointer_locked(void *data, struct zwp_locked_pointer_v1 *lp)
 {
     (void)data;
     (void)lp;
-    wl_pointer_set_cursor(wl_data.pointer, 0, NULL, 0, 0); /* hide */
+    wl_pointer_set_cursor(wayland_data.pointer, 0, NULL, 0, 0); /* hide */
 }
 
 static void locked_pointer_unlocked(void *data, struct zwp_locked_pointer_v1 *lp)
@@ -328,9 +328,9 @@ static void locked_pointer_unlocked(void *data, struct zwp_locked_pointer_v1 *lp
     (void)lp;
     /* compositor released the lock (e.g. policy); relative motion stops.
      * The lock is re-armed on the next pointer enter while mode is on. */
-    if (wl_data.locked_pointer) {
-        zwp_locked_pointer_v1_destroy(wl_data.locked_pointer);
-        wl_data.locked_pointer = NULL;
+    if (wayland_data.locked_pointer) {
+        zwp_locked_pointer_v1_destroy(wayland_data.locked_pointer);
+        wayland_data.locked_pointer = NULL;
     }
 }
 
@@ -341,15 +341,15 @@ static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
 
 void wayland_release_pointer_lock(void)
 {
-    if (wl_data.locked_pointer) {
-        zwp_locked_pointer_v1_destroy(wl_data.locked_pointer);
-        wl_data.locked_pointer = NULL;
+    if (wayland_data.locked_pointer) {
+        zwp_locked_pointer_v1_destroy(wayland_data.locked_pointer);
+        wayland_data.locked_pointer = NULL;
     }
-    if (wl_data.relative_pointer) {
-        zwp_relative_pointer_v1_destroy(wl_data.relative_pointer);
-        wl_data.relative_pointer = NULL;
+    if (wayland_data.relative_pointer) {
+        zwp_relative_pointer_v1_destroy(wayland_data.relative_pointer);
+        wayland_data.relative_pointer = NULL;
     }
-    wl_data.rel_x_acc = wl_data.rel_y_acc = 0.0f;
+    wayland_data.rel_x_acc = wayland_data.rel_y_acc = 0.0f;
 }
 
 bool wayland_arm_pointer_lock(SDL_Window *window)
@@ -358,31 +358,31 @@ bool wayland_arm_pointer_lock(SDL_Window *window)
     if (!wd) {
         return SDL_SetError("Invalid window");
     }
-    if (!wl_data.pointer) {
+    if (!wayland_data.pointer) {
         return SDL_SetError("No wl_pointer (compositor seat has no pointer capability)");
     }
-    if (!wl_data.relative_manager || !wl_data.pointer_constraints) {
+    if (!wayland_data.relative_manager || !wayland_data.pointer_constraints) {
         return SDL_SetError("Wayland compositor lacks pointer-constraints/relative-pointer support");
     }
     wayland_release_pointer_lock();
-    if (wl_data.confined_pointer) {
+    if (wayland_data.confined_pointer) {
         /* one constraint per surface: the lock replaces the confinement
          * (SDLOP_UpdateWindowGrab re-confines once relative mode ends) */
-        zwp_confined_pointer_v1_destroy(wl_data.confined_pointer);
-        wl_data.confined_pointer = NULL;
-        wl_data.confine_window = NULL;
+        zwp_confined_pointer_v1_destroy(wayland_data.confined_pointer);
+        wayland_data.confined_pointer = NULL;
+        wayland_data.confine_window = NULL;
     }
 
-    wl_data.relative_pointer =
-        zwp_relative_pointer_manager_v1_get_relative_pointer(wl_data.relative_manager, wl_data.pointer);
-    zwp_relative_pointer_v1_add_listener(wl_data.relative_pointer, &relative_pointer_listener, &wl_data);
+    wayland_data.relative_pointer =
+        zwp_relative_pointer_manager_v1_get_relative_pointer(wayland_data.relative_manager, wayland_data.pointer);
+    zwp_relative_pointer_v1_add_listener(wayland_data.relative_pointer, &relative_pointer_listener, &wayland_data);
 
-    wl_data.locked_pointer = zwp_pointer_constraints_v1_lock_pointer(
-        wl_data.pointer_constraints, wd->surface, wl_data.pointer, NULL,
+    wayland_data.locked_pointer = zwp_pointer_constraints_v1_lock_pointer(
+        wayland_data.pointer_constraints, wd->surface, wayland_data.pointer, NULL,
         ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
-    zwp_locked_pointer_v1_add_listener(wl_data.locked_pointer, &locked_pointer_listener, &wl_data);
-    wl_display_flush(wl_data.display);
-    wl_data.relative_lock_window = window;
+    zwp_locked_pointer_v1_add_listener(wayland_data.locked_pointer, &locked_pointer_listener, &wayland_data);
+    wl_display_flush(wayland_data.display);
+    wayland_data.relative_lock_window = window;
     return true;
 }
 
@@ -392,12 +392,12 @@ static bool wayland_SetWindowRelativeMouseMode(SDLop_VideoDevice *device, SDL_Wi
     if (enabled) {
         return wayland_arm_pointer_lock(window);
     }
-    if (wl_data.relative_lock_window == window) {
+    if (wayland_data.relative_lock_window == window) {
         wayland_release_pointer_lock();
-        wl_data.relative_lock_window = NULL;
+        wayland_data.relative_lock_window = NULL;
         /* restore the visible cursor */
-        if (wl_data.pointer && wl_data.pointer_focus == window) {
-            apply_cursor(wl_data.pointer_serial);
+        if (wayland_data.pointer && wayland_data.pointer_focus == window) {
+            wayland_apply_cursor(wayland_data.pointer_serial);
         }
     }
     return true;
@@ -406,7 +406,7 @@ static bool wayland_SetWindowRelativeMouseMode(SDLop_VideoDevice *device, SDL_Wi
 static void wayland_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 {
     (void)device;
-    struct wl_display *display = wl_data.display;
+    struct wl_display *display = wayland_data.display;
     if (!display) {
         return;
     }
@@ -426,7 +426,7 @@ static void wayland_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
     wl_display_dispatch_pending(display);
 
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
-        window_check_resize_stall(w);
+        wayland_window_check_resize_stall(w);
     }
     SDLOP_KeyboardProcessRepeats();
 }
@@ -434,7 +434,7 @@ static void wayland_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
 static int wayland_GetEventFD(SDLop_VideoDevice *device)
 {
     (void)device;
-    return wl_data.display ? wl_display_get_fd(wl_data.display) : -1;
+    return wayland_data.display ? wl_display_get_fd(wayland_data.display) : -1;
 }
 
 SDLop_VideoDevice SDLop_wayland_device = {

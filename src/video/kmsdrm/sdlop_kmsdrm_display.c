@@ -287,7 +287,7 @@ static void kmsdrm_publish_display_props(KMSDRM_DisplayData *dd)
 
  bool kmsdrm_init_displays(void)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     drmModeRes *resources = NULL;
     bool result = false;
     uint32_t used_crtcs[SDLOP_MAX_DISPLAYS];
@@ -495,7 +495,7 @@ static void kmsdrm_teardown_display(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *
 
  void kmsdrm_deinit_displays(void)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     for (int i = 0; i < vid->num_displays; i++) {
         kmsdrm_teardown_display(vid, &vid->displays[i], false);

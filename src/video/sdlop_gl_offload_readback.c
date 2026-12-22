@@ -199,15 +199,15 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
                                     void *dst_pixels, int dst_pitch,
                                     int dst_w, int dst_h, bool keep_alpha)
 {
-    if (!offload.available || offload.dpy == EGL_NO_DISPLAY || !ctx || !surf || !dst_pixels) {
+    if (!sdlop_gl_offload.available || sdlop_gl_offload.dpy == EGL_NO_DISPLAY || !ctx || !surf || !dst_pixels) {
         return SDL_SetError("Invalid offload readback arguments");
     }
 
-    SDLOP_PFN_glReadPixels p_read = (SDLOP_PFN_glReadPixels)lookup_gl_proc("glReadPixels");
-    SDLOP_PFN_glGetIntegerv p_getiv = (SDLOP_PFN_glGetIntegerv)lookup_gl_proc("glGetIntegerv");
-    SDLOP_PFN_glPixelStorei p_pixstore = (SDLOP_PFN_glPixelStorei)lookup_gl_proc("glPixelStorei");
-    SDLOP_PFN_glBindFramebuffer p_bindfb = (SDLOP_PFN_glBindFramebuffer)lookup_gl_proc("glBindFramebuffer");
-    SDLOP_PFN_glGetError p_geterr = (SDLOP_PFN_glGetError)lookup_gl_proc("glGetError");
+    SDLOP_PFN_glReadPixels p_read = (SDLOP_PFN_glReadPixels)SDLOP_lookup_gl_proc("glReadPixels");
+    SDLOP_PFN_glGetIntegerv p_getiv = (SDLOP_PFN_glGetIntegerv)SDLOP_lookup_gl_proc("glGetIntegerv");
+    SDLOP_PFN_glPixelStorei p_pixstore = (SDLOP_PFN_glPixelStorei)SDLOP_lookup_gl_proc("glPixelStorei");
+    SDLOP_PFN_glBindFramebuffer p_bindfb = (SDLOP_PFN_glBindFramebuffer)SDLOP_lookup_gl_proc("glBindFramebuffer");
+    SDLOP_PFN_glGetError p_geterr = (SDLOP_PFN_glGetError)SDLOP_lookup_gl_proc("glGetError");
 
     if (!p_read) {
         return SDL_SetError("glReadPixels not available for offload readback");
@@ -231,9 +231,9 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
         read_format = 0; /* RGB has no alpha: use a four-channel format */
     }
     if (!read_format) {
-        if (!offload.read_format_checked) {
-            offload.read_format_checked = true;
-            offload.read_format = GL_RGBA_;
+        if (!sdlop_gl_offload.read_format_checked) {
+            sdlop_gl_offload.read_format_checked = true;
+            sdlop_gl_offload.read_format = GL_RGBA_;
             if (p_getiv) {
                 int impl_fmt = 0;
                 if (p_geterr) {
@@ -242,24 +242,24 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
                 p_getiv(GL_IMPLEMENTATION_COLOR_READ_FORMAT_, &impl_fmt);
                 if ((!p_geterr || p_geterr() == GL_NO_ERROR_) &&
                     (impl_fmt == GL_RGB_ || impl_fmt == GL_RGBA_ || impl_fmt == GL_BGRA_)) {
-                    offload.read_format = (unsigned int)impl_fmt;
+                    sdlop_gl_offload.read_format = (unsigned int)impl_fmt;
                 }
             }
         }
-        read_format = offload.read_format;
+        read_format = sdlop_gl_offload.read_format;
         if (keep_alpha && read_format == GL_RGB_) {
             read_format = GL_RGBA_; /* always supported, keeps alpha */
         }
     }
 
     size_t needed = (size_t)surf->w * (size_t)surf->h * 4u;
-    if (needed > offload.staging_cap) {
-        uint8_t *buf = (uint8_t *)realloc(offload.staging, needed);
+    if (needed > sdlop_gl_offload.staging_cap) {
+        uint8_t *buf = (uint8_t *)realloc(sdlop_gl_offload.staging, needed);
         if (!buf) {
             return SDL_OutOfMemory();
         }
-        offload.staging = buf;
-        offload.staging_cap = needed;
+        sdlop_gl_offload.staging = buf;
+        sdlop_gl_offload.staging_cap = needed;
     }
 
     /* Ensure the target context + surface is current; restore afterwards if we switched. */
@@ -269,7 +269,7 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
         !SDLOP_EGL_eglGetCurrentSurface ||
         SDLOP_EGL_eglGetCurrentContext() != ctx->egl_ctx ||
         SDLOP_EGL_eglGetCurrentSurface(EGL_READ) != surf->egl_surface) {
-        save_egl_state(&saved);
+        SDLOP_save_egl_state(&saved);
         if (!SDLOP_GLOffload_MakeCurrent(ctx, surf)) {
             return false;
         }
@@ -324,7 +324,7 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
     if (p_geterr) {
         for (int i = 0; i < 16 && p_geterr() != GL_NO_ERROR_; i++) {}
     }
-    p_read(0, 0, surf->w, surf->h, read_format, GL_UNSIGNED_BYTE_, offload.staging);
+    p_read(0, 0, surf->w, surf->h, read_format, GL_UNSIGNED_BYTE_, sdlop_gl_offload.staging);
     unsigned int read_err = p_geterr ? p_geterr() : GL_NO_ERROR_;
     if (read_err != GL_NO_ERROR_ && read_format != GL_RGBA_) {
         /* Some drivers advertise/accept a format only for certain
@@ -337,7 +337,7 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
         if (p_geterr) {
             for (int i = 0; i < 16 && p_geterr() != GL_NO_ERROR_; i++) {}
         }
-        p_read(0, 0, surf->w, surf->h, read_format, GL_UNSIGNED_BYTE_, offload.staging);
+        p_read(0, 0, surf->w, surf->h, read_format, GL_UNSIGNED_BYTE_, sdlop_gl_offload.staging);
         read_err = p_geterr ? p_geterr() : GL_NO_ERROR_;
     }
     if (read_err != GL_NO_ERROR_) {
@@ -359,7 +359,7 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
 
 #ifdef SDLop_VIDEO_KMSDRM
     if (!surf->is_pbuffer && !surf->is_prime && surf->gbm_surf) {
-        SDLOP_EGL_eglSwapBuffers(offload.dpy, surf->egl_surface);
+        SDLOP_EGL_eglSwapBuffers(sdlop_gl_offload.dpy, surf->egl_surface);
         struct gbm_bo *bo = SDLOP_GBM_gbm_surface_lock_front_buffer(surf->gbm_surf);
         if (bo) {
             SDLOP_GBM_gbm_surface_release_buffer(surf->gbm_surf, bo);
@@ -368,7 +368,7 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
 #endif
 
     if (switched) {
-        restore_egl_state(&saved);
+        SDLOP_restore_egl_state(&saved);
     }
 
     if (read_err != GL_NO_ERROR_) {
@@ -379,7 +379,7 @@ bool SDLOP_GLOffload_ReadToARGB8888(SDLOP_GLOffloadContext *ctx,
         (read_format == GL_BGRA_) ? SDLOP_GL_OFFLOAD_BGRA8888 :
         (read_format == GL_RGB_)  ? SDLOP_GL_OFFLOAD_RGB888 :
                                     SDLOP_GL_OFFLOAD_RGBA8888;
-    SDLOP_GLOffload_FlipCopyToARGB8888(offload.staging, surf->w, surf->h, src_format,
+    SDLOP_GLOffload_FlipCopyToARGB8888(sdlop_gl_offload.staging, surf->w, surf->h, src_format,
                                         dst_pixels, dst_pitch, dst_w, dst_h, keep_alpha);
     return read_err == GL_NO_ERROR_;
 }

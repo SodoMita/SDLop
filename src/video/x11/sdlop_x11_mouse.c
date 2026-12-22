@@ -1,4 +1,4 @@
-/* SDLop - X11 cursors and pointer (mouse), split from sdlop_x11.c (SDL3 layout: src/video/x11/SDL_x11cursors.c). Zlib license, see LICENSE. */
+/* SDLop - X11 cursors and pointer (mouse), split from sdlop_x11.c (SDL3 layout: src/video/sdlop_x11/SDL_x11cursors.c). Zlib license, see LICENSE. */
 
 #include "sdlop_x11_internal.h"
 #include "internal/scancode_evdev.h"
@@ -12,19 +12,19 @@
 
 static void x11_find_argb_format(void)
 {
-    if (x11.render_checked) {
+    if (sdlop_x11.render_checked) {
         return;
     }
-    x11.render_checked = true;
+    sdlop_x11.render_checked = true;
     if (!SDLOP_X11_HaveModule(SDLOP_X11_MOD_RENDER) || SDLOP_HintFlag("SDLOP_X11_NO_RENDER", false)) {
         return;
     }
-    const xcb_query_extension_reply_t *ext = X11_xcb_get_extension_data(x11.conn, X11_xcb_render_id);
+    const xcb_query_extension_reply_t *ext = X11_xcb_get_extension_data(sdlop_x11.conn, X11_xcb_render_id);
     if (!ext || !ext->present) {
         return;
     }
     xcb_render_query_pict_formats_reply_t *r = X11_xcb_render_query_pict_formats_reply(
-        x11.conn, X11_xcb_render_query_pict_formats(x11.conn), NULL);
+        sdlop_x11.conn, X11_xcb_render_query_pict_formats(sdlop_x11.conn), NULL);
     if (!r) {
         return;
     }
@@ -35,7 +35,7 @@ static void x11_find_argb_format(void)
             f->direct.alpha_shift == 24 && f->direct.red_mask == 0xff && f->direct.red_shift == 16 &&
             f->direct.green_mask == 0xff && f->direct.green_shift == 8 && f->direct.blue_mask == 0xff &&
             f->direct.blue_shift == 0) {
-            x11.argb_format = f->id;
+            sdlop_x11.argb_format = f->id;
             break;
         }
     }
@@ -46,7 +46,7 @@ static void x11_find_argb_format(void)
 static xcb_cursor_t create_argb_cursor(const Uint32 *argb, int w, int h, int pitch_px, int hot_x, int hot_y)
 {
     x11_find_argb_format();
-    if (!x11.argb_format || (size_t)w * (size_t)h * 4 + 64 > x11.max_request_bytes) {
+    if (!sdlop_x11.argb_format || (size_t)w * (size_t)h * 4 + 64 > sdlop_x11.max_request_bytes) {
         return XCB_CURSOR_NONE;
     }
     uint32_t *pm_data = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
@@ -63,20 +63,20 @@ static xcb_cursor_t create_argb_cursor(const Uint32 *argb, int w, int h, int pit
             pm_data[(size_t)y * (size_t)w + (size_t)x] = (a << 24) | (r << 16) | (g << 8) | b;
         }
     }
-    xcb_pixmap_t pm = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_pixmap(x11.conn, 32, pm, x11.root, (uint16_t)w, (uint16_t)h);
-    xcb_gcontext_t gc = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_gc(x11.conn, gc, pm, 0, NULL);
-    X11_xcb_put_image(x11.conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pm, gc, (uint16_t)w, (uint16_t)h, 0, 0, 0, 32,
+    xcb_pixmap_t pm = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_pixmap(sdlop_x11.conn, 32, pm, sdlop_x11.root, (uint16_t)w, (uint16_t)h);
+    xcb_gcontext_t gc = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_gc(sdlop_x11.conn, gc, pm, 0, NULL);
+    X11_xcb_put_image(sdlop_x11.conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pm, gc, (uint16_t)w, (uint16_t)h, 0, 0, 0, 32,
                       (uint32_t)w * (uint32_t)h * 4, (const uint8_t *)pm_data);
-    X11_xcb_free_gc(x11.conn, gc);
+    X11_xcb_free_gc(sdlop_x11.conn, gc);
     free(pm_data);
-    xcb_render_picture_t pic = X11_xcb_generate_id(x11.conn);
-    X11_xcb_render_create_picture(x11.conn, pic, pm, x11.argb_format, 0, NULL);
-    xcb_cursor_t cursor = X11_xcb_generate_id(x11.conn);
-    X11_xcb_render_create_cursor(x11.conn, cursor, pic, (uint16_t)hot_x, (uint16_t)hot_y);
-    X11_xcb_render_free_picture(x11.conn, pic);
-    X11_xcb_free_pixmap(x11.conn, pm);
+    xcb_render_picture_t pic = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_render_create_picture(sdlop_x11.conn, pic, pm, sdlop_x11.argb_format, 0, NULL);
+    xcb_cursor_t cursor = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_render_create_cursor(sdlop_x11.conn, cursor, pic, (uint16_t)hot_x, (uint16_t)hot_y);
+    X11_xcb_render_free_picture(sdlop_x11.conn, pic);
+    X11_xcb_free_pixmap(sdlop_x11.conn, pm);
     return cursor;
 }
 
@@ -84,7 +84,7 @@ static xcb_cursor_t create_argb_cursor(const Uint32 *argb, int w, int h, int pit
  * become white, the rest black (SDL3 X11_CreatePixmapCursor) */
 static xcb_cursor_t create_bitmap_cursor(const Uint32 *argb, int w, int h, int pitch_px, int hot_x, int hot_y)
 {
-    const xcb_setup_t *setup = X11_xcb_get_setup(x11.conn);
+    const xcb_setup_t *setup = X11_xcb_get_setup(sdlop_x11.conn);
     const int pad = setup->bitmap_format_scanline_pad ? setup->bitmap_format_scanline_pad : 32;
     const bool msb = setup->bitmap_format_bit_order == XCB_IMAGE_ORDER_MSB_FIRST;
     const size_t stride = (size_t)(((w + pad - 1) / pad) * pad / 8);
@@ -109,24 +109,24 @@ static xcb_cursor_t create_bitmap_cursor(const Uint32 *argb, int w, int h, int p
             }
         }
     }
-    xcb_pixmap_t pms = X11_xcb_generate_id(x11.conn);
-    xcb_pixmap_t pmm = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_pixmap(x11.conn, 1, pms, x11.root, (uint16_t)w, (uint16_t)h);
-    X11_xcb_create_pixmap(x11.conn, 1, pmm, x11.root, (uint16_t)w, (uint16_t)h);
-    xcb_gcontext_t gc = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_gc(x11.conn, gc, pms, 0, NULL);
-    X11_xcb_put_image(x11.conn, XCB_IMAGE_FORMAT_XY_BITMAP, pms, gc, (uint16_t)w, (uint16_t)h, 0, 0, 0, 1,
+    xcb_pixmap_t pms = X11_xcb_generate_id(sdlop_x11.conn);
+    xcb_pixmap_t pmm = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_pixmap(sdlop_x11.conn, 1, pms, sdlop_x11.root, (uint16_t)w, (uint16_t)h);
+    X11_xcb_create_pixmap(sdlop_x11.conn, 1, pmm, sdlop_x11.root, (uint16_t)w, (uint16_t)h);
+    xcb_gcontext_t gc = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_gc(sdlop_x11.conn, gc, pms, 0, NULL);
+    X11_xcb_put_image(sdlop_x11.conn, XCB_IMAGE_FORMAT_XY_BITMAP, pms, gc, (uint16_t)w, (uint16_t)h, 0, 0, 0, 1,
                       (uint32_t)(stride * (size_t)h), src);
-    X11_xcb_put_image(x11.conn, XCB_IMAGE_FORMAT_XY_BITMAP, pmm, gc, (uint16_t)w, (uint16_t)h, 0, 0, 0, 1,
+    X11_xcb_put_image(sdlop_x11.conn, XCB_IMAGE_FORMAT_XY_BITMAP, pmm, gc, (uint16_t)w, (uint16_t)h, 0, 0, 0, 1,
                       (uint32_t)(stride * (size_t)h), mask);
-    X11_xcb_free_gc(x11.conn, gc);
+    X11_xcb_free_gc(sdlop_x11.conn, gc);
     free(src);
     free(mask);
-    xcb_cursor_t cursor = X11_xcb_generate_id(x11.conn);
+    xcb_cursor_t cursor = X11_xcb_generate_id(sdlop_x11.conn);
     /* foreground (source bit 1) white, background black */
-    X11_xcb_create_cursor(x11.conn, cursor, pms, pmm, 0xffff, 0xffff, 0xffff, 0, 0, 0, (uint16_t)hot_x, (uint16_t)hot_y);
-    X11_xcb_free_pixmap(x11.conn, pms);
-    X11_xcb_free_pixmap(x11.conn, pmm);
+    X11_xcb_create_cursor(sdlop_x11.conn, cursor, pms, pmm, 0xffff, 0xffff, 0xffff, 0, 0, 0, (uint16_t)hot_x, (uint16_t)hot_y);
+    X11_xcb_free_pixmap(sdlop_x11.conn, pms);
+    X11_xcb_free_pixmap(sdlop_x11.conn, pmm);
     return cursor;
 }
 
@@ -141,9 +141,9 @@ static xcb_cursor_t create_image_cursor(const Uint32 *argb, int w, int h, int pi
 
 static struct sdlop_xcursor_theme *x11_cursor_theme(void)
 {
-    if (!x11.cursor_theme_tried) {
-        x11.cursor_theme_tried = true;
-        int size = (int)(24.0f * (x11.content_scale > 0.0f ? x11.content_scale : 1.0f) + 0.5f);
+    if (!sdlop_x11.cursor_theme_tried) {
+        sdlop_x11.cursor_theme_tried = true;
+        int size = (int)(24.0f * (sdlop_x11.content_scale > 0.0f ? sdlop_x11.content_scale : 1.0f) + 0.5f);
         const char *ss = getenv("XCURSOR_SIZE");
         if (ss) {
             long v = strtol(ss, NULL, 10);
@@ -151,9 +151,9 @@ static struct sdlop_xcursor_theme *x11_cursor_theme(void)
                 size = (int)v;
             }
         }
-        x11.cursor_theme = sdlop_xcursor_theme_load(getenv("XCURSOR_THEME"), size);
+        sdlop_x11.cursor_theme = sdlop_xcursor_theme_load(getenv("XCURSOR_THEME"), size);
     }
-    return x11.cursor_theme;
+    return sdlop_x11.cursor_theme;
 }
 
 /* glyph from the core "cursor" font (X11/cursorfont.h numbering) */
@@ -235,12 +235,12 @@ static xcb_cursor_t create_system_cursor(SDL_SystemCursor id)
         }
     }
     const unsigned shape = x11_legacy_cursor_shape(id);
-    xcb_font_t font = X11_xcb_generate_id(x11.conn);
-    X11_xcb_open_font(x11.conn, font, 6, "cursor");
-    xcb_cursor_t c = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_glyph_cursor(x11.conn, c, font, font, (uint16_t)shape, (uint16_t)(shape + 1), 0, 0, 0, 0xffff,
+    xcb_font_t font = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_open_font(sdlop_x11.conn, font, 6, "cursor");
+    xcb_cursor_t c = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_glyph_cursor(sdlop_x11.conn, c, font, font, (uint16_t)shape, (uint16_t)(shape + 1), 0, 0, 0, 0xffff,
                                 0xffff, 0xffff);
-    X11_xcb_close_font(x11.conn, font);
+    X11_xcb_close_font(sdlop_x11.conn, font);
     return c;
 }
 
@@ -266,11 +266,11 @@ static xcb_cursor_t create_system_cursor(SDL_SystemCursor id)
 {
     (void)device;
     xcb_cursor_t c = (xcb_cursor_t)(uintptr_t)cursor->internal;
-    if (c && x11.conn) {
-        if (x11.current_cursor == c) {
-            x11.current_cursor = XCB_CURSOR_NONE;
+    if (c && sdlop_x11.conn) {
+        if (sdlop_x11.current_cursor == c) {
+            sdlop_x11.current_cursor = XCB_CURSOR_NONE;
         }
-        X11_xcb_free_cursor(x11.conn, c);
+        X11_xcb_free_cursor(sdlop_x11.conn, c);
         x11_flush();
     }
     cursor->internal = NULL;
@@ -285,26 +285,26 @@ static uint32_t window_cursor(SDL_Window *window)
         SDL_SYSTEM_CURSOR_E_RESIZE,  SDL_SYSTEM_CURSOR_SE_RESIZE, SDL_SYSTEM_CURSOR_S_RESIZE,
         SDL_SYSTEM_CURSOR_SW_RESIZE, SDL_SYSTEM_CURSOR_W_RESIZE
     };
-    X11WindowData *wd = wdata(window);
-    if (x11.relative_window == window) {
-        return x11.blank_cursor;
+    X11WindowData *wd = x11_wdata(window);
+    if (sdlop_x11.relative_window == window) {
+        return sdlop_x11.blank_cursor;
     }
     const int rc = wd ? wd->hit_test_result : SDL_HITTEST_NORMAL;
-    if (window->hit_test && x11.current_cursor != x11.blank_cursor && rc >= SDL_HITTEST_RESIZE_TOPLEFT &&
+    if (window->hit_test && sdlop_x11.current_cursor != sdlop_x11.blank_cursor && rc >= SDL_HITTEST_RESIZE_TOPLEFT &&
         rc <= SDL_HITTEST_RESIZE_LEFT) {
-        if (!x11.hit_test_cursors[rc]) {
-            x11.hit_test_cursors[rc] = create_system_cursor(ids[rc - SDL_HITTEST_RESIZE_TOPLEFT]);
+        if (!sdlop_x11.hit_test_cursors[rc]) {
+            sdlop_x11.hit_test_cursors[rc] = create_system_cursor(ids[rc - SDL_HITTEST_RESIZE_TOPLEFT]);
         }
-        if (x11.hit_test_cursors[rc]) {
-            return x11.hit_test_cursors[rc];
+        if (sdlop_x11.hit_test_cursors[rc]) {
+            return sdlop_x11.hit_test_cursors[rc];
         }
     }
-    return x11.current_cursor;
+    return sdlop_x11.current_cursor;
 }
 
- void update_hit_test(SDL_Window *window, int x, int y, bool force)
+ void x11_update_hit_test(SDL_Window *window, int x, int y, bool force)
 {
-    X11WindowData *wd = wdata(window);
+    X11WindowData *wd = x11_wdata(window);
     if (!wd || !window->hit_test || (!force && SDL_GetMouseState(NULL, NULL) != 0)) {
         return;
     }
@@ -313,27 +313,27 @@ static uint32_t window_cursor(SDL_Window *window)
     if (rc != wd->hit_test_result || force) {
         wd->hit_test_result = rc;
         uint32_t v = window_cursor(window);
-        X11_xcb_change_window_attributes(x11.conn, wd->xid, XCB_CW_CURSOR, &v);
+        X11_xcb_change_window_attributes(sdlop_x11.conn, wd->xid, XCB_CW_CURSOR, &v);
     }
 }
 
 /* EWMH interactive move / resize by the WM, which needs the pointer
  * (implicit grab of the press included) released first (stock) */
- void send_moveresize(SDL_Window *window, int16_t root_x, int16_t root_y, uint32_t direction)
+ void x11_send_moveresize(SDL_Window *window, int16_t root_x, int16_t root_y, uint32_t direction)
 {
-    X11WindowData *wd = wdata(window);
-    X11_xcb_ungrab_pointer(x11.conn, XCB_CURRENT_TIME);
-    x11.pointer_grabbed = false;
-    x11.confine_window = x11.capture_window = NULL; /* re-confined on the next focus */
-    send_client_message(wd->xid, x11.atom._NET_WM_MOVERESIZE, (uint32_t)root_x, (uint32_t)root_y, direction,
+    X11WindowData *wd = x11_wdata(window);
+    X11_xcb_ungrab_pointer(sdlop_x11.conn, XCB_CURRENT_TIME);
+    sdlop_x11.pointer_grabbed = false;
+    sdlop_x11.confine_window = sdlop_x11.capture_window = NULL; /* re-confined on the next focus */
+    x11_send_client_message(wd->xid, sdlop_x11.atom._NET_WM_MOVERESIZE, (uint32_t)root_x, (uint32_t)root_y, direction,
                         1 /* button */, 1 /* source: application */);
     x11_flush();
 }
 
 /* a left press on a draggable / resize area: the WM takes over */
- bool trigger_hit_test(SDL_Window *window, int16_t root_x, int16_t root_y)
+ bool x11_trigger_hit_test(SDL_Window *window, int16_t root_x, int16_t root_y)
 {
-    X11WindowData *wd = wdata(window);
+    X11WindowData *wd = x11_wdata(window);
     if (!wd || !window->hit_test) {
         return false;
     }
@@ -341,7 +341,7 @@ static uint32_t window_cursor(SDL_Window *window)
         /* some WMs get confused by a move racing the click-to-focus of the
          * same press: wait for the focus (stock) */
         if (window->flags & SDL_WINDOW_INPUT_FOCUS) {
-            send_moveresize(window, root_x, root_y, NET_WM_MOVERESIZE_MOVE);
+            x11_send_moveresize(window, root_x, root_y, NET_WM_MOVERESIZE_MOVE);
         } else {
             wd->pending_move = true;
             wd->pending_move_x = root_x;
@@ -351,7 +351,7 @@ static uint32_t window_cursor(SDL_Window *window)
     }
     if (wd->hit_test_result >= SDL_HITTEST_RESIZE_TOPLEFT && wd->hit_test_result <= SDL_HITTEST_RESIZE_LEFT) {
         /* _NET_WM_MOVERESIZE_SIZE_TOPLEFT (0) .. _SIZE_LEFT (7): SDL's order */
-        send_moveresize(window, root_x, root_y, (uint32_t)(wd->hit_test_result - SDL_HITTEST_RESIZE_TOPLEFT));
+        x11_send_moveresize(window, root_x, root_y, (uint32_t)(wd->hit_test_result - SDL_HITTEST_RESIZE_TOPLEFT));
         return true;
     }
     return false;
@@ -360,15 +360,15 @@ static uint32_t window_cursor(SDL_Window *window)
  bool x11_SetWindowHitTest(SDLop_VideoDevice *device, SDL_Window *window, bool enabled)
 {
     (void)device;
-    X11WindowData *wd = wdata(window);
+    X11WindowData *wd = x11_wdata(window);
     if (wd) {
         wd->hit_test_result = SDL_HITTEST_NORMAL;
         wd->pending_move = false;
         if (enabled && sdlop.mouse_focus == window && sdlop.mouse_has_position) {
-            update_hit_test(window, (int)sdlop.mouse_x, (int)sdlop.mouse_y, true);
+            x11_update_hit_test(window, (int)sdlop.mouse_x, (int)sdlop.mouse_y, true);
         }
         uint32_t v = window_cursor(window);
-        X11_xcb_change_window_attributes(x11.conn, wd->xid, XCB_CW_CURSOR, &v);
+        X11_xcb_change_window_attributes(sdlop_x11.conn, wd->xid, XCB_CW_CURSOR, &v);
         x11_flush();
     }
     return true;
@@ -382,15 +382,15 @@ static uint32_t window_cursor(SDL_Window *window)
  bool x11_UpdateWindowShape(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *shape)
 {
     (void)device;
-    X11WindowData *wd = wdata(window);
+    X11WindowData *wd = x11_wdata(window);
     if (!wd) {
         return SDL_SetError("Invalid window");
     }
-    if (!x11.has_shape) {
+    if (!sdlop_x11.has_shape) {
         return SDL_Unsupported();
     }
     if (!shape) {
-        X11_xcb_shape_mask(x11.conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, wd->xid, 0, 0, XCB_NONE);
+        X11_xcb_shape_mask(sdlop_x11.conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, wd->xid, 0, 0, XCB_NONE);
         x11_flush();
         return true;
     }
@@ -411,7 +411,7 @@ static uint32_t window_cursor(SDL_Window *window)
         shape = stretched;
     }
     /* 1-bit image in the server's bitmap format (scanline pad, bit order) */
-    const xcb_setup_t *setup = X11_xcb_get_setup(x11.conn);
+    const xcb_setup_t *setup = X11_xcb_get_setup(sdlop_x11.conn);
     const int pad = setup->bitmap_format_scanline_pad ? setup->bitmap_format_scanline_pad : 32;
     const size_t stride = (size_t)(((w + pad - 1) / pad) * pad) / 8;
     const bool msb = setup->bitmap_format_bit_order == XCB_IMAGE_ORDER_MSB_FIRST;
@@ -435,23 +435,23 @@ static uint32_t window_cursor(SDL_Window *window)
     if (stretched) {
         SDL_DestroySurface(stretched);
     }
-    xcb_pixmap_t pm = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_pixmap(x11.conn, 1, pm, wd->xid, (uint16_t)w, (uint16_t)h);
-    xcb_gcontext_t gc = X11_xcb_generate_id(x11.conn);
-    X11_xcb_create_gc(x11.conn, gc, pm, 0, NULL);
-    int rows = (int)((x11.max_request_bytes - 64) / stride);
+    xcb_pixmap_t pm = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_pixmap(sdlop_x11.conn, 1, pm, wd->xid, (uint16_t)w, (uint16_t)h);
+    xcb_gcontext_t gc = X11_xcb_generate_id(sdlop_x11.conn);
+    X11_xcb_create_gc(sdlop_x11.conn, gc, pm, 0, NULL);
+    int rows = (int)((sdlop_x11.max_request_bytes - 64) / stride);
     if (rows < 1) {
         rows = 1;
     }
     for (int y = 0; y < h; y += rows) {
         const int n = SDL_min(rows, h - y);
-        X11_xcb_put_image(x11.conn, XCB_IMAGE_FORMAT_XY_PIXMAP, pm, gc, (uint16_t)w, (uint16_t)n, 0, (int16_t)y, 0, 1,
+        X11_xcb_put_image(sdlop_x11.conn, XCB_IMAGE_FORMAT_XY_PIXMAP, pm, gc, (uint16_t)w, (uint16_t)n, 0, (int16_t)y, 0, 1,
                           (uint32_t)(stride * (size_t)n), bits + (size_t)y * stride);
     }
     free(bits);
-    X11_xcb_shape_mask(x11.conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, wd->xid, 0, 0, pm);
-    X11_xcb_free_gc(x11.conn, gc);
-    X11_xcb_free_pixmap(x11.conn, pm);
+    X11_xcb_shape_mask(sdlop_x11.conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, wd->xid, 0, 0, pm);
+    X11_xcb_free_gc(sdlop_x11.conn, gc);
+    X11_xcb_free_pixmap(sdlop_x11.conn, pm);
     x11_flush();
     return true;
 }
@@ -462,8 +462,8 @@ static uint32_t window_cursor(SDL_Window *window)
     (void)device;
     (void)window;
     xcb_get_property_reply_t *r =
-        x11.icc_atom ? X11_xcb_get_property_reply(x11.conn,
-                                                  X11_xcb_get_property(x11.conn, 0, x11.root, x11.icc_atom,
+        sdlop_x11.icc_atom ? X11_xcb_get_property_reply(sdlop_x11.conn,
+                                                  X11_xcb_get_property(sdlop_x11.conn, 0, sdlop_x11.root, sdlop_x11.icc_atom,
                                                                        XCB_GET_PROPERTY_TYPE_ANY, 0, 1u << 24),
                                                   NULL)
                      : NULL;
@@ -485,34 +485,34 @@ static uint32_t window_cursor(SDL_Window *window)
  void x11_ShowWindowSystemMenu(SDLop_VideoDevice *device, SDL_Window *window, int x, int y)
 {
     (void)device;
-    X11WindowData *wd = wdata(window);
+    X11WindowData *wd = x11_wdata(window);
     if (!wd) {
         return;
     }
     int rx = x, ry = y;
     xcb_translate_coordinates_reply_t *tr = X11_xcb_translate_coordinates_reply(
-        x11.conn, X11_xcb_translate_coordinates(x11.conn, wd->xid, x11.root, (int16_t)x, (int16_t)y), NULL);
+        sdlop_x11.conn, X11_xcb_translate_coordinates(sdlop_x11.conn, wd->xid, sdlop_x11.root, (int16_t)x, (int16_t)y), NULL);
     if (tr) {
         rx = tr->dst_x;
         ry = tr->dst_y;
         free(tr);
     }
-    send_client_message(wd->xid, x11.atom._GTK_SHOW_WINDOW_MENU, 0 /* device */, (uint32_t)rx, (uint32_t)ry, 0, 0);
+    x11_send_client_message(wd->xid, sdlop_x11.atom._GTK_SHOW_WINDOW_MENU, 0 /* device */, (uint32_t)rx, (uint32_t)ry, 0, 0);
     x11_flush();
 }
 
  bool x11_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor)
 {
     (void)device;
-    xcb_cursor_t c = cursor ? (xcb_cursor_t)(uintptr_t)cursor->internal : x11.blank_cursor;
-    x11.current_cursor = c;
+    xcb_cursor_t c = cursor ? (xcb_cursor_t)(uintptr_t)cursor->internal : sdlop_x11.blank_cursor;
+    sdlop_x11.current_cursor = c;
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
-        X11WindowData *wd = wdata(w);
+        X11WindowData *wd = x11_wdata(w);
         if (!wd) {
             continue;
         }
         uint32_t v = window_cursor(w);
-        X11_xcb_change_window_attributes(x11.conn, wd->xid, XCB_CW_CURSOR, &v);
+        X11_xcb_change_window_attributes(sdlop_x11.conn, wd->xid, XCB_CW_CURSOR, &v);
     }
     x11_flush();
     return true;
@@ -521,11 +521,11 @@ static uint32_t window_cursor(SDL_Window *window)
  bool x11_WarpMouse(SDLop_VideoDevice *device, SDL_Window *window, float x, float y)
 {
     (void)device;
-    X11WindowData *wd = wdata(window);
+    X11WindowData *wd = x11_wdata(window);
     if (!wd) {
         return false;
     }
-    X11_xcb_warp_pointer(x11.conn, XCB_WINDOW_NONE, wd->xid, 0, 0, 0, 0, (int16_t)SDL_lroundf(x),
+    X11_xcb_warp_pointer(sdlop_x11.conn, XCB_WINDOW_NONE, wd->xid, 0, 0, 0, 0, (int16_t)SDL_lroundf(x),
                          (int16_t)SDL_lroundf(y));
     x11_flush();
     return true;
@@ -534,7 +534,7 @@ static uint32_t window_cursor(SDL_Window *window)
  bool x11_WarpMouseGlobal(SDLop_VideoDevice *device, float x, float y)
 {
     (void)device;
-    X11_xcb_warp_pointer(x11.conn, XCB_WINDOW_NONE, x11.root, 0, 0, 0, 0, (int16_t)SDL_lroundf(x),
+    X11_xcb_warp_pointer(sdlop_x11.conn, XCB_WINDOW_NONE, sdlop_x11.root, 0, 0, 0, 0, (int16_t)SDL_lroundf(x),
                          (int16_t)SDL_lroundf(y));
     x11_flush();
     return true;
@@ -544,16 +544,16 @@ static uint32_t window_cursor(SDL_Window *window)
 {
     (void)device;
     if (window) {
-        X11WindowData *wd = wdata(window);
-        if (!wd || x11.pointer_grabbed || x11.confine_window) {
+        X11WindowData *wd = x11_wdata(window);
+        if (!wd || sdlop_x11.pointer_grabbed || sdlop_x11.confine_window) {
             return true; /* an existing grab already delivers everything */
         }
-        if (x11.capture_window == window) {
+        if (sdlop_x11.capture_window == window) {
             return true;
         }
         xcb_grab_pointer_reply_t *r = X11_xcb_grab_pointer_reply(
-            x11.conn,
-            X11_xcb_grab_pointer(x11.conn, 1, wd->xid,
+            sdlop_x11.conn,
+            X11_xcb_grab_pointer(sdlop_x11.conn, 1, wd->xid,
                                  XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
                                      XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_ENTER_WINDOW |
                                      XCB_EVENT_MASK_LEAVE_WINDOW,
@@ -565,10 +565,10 @@ static uint32_t window_cursor(SDL_Window *window)
         if (!ok) {
             return SDL_SetError("Failed to capture the mouse");
         }
-        x11.capture_window = window;
-    } else if (x11.capture_window) {
-        X11_xcb_ungrab_pointer(x11.conn, XCB_CURRENT_TIME);
-        x11.capture_window = NULL;
+        sdlop_x11.capture_window = window;
+    } else if (sdlop_x11.capture_window) {
+        X11_xcb_ungrab_pointer(sdlop_x11.conn, XCB_CURRENT_TIME);
+        sdlop_x11.capture_window = NULL;
     }
     x11_flush();
     return true;
@@ -579,7 +579,7 @@ static uint32_t window_cursor(SDL_Window *window)
     (void)device;
     SDL_MouseButtonFlags buttons = 0;
     xcb_query_pointer_reply_t *r =
-        X11_xcb_query_pointer_reply(x11.conn, X11_xcb_query_pointer(x11.conn, x11.root), NULL);
+        X11_xcb_query_pointer_reply(sdlop_x11.conn, X11_xcb_query_pointer(sdlop_x11.conn, sdlop_x11.root), NULL);
     if (r) {
         *x = (float)r->root_x;
         *y = (float)r->root_y;

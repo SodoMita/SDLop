@@ -137,7 +137,7 @@ bool SDLOP_ProgramInPath(const char *prog)
 }
 
 /* environment without LD_PRELOAD (stock: Steam's overlay breaks browsers) */
- char **child_environment(const char *const *extra)
+ char **SDLOP_child_environment(const char *const *extra)
 {
     size_t n = 0, nextra = 0;
     while (environ && environ[n]) {
@@ -191,7 +191,7 @@ int SDLOP_RunProcess(const char *const *argv, const char *const *extra_env, char
     }
     posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
 
-    char **env = child_environment(extra_env);
+    char **env = SDLOP_child_environment(extra_env);
     pid_t pid = -1;
     int rc = posix_spawnp(&pid, argv[0], &fa, NULL, (char *const *)argv, env ? env : environ);
     free(env);

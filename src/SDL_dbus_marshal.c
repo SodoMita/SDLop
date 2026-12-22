@@ -97,14 +97,14 @@ static const char *sig_skip(const char *s, const char *end)
 /* reading                                                             */
 /* ------------------------------------------------------------------ */
 
- size_t align_up(size_t v, size_t a)
+ size_t SDLOP_align_up(size_t v, size_t a)
 {
     return (v + a - 1) & ~(a - 1);
 }
 
 static bool take(SDLop_DBusIter *it, size_t align, size_t n, const Uint8 **p)
 {
-    const size_t pos = align_up(it->pos, align);
+    const size_t pos = SDLOP_align_up(it->pos, align);
     if (pos > it->end || n > it->end - pos) {
         return false;
     }
@@ -113,7 +113,7 @@ static bool take(SDLop_DBusIter *it, size_t align, size_t n, const Uint8 **p)
     return true;
 }
 
- Uint32 rd32(const SDLop_DBusIter *it, const Uint8 *p)
+ Uint32 SDLOP_rd32(const SDLop_DBusIter *it, const Uint8 *p)
 {
     if (it->swap) {
         return ((Uint32)p[0] << 24) | ((Uint32)p[1] << 16) | ((Uint32)p[2] << 8) | p[3];
@@ -123,7 +123,7 @@ static bool take(SDLop_DBusIter *it, size_t align, size_t n, const Uint8 **p)
 
 static Uint64 rd64(const SDLop_DBusIter *it, const Uint8 *p)
 {
-    const Uint64 a = rd32(it, p), b = rd32(it, p + 4);
+    const Uint64 a = SDLOP_rd32(it, p), b = SDLOP_rd32(it, p + 4);
     return it->swap ? (a << 32) | b : (b << 32) | a;
 }
 
@@ -153,7 +153,7 @@ static bool read_string(SDLop_DBusIter *it, bool short_len, const char **out)
         if (!take(it, 4, 4, &p)) {
             return false;
         }
-        len = rd32(it, p);
+        len = SDLOP_rd32(it, p);
     }
     if (len >= DBUS_MAX_MESSAGE || !take(it, 1, (size_t)len + 1, &p) || p[len] != '\0' || memchr(p, '\0', len)) {
         return false;
@@ -162,9 +162,9 @@ static bool read_string(SDLop_DBusIter *it, bool short_len, const char **out)
     return true;
 }
 
- bool skip_value(SDLop_DBusIter *it);
+ bool SDLOP_skip_value(SDLop_DBusIter *it);
 
- bool advance(SDLop_DBusIter *it)
+ bool SDLOP_advance(SDLop_DBusIter *it)
 {
     if (!it->array) {
         it->sig = sig_skip(it->sig, it->sig_end);
@@ -172,7 +172,7 @@ static bool read_string(SDLop_DBusIter *it, bool short_len, const char **out)
     return it->array || it->sig != NULL;
 }
 
- bool skip_value(SDLop_DBusIter *it)
+ bool SDLOP_skip_value(SDLop_DBusIter *it)
 {
     const char t = (char)SDLOP_DBus_IterType(it);
     const Uint8 *p;
@@ -219,7 +219,7 @@ static bool read_string(SDLop_DBusIter *it, bool short_len, const char **out)
             return false;
         }
         while (SDLOP_DBus_IterType(&sub)) {
-            if (!skip_value(&sub)) {
+            if (!SDLOP_skip_value(&sub)) {
                 return false;
             }
         }
@@ -240,12 +240,12 @@ static bool read_string(SDLop_DBusIter *it, bool short_len, const char **out)
     default:
         return false;
     }
-    return advance(it);
+    return SDLOP_advance(it);
 }
 
 bool SDLOP_DBus_IterNext(SDLop_DBusIter *it)
 {
-    return skip_value(it) && SDLOP_DBus_IterType(it) != 0;
+    return SDLOP_skip_value(it) && SDLOP_DBus_IterType(it) != 0;
 }
 
 bool SDLOP_DBus_IterRecurse(const SDLop_DBusIter *it, SDLop_DBusIter *sub)
@@ -265,13 +265,13 @@ bool SDLOP_DBus_IterRecurse(const SDLop_DBusIter *it, SDLop_DBusIter *sub)
         if (!take(&tmp, 4, 4, &p)) {
             return false;
         }
-        const Uint32 n = rd32(it, p);
+        const Uint32 n = SDLOP_rd32(it, p);
         const char *elem = s + 1;
         const char *elem_end = sig_skip(elem, s_end);
         if (!elem_end) {
             return false;
         }
-        const size_t start = align_up(tmp.pos, type_align(*elem));
+        const size_t start = SDLOP_align_up(tmp.pos, type_align(*elem));
         if (n > DBUS_MAX_MESSAGE || start > tmp.end || n > tmp.end - start) {
             return false;
         }
@@ -303,7 +303,7 @@ bool SDLOP_DBus_IterRecurse(const SDLop_DBusIter *it, SDLop_DBusIter *sub)
         if (!e) {
             return false;
         }
-        sub->pos = align_up(it->pos, 8);
+        sub->pos = SDLOP_align_up(it->pos, 8);
         if (sub->pos > it->end) {
             return false;
         }
@@ -339,7 +339,7 @@ bool SDLOP_DBus_IterGetBool(const SDLop_DBusIter *it, bool *v)
     if (!get_fixed(it, 'b', 4, &p)) {
         return false;
     }
-    *v = rd32(it, p) != 0;
+    *v = SDLOP_rd32(it, p) != 0;
     return true;
 }
 
@@ -350,7 +350,7 @@ bool SDLOP_DBus_IterGetU32(const SDLop_DBusIter *it, Uint32 *v)
     if ((t != 'u' && t != 'i') || !get_fixed(it, (char)t, 4, &p)) {
         return false;
     }
-    *v = rd32(it, p);
+    *v = SDLOP_rd32(it, p);
     return true;
 }
 
@@ -429,9 +429,9 @@ static void w_reserve(WBuf *w, size_t n)
     w->cap = cap;
 }
 
- void w_pad(WBuf *w, size_t a)
+ void SDLOP_w_pad(WBuf *w, size_t a)
 {
-    const size_t n = align_up(w->len, a) - w->len;
+    const size_t n = SDLOP_align_up(w->len, a) - w->len;
     w_reserve(w, n);
     if (!w->oom && n) {
         memset(w->buf + w->len, 0, n);
@@ -439,7 +439,7 @@ static void w_reserve(WBuf *w, size_t n)
     }
 }
 
- void w_raw(WBuf *w, const void *p, size_t n)
+ void SDLOP_w_raw(WBuf *w, const void *p, size_t n)
 {
     w_reserve(w, n);
     if (!w->oom && n) { /* empty body: p may be NULL */
@@ -448,25 +448,25 @@ static void w_reserve(WBuf *w, size_t n)
     }
 }
 
- void w_u32(WBuf *w, Uint32 v)
+ void SDLOP_w_u32(WBuf *w, Uint32 v)
 {
     const Uint8 b[4] = { (Uint8)v, (Uint8)(v >> 8), (Uint8)(v >> 16), (Uint8)(v >> 24) };
-    w_pad(w, 4);
-    w_raw(w, b, 4);
+    SDLOP_w_pad(w, 4);
+    SDLOP_w_raw(w, b, 4);
 }
 
- void w_string(WBuf *w, const char *s, bool short_len)
+ void SDLOP_w_string(WBuf *w, const char *s, bool short_len)
 {
     const size_t n = strlen(s);
     if (short_len) {
         const Uint8 l = (Uint8)(n > 255 ? 255 : n);
-        w_raw(w, &l, 1);
-        w_raw(w, s, l);
+        SDLOP_w_raw(w, &l, 1);
+        SDLOP_w_raw(w, s, l);
     } else {
-        w_u32(w, (Uint32)n);
-        w_raw(w, s, n);
+        SDLOP_w_u32(w, (Uint32)n);
+        SDLOP_w_raw(w, s, n);
     }
-    w_raw(w, "", 1);
+    SDLOP_w_raw(w, "", 1);
 }
 
 /* the body writer works on the message's body buffer */
@@ -487,7 +487,7 @@ static void body_back(SDLop_DBusMsg *m, const WBuf *w)
 void SDLOP_DBus_PutByte(SDLop_DBusMsg *m, Uint8 v)
 {
     WBuf w = body_of(m);
-    w_raw(&w, &v, 1);
+    SDLOP_w_raw(&w, &v, 1);
     body_back(m, &w);
 }
 
@@ -499,16 +499,16 @@ void SDLOP_DBus_PutBool(SDLop_DBusMsg *m, bool v)
 void SDLOP_DBus_PutU32(SDLop_DBusMsg *m, Uint32 v)
 {
     WBuf w = body_of(m);
-    w_u32(&w, v);
+    SDLOP_w_u32(&w, v);
     body_back(m, &w);
 }
 
 void SDLOP_DBus_PutU64(SDLop_DBusMsg *m, Uint64 v)
 {
     WBuf w = body_of(m);
-    w_pad(&w, 8);
-    w_u32(&w, (Uint32)v); /* little endian on output */
-    w_u32(&w, (Uint32)(v >> 32));
+    SDLOP_w_pad(&w, 8);
+    SDLOP_w_u32(&w, (Uint32)v); /* little endian on output */
+    SDLOP_w_u32(&w, (Uint32)(v >> 32));
     body_back(m, &w);
 }
 
@@ -517,23 +517,23 @@ void SDLOP_DBus_PutDouble(SDLop_DBusMsg *m, double v)
     Uint64 bits;
     memcpy(&bits, &v, sizeof(bits));
     WBuf w = body_of(m);
-    w_pad(&w, 8);
-    w_u32(&w, (Uint32)bits);
-    w_u32(&w, (Uint32)(bits >> 32));
+    SDLOP_w_pad(&w, 8);
+    SDLOP_w_u32(&w, (Uint32)bits);
+    SDLOP_w_u32(&w, (Uint32)(bits >> 32));
     body_back(m, &w);
 }
 
 void SDLOP_DBus_PutString(SDLop_DBusMsg *m, const char *s)
 {
     WBuf w = body_of(m);
-    w_string(&w, s ? s : "", false);
+    SDLOP_w_string(&w, s ? s : "", false);
     body_back(m, &w);
 }
 
 void SDLOP_DBus_PutSignature(SDLop_DBusMsg *m, const char *sig)
 {
     WBuf w = body_of(m);
-    w_string(&w, sig, true);
+    SDLOP_w_string(&w, sig, true);
     body_back(m, &w);
 }
 
@@ -541,9 +541,9 @@ SDLop_DBusArray SDLOP_DBus_OpenArray(SDLop_DBusMsg *m, char elem_type)
 {
     SDLop_DBusArray a;
     WBuf w = body_of(m);
-    w_u32(&w, 0);
+    SDLOP_w_u32(&w, 0);
     a.len_pos = w.len - 4;
-    w_pad(&w, type_align(elem_type));
+    SDLOP_w_pad(&w, type_align(elem_type));
     a.start = w.len;
     body_back(m, &w);
     return a;
@@ -562,7 +562,7 @@ void SDLOP_DBus_CloseArray(SDLop_DBusMsg *m, const SDLop_DBusArray *a)
 void SDLOP_DBus_OpenStruct(SDLop_DBusMsg *m)
 {
     WBuf w = body_of(m);
-    w_pad(&w, 8);
+    SDLOP_w_pad(&w, 8);
     body_back(m, &w);
 }
 

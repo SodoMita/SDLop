@@ -66,7 +66,7 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
 
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !d->keyboard) {
         d->keyboard = wl_seat_get_keyboard(seat);
-        wl_keyboard_add_listener(d->keyboard, &keyboard_listener, d);
+        wl_keyboard_add_listener(d->keyboard, &wayland_keyboard_listener, d);
         d->keyboard_id = sdlop_device_next_id();
         send_keyboard_device_event(true, d->keyboard_id);
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && d->keyboard) {
@@ -77,12 +77,12 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
     }
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !d->pointer) {
         d->pointer = wl_seat_get_pointer(seat);
-        wl_pointer_add_listener(d->pointer, &pointer_listener, d);
-        ensure_pinch_gesture();
+        wl_pointer_add_listener(d->pointer, &wayland_pointer_listener, d);
+        wayland_ensure_pinch_gesture();
         d->pointer_id = sdlop_device_next_id();
         send_mouse_device_event(true, d->pointer_id);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && d->pointer) {
-        destroy_pinch_gesture();
+        wayland_destroy_pinch_gesture();
         if (d->cursor_shape_device) {
             wp_cursor_shape_device_v1_destroy(d->cursor_shape_device);
             d->cursor_shape_device = NULL;
@@ -95,7 +95,7 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
     }
     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !d->touch) {
         d->touch = wl_seat_get_touch(seat);
-        wl_touch_add_listener(d->touch, &touch_listener, d);
+        wl_touch_add_listener(d->touch, &wayland_touch_listener, d);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && d->touch) {
         wl_touch_destroy(d->touch);
         d->touch = NULL;
@@ -132,7 +132,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         d->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
         d->wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface, version < 2 ? version : 2);
-        xdg_wm_base_add_listener(d->wm_base, &wm_base_listener, d);
+        xdg_wm_base_add_listener(d->wm_base, &wayland_wm_base_listener, d);
     } else if (strcmp(interface, wl_seat_interface.name) == 0 && !d->seat) {
         d->seat_version = version < 9 ? version : 9;
         d->seat = wl_registry_bind(registry, name, &wl_seat_interface, d->seat_version);
@@ -146,7 +146,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         d->outputs[d->num_outputs].name = name;
         d->outputs[d->num_outputs].scale = 1;
         d->num_outputs++;
-        wl_output_add_listener(o, &output_listener, d);
+        wl_output_add_listener(o, &wayland_output_listener, d);
     } else if (strcmp(interface, zwp_pointer_constraints_v1_interface.name) == 0 && !d->pointer_constraints) {
         d->pointer_constraints = wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1);
     } else if (strcmp(interface, zwp_relative_pointer_manager_v1_interface.name) == 0 && !d->relative_manager) {
@@ -165,7 +165,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
                !SDLOP_HintFlag(SDLOP_HINT_WAYLAND_NO_POINTER_GESTURES, false)) {
         d->pointer_gestures =
             wl_registry_bind(registry, name, &zwp_pointer_gestures_v1_interface, version < 3 ? version : 3);
-        ensure_pinch_gesture();
+        wayland_ensure_pinch_gesture();
     } else if (strcmp(interface, wp_alpha_modifier_v1_interface.name) == 0 && !d->alpha_modifier) {
         d->alpha_modifier = wl_registry_bind(registry, name, &wp_alpha_modifier_v1_interface, 1);
     } else if (strcmp(interface, xdg_wm_dialog_v1_interface.name) == 0 && !d->wm_dialog) {
@@ -210,7 +210,7 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
         /* drop window references to the dying output first */
         for (SDL_Window *w = sdlop.windows; w; w = w->next) {
             if (w->driverdata) {
-                window_forget_output(w, d->outputs[i].output); /* scale kept until re-enter */
+                wayland_window_forget_output(w, d->outputs[i].output); /* scale kept until re-enter */
             }
         }
         if (d->outputs[i].display_id) {
@@ -226,7 +226,7 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
     }
 }
 
- const struct wl_registry_listener registry_listener = {
+ const struct wl_registry_listener wayland_registry_listener = {
     registry_global,
     registry_global_remove,
 };

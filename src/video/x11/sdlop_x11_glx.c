@@ -27,7 +27,7 @@
   Framebuffer config: the driver's best glXChooseFBConfig match for the
   SDL_GL_* sizes, and SDL_WINDOW_OPENGL windows are created with its X
   visual (stock SDL3's X11_GL_GetVisual), so e.g. RGB888 + depth 0 is
-  honoured; see glx_pick_config.
+  honoured; see x11_glx_pick_config.
 
   GLX context attributes, each sent only when the extension is present:
   GLX_ARB_create_context_robustness (SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG,
@@ -43,7 +43,7 @@
     1. EGL_PLATFORM_XCB_EXT on SDLop's own xcb connection (Mesa >= 21)
     2. EGL_PLATFORM_X11_EXT on the private Xlib connection
     3. eglGetDisplay(Display *)
-  SDLOP_X11_EGL_PLATFORM=x11 skips (1), which is how (2) is tested.
+  SDLOP_X11_EGL_PLATFORM=sdlop_x11 skips (1), which is how (2) is tested.
 
 */
 
@@ -100,79 +100,79 @@
 #define GLX_LOSE_CONTEXT_ON_RESET_ARB_       0x8252
 #define GLX_CONTEXT_OPENGL_NO_ERROR_ARB_     0x31B3
 
-X11GLXState glx;
+X11GLXState x11_glx;
 
-static int glx_error_code;
+static int x11_glx_error_code;
 
-static int glx_trap_handler(XDisplay_ *dpy, XErrorEvent_ *ev)
+static int x11_glx_trap_handler(XDisplay_ *dpy, XErrorEvent_ *ev)
 {
     (void)dpy;
-    if (!glx_error_code) {
-        glx_error_code = ev->error_code ? ev->error_code : -1;
+    if (!x11_glx_error_code) {
+        x11_glx_error_code = ev->error_code ? ev->error_code : -1;
     }
     return 0;
 }
 
 /* Xlib's default error handler exit()s the process: GLX requests that can
  * legitimately fail (context version not supported, ...) run trapped. */
-static XErrorHandler_ glx_trap_begin(void)
+static XErrorHandler_ x11_glx_trap_begin(void)
 {
-    glx.XSync(glx.dpy, 0);
-    glx_error_code = 0;
-    return glx.XSetErrorHandler(glx_trap_handler);
+    x11_glx.XSync(x11_glx.dpy, 0);
+    x11_glx_error_code = 0;
+    return x11_glx.XSetErrorHandler(x11_glx_trap_handler);
 }
 
-static int glx_trap_end(XErrorHandler_ old)
+static int x11_glx_trap_end(XErrorHandler_ old)
 {
-    glx.XSync(glx.dpy, 0);
-    glx.XSetErrorHandler(old);
-    return glx_error_code;
+    x11_glx.XSync(x11_glx.dpy, 0);
+    x11_glx.XSetErrorHandler(old);
+    return x11_glx_error_code;
 }
 
- bool force_egl(void)
+ bool x11_force_egl(void)
 {
     return SDL_GetHintBoolean(SDL_HINT_VIDEO_FORCE_EGL, false);
 }
 
-static void *glx_sym(const char *name)
+static void *x11_glx_sym(const char *name)
 {
-    void *p = dlsym(glx.lib, name);
-    if (!p && glx.GetProcAddress) {
-        p = (void *)glx.GetProcAddress((const unsigned char *)name);
+    void *p = dlsym(x11_glx.lib, name);
+    if (!p && x11_glx.GetProcAddress) {
+        p = (void *)x11_glx.GetProcAddress((const unsigned char *)name);
     }
     return p;
 }
 
 /* Load libGL, open the private display, query GLX. The outcome is cached:
  * a system without GLX keeps using EGL without retrying every context. */
- bool glx_init(void)
+ bool x11_glx_init(void)
 {
-    if (glx.usable) {
+    if (x11_glx.usable) {
         return true;
     }
-    if (glx.tried) {
+    if (x11_glx.tried) {
         return SDL_SetError("GLX is not available");
     }
-    glx.tried = true;
+    x11_glx.tried = true;
 
-    if (!glx.lib) {
+    if (!x11_glx.lib) {
         const char *name = SDL_GetHint(SDL_HINT_OPENGL_LIBRARY);
         if (name && *name) {
-            glx.lib = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+            x11_glx.lib = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
         } else {
-            glx.lib = dlopen("libGL.so.1", RTLD_NOW | RTLD_GLOBAL);
-            if (!glx.lib) {
-                glx.lib = dlopen("libGLX.so.0", RTLD_NOW | RTLD_GLOBAL);
+            x11_glx.lib = dlopen("libGL.so.1", RTLD_NOW | RTLD_GLOBAL);
+            if (!x11_glx.lib) {
+                x11_glx.lib = dlopen("libGLX.so.0", RTLD_NOW | RTLD_GLOBAL);
             }
         }
-        if (!glx.lib) {
+        if (!x11_glx.lib) {
             return SDL_SetError("Couldn't load libGL for GLX: %s", dlerror());
         }
     }
 #define GLX_LOAD(field, name)                                         \
     do {                                                              \
-        *(void **)&glx.field = dlsym(glx.lib, name);                  \
-        if (!glx.field) {                                             \
+        *(void **)&x11_glx.field = dlsym(x11_glx.lib, name);                  \
+        if (!x11_glx.field) {                                             \
             return SDL_SetError("libGL lacks %s", name);              \
         }                                                             \
     } while (0)
@@ -187,66 +187,66 @@ static void *glx_sym(const char *name)
     GLX_LOAD(SwapBuffers, "glXSwapBuffers");
     GLX_LOAD(GetCurrentContext, "glXGetCurrentContext");
     GLX_LOAD(GetCurrentDrawable, "glXGetCurrentDrawable");
-    *(void **)&glx.GetProcAddress = dlsym(glx.lib, "glXGetProcAddressARB");
-    if (!glx.GetProcAddress) {
+    *(void **)&x11_glx.GetProcAddress = dlsym(x11_glx.lib, "glXGetProcAddressARB");
+    if (!x11_glx.GetProcAddress) {
         GLX_LOAD(GetProcAddress, "glXGetProcAddress");
     }
 #undef GLX_LOAD
 
-    XDisplay_ *dpy = open_private_xlib_display();
+    XDisplay_ *dpy = x11_open_private_xlib_display();
     if (!dpy) {
         return false;
     }
-    *(void **)&glx.XSetErrorHandler = dlsym(xlib_handle, "XSetErrorHandler");
-    *(void **)&glx.XSync = dlsym(xlib_handle, "XSync");
-    *(void **)&glx.XFree = dlsym(xlib_handle, "XFree");
-    if (!glx.XSetErrorHandler || !glx.XSync || !glx.XFree) {
+    *(void **)&x11_glx.XSetErrorHandler = dlsym(sdlop_xlib_handle, "XSetErrorHandler");
+    *(void **)&x11_glx.XSync = dlsym(sdlop_xlib_handle, "XSync");
+    *(void **)&x11_glx.XFree = dlsym(sdlop_xlib_handle, "XFree");
+    if (!x11_glx.XSetErrorHandler || !x11_glx.XSync || !x11_glx.XFree) {
         return SDL_SetError("libX11 lacks XSetErrorHandler/XSync/XFree");
     }
     int ev = 0, err = 0, major = 0, minor = 0;
-    if (!glx.QueryExtension(dpy, &err, &ev) || !glx.QueryVersion(dpy, &major, &minor)) {
+    if (!x11_glx.QueryExtension(dpy, &err, &ev) || !x11_glx.QueryVersion(dpy, &major, &minor)) {
         return SDL_SetError("X server has no GLX extension");
     }
     if (major < 1 || (major == 1 && minor < 3)) {
         return SDL_SetError("GLX %d.%d is too old (1.3 needed)", major, minor);
     }
-    glx.dpy = dpy;
-    glx.screen = SDLOP_X11_GetScreenNumber();
-    const char *ext = glx.QueryExtensionsString(dpy, glx.screen);
-    if (has_extension(ext, "GLX_ARB_create_context")) {
-        *(void **)&glx.CreateContextAttribsARB = glx_sym("glXCreateContextAttribsARB");
-        glx.has_create_context = glx.CreateContextAttribsARB != NULL;
-        glx.has_create_context_profile = has_extension(ext, "GLX_ARB_create_context_profile");
+    x11_glx.dpy = dpy;
+    x11_glx.screen = SDLOP_X11_GetScreenNumber();
+    const char *ext = x11_glx.QueryExtensionsString(dpy, x11_glx.screen);
+    if (x11_has_extension(ext, "GLX_ARB_create_context")) {
+        *(void **)&x11_glx.CreateContextAttribsARB = x11_glx_sym("glXCreateContextAttribsARB");
+        x11_glx.has_create_context = x11_glx.CreateContextAttribsARB != NULL;
+        x11_glx.has_create_context_profile = x11_has_extension(ext, "GLX_ARB_create_context_profile");
     }
-    if (has_extension(ext, "GLX_EXT_swap_control")) {
-        *(void **)&glx.SwapIntervalEXT = glx_sym("glXSwapIntervalEXT");
-        glx.has_swap_ext = glx.SwapIntervalEXT != NULL;
-        glx.has_swap_tear = glx.has_swap_ext && has_extension(ext, "GLX_EXT_swap_control_tear");
+    if (x11_has_extension(ext, "GLX_EXT_swap_control")) {
+        *(void **)&x11_glx.SwapIntervalEXT = x11_glx_sym("glXSwapIntervalEXT");
+        x11_glx.has_swap_ext = x11_glx.SwapIntervalEXT != NULL;
+        x11_glx.has_swap_tear = x11_glx.has_swap_ext && x11_has_extension(ext, "GLX_EXT_swap_control_tear");
     }
-    if (has_extension(ext, "GLX_MESA_swap_control")) {
-        *(void **)&glx.SwapIntervalMESA = glx_sym("glXSwapIntervalMESA");
-        glx.has_swap_mesa = glx.SwapIntervalMESA != NULL;
+    if (x11_has_extension(ext, "GLX_MESA_swap_control")) {
+        *(void **)&x11_glx.SwapIntervalMESA = x11_glx_sym("glXSwapIntervalMESA");
+        x11_glx.has_swap_mesa = x11_glx.SwapIntervalMESA != NULL;
     }
-    if (has_extension(ext, "GLX_SGI_swap_control")) {
-        *(void **)&glx.SwapIntervalSGI = glx_sym("glXSwapIntervalSGI");
-        glx.has_swap_sgi = glx.SwapIntervalSGI != NULL;
+    if (x11_has_extension(ext, "GLX_SGI_swap_control")) {
+        *(void **)&x11_glx.SwapIntervalSGI = x11_glx_sym("glXSwapIntervalSGI");
+        x11_glx.has_swap_sgi = x11_glx.SwapIntervalSGI != NULL;
     }
-    glx.has_srgb = has_extension(ext, "GLX_ARB_framebuffer_sRGB") || has_extension(ext, "GLX_EXT_framebuffer_sRGB");
-    glx.has_float = has_extension(ext, "GLX_ARB_fbconfig_float");
-    if (glx.has_create_context) {
+    x11_glx.has_srgb = x11_has_extension(ext, "GLX_ARB_framebuffer_sRGB") || x11_has_extension(ext, "GLX_EXT_framebuffer_sRGB");
+    x11_glx.has_float = x11_has_extension(ext, "GLX_ARB_fbconfig_float");
+    if (x11_glx.has_create_context) {
         /* the ES bit and the other attributes are only meaningful through
          * glXCreateContextAttribsARB (the ES bit also needs the profile mask) */
-        glx.has_es_profile = glx.has_create_context_profile && has_extension(ext, "GLX_EXT_create_context_es_profile");
-        glx.has_es2_profile = glx.has_create_context_profile && has_extension(ext, "GLX_EXT_create_context_es2_profile");
-        glx.has_robustness = has_extension(ext, "GLX_ARB_create_context_robustness");
-        glx.has_no_error = has_extension(ext, "GLX_ARB_create_context_no_error");
-        glx.has_flush_control = has_extension(ext, "GLX_ARB_context_flush_control");
+        x11_glx.has_es_profile = x11_glx.has_create_context_profile && x11_has_extension(ext, "GLX_EXT_create_context_es_profile");
+        x11_glx.has_es2_profile = x11_glx.has_create_context_profile && x11_has_extension(ext, "GLX_EXT_create_context_es2_profile");
+        x11_glx.has_robustness = x11_has_extension(ext, "GLX_ARB_create_context_robustness");
+        x11_glx.has_no_error = x11_has_extension(ext, "GLX_ARB_create_context_no_error");
+        x11_glx.has_flush_control = x11_has_extension(ext, "GLX_ARB_context_flush_control");
     }
-    glx.usable = true;
+    x11_glx.usable = true;
     SDL_LogInfo(SDL_LOG_CATEGORY_VIDEO, "SDLop GLX %d.%d on X11 (create_context=%d es=%s swap=%s)", major, minor,
-                glx.has_create_context,
-                glx.has_es_profile ? "all" : glx.has_es2_profile ? "2.0" : "none",
-                glx.has_swap_ext ? "EXT" : glx.has_swap_mesa ? "MESA" : glx.has_swap_sgi ? "SGI" : "none");
+                x11_glx.has_create_context,
+                x11_glx.has_es_profile ? "all" : x11_glx.has_es2_profile ? "2.0" : "none",
+                x11_glx.has_swap_ext ? "EXT" : x11_glx.has_swap_mesa ? "MESA" : x11_glx.has_swap_sgi ? "SGI" : "none");
     return true;
 }
 
@@ -270,17 +270,17 @@ static void *glx_sym(const char *name)
  * used, which is what stock does (it takes the first config regardless of
  * the window's visual); Mesa accepts a context config of the window's depth
  * on that drawable. */
- bool glx_no_match; /* the last glx_pick_config: no config fits the attributes */
+ bool x11_glx_no_match; /* the last x11_glx_pick_config: no config fits the attributes */
 
- bool glx_pick_config(xcb_visualid_t visual, GLXFBConfig_ *out, xcb_visualid_t *out_visual, bool prefer_argb)
+ bool x11_glx_pick_config(xcb_visualid_t visual, GLXFBConfig_ *out, xcb_visualid_t *out_visual, bool prefer_argb)
 {
-    glx_no_match = false;
+    x11_glx_no_match = false;
     int attribs[64];
     int n = 0;
     attribs[n++] = GLX_X_RENDERABLE_;  attribs[n++] = 1;
     attribs[n++] = GLX_DRAWABLE_TYPE_; attribs[n++] = GLX_WINDOW_BIT_;
     attribs[n++] = GLX_RENDER_TYPE_;
-    attribs[n++] = (sdlop_glattrs.floatbuffers && glx.has_float) ? GLX_RGBA_FLOAT_BIT_ARB_ : GLX_RGBA_BIT_;
+    attribs[n++] = (sdlop_glattrs.floatbuffers && x11_glx.has_float) ? GLX_RGBA_FLOAT_BIT_ARB_ : GLX_RGBA_BIT_;
     attribs[n++] = GLX_RED_SIZE_;      attribs[n++] = sdlop_glattrs.red_size;
     attribs[n++] = GLX_GREEN_SIZE_;    attribs[n++] = sdlop_glattrs.green_size;
     attribs[n++] = GLX_BLUE_SIZE_;     attribs[n++] = sdlop_glattrs.blue_size;
@@ -314,18 +314,18 @@ static void *glx_sym(const char *name)
         attribs[n++] = GLX_SAMPLE_BUFFERS_; attribs[n++] = sdlop_glattrs.multisamplebuffers ? sdlop_glattrs.multisamplebuffers : 1;
         attribs[n++] = GLX_SAMPLES_;        attribs[n++] = sdlop_glattrs.multisamplesamples;
     }
-    if (sdlop_glattrs.framebuffer_srgb_capable && glx.has_srgb) {
+    if (sdlop_glattrs.framebuffer_srgb_capable && x11_glx.has_srgb) {
         attribs[n++] = GLX_FRAMEBUFFER_SRGB_CAPABLE_ARB_; attribs[n++] = 1;
     }
     attribs[n++] = 0; /* None */
 
     int num = 0;
-    GLXFBConfig_ *configs = glx.ChooseFBConfig(glx.dpy, glx.screen, attribs, &num);
+    GLXFBConfig_ *configs = x11_glx.ChooseFBConfig(x11_glx.dpy, x11_glx.screen, attribs, &num);
     if (!configs || num <= 0) {
         if (configs) {
-            glx.XFree(configs);
+            x11_glx.XFree(configs);
         }
-        glx_no_match = true;
+        x11_glx_no_match = true;
         return SDL_SetError("Couldn't find matching GLX visual: no framebuffer config satisfies the SDL_GL_* "
                             "attributes");
     }
@@ -335,19 +335,19 @@ static void *glx_sym(const char *name)
      * X11_GL_GetVisual(transparent) */
     for (int i = 0; prefer_argb && !visual && i < num; i++) {
         int vid = 0;
-        if (glx.GetFBConfigAttrib(glx.dpy, configs[i], GLX_VISUAL_ID_, &vid) == 0 &&
+        if (x11_glx.GetFBConfigAttrib(x11_glx.dpy, configs[i], GLX_VISUAL_ID_, &vid) == 0 &&
             SDLOP_X11_IsARGBVisual((xcb_visualid_t)vid)) {
             *out = configs[i];
             if (out_visual) {
                 *out_visual = (xcb_visualid_t)vid;
             }
-            glx.XFree(configs);
+            x11_glx.XFree(configs);
             return true;
         }
     }
     for (int i = 0; i < num && exact < 0; i++) {
         int vid = 0;
-        if (glx.GetFBConfigAttrib(glx.dpy, configs[i], GLX_VISUAL_ID_, &vid) != 0 || vid == 0) {
+        if (x11_glx.GetFBConfigAttrib(x11_glx.dpy, configs[i], GLX_VISUAL_ID_, &vid) != 0 || vid == 0) {
             continue;
         }
         if (visual && (xcb_visualid_t)vid == visual) {
@@ -373,18 +373,18 @@ static void *glx_sym(const char *name)
                          (unsigned)visual, (unsigned)compatible_vid);
         }
     }
-    glx.XFree(configs);
+    x11_glx.XFree(configs);
     if (pick < 0) {
         return SDL_SetError("No GLX config has a usable window visual");
     }
     return true;
 }
 
- void *glx_CreateContext(xcb_visualid_t visual)
+ void *x11_glx_CreateContext(xcb_visualid_t visual)
 {
     const bool es = sdlop_glattrs.profile_mask == SDL_GL_CONTEXT_PROFILE_ES;
     GLXFBConfig_ config = NULL;
-    if (!glx_pick_config(visual, &config, NULL, false)) {
+    if (!x11_glx_pick_config(visual, &config, NULL, false)) {
         return NULL;
     }
     GLXContext_ share = NULL;
@@ -396,7 +396,7 @@ static void *glx_sym(const char *name)
     }
 
     GLXContext_ ctx = NULL;
-    XErrorHandler_ old = glx_trap_begin();
+    XErrorHandler_ old = x11_glx_trap_begin();
     /* same rule as stock SDL: plain 1.x/2.x requests without profile or
      * flags get a legacy context, everything else goes through
      * GLX_ARB_create_context */
@@ -404,8 +404,8 @@ static void *glx_sym(const char *name)
                         sdlop_glattrs.flags == 0 && !sdlop_glattrs.no_error &&
                         sdlop_glattrs.reset_notification == SDL_GL_CONTEXT_RESET_NO_NOTIFICATION &&
                         sdlop_glattrs.release_behavior == SDL_GL_CONTEXT_RELEASE_BEHAVIOR_FLUSH;
-    if (legacy || !glx.has_create_context) {
-        ctx = glx.CreateNewContext(glx.dpy, config, GLX_RGBA_TYPE_, share, 1);
+    if (legacy || !x11_glx.has_create_context) {
+        ctx = x11_glx.CreateNewContext(x11_glx.dpy, config, GLX_RGBA_TYPE_, share, 1);
     } else {
         int attribs[24];
         int n = 0;
@@ -414,7 +414,7 @@ static void *glx_sym(const char *name)
         if (es) {
             attribs[n++] = GLX_CONTEXT_PROFILE_MASK_ARB_;
             attribs[n++] = GLX_CONTEXT_ES_PROFILE_BIT_EXT_;
-        } else if (sdlop_glattrs.profile_mask && glx.has_create_context_profile) {
+        } else if (sdlop_glattrs.profile_mask && x11_glx.has_create_context_profile) {
             attribs[n++] = GLX_CONTEXT_PROFILE_MASK_ARB_;
             attribs[n++] = (sdlop_glattrs.profile_mask & SDL_GL_CONTEXT_PROFILE_COMPATIBILITY)
                                ? GLX_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB_
@@ -424,7 +424,7 @@ static void *glx_sym(const char *name)
          * ROBUST_ACCESS is only defined with the robustness extension and
          * forward-compatible only for desktop GL 3.0+ */
         int flags = sdlop_glattrs.flags;
-        if (!glx.has_robustness) {
+        if (!x11_glx.has_robustness) {
             flags &= ~SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG;
         }
         if (es) {
@@ -435,24 +435,24 @@ static void *glx_sym(const char *name)
         }
         /* the rest only when the extension exists and the value is not the
          * default, like stock */
-        if (glx.has_flush_control && sdlop_glattrs.release_behavior == SDL_GL_CONTEXT_RELEASE_BEHAVIOR_NONE) {
+        if (x11_glx.has_flush_control && sdlop_glattrs.release_behavior == SDL_GL_CONTEXT_RELEASE_BEHAVIOR_NONE) {
             attribs[n++] = GLX_CONTEXT_RELEASE_BEHAVIOR_ARB_;
             attribs[n++] = GLX_CONTEXT_RELEASE_BEHAVIOR_NONE_ARB_;
         }
-        if (glx.has_robustness && sdlop_glattrs.reset_notification == SDL_GL_CONTEXT_RESET_LOSE_CONTEXT) {
+        if (x11_glx.has_robustness && sdlop_glattrs.reset_notification == SDL_GL_CONTEXT_RESET_LOSE_CONTEXT) {
             attribs[n++] = GLX_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB_;
             attribs[n++] = GLX_LOSE_CONTEXT_ON_RESET_ARB_;
         }
-        if (glx.has_no_error && sdlop_glattrs.no_error) {
+        if (x11_glx.has_no_error && sdlop_glattrs.no_error) {
             attribs[n++] = GLX_CONTEXT_OPENGL_NO_ERROR_ARB_; attribs[n++] = 1;
         }
         attribs[n++] = 0;
-        ctx = glx.CreateContextAttribsARB(glx.dpy, config, share, 1, attribs);
+        ctx = x11_glx.CreateContextAttribsARB(x11_glx.dpy, config, share, 1, attribs);
     }
-    const int xerr = glx_trap_end(old);
+    const int xerr = x11_glx_trap_end(old);
     if (!ctx || xerr) {
         if (ctx) {
-            glx.DestroyContext(glx.dpy, ctx);
+            x11_glx.DestroyContext(x11_glx.dpy, ctx);
         }
         SDL_SetError("Couldn't create GLX context for OpenGL%s %d.%d%s (X error %d)", es ? " ES" : "",
                      sdlop_glattrs.major_version, sdlop_glattrs.minor_version,
@@ -461,7 +461,7 @@ static void *glx_sym(const char *name)
     }
     X11GLContext *glctx = (X11GLContext *)calloc(1, sizeof(*glctx));
     if (!glctx) {
-        glx.DestroyContext(glx.dpy, ctx);
+        x11_glx.DestroyContext(x11_glx.dpy, ctx);
         SDL_OutOfMemory();
         return NULL;
     }
@@ -470,20 +470,20 @@ static void *glx_sym(const char *name)
     return glctx;
 }
 
-static void glx_apply_swap_interval(GLXDrawable_ drawable)
+static void x11_glx_apply_swap_interval(GLXDrawable_ drawable)
 {
-    if (glx.has_swap_ext && drawable) {
-        glx.SwapIntervalEXT(glx.dpy, drawable, x11_swap_interval);
-    } else if (glx.has_swap_mesa) {
-        glx.SwapIntervalMESA((unsigned int)(x11_swap_interval < 0 ? 1 : x11_swap_interval));
-    } else if (glx.has_swap_sgi && x11_swap_interval > 0) {
-        glx.SwapIntervalSGI(x11_swap_interval);
+    if (x11_glx.has_swap_ext && drawable) {
+        x11_glx.SwapIntervalEXT(x11_glx.dpy, drawable, x11_swap_interval);
+    } else if (x11_glx.has_swap_mesa) {
+        x11_glx.SwapIntervalMESA((unsigned int)(x11_swap_interval < 0 ? 1 : x11_swap_interval));
+    } else if (x11_glx.has_swap_sgi && x11_swap_interval > 0) {
+        x11_glx.SwapIntervalSGI(x11_swap_interval);
     }
 }
 
- bool glx_MakeCurrent(SDL_Window *window, X11GLContext *glctx)
+ bool x11_glx_MakeCurrent(SDL_Window *window, X11GLContext *glctx)
 {
-    if (!glx.usable) {
+    if (!x11_glx.usable) {
         return glctx ? SDL_SetError("GLX is not initialized") : true;
     }
     GLXDrawable_ drawable = 0;
@@ -493,9 +493,9 @@ static void glx_apply_swap_interval(GLXDrawable_ drawable)
             return SDL_SetError("Invalid window for GL");
         }
     }
-    XErrorHandler_ old = glx_trap_begin();
-    const int ok = glx.MakeCurrent(glx.dpy, drawable, glctx ? (GLXContext_)glctx->glx_ctx : NULL);
-    const int xerr = glx_trap_end(old);
+    XErrorHandler_ old = x11_glx_trap_begin();
+    const int ok = x11_glx.MakeCurrent(x11_glx.dpy, drawable, glctx ? (GLXContext_)glctx->glx_ctx : NULL);
+    const int xerr = x11_glx_trap_end(old);
     if (!ok || xerr) {
         return SDL_SetError("glXMakeCurrent failed (X error %d)", xerr);
     }
@@ -503,40 +503,40 @@ static void glx_apply_swap_interval(GLXDrawable_ drawable)
         SDLOP_X11_SetGLActive(window, glctx != NULL);
     }
     if (glctx && drawable) {
-        glx_apply_swap_interval(drawable);
+        x11_glx_apply_swap_interval(drawable);
     }
     return true;
 }
 
- void glx_DeleteContext(X11GLContext *glctx)
+ void x11_glx_DeleteContext(X11GLContext *glctx)
 {
-    if (glx.usable && glctx->glx_ctx) {
-        if (glx.GetCurrentContext() == glctx->glx_ctx) {
-            glx.MakeCurrent(glx.dpy, 0, NULL);
+    if (x11_glx.usable && glctx->glx_ctx) {
+        if (x11_glx.GetCurrentContext() == glctx->glx_ctx) {
+            x11_glx.MakeCurrent(x11_glx.dpy, 0, NULL);
         }
-        glx.DestroyContext(glx.dpy, (GLXContext_)glctx->glx_ctx);
-        glx.XSync(glx.dpy, 0);
+        x11_glx.DestroyContext(x11_glx.dpy, (GLXContext_)glctx->glx_ctx);
+        x11_glx.XSync(x11_glx.dpy, 0);
     }
     free(glctx);
 }
 
- bool glx_SwapBuffers(SDL_Window *window)
+ bool x11_glx_SwapBuffers(SDL_Window *window)
 {
     xcb_window_t xid = SDLOP_X11_GetWindowXID(window);
-    if (!glx.usable || xid == XCB_WINDOW_NONE) {
+    if (!x11_glx.usable || xid == XCB_WINDOW_NONE) {
         return SDL_SetError("Window has no GL context");
     }
-    glx.SwapBuffers(glx.dpy, xid);
+    x11_glx.SwapBuffers(x11_glx.dpy, xid);
     return true;
 }
 
- void glx_Quit(void)
+ void x11_glx_Quit(void)
 {
-    if (glx.usable && glx.GetCurrentContext()) {
-        glx.MakeCurrent(glx.dpy, 0, NULL);
+    if (x11_glx.usable && x11_glx.GetCurrentContext()) {
+        x11_glx.MakeCurrent(x11_glx.dpy, 0, NULL);
     }
-    void *lib = glx.lib;
-    memset(&glx, 0, sizeof(glx));
-    glx.lib = lib; /* see the struct: libGL stays loaded */
+    void *lib = x11_glx.lib;
+    memset(&x11_glx, 0, sizeof(x11_glx));
+    x11_glx.lib = lib; /* see the struct: libGL stays loaded */
 }
 

@@ -255,7 +255,7 @@ static HCURSOR win32_create_cursor_from_surface(SDL_Surface *surface, int hot_x,
     } else {
         /* SDL_SetWindowMouseRect(w, NULL) on an ungrabbed window means "stop
          * confining the pointer", not "confine it to the whole window". */
-        release_cursor_clip(data);
+        win32_release_cursor_clip(data);
         return true;
     }
     ClipCursor(&clip);
@@ -277,7 +277,7 @@ static HCURSOR win32_create_cursor_from_surface(SDL_Surface *surface, int hot_x,
         data->cursor_clipped_rect = rc;
         SetCapture(data->hwnd);
     } else {
-        release_cursor_clip(data);
+        win32_release_cursor_clip(data);
         ReleaseCapture();
     }
     return true;

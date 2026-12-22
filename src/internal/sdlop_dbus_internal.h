@@ -43,17 +43,17 @@ typedef struct
 } WBuf;
 
 /* Shared between the split TUs. */
-size_t align_up(size_t v, size_t a);
-Uint32 rd32(const SDLop_DBusIter *it, const Uint8 *p);
-bool skip_value(SDLop_DBusIter *it);
-void w_pad(WBuf *w, size_t a);
-void w_raw(WBuf *w, const void *p, size_t n);
-void w_u32(WBuf *w, Uint32 v);
-void w_string(WBuf *w, const char *s, bool short_len);
+size_t SDLOP_align_up(size_t v, size_t a);
+Uint32 SDLOP_rd32(const SDLop_DBusIter *it, const Uint8 *p);
+bool SDLOP_skip_value(SDLop_DBusIter *it);
+void SDLOP_w_pad(WBuf *w, size_t a);
+void SDLOP_w_raw(WBuf *w, const void *p, size_t n);
+void SDLOP_w_u32(WBuf *w, Uint32 v);
+void SDLOP_w_string(WBuf *w, const char *s, bool short_len);
 
 #endif
 
 /* Shared between the split driver TUs. */
-bool advance(SDLop_DBusIter *it);
+bool SDLOP_advance(SDLop_DBusIter *it);
 
 #endif /* sdlop_dbus_internal_h_ */

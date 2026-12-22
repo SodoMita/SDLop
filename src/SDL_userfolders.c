@@ -306,25 +306,25 @@ const char *SDL_GetUserFolder(SDL_Folder folder)
         SDL_InvalidParamError("folder");
         return NULL;
     }
-    SDLOP_MUTEX_LOCK(SDLOP_SM(&fs_lock));
-    if (!cached_user_folders[idx]) {
-        cached_user_folders[idx] = lookup_user_folder(folder);
+    SDLOP_MUTEX_LOCK(SDLOP_SM(&SDLOP_fs_lock));
+    if (!SDLOP_cached_user_folders[idx]) {
+        SDLOP_cached_user_folders[idx] = lookup_user_folder(folder);
     }
-    const char *result = cached_user_folders[idx];
-    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&fs_lock));
+    const char *result = SDLOP_cached_user_folders[idx];
+    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_fs_lock));
     return result;
 }
 
 /* Called from SDL_Quit (stock frees its caches in SDL_QuitFilesystem). */
 void SDLOP_QuitFilesystem(void)
 {
-    SDLOP_MUTEX_LOCK(SDLOP_SM(&fs_lock));
-    SDL_free(cached_base_path);
-    cached_base_path = NULL;
+    SDLOP_MUTEX_LOCK(SDLOP_SM(&SDLOP_fs_lock));
+    SDL_free(SDLOP_cached_base_path);
+    SDLOP_cached_base_path = NULL;
     for (int i = 0; i < SDL_FOLDER_COUNT; i++) {
-        SDL_free(cached_user_folders[i]);
-        cached_user_folders[i] = NULL;
+        SDL_free(SDLOP_cached_user_folders[i]);
+        SDLOP_cached_user_folders[i] = NULL;
     }
-    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&fs_lock));
+    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_fs_lock));
 }
 

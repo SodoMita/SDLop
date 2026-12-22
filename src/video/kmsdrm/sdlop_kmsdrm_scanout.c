@@ -28,14 +28,14 @@ static void KMSDRM_FBDestroyCallback(struct gbm_bo *bo, void *data)
 
 KMSDRM_DeviceData *KMSDRM_GetDevice(void)
 {
-    return &kmsdrm;
+    return &sdlop_kmsdrm;
 }
 
 void KMSDRM_DestroySwScanout(SDL_Window *window)
 {
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     if (windata) {
-        kmsdrm_destroy_dumb(&kmsdrm, windata);
+        kmsdrm_destroy_dumb(&sdlop_kmsdrm, windata);
     }
 }
 
@@ -494,7 +494,7 @@ static bool kmsdrm_crtc_set(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, 
         SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
                     "KMSDRM: atomic modeset failed (%s); falling back to drmModeSetCrtc",
                     strerror(atomic_err));
-        if (is_permission_error(atomic_err)) {
+        if (kmsdrm_is_permission_error(atomic_err)) {
             windata->lost_master = true;
         } else if (atomic_err == EINVAL || atomic_err == ENOSYS) {
             /* hard rejection: this driver will not do atomic for this
@@ -508,7 +508,7 @@ static bool kmsdrm_crtc_set(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, 
                                        &dd->connector->connector_id, 1, &dd->mode);
     if (ret != 0) {
         int err = errno;
-        if (is_permission_error(err)) {
+        if (kmsdrm_is_permission_error(err)) {
             windata->lost_master = true;
         }
         return SDL_SetError("drmModeSetCrtc failed: %s", strerror(err));
@@ -549,7 +549,7 @@ static bool kmsdrm_crtc_set(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, 
     }
 
     /* Never reuse a buffer while the kernel can still flip to it. */
-    if (windata->flip && !KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
+    if (windata->flip && !KMSDRM_WaitPageflip(vid, windata, kmsdrm_flip_timeout_ms())) {
         return SDL_SetError("KMSDRM: previous page flip did not complete");
     }
 
@@ -562,14 +562,14 @@ static bool kmsdrm_crtc_set(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, 
                                    DRM_MODE_PAGE_FLIP_EVENT);
         int err = errno;
         if (ret != 0 && err == EBUSY &&
-            KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
+            KMSDRM_WaitPageflip(vid, windata, kmsdrm_flip_timeout_ms())) {
             ret = KMSDRM_QueueFlip(vid, windata, fb_id, use_atomic,
                                    DRM_MODE_PAGE_FLIP_EVENT);
             err = errno;
         }
         if (ret == 0) {
             ok = true;
-        } else if (is_permission_error(err)) {
+        } else if (kmsdrm_is_permission_error(err)) {
             windata->lost_master = true;
             ok = SDL_SetError("KMSDRM: flip failed: no DRM master (%s)", strerror(err));
         } else {
@@ -591,7 +591,7 @@ static bool kmsdrm_crtc_set(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, 
     /* Wait for the flip to land, then make the previously displayed buffer
      * the draw buffer. Synchronous vsync, same trade as GL swap with
      * swap interval 1. */
-    if (ok && windata->flip && !KMSDRM_WaitPageflip(vid, windata, flip_timeout_ms())) {
+    if (ok && windata->flip && !KMSDRM_WaitPageflip(vid, windata, kmsdrm_flip_timeout_ms())) {
         ok = false;
     }
 
@@ -614,7 +614,7 @@ bool KMSDRM_EnsureSwScanout(SDL_Window *window)
         return true;
     }
     KMSDRM_DisplayData *dd = windata->display;
-    if (!kmsdrm_create_dumb(&kmsdrm, windata, dd->mode.hdisplay, dd->mode.vdisplay)) {
+    if (!kmsdrm_create_dumb(&sdlop_kmsdrm, windata, dd->mode.hdisplay, dd->mode.vdisplay)) {
         return false;
     }
     kmsdrm_fill_sw(windata, dd->mode.hdisplay, dd->mode.vdisplay, windata->clear_color);
@@ -624,7 +624,7 @@ bool KMSDRM_EnsureSwScanout(SDL_Window *window)
 
 bool KMSDRM_PresentSw(KMSDRM_DeviceData *vid, SDL_Window *window)
 {
-    return kmsdrm_present_sw(vid ? vid : &kmsdrm, window);
+    return kmsdrm_present_sw(vid ? vid : &sdlop_kmsdrm, window);
 }
 
 static void kmsdrm_destroy_surfaces(KMSDRM_DeviceData *vid, SDL_Window *window)
@@ -666,7 +666,7 @@ bool KMSDRM_RecreateScanout(SDLop_VideoDevice *device, SDL_Window *window,
                             const drmModeModeInfo *mode)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     if (!windata->display || !windata->display->connected) {
         return SDL_SetError("KMSDRM: display disconnected (window has no live output)");

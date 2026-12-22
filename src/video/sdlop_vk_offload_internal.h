@@ -659,29 +659,29 @@ typedef struct SDLOP_VkOffloadState
     TrackedSwapchain *swapchains;
 } SDLOP_VkOffloadState;
 
-extern SDLOP_VkOffloadState vk_offload;
-extern const char *const vk_offload_extensions[];
+extern SDLOP_VkOffloadState sdlop_vk_offload;
+extern const char *const sdlop_vk_offload_extensions[];
 
-void track_gpu_instance(VkPhysicalDevice_ gpu, VkInstance_ instance);
-VkInstance_ resolve_instance_for_gpu(VkPhysicalDevice_ gpu);
-void untrack_gpus_for_instance(VkInstance_ instance);
+void SDLOP_track_gpu_instance(VkPhysicalDevice_ gpu, VkInstance_ instance);
+VkInstance_ SDLOP_resolve_instance_for_gpu(VkPhysicalDevice_ gpu);
+void SDLOP_untrack_gpus_for_instance(VkInstance_ instance);
 
 /* Helpers shared between the offload TUs. */
-void destroy_swapchain_staging(TrackedSwapchain *ts);
-bool ensure_readback_sems(TrackedSwapchain *sc);
-TrackedDevice * find_device(VkDevice_ d);
-bool find_device_queue_family(TrackedDevice *td, VkQueue_ queue, uint32_t *family_out);
-TrackedSurface * find_surface(VkSurfaceKHR_ s);
-TrackedSwapchain * find_swapchain(VkSwapchainKHR_ sc);
-void free_tracked_swapchain(TrackedSwapchain *ts);
-bool is_hardware_device_type(uint32_t device_type);
-bool is_transfer_capable_flags(uint32_t qflags);
-uint32_t query_gpu_device_type(PFN_vkGetInstanceProcAddr_ gipa, VkInstance_ instance, VkPhysicalDevice_ gpu);
-const char * query_gpu_name(PFN_vkGetInstanceProcAddr_ gipa, VkInstance_ instance, VkPhysicalDevice_ gpu, char *scratch, size_t scratch_len);
-bool resolve_device_list(VkInstance_ instance, VkPhysicalDevice_ *devs, char (*names)[160], uint32_t *count_io);
-void track_device_queue(TrackedDevice *td, VkQueue_ queue, uint32_t family);
-int find_device_mem_type(TrackedDevice *dev, uint32_t type_bits);
-VkQueue_ pick_acquire_queue(TrackedDevice *d);
-bool readback_swapchain_to_window_fb(TrackedSwapchain *sc, uint32_t image_index, VkQueue_ present_queue, uint32_t in_wait_count, const VkSemaphore_ *in_wait_sems, VkSemaphore_ *out_sem);
+void SDLOP_destroy_swapchain_staging(TrackedSwapchain *ts);
+bool SDLOP_ensure_readback_sems(TrackedSwapchain *sc);
+TrackedDevice * SDLOP_find_device(VkDevice_ d);
+bool SDLOP_find_device_queue_family(TrackedDevice *td, VkQueue_ queue, uint32_t *family_out);
+TrackedSurface * SDLOP_find_surface(VkSurfaceKHR_ s);
+TrackedSwapchain * SDLOP_find_swapchain(VkSwapchainKHR_ sc);
+void SDLOP_free_tracked_swapchain(TrackedSwapchain *ts);
+bool SDLOP_is_hardware_device_type(uint32_t device_type);
+bool SDLOP_is_transfer_capable_flags(uint32_t qflags);
+uint32_t SDLOP_query_gpu_device_type(PFN_vkGetInstanceProcAddr_ gipa, VkInstance_ instance, VkPhysicalDevice_ gpu);
+const char * SDLOP_query_gpu_name(PFN_vkGetInstanceProcAddr_ gipa, VkInstance_ instance, VkPhysicalDevice_ gpu, char *scratch, size_t scratch_len);
+bool SDLOP_resolve_device_list(VkInstance_ instance, VkPhysicalDevice_ *devs, char (*names)[160], uint32_t *count_io);
+void SDLOP_track_device_queue(TrackedDevice *td, VkQueue_ queue, uint32_t family);
+int SDLOP_find_device_mem_type(TrackedDevice *dev, uint32_t type_bits);
+VkQueue_ SDLOP_pick_acquire_queue(TrackedDevice *d);
+bool SDLOP_readback_swapchain_to_window_fb(TrackedSwapchain *sc, uint32_t image_index, VkQueue_ present_queue, uint32_t in_wait_count, const VkSemaphore_ *in_wait_sems, VkSemaphore_ *out_sem);
 
 #endif /* sdlop_vk_offload_internal_h_ */

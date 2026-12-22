@@ -15,7 +15,7 @@
 
 static bool kmsdrm_ensure_gbm(void)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     if (vid->gbm_init && vid->gbm_dev) {
         return true;
     }
@@ -62,7 +62,7 @@ static bool kmsdrm_cursor_hidden = false; /* SDL_HideCursor() */
 
  void kmsdrm_cursor_dumb_free(KMSDRM_DisplayData *dd)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     free(dd->cursor_shadow);
     dd->cursor_shadow = NULL;
     dd->cursor_shadow_size = 0;
@@ -219,7 +219,7 @@ static bool kmsdrm_fill_cursor_bo(KMSDRM_DisplayData *dd)
 
  bool kmsdrm_ensure_cursor_bo(KMSDRM_DisplayData *dd)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     if (dd->cursor_bo || dd->cursor_dumb) {
         return true;
@@ -294,7 +294,7 @@ static bool kmsdrm_fill_cursor_bo(KMSDRM_DisplayData *dd)
 
  void kmsdrm_show_cursor(KMSDRM_DisplayData *dd)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     /* A cursor plane ioctl is a DRM commit too: don't put our sprite over
      * the console while switched away. */
@@ -338,7 +338,7 @@ static bool kmsdrm_fill_cursor_bo(KMSDRM_DisplayData *dd)
 
 void kmsdrm_hide_cursor(KMSDRM_DisplayData *dd)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     if (!dd->cursor_visible) {
         return;
@@ -358,7 +358,7 @@ void kmsdrm_hide_cursor(KMSDRM_DisplayData *dd)
 
  void kmsdrm_move_cursor(KMSDRM_DisplayData *dd, float x, float y)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
 
     if (!vid->vt_active || !dd->cursor_visible) {
         return;
@@ -427,7 +427,7 @@ void kmsdrm_hide_cursor(KMSDRM_DisplayData *dd)
 /* re-upload the current image to every display's cursor plane */
 void kmsdrm_refresh_cursors(void)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     for (int i = 0; i < vid->num_displays; ++i) {
         KMSDRM_DisplayData *dd = &vid->displays[i];
         if (!dd->cursor_bo && !dd->cursor_dumb) {
@@ -464,7 +464,7 @@ void kmsdrm_refresh_cursors(void)
  bool kmsdrm_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor)
 {
     (void)device;
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     if (!cursor) {
         kmsdrm_cursor_hidden = true;
         for (int i = 0; i < vid->num_displays; ++i) {

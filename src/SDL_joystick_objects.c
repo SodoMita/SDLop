@@ -27,8 +27,8 @@
 /* Real joystick / gamepad objects                                     */
 /* ------------------------------------------------------------------ */
 
-SDL_Joystick *joysticks;
-SDL_Gamepad *gamepads;
+SDL_Joystick *SDLOP_joysticks;
+SDL_Gamepad *SDLOP_gamepads;
 static SDL_JoystickID next_instance_id = 1;
 static int next_player_index;
 
@@ -37,7 +37,7 @@ static void sdloP_destroy_gamepad(SDL_Gamepad *gamepad)
     if (!gamepad) {
         return;
     }
-    SDL_Gamepad **link = &gamepads;
+    SDL_Gamepad **link = &SDLOP_gamepads;
     while (*link && *link != gamepad) {
         link = &(*link)->next;
     }
@@ -51,12 +51,12 @@ static void sdloP_destroy_gamepad(SDL_Gamepad *gamepad)
 /* Defined with the virtual-joystick code below; the destroy path needs them
  * before that point. */
 
- void sdloP_destroy_joystick(SDL_Joystick *joystick)
+ void SDLOP_destroy_joystick(SDL_Joystick *joystick)
 {
     if (!joystick) {
         return;
     }
-    SDL_Joystick **link = &joysticks;
+    SDL_Joystick **link = &SDLOP_joysticks;
     while (*link && *link != joystick) {
         link = &(*link)->next;
     }
@@ -88,12 +88,12 @@ static void sdloP_destroy_gamepad(SDL_Gamepad *gamepad)
         if (joystick->virtual_state->desc.Cleanup) {
             joystick->virtual_state->desc.Cleanup(joystick->virtual_state->desc.userdata);
         }
-        sdloP_free_virtual_state(joystick->virtual_state);
+        SDLOP_free_virtual_state(joystick->virtual_state);
     }
     SDL_free(joystick);
 }
 
- void sdloP_release_joystick(SDL_Joystick *joystick)
+ void SDLOP_release_joystick(SDL_Joystick *joystick)
 {
     if (!joystick) {
         return;
@@ -102,7 +102,7 @@ static void sdloP_destroy_gamepad(SDL_Gamepad *gamepad)
         --joystick->ref_count;
     }
     if (joystick->ref_count == 0 && joystick->gamepad_refs == 0 && !joystick->connected) {
-        sdloP_destroy_joystick(joystick);
+        SDLOP_destroy_joystick(joystick);
     }
 }
 
@@ -121,7 +121,7 @@ SDL_Joystick *SDLOP_JoystickFromInstanceID(SDL_JoystickID instance_id)
     if (!instance_id) {
         return NULL;
     }
-    for (SDL_Joystick *j = joysticks; j; j = j->next) {
+    for (SDL_Joystick *j = SDLOP_joysticks; j; j = j->next) {
         if (j->instance_id == instance_id) {
             return j;
         }
@@ -129,9 +129,9 @@ SDL_Joystick *SDLOP_JoystickFromInstanceID(SDL_JoystickID instance_id)
     return NULL;
 }
 
- SDL_Gamepad *sdloP_gamepad_from_joystick(SDL_Joystick *joystick)
+ SDL_Gamepad *SDLOP_gamepad_from_joystick(SDL_Joystick *joystick)
 {
-    for (SDL_Gamepad *g = gamepads; g; g = g->next) {
+    for (SDL_Gamepad *g = SDLOP_gamepads; g; g = g->next) {
         if (g->joystick == joystick) {
             return g;
         }
@@ -236,7 +236,7 @@ static Sint16 sdloP_invert_axis_value(int gpad_axis, Sint16 out)
  * control's source is not the plain 1:1 the tables assume, the transform is
  * recorded in gpad_*_src[] and the event path consults it -- otherwise the
  * binding would be stored, listed by SDL_GetGamepadMapping(), and inert. */
- void sdloP_apply_stored_mapping(SDL_Joystick *j)
+ void SDLOP_apply_stored_mapping(SDL_Joystick *j)
 {
     SDLop_GamepadMapping *m = SDLOP_GamepadMappingForGUID(j->guid);
     int kind, index, hat_mask, half;
@@ -356,7 +356,7 @@ static Sint16 sdloP_invert_axis_value(int gpad_axis, Sint16 out)
     }
 }
 
- void sdloP_setup_gamepad(SDL_Joystick *j)
+ void SDLOP_setup_gamepad(SDL_Joystick *j)
 {
     memset(j->gpad_axis, 0xff, sizeof(j->gpad_axis));
     memset(j->gpad_button, 0xff, sizeof(j->gpad_button));
@@ -401,7 +401,7 @@ static Sint16 sdloP_invert_axis_value(int gpad_axis, Sint16 out)
      * is the step that makes SDL_AddGamepadMappingsFromFile and
      * SDL_SetGamepadMapping affect what a device reports, not just what
      * SDL_GetGamepadMappings answers. */
-    sdloP_apply_stored_mapping(j);
+    SDLOP_apply_stored_mapping(j);
 }
 
 /* Installed by the evdev backend (src/SDL_joystick_evdev.c). Kept as hooks
@@ -466,12 +466,12 @@ SDL_Joystick *SDLOP_JoystickAddDevice(const SDLop_JoystickDeviceDesc *desc, void
     }
     SDLOP_JoystickSetRumbleSupport(j, desc->has_rumble, desc->has_trigger_rumble);
     j->guid = SDLOP_CreateJoystickGUID(desc->bus, desc->vendor, desc->product, desc->version, desc->name);
-    sdloP_setup_gamepad(j);
+    SDLOP_setup_gamepad(j);
     j->driverdata = driverdata;
 
     SDL_LockJoysticks();
-    j->next = joysticks;
-    joysticks = j;
+    j->next = SDLOP_joysticks;
+    SDLOP_joysticks = j;
     SDL_UnlockJoysticks();
     SDLOP_JoystickSendDeviceEvent(j, SDL_EVENT_JOYSTICK_ADDED);
     if (j->is_gamepad) {
@@ -487,7 +487,7 @@ void SDLOP_JoystickRemoveDevice(SDL_Joystick *joystick)
     }
     SDL_LockJoysticks();
     joystick->connected = false;
-    SDL_Joystick **link = &joysticks;
+    SDL_Joystick **link = &SDLOP_joysticks;
     while (*link && *link != joystick) {
         link = &(*link)->next;
     }
@@ -501,28 +501,28 @@ void SDLOP_JoystickRemoveDevice(SDL_Joystick *joystick)
         SDLOP_JoystickSendDeviceEvent(joystick, SDL_EVENT_GAMEPAD_REMOVED);
     }
     if (joystick->ref_count == 0 && joystick->gamepad_refs == 0) {
-        sdloP_destroy_joystick(joystick);
+        SDLOP_destroy_joystick(joystick);
     }
 }
 
 void SDLOP_JoystickQuitAllDevices(void)
 {
     SDL_LockJoysticks();
-    while (gamepads) {
-        sdloP_destroy_gamepad(gamepads);
+    while (SDLOP_gamepads) {
+        sdloP_destroy_gamepad(SDLOP_gamepads);
     }
-    while (joysticks) {
-        SDL_Joystick *j = joysticks;
-        joysticks = j->next;
+    while (SDLOP_joysticks) {
+        SDL_Joystick *j = SDLOP_joysticks;
+        SDLOP_joysticks = j->next;
         j->connected = false;
-        sdloP_destroy_joystick(j);
+        SDLOP_destroy_joystick(j);
     }
     next_instance_id = 1;
     next_player_index = 0;
     SDL_UnlockJoysticks();
 }
 
- void sdloP_push_input(SDL_Event *event)
+ void SDLOP_push_input(SDL_Event *event)
 {
     event->common.timestamp = SDL_GetTicksNS();
     SDLOP_PushInputEvent(event);
@@ -574,7 +574,7 @@ static Sint16 sdloP_trigger_range_value(int gpad_axis, Sint16 value)
  * took away, so the getters and the event path agree on what is present. The
  * one case where the event path must not use this is the half-axis: an event
  * carries the new value only, and clamping happens there. */
- bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half)
+ bool SDLOP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half)
 {
     switch (j->gpad_axis_src[g].source) {
     case SDLOP_GP_SOURCE_BUTTON:
@@ -666,7 +666,7 @@ static void sdloP_update_button_from_axes(SDL_Joystick *joystick)
             ev.gbutton.which = joystick->instance_id;
             ev.gbutton.button = (Uint8)b;
             ev.gbutton.down = pressed;
-            sdloP_push_input(&ev);
+            SDLOP_push_input(&ev);
         }
     }
 }
@@ -706,7 +706,7 @@ static void sdloP_update_axis_from_buttons(SDL_Joystick *joystick)
             ev.gaxis.which = joystick->instance_id;
             ev.gaxis.axis = (Uint8)g;
             ev.gaxis.value = out;
-            sdloP_push_input(&ev);
+            SDLOP_push_input(&ev);
         }
     }
 }
@@ -720,16 +720,16 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
         return;
     }
     joystick->axes[axis] = value;
-    if (joystick_events_enabled) {
+    if (SDLOP_joystick_events_enabled) {
         SDL_Event ev;
         SDL_zero(ev);
         ev.jaxis.type = SDL_EVENT_JOYSTICK_AXIS_MOTION;
         ev.jaxis.which = joystick->instance_id;
         ev.jaxis.axis = axis;
         ev.jaxis.value = value;
-        sdloP_push_input(&ev);
+        SDLOP_push_input(&ev);
     }
-    if (joystick->is_gamepad && gamepad_events_enabled) {
+    if (joystick->is_gamepad && SDLOP_gamepad_events_enabled) {
         for (int g = 0; g < SDL_GAMEPAD_AXIS_COUNT; ++g) {
             Sint16 out;
 
@@ -768,7 +768,7 @@ void SDLOP_JoystickSendAxis(SDL_Joystick *joystick, Uint8 axis, Sint16 value)
                 ev.gaxis.which = joystick->instance_id;
                 ev.gaxis.axis = (Uint8)g;
                 ev.gaxis.value = out;
-                sdloP_push_input(&ev);
+                SDLOP_push_input(&ev);
             }
         }
         /* Buttons a mapping bound to an *axis* ("dpup:a2", "a:a1"): the press
@@ -858,7 +858,7 @@ void SDLOP_JoystickSendTouchpadFinger(SDL_Joystick *joystick, int touchpad, int 
     f->pressure = pressure;
     /* SDL reports touchpad input as gamepad events only: there is no
      * SDL_EVENT_JOYSTICK_TOUCHPAD*, touchpads belong to the gamepad API. */
-    if (joystick->is_gamepad && gamepad_events_enabled) {
+    if (joystick->is_gamepad && SDLOP_gamepad_events_enabled) {
         SDL_Event ev;
         SDL_zero(ev);
         ev.gtouchpad.type = type;
@@ -868,7 +868,7 @@ void SDLOP_JoystickSendTouchpadFinger(SDL_Joystick *joystick, int touchpad, int 
         ev.gtouchpad.x = x;
         ev.gtouchpad.y = y;
         ev.gtouchpad.pressure = pressure;
-        sdloP_push_input(&ev);
+        SDLOP_push_input(&ev);
     }
 }
 
@@ -960,7 +960,7 @@ void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
     sensor->have_data = true;
     sensor->last_timestamp = sensor_timestamp;
 
-    if (sensor->enabled && gamepad_events_enabled) {
+    if (sensor->enabled && SDLOP_gamepad_events_enabled) {
         SDL_Event ev;
         SDL_zero(ev);
         ev.gsensor.type = SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
@@ -970,7 +970,7 @@ void SDLOP_JoystickSendSensor(SDL_Joystick *joystick, SDL_SensorType type,
         for (int i = 0; i < n; ++i) {
             ev.gsensor.data[i] = data[i];
         }
-        sdloP_push_input(&ev);
+        SDLOP_push_input(&ev);
     }
 }
 
@@ -1078,16 +1078,16 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
         return;
     }
     joystick->buttons[button] = down;
-    if (joystick_events_enabled) {
+    if (SDLOP_joystick_events_enabled) {
         SDL_Event ev;
         SDL_zero(ev);
         ev.jbutton.type = down ? SDL_EVENT_JOYSTICK_BUTTON_DOWN : SDL_EVENT_JOYSTICK_BUTTON_UP;
         ev.jbutton.which = joystick->instance_id;
         ev.jbutton.button = button;
         ev.jbutton.down = down;
-        sdloP_push_input(&ev);
+        SDLOP_push_input(&ev);
     }
-    if (joystick->is_gamepad && gamepad_events_enabled) {
+    if (joystick->is_gamepad && SDLOP_gamepad_events_enabled) {
         for (int g = 0; g < SDL_GAMEPAD_BUTTON_COUNT; ++g) {
             if (joystick->gpad_button_src[g].source != (Uint8)SDLOP_GP_SOURCE_BUTTON) {
                 continue; /* from an axis or a hat; those paths send it */
@@ -1099,7 +1099,7 @@ void SDLOP_JoystickSendButton(SDL_Joystick *joystick, Uint8 button, bool down)
                 ev.gbutton.which = joystick->instance_id;
                 ev.gbutton.button = (Uint8)g;
                 ev.gbutton.down = down;
-                sdloP_push_input(&ev);
+                SDLOP_push_input(&ev);
             }
         }
         /* An axis bound to a button: press past the centre. */
@@ -1119,16 +1119,16 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
         return;
     }
     joystick->hats[hat] = value;
-    if (joystick_events_enabled) {
+    if (SDLOP_joystick_events_enabled) {
         SDL_Event ev;
         SDL_zero(ev);
         ev.jhat.type = SDL_EVENT_JOYSTICK_HAT_MOTION;
         ev.jhat.which = joystick->instance_id;
         ev.jhat.hat = hat;
         ev.jhat.value = value;
-        sdloP_push_input(&ev);
+        SDLOP_push_input(&ev);
     }
-    if (joystick->is_gamepad && gamepad_events_enabled && hat == (Uint8)joystick->gpad_hat) {
+    if (joystick->is_gamepad && SDLOP_gamepad_events_enabled && hat == (Uint8)joystick->gpad_hat) {
         static const struct { Uint8 bit; SDL_GamepadButton button; } dpad[] = {
             { SDL_HAT_UP, SDL_GAMEPAD_BUTTON_DPAD_UP },
             { SDL_HAT_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN },
@@ -1151,7 +1151,7 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
                 ev.gbutton.which = joystick->instance_id;
                 ev.gbutton.button = dpad[i].button;
                 ev.gbutton.down = down;
-                sdloP_push_input(&ev);
+                SDLOP_push_input(&ev);
             }
         }
     }
@@ -1159,7 +1159,7 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
      * button. The loop above covers only the four directions of the default
      * hat, so an explicit binding like this one answered SDL_GetGamepadButton()
      * correctly while emitting nothing. */
-    if (joystick->is_gamepad && gamepad_events_enabled) {
+    if (joystick->is_gamepad && SDLOP_gamepad_events_enabled) {
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) {
             int bit;
             bool down;
@@ -1182,7 +1182,7 @@ void SDLOP_JoystickSendHat(SDL_Joystick *joystick, Uint8 hat, Uint8 value)
                 ev.gbutton.which = joystick->instance_id;
                 ev.gbutton.button = (Uint8)b;
                 ev.gbutton.down = down;
-                sdloP_push_input(&ev);
+                SDLOP_push_input(&ev);
             }
         }
     }
@@ -1203,7 +1203,7 @@ void SDLOP_JoystickSendDeviceEvent(SDL_Joystick *joystick, SDL_EventType type)
         ev.gdevice.type = type;
         ev.gdevice.which = joystick->instance_id;
     }
-    sdloP_push_input(&ev);
+    SDLOP_push_input(&ev);
 }
 
 int SDLOP_JoystickAxisIndex(SDL_Joystick *joystick, Uint16 code)
@@ -1250,7 +1250,7 @@ int SDLOP_JoystickHatIndex(SDL_Joystick *joystick, Uint16 code, bool *is_x)
     return -1;
 }
 
- bool sdloP_bad_joystick(SDL_Joystick *joystick)
+ bool SDLOP_bad_joystick(SDL_Joystick *joystick)
 {
     if (!SDLOP_JoystickValid(joystick)) {
         SDL_InvalidParamError("joystick");
@@ -1259,7 +1259,7 @@ int SDLOP_JoystickHatIndex(SDL_Joystick *joystick, Uint16 code, bool *is_x)
     return false;
 }
 
- bool sdloP_bad_gamepad(SDL_Gamepad *gamepad)
+ bool SDLOP_bad_gamepad(SDL_Gamepad *gamepad)
 {
     if (!SDLOP_GamepadValid(gamepad)) {
         SDL_InvalidParamError("gamepad");

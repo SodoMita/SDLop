@@ -133,26 +133,26 @@ bool SDLOP_Win32VulkanGetPresentationSupport(SDLop_VideoDevice *device, void *in
 
 /* Shared between the split driver TUs. */
 void win32_update_display_scale(SDL_Window *window, Uint32 dpi);
-LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
-SDL_Window *window_from_hwnd(HWND hwnd);
-Uint64 timestamp_from_msg(void);
+LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+SDL_Window *win32_window_from_hwnd(HWND hwnd);
+Uint64 win32_timestamp_from_msg(void);
 bool win32_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);
 bool win32_SetWindowPosition(SDLop_VideoDevice *device, SDL_Window *window);
 bool win32_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window);
 bool win32_SetWindowTitle(SDLop_VideoDevice *device, SDL_Window *window);
 bool win32_run_hit_test(SDL_Window *window, LPARAM lparam, LRESULT *result);
-extern UINT WM_TASKBARBUTTONCREATED;
+extern UINT win32_taskbar_button_created;
 void SDLCALL win32_raw_keyboard_hint_changed(void *userdata, const char *name, const char *old_value, const char *new_value);
 void SDLCALL win32_raw_keyboard_inputsink_hint_changed(void *userdata, const char *name, const char *old_value, const char *new_value);
 void SDLCALL win32_raw_keyboard_nohotkeys_hint_changed(void *userdata, const char *name, const char *old_value, const char *new_value);
-void destroy_dib(SDLop_Win32WindowData *data);
-void handle_size(SDL_Window *window, WPARAM wparam);
-void release_cursor_clip(SDLop_Win32WindowData *data);
-void send_mouse_button(const MSG *msg);
-void send_mouse_motion(const MSG *msg, bool relative);
-void set_focus(SDL_Window *window, bool focused);
-void set_mouse_focus(SDL_Window *window, bool focused);
-void update_metrics(SDL_Window *window);
+void win32_destroy_dib(SDLop_Win32WindowData *data);
+void win32_handle_size(SDL_Window *window, WPARAM wparam);
+void win32_release_cursor_clip(SDLop_Win32WindowData *data);
+void win32_send_mouse_button(const MSG *msg);
+void win32_send_mouse_motion(const MSG *msg, bool relative);
+void win32_set_focus(SDL_Window *window, bool focused);
+void win32_set_mouse_focus(SDL_Window *window, bool focused);
+void win32_update_metrics(SDL_Window *window);
 void win32_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void win32_HideWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void win32_MaximizeWindow(SDLop_VideoDevice *device, SDL_Window *window);

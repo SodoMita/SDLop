@@ -241,8 +241,8 @@ typedef struct KMSDRM_PrimeFBInfo
     uint32_t gem_handle;
 } KMSDRM_PrimeFBInfo;
 
-bool gl_is_permission_error(int err);
-extern KMSDRM_DeviceData kmsdrm;
+bool kmsdrm_gl_is_permission_error(int err);
+extern KMSDRM_DeviceData sdlop_kmsdrm;
 
 void KMSDRM_XCursorQuit(void);
 void kmsdrm_hide_cursor(KMSDRM_DisplayData *dd);
@@ -327,7 +327,7 @@ int KMSDRM_ModeRefreshMHz(const drmModeModeInfo *m);
 
 /* Shared between the split driver TUs. */
 bool KMSDRM_CrtcGetVrr(int fd, uint32_t crtc_id);
-bool is_permission_error(int err);
+bool kmsdrm_is_permission_error(int err);
 bool kmsdrm_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
 bool kmsdrm_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);
 bool kmsdrm_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
@@ -338,7 +338,7 @@ bool kmsdrm_init_displays(void);
 bool kmsdrm_present_sw(KMSDRM_DeviceData *vid, SDL_Window *window);
 drmModeModeInfo kmsdrm_select_mode_for_window(SDL_Window *window, KMSDRM_DisplayData *dd, bool fullscreen);
 int KMSDRM_ConnectorGetOrientation(int fd, uint32_t connector_id);
-int flip_timeout_ms(void);
+int kmsdrm_flip_timeout_ms(void);
 void KMSDRM_CrtcSetVrr(int fd, uint32_t crtc_id, bool enabled);
 void kmsdrm_FreeCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
 void kmsdrm_blend_sw_cursor(KMSDRM_WindowData *windata);
@@ -367,16 +367,16 @@ void kmsdrm_vt_finish_acquire(KMSDRM_DeviceData *vid);
 void kmsdrm_vt_shutdown(void);
 
 /* Shared between the split driver TUs. */
-KMSDRM_DeviceData *vid(void);
+KMSDRM_DeviceData *kmsdrm_vid(void);
 KMSDRM_PrimeFBInfo *kmsdrm_prime_fb_from_bo(int drm_fd, struct gbm_bo *bo);
-bool ensure_egl_display(void);
+bool kmsdrm_ensure_egl_display(void);
 bool kmsdrm_can_try_prime(KMSDRM_DeviceData *dev);
 bool kmsdrm_double_buffer(void);
 bool kmsdrm_gl_create_surfaces(SDLop_VideoDevice *device, SDL_Window *window);
 extern bool kmsdrm_offload_decided;
 extern bool kmsdrm_prime_disabled;
 extern bool kmsdrm_use_offload;
-extern int swap_interval;
+extern int kmsdrm_swap_interval;
 void kmsdrm_release_prime_bos(KMSDRM_WindowData *windata);
 
 #endif /* sdlop_kmsdrm_h_ */

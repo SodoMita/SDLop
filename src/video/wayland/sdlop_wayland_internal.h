@@ -198,7 +198,7 @@ typedef struct WaylandDeviceData
     bool cursor_theme_tried;
 } WaylandDeviceData;
 
-extern WaylandDeviceData wl_data;
+extern WaylandDeviceData wayland_data;
 
 /* forward decls (pointer lock helpers, defined below) */
 bool wayland_arm_pointer_lock(SDL_Window *window);
@@ -292,9 +292,9 @@ typedef struct WaylandCursor
 
 /* Shared between the split driver TUs. */
 float wayland_output_scale(struct wl_output *output);
-extern WaylandCursor *hit_test_cursors[SDL_HITTEST_RESIZE_LEFT + 1];
-SDL_Window *window_from_surface(struct wl_surface *surface);
-bool pointer_has_frames(const WaylandDeviceData *d);
+extern WaylandCursor *wayland_hit_test_cursors[SDL_HITTEST_RESIZE_LEFT + 1];
+SDL_Window *wayland_window_from_surface(struct wl_surface *surface);
+bool wayland_pointer_has_frames(const WaylandDeviceData *d);
 bool wayland_ClearComposition(SDLop_VideoDevice *device, SDL_Window *window);
 bool wayland_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
 bool wayland_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
@@ -302,27 +302,27 @@ bool wayland_StartTextInput(SDLop_VideoDevice *device, SDL_Window *window, SDL_P
 bool wayland_StopTextInput(SDLop_VideoDevice *device, SDL_Window *window);
 bool wayland_UpdateTextInputArea(SDLop_VideoDevice *device, SDL_Window *window);
 bool wayland_rgb_pitch(int w, int *pitch);
-extern const struct wl_keyboard_listener keyboard_listener;
-extern const struct wl_output_listener output_listener;
-extern const struct wl_pointer_listener pointer_listener;
-extern const struct wl_registry_listener registry_listener;
-extern const struct wl_surface_listener surface_listener;
-extern const struct wl_touch_listener touch_listener;
-extern const struct wp_fractional_scale_v1_listener fractional_listener;
-extern const struct xdg_wm_base_listener wm_base_listener;
-struct wl_buffer *create_shm_argb_buffer(const uint32_t *argb, int w, int h, int pitch_px, int bw, int bh, int ox, int oy);
-void apply_cursor(uint32_t serial);
-void destroy_pinch_gesture(void);
-void ensure_pinch_gesture(void);
-void flush_pointer_frame(WaylandDeviceData *d);
-void free_cursor_data(WaylandCursor *wc);
+extern const struct wl_keyboard_listener wayland_keyboard_listener;
+extern const struct wl_output_listener wayland_output_listener;
+extern const struct wl_pointer_listener wayland_pointer_listener;
+extern const struct wl_registry_listener wayland_registry_listener;
+extern const struct wl_surface_listener wayland_surface_listener;
+extern const struct wl_touch_listener wayland_touch_listener;
+extern const struct wp_fractional_scale_v1_listener wayland_fractional_listener;
+extern const struct xdg_wm_base_listener wayland_wm_base_listener;
+struct wl_buffer *wayland_create_shm_argb_buffer(const uint32_t *argb, int w, int h, int pitch_px, int bw, int bh, int ox, int oy);
+void wayland_apply_cursor(uint32_t serial);
+void wayland_destroy_pinch_gesture(void);
+void wayland_ensure_pinch_gesture(void);
+void wayland_flush_pointer_frame(WaylandDeviceData *d);
+void wayland_free_cursor_data(WaylandCursor *wc);
 void wayland_update_hit_test(SDL_Window *window, float x, float y);
 void wayland_FreeCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
 void wayland_GetWindowSizeInPixels(SDLop_VideoDevice *device, SDL_Window *window, int *w, int *h);
 void wayland_cursor_quit(void);
-void window_forget_output(SDL_Window *window, struct wl_output *output);
-void window_set_scale_factor(SDL_Window *window, double factor);
-void window_update_output_scale(SDL_Window *window);
+void wayland_window_forget_output(SDL_Window *window, struct wl_output *output);
+void wayland_window_set_scale_factor(SDL_Window *window, double factor);
+void wayland_window_update_output_scale(SDL_Window *window);
 
 /* Shared between the split driver TUs. */
 bool wayland_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);
@@ -334,8 +334,8 @@ bool wayland_SetWindowPosition(SDLop_VideoDevice *device, SDL_Window *window);
 bool wayland_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window);
 bool wayland_SetWindowTitle(SDLop_VideoDevice *device, SDL_Window *window);
 bool wayland_UpdateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, const SDL_Rect *rects, int numrects);
-void apply_size_limits(SDL_Window *window);
-void request_activation(SDL_Window *window);
+void wayland_apply_size_limits(SDL_Window *window);
+void wayland_request_activation(SDL_Window *window);
 void wayland_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void wayland_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window);
 void wayland_HideWindow(SDLop_VideoDevice *device, SDL_Window *window);
@@ -346,20 +346,20 @@ void wayland_RaiseWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void wayland_RestoreWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void wayland_SetWindowClearColor(SDLop_VideoDevice *device, SDL_Window *window);
 void wayland_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window);
-void window_check_resize_stall(SDL_Window *window);
+void wayland_window_check_resize_stall(SDL_Window *window);
 
 /* Shared between the split driver TUs. */
-WaylandShmBuffer *shm_acquire(WaylandWindowData *wd);
+WaylandShmBuffer *wayland_shm_acquire(WaylandWindowData *wd);
 bool wayland_ResizeWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *surface);
-bool window_resize_buffers(SDL_Window *window, int w, int h);
-uint32_t window_clear_xrgb(SDL_Window *window);
-void fill_xrgb(void *pixels, size_t npix, uint32_t color);
-void shm_commit(WaylandWindowData *wd, WaylandShmBuffer *b, const SDL_Rect *rects, int numrects);
-void shm_set_size(WaylandWindowData *wd, int w, int h);
-void surface_set_buffer_geometry(SDL_Window *window, WaylandWindowData *wd, int bw, int bh);
-void window_commit(SDL_Window *window);
-void window_destroy_buffers(WaylandWindowData *wd);
-void window_update_opaque_region(SDL_Window *window, WaylandWindowData *wd);
-void window_update_pixel_size(SDL_Window *window, bool force_resize);
+bool wayland_window_resize_buffers(SDL_Window *window, int w, int h);
+uint32_t wayland_window_clear_xrgb(SDL_Window *window);
+void wayland_fill_xrgb(void *pixels, size_t npix, uint32_t color);
+void wayland_shm_commit(WaylandWindowData *wd, WaylandShmBuffer *b, const SDL_Rect *rects, int numrects);
+void wayland_shm_set_size(WaylandWindowData *wd, int w, int h);
+void wayland_surface_set_buffer_geometry(SDL_Window *window, WaylandWindowData *wd, int bw, int bh);
+void wayland_window_commit(SDL_Window *window);
+void wayland_window_destroy_buffers(WaylandWindowData *wd);
+void wayland_window_update_opaque_region(SDL_Window *window, WaylandWindowData *wd);
+void wayland_window_update_pixel_size(SDL_Window *window, bool force_resize);
 
 #endif /* sdlop_wayland_internal_h_ */

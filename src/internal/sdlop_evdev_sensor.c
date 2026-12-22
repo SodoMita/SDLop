@@ -79,13 +79,13 @@ static bool spawn_device_thread(int index);
         ev2.value = 0;
         ev2.timestamp_ns = dev->sensor_timestamp_ns;
         SDLOP_PUBLISH_LOCK();
-        SDLOP_RingPush(&raw.sdl_ring, &ev2);
-        SDLOP_RingPush(&raw.poll_ring, &ev2);
+        SDLOP_RingPush(&sdlop_evdev_raw.sdl_ring, &ev2);
+        SDLOP_RingPush(&sdlop_evdev_raw.poll_ring, &ev2);
 #ifdef SDLOP_THREADS_BACKEND
-        atomic_fetch_add_explicit(&raw.event_count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&sdlop_evdev_raw.event_count, 1, memory_order_relaxed);
 #else
-        atomic_store_explicit(&raw.event_count,
-                              atomic_load_explicit(&raw.event_count, memory_order_relaxed) + 1,
+        atomic_store_explicit(&sdlop_evdev_raw.event_count,
+                              atomic_load_explicit(&sdlop_evdev_raw.event_count, memory_order_relaxed) + 1,
                               memory_order_relaxed);
 #endif
         SDLOP_PUBLISH_UNLOCK();
@@ -97,10 +97,10 @@ static bool spawn_device_thread(int index);
  * the SDL_Sensor list is main-thread only. */
  void sdlop_pump_sensor(const SDLop_RawEvent *ev)
 {
-    if (ev->device >= (Uint32)raw.num_devices) {
+    if (ev->device >= (Uint32)sdlop_evdev_raw.num_devices) {
         return;
     }
-    SDLOP_RawDevice *dev = &raw.devices[ev->device];
+    SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[ev->device];
     if (!atomic_load_explicit(&dev->is_sensor, memory_order_acquire)) {
         return;
     }
@@ -129,8 +129,8 @@ static bool sdlop_sensor_enumerable(const SDLOP_RawDevice *dev)
 int SDLOP_EvdevSensorCount(void)
 {
     int count = 0;
-    for (int i = 0; i < raw.num_devices; ++i) {
-        if (sdlop_sensor_enumerable(&raw.devices[i])) {
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        if (sdlop_sensor_enumerable(&sdlop_evdev_raw.devices[i])) {
             count++;
         }
     }
@@ -140,10 +140,10 @@ int SDLOP_EvdevSensorCount(void)
 static SDLOP_RawDevice *sdlop_sensor_device(int device_index)
 {
     int seen = 0;
-    for (int i = 0; i < raw.num_devices; ++i) {
-        if (sdlop_sensor_enumerable(&raw.devices[i])) {
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        if (sdlop_sensor_enumerable(&sdlop_evdev_raw.devices[i])) {
             if (seen == device_index) {
-                return &raw.devices[i];
+                return &sdlop_evdev_raw.devices[i];
             }
             seen++;
         }
@@ -187,7 +187,7 @@ int SDLOP_EvdevSensorDeviceIndex(int device_index)
 
 #ifdef __ANDROID__
 /* Android-only: does the evdev worker currently have a real accelerometer
- * (root-readable /dev/input, see raw_input_wanted()'s sensors_on carve-out)?
+ * (root-readable /dev/input, see sdlop_evdev_raw_input_wanted()'s sensors_on carve-out)?
  * Used by SDL_ANDROID_SensorDriver (SDL_sensor.c) to prefer this real data
  * over the SensorManager JNI bridge, and to avoid reporting the same
  * physical accelerometer twice. Re-evaluated on every call (not cached),
@@ -195,8 +195,8 @@ int SDLOP_EvdevSensorDeviceIndex(int device_index)
  * root mid-session) switches the preference live, not just at startup. */
 bool SDLOP_EvdevHasAccelerometer(void)
 {
-    for (int i = 0; i < raw.num_devices; ++i) {
-        if (sdlop_sensor_enumerable(&raw.devices[i]) && raw.devices[i].sensor_type == SDL_SENSOR_ACCEL) {
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        if (sdlop_sensor_enumerable(&sdlop_evdev_raw.devices[i]) && sdlop_evdev_raw.devices[i].sensor_type == SDL_SENSOR_ACCEL) {
             return true;
         }
     }
@@ -209,15 +209,15 @@ bool SDLOP_EvdevHasAccelerometer(void)
  * acquire handshake also publishes every new slot before main enumerates it. */
 void SDLOP_RawInputAddSensors(void)
 {
-    if (!raw.running) {
+    if (!sdlop_evdev_raw.running) {
         return;
     }
 #ifdef SDLOP_THREADS_BACKEND
     /* No worker to delegate to: main owns the device array here, and each
      * device thread only touches its own slot. */
-    int before = raw.num_devices;
-    open_input_devices(true);
-    for (int i = before; i < raw.num_devices; ++i) {
+    int before = sdlop_evdev_raw.num_devices;
+    sdlop_evdev_open_input_devices(true);
+    for (int i = before; i < sdlop_evdev_raw.num_devices; ++i) {
         if (!spawn_device_thread(i)) {
             SDL_SetError("Could not start device input thread");
             return;
@@ -225,21 +225,21 @@ void SDLOP_RawInputAddSensors(void)
     }
     return;
 #endif
-    atomic_store_explicit(&raw.sensor_rescan_request, true, memory_order_relaxed);
+    atomic_store_explicit(&sdlop_evdev_raw.sensor_rescan_request, true, memory_order_relaxed);
     uint64_t token = SDLOP_CONTROL_RESCAN;
     ssize_t result;
     do {
-        result = write(raw.control_fd, &token, sizeof(token));
+        result = write(sdlop_evdev_raw.control_fd, &token, sizeof(token));
     } while (result < 0 && errno == EINTR);
     if (result != (ssize_t)sizeof(token)) {
-        atomic_store_explicit(&raw.sensor_rescan_request, false, memory_order_relaxed);
+        atomic_store_explicit(&sdlop_evdev_raw.sensor_rescan_request, false, memory_order_relaxed);
         SDL_SetError("sensor re-scan request failed");
         return;
     }
     Uint64 deadline = SDLOP_MonotonicNS() + 200000000ull; /* 200 ms */
-    while (atomic_load_explicit(&raw.sensor_rescan_request, memory_order_acquire)) {
+    while (atomic_load_explicit(&sdlop_evdev_raw.sensor_rescan_request, memory_order_acquire)) {
         if (SDLOP_MonotonicNS() > deadline) {
-            atomic_store_explicit(&raw.sensor_rescan_request, false, memory_order_relaxed);
+            atomic_store_explicit(&sdlop_evdev_raw.sensor_rescan_request, false, memory_order_relaxed);
             SDL_SetError("sensor re-scan timed out");
             return;
         }
@@ -253,19 +253,19 @@ void SDLOP_RawInputAddSensors(void)
  * just means no sensors, like SDL3's dummy backend on Linux. */
 void SDLOP_EvdevSensorsInit(void)
 {
-    if (!raw.running) {
-        if (!raw_input_init(true)) {
+    if (!sdlop_evdev_raw.running) {
+        if (!sdlop_evdev_raw_input_init(true)) {
             /* no readable /dev/input (or no keyboard+pointer for winsys
              * policy): sensors are simply absent, not an init failure */
             SDL_ClearError();
         }
-    } else if (!raw.sensors_on) {
+    } else if (!sdlop_evdev_raw.sensors_on) {
         SDLOP_RawInputAddSensors();
     }
-    raw.sensors_on = true;
+    sdlop_evdev_raw.sensors_on = true;
     atomic_store_explicit(&sdlop_sensor_callbacks_enabled, true, memory_order_release);
-    for (int i = 0; i < raw.num_devices; ++i) {
-        SDLOP_RawDevice *dev = &raw.devices[i];
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
         if (atomic_load_explicit(&dev->is_sensor, memory_order_acquire) &&
             atomic_load_explicit(&dev->sensor_instance_id, memory_order_relaxed) == 0) {
             SDL_SensorID id = SDLOP_AddSensor(dev->sensor_name ? dev->sensor_name : "evdev sensor",
@@ -291,13 +291,13 @@ void SDLOP_EvdevSensorsQuit(void)
         set = previous;
     }
     pthread_mutex_unlock(&sdlop_sensor_cb_mutex);
-    for (int i = 0; i < raw.num_devices; ++i) {
-        atomic_store_explicit(&raw.devices[i].sensor_instance_id, 0, memory_order_relaxed);
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        atomic_store_explicit(&sdlop_evdev_raw.devices[i].sensor_instance_id, 0, memory_order_relaxed);
     }
     /* The next sensor init must re-arm classification (and, if the worker is
      * still running for video, trigger a re-scan). Leaving this set would let
      * a later video-only init silently keep the sensor source alive. */
-    raw.sensors_on = false;
+    sdlop_evdev_raw.sensors_on = false;
 }
 
 void SDLOP_SensorCallbacksQuit(void)

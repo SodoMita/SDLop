@@ -122,7 +122,7 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                 err = errno;
             }
             if (ret != 0) {
-                if (gl_is_permission_error(err)) {
+                if (kmsdrm_gl_is_permission_error(err)) {
                     windata->lost_master = true;
                     present_ok = false;
                     SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: atomic flip lost DRM master");
@@ -151,7 +151,7 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
             }
         }
     } else {
-        if (swap_interval == 0 && dev->async_pageflip_support) {
+        if (kmsdrm_swap_interval == 0 && dev->async_pageflip_support) {
             flip_flags |= DRM_MODE_PAGE_FLIP_ASYNC;
         }
         ret = KMSDRM_QueueFlip(dev, windata, fb_id, false, flip_flags);
@@ -183,7 +183,7 @@ static bool kmsdrm_present_fb(KMSDRM_DeviceData *dev, KMSDRM_WindowData *windata
                 }
             }
             if (ret != 0) {
-                if (gl_is_permission_error(err)) {
+                if (kmsdrm_gl_is_permission_error(err)) {
                     windata->lost_master = true;
                     present_ok = false;
                     SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: pageflip lost DRM master");
@@ -298,7 +298,7 @@ bool KMSDRM_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *
     if (glctx->is_offload) {
         SDLOP_GLOffloadSurface *osurf = NULL;
         if (window) {
-            KMSDRM_DeviceData *dev = vid();
+            KMSDRM_DeviceData *dev = kmsdrm_vid();
             KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
             KMSDRM_DisplayData *dd = windata ? windata->display : NULL;
             if (!windata || !dd) {
@@ -315,7 +315,7 @@ bool KMSDRM_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *
         return SDLOP_GLOffload_MakeCurrent(glctx->offload_ctx, osurf);
     }
 
-    if (!egl_initialized && !ensure_egl_display()) {
+    if (!egl_initialized && !kmsdrm_ensure_egl_display()) {
         return false;
     }
     if (!SDLOP_EGL_eglBindAPI(glctx->api)) {
@@ -325,7 +325,7 @@ bool KMSDRM_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *
     EGLSurface surface = EGL_NO_SURFACE;
     if (window) {
         KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
-        KMSDRM_DeviceData *dev = vid();
+        KMSDRM_DeviceData *dev = kmsdrm_vid();
         if (!windata || !windata->display || !windata->display->connected) {
             return SDL_SetError("KMSDRM: window has no live display");
         }
@@ -348,13 +348,13 @@ bool KMSDRM_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, void *
     if (!SDLOP_EGL_eglMakeCurrent(egl_display, surface, surface, glctx->ctx)) {
         return SDL_SetError("eglMakeCurrent failed: 0x%x", SDLOP_EGL_eglGetError());
     }
-    SDLOP_EGL_eglSwapInterval(egl_display, swap_interval);
+    SDLOP_EGL_eglSwapInterval(egl_display, kmsdrm_swap_interval);
     return true;
 }
 
 bool KMSDRM_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
 {
-    KMSDRM_DeviceData *dev = vid();
+    KMSDRM_DeviceData *dev = kmsdrm_vid();
     KMSDRM_WindowData *windata = (KMSDRM_WindowData *)window->driverdata;
     KMSDRM_DisplayData *dd = windata ? windata->display : NULL;
     if (!windata || !dd) {
@@ -560,7 +560,7 @@ SDL_FunctionPointer KMSDRM_GL_GetProcAddress(SDLop_VideoDevice *device, const ch
     if (kmsdrm_offload_decided && kmsdrm_use_offload) {
         return SDLOP_GLOffload_GetProcAddress(proc);
     }
-    if (!egl_initialized && !ensure_egl_display()) {
+    if (!egl_initialized && !kmsdrm_ensure_egl_display()) {
         if (SDLOP_GLOffload_GetPolicy() != SDLOP_GL_OFFLOAD_NEVER) {
             SDLOP_GLOffload_SetPreferGBM(true);
             if (SDLOP_GLOffload_HasHardwareGPU()) {
@@ -582,7 +582,7 @@ bool KMSDRM_GL_SetSwapInterval(SDLop_VideoDevice *device, int interval)
     if (interval < 0 || interval > 1) {
         return SDL_SetError("Only swap intervals 0 and 1 are supported");
     }
-    swap_interval = interval;
+    kmsdrm_swap_interval = interval;
     if (egl_initialized) {
         SDLOP_EGL_eglSwapInterval(egl_display, interval);
     }
@@ -592,7 +592,7 @@ bool KMSDRM_GL_SetSwapInterval(SDLop_VideoDevice *device, int interval)
 bool KMSDRM_GL_GetSwapInterval(SDLop_VideoDevice *device, int *interval)
 {
     (void)device;
-    *interval = swap_interval;
+    *interval = kmsdrm_swap_interval;
     return true;
 }
 

@@ -1,4 +1,4 @@
-/* SDLop - X11 displays (modes), split from sdlop_x11.c (SDL3 layout: src/video/x11/SDL_x11displays.c). Zlib license, see LICENSE. */
+/* SDLop - X11 displays (modes), split from sdlop_x11.c (SDL3 layout: src/video/sdlop_x11/SDL_x11displays.c). Zlib license, see LICENSE. */
 
 #include "sdlop_x11_internal.h"
 #include "internal/scancode_evdev.h"
@@ -22,7 +22,7 @@ static float x11_global_content_scale(void)
     }
     char *res = NULL;
     float scale = 0.0f;
-    if (get_property_bytes(x11.root, x11.atom.RESOURCE_MANAGER, XCB_ATOM_STRING, &res) > 0) {
+    if (x11_get_property_bytes(sdlop_x11.root, sdlop_x11.atom.RESOURCE_MANAGER, XCB_ATOM_STRING, &res) > 0) {
         for (char *line = res; line && *line;) {
             char *nl = strchr(line, '\n');
             if (nl) {
@@ -88,13 +88,13 @@ static void fill_output_modes(X11Monitor *mon, xcb_randr_get_screen_resources_cu
                               xcb_randr_output_t output)
 {
     xcb_randr_get_output_info_reply_t *oi = X11_xcb_randr_get_output_info_reply(
-        x11.conn, X11_xcb_randr_get_output_info(x11.conn, output, res->config_timestamp), NULL);
+        sdlop_x11.conn, X11_xcb_randr_get_output_info(sdlop_x11.conn, output, res->config_timestamp), NULL);
     if (!oi) {
         return;
     }
     if (oi->crtc != XCB_NONE) {
         xcb_randr_get_crtc_info_reply_t *ci = X11_xcb_randr_get_crtc_info_reply(
-            x11.conn, X11_xcb_randr_get_crtc_info(x11.conn, oi->crtc, res->config_timestamp), NULL);
+            sdlop_x11.conn, X11_xcb_randr_get_crtc_info(sdlop_x11.conn, oi->crtc, res->config_timestamp), NULL);
         if (ci) {
             const xcb_randr_mode_info_t *cur = find_mode(res, ci->mode);
             if (cur) {
@@ -130,11 +130,11 @@ static void fill_output_modes(X11Monitor *mon, xcb_randr_get_screen_resources_cu
 static int enumerate_monitors(X11Monitor *out, int max)
 {
     int count = 0;
-    if (x11.randr_monitors) {
+    if (sdlop_x11.randr_monitors) {
         xcb_randr_get_monitors_reply_t *mr = X11_xcb_randr_get_monitors_reply(
-            x11.conn, X11_xcb_randr_get_monitors(x11.conn, x11.root, 1), NULL);
+            sdlop_x11.conn, X11_xcb_randr_get_monitors(sdlop_x11.conn, sdlop_x11.root, 1), NULL);
         xcb_randr_get_screen_resources_current_reply_t *res = X11_xcb_randr_get_screen_resources_current_reply(
-            x11.conn, X11_xcb_randr_get_screen_resources_current(x11.conn, x11.root), NULL);
+            sdlop_x11.conn, X11_xcb_randr_get_screen_resources_current(sdlop_x11.conn, sdlop_x11.root), NULL);
         if (mr) {
             xcb_randr_monitor_info_iterator_t it = X11_xcb_randr_get_monitors_monitors_iterator(mr);
             for (; it.rem && count < max; X11_xcb_randr_monitor_info_next(&it)) {
@@ -150,7 +150,7 @@ static int enumerate_monitors(X11Monitor *out, int max)
                 mon->rect.h = mi->height;
                 mon->primary = mi->primary != 0;
                 xcb_get_atom_name_reply_t *an = X11_xcb_get_atom_name_reply(
-                    x11.conn, X11_xcb_get_atom_name(x11.conn, mi->name), NULL);
+                    sdlop_x11.conn, X11_xcb_get_atom_name(sdlop_x11.conn, mi->name), NULL);
                 if (an) {
                     int len = X11_xcb_get_atom_name_name_length(an);
                     if (len > (int)sizeof(mon->name) - 1) {
@@ -176,9 +176,9 @@ static int enumerate_monitors(X11Monitor *out, int max)
     if (count == 0 && max > 0) {
         X11Monitor *mon = &out[0];
         memset(mon, 0, sizeof(*mon));
-        snprintf(mon->name, sizeof(mon->name), "x11-screen-%d", x11.screen_num);
-        mon->rect.w = x11.screen->width_in_pixels;
-        mon->rect.h = x11.screen->height_in_pixels;
+        snprintf(mon->name, sizeof(mon->name), "x11-screen-%d", sdlop_x11.screen_num);
+        mon->rect.w = sdlop_x11.screen->width_in_pixels;
+        mon->rect.h = sdlop_x11.screen->height_in_pixels;
         mon->primary = true;
         count = 1;
     }
@@ -201,14 +201,14 @@ static void apply_monitor_to_display(const X11Monitor *mon)
         return;
     }
     sdlop.displays[idx].bounds = mon->rect;
-    sdlop.displays[idx].content_scale = x11.content_scale;
+    sdlop.displays[idx].content_scale = sdlop_x11.content_scale;
 }
 
 static X11ModeSave *x11_mode_save(SDL_DisplayID id)
 {
-    for (int i = 0; i < x11.num_mode_saves; i++) {
-        if (x11.mode_saves[i].display_id == id) {
-            return &x11.mode_saves[i];
+    for (int i = 0; i < sdlop_x11.num_mode_saves; i++) {
+        if (sdlop_x11.mode_saves[i].display_id == id) {
+            return &sdlop_x11.mode_saves[i];
         }
     }
     return NULL;
@@ -219,12 +219,12 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
     X11Monitor fresh[SDLOP_MAX_DISPLAYS];
     int n = enumerate_monitors(fresh, SDLOP_MAX_DISPLAYS);
     float scale = x11_global_content_scale();
-    bool scale_changed = scale != x11.content_scale;
-    x11.content_scale = scale;
+    bool scale_changed = scale != sdlop_x11.content_scale;
+    sdlop_x11.content_scale = scale;
 
     /* keep displays whose name survived, drop the rest */
-    for (int i = 0; i < x11.num_monitors; i++) {
-        X11Monitor *old = &x11.monitors[i];
+    for (int i = 0; i < sdlop_x11.num_monitors; i++) {
+        X11Monitor *old = &sdlop_x11.monitors[i];
         int match = -1;
         for (int j = 0; j < n; j++) {
             if (strcmp(fresh[j].name, old->name) == 0 && fresh[j].display_id == 0) {
@@ -291,8 +291,8 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
     for (int j = 0; j < n; j++) {
         apply_monitor_to_display(&fresh[j]);
     }
-    memcpy(x11.monitors, fresh, sizeof(X11Monitor) * (size_t)n);
-    x11.num_monitors = n;
+    memcpy(sdlop_x11.monitors, fresh, sizeof(X11Monitor) * (size_t)n);
+    sdlop_x11.num_monitors = n;
 
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
         if (w->display_scale != scale) {
@@ -310,12 +310,12 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
     (void)device;
     const SDL_DisplayID id = display->id;
     X11Monitor *mon = NULL;
-    for (int i = 0; i < x11.num_monitors; i++) {
-        if (x11.monitors[i].display_id == id) {
-            mon = &x11.monitors[i];
+    for (int i = 0; i < sdlop_x11.num_monitors; i++) {
+        if (sdlop_x11.monitors[i].display_id == id) {
+            mon = &sdlop_x11.monitors[i];
         }
     }
-    if (!x11.has_randr || !mon || !mon->output) {
+    if (!sdlop_x11.has_randr || !mon || !mon->output) {
         return SDL_SetError("XRandR mode switching unavailable on this display");
     }
     X11ModeSave *save = x11_mode_save(id);
@@ -341,17 +341,17 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
     }
 
     xcb_randr_get_screen_resources_current_reply_t *res = X11_xcb_randr_get_screen_resources_current_reply(
-        x11.conn, X11_xcb_randr_get_screen_resources_current(x11.conn, x11.root), NULL);
+        sdlop_x11.conn, X11_xcb_randr_get_screen_resources_current(sdlop_x11.conn, sdlop_x11.root), NULL);
     if (!res) {
         return SDL_SetError("Couldn't get XRandR screen resources");
     }
     bool ok = false;
     xcb_randr_get_output_info_reply_t *oi = X11_xcb_randr_get_output_info_reply(
-        x11.conn, X11_xcb_randr_get_output_info(x11.conn, mon->output, res->config_timestamp), NULL);
+        sdlop_x11.conn, X11_xcb_randr_get_output_info(sdlop_x11.conn, mon->output, res->config_timestamp), NULL);
     xcb_randr_get_crtc_info_reply_t *ci = NULL;
     if (oi && oi->crtc != XCB_NONE) {
         ci = X11_xcb_randr_get_crtc_info_reply(
-            x11.conn, X11_xcb_randr_get_crtc_info(x11.conn, oi->crtc, res->config_timestamp), NULL);
+            sdlop_x11.conn, X11_xcb_randr_get_crtc_info(sdlop_x11.conn, oi->crtc, res->config_timestamp), NULL);
     }
     const xcb_randr_mode_info_t *mi = find_mode(res, want);
     if (!ci || !mi) {
@@ -372,7 +372,7 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
             continue;
         }
         xcb_randr_get_crtc_info_reply_t *o = X11_xcb_randr_get_crtc_info_reply(
-            x11.conn, X11_xcb_randr_get_crtc_info(x11.conn, crtcs[i], res->config_timestamp), NULL);
+            sdlop_x11.conn, X11_xcb_randr_get_crtc_info(sdlop_x11.conn, crtcs[i], res->config_timestamp), NULL);
         if (o) {
             if (o->mode != XCB_NONE) {
                 screen_w = SDL_max(screen_w, o->x + o->width);
@@ -382,18 +382,18 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
         }
     }
     /* keep the physical size ratio the server started with */
-    const int mm_w = x11.screen->width_in_pixels
-                         ? (int)((Sint64)screen_w * x11.screen->width_in_millimeters / x11.screen->width_in_pixels)
+    const int mm_w = sdlop_x11.screen->width_in_pixels
+                         ? (int)((Sint64)screen_w * sdlop_x11.screen->width_in_millimeters / sdlop_x11.screen->width_in_pixels)
                          : 0;
-    const int mm_h = x11.screen->height_in_pixels
-                         ? (int)((Sint64)screen_h * x11.screen->height_in_millimeters / x11.screen->height_in_pixels)
+    const int mm_h = sdlop_x11.screen->height_in_pixels
+                         ? (int)((Sint64)screen_h * sdlop_x11.screen->height_in_millimeters / sdlop_x11.screen->height_in_pixels)
                          : 0;
     const xcb_randr_mode_t was = ci->mode;
 
-    X11_xcb_grab_server(x11.conn);
+    X11_xcb_grab_server(sdlop_x11.conn);
     xcb_randr_set_crtc_config_reply_t *r = X11_xcb_randr_set_crtc_config_reply(
-        x11.conn,
-        X11_xcb_randr_set_crtc_config(x11.conn, crtc, XCB_CURRENT_TIME, res->config_timestamp, 0, 0, XCB_NONE,
+        sdlop_x11.conn,
+        X11_xcb_randr_set_crtc_config(sdlop_x11.conn, crtc, XCB_CURRENT_TIME, res->config_timestamp, 0, 0, XCB_NONE,
                                       ci->rotation, 0, NULL),
         NULL);
     const bool disabled = r && r->status == XCB_RANDR_SET_CONFIG_SUCCESS;
@@ -401,13 +401,13 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
     free(r);
     if (disabled) {
         /* BadMatch/BadValue here are known and harmless (stock SDL #4561, #4840) */
-        free(X11_xcb_request_check(x11.conn, X11_xcb_randr_set_screen_size_checked(
-                                                 x11.conn, x11.root, (uint16_t)screen_w, (uint16_t)screen_h,
+        free(X11_xcb_request_check(sdlop_x11.conn, X11_xcb_randr_set_screen_size_checked(
+                                                 sdlop_x11.conn, sdlop_x11.root, (uint16_t)screen_w, (uint16_t)screen_h,
                                                  (uint32_t)SDL_max(mm_w, 1), (uint32_t)SDL_max(mm_h, 1))));
         xcb_randr_output_t out = mon->output;
         r = X11_xcb_randr_set_crtc_config_reply(
-            x11.conn,
-            X11_xcb_randr_set_crtc_config(x11.conn, crtc, XCB_CURRENT_TIME, cfg, ci->x, ci->y, want, ci->rotation,
+            sdlop_x11.conn,
+            X11_xcb_randr_set_crtc_config(sdlop_x11.conn, crtc, XCB_CURRENT_TIME, cfg, ci->x, ci->y, want, ci->rotation,
                                           1, &out),
             NULL);
         ok = r && r->status == XCB_RANDR_SET_CONFIG_SUCCESS;
@@ -415,25 +415,25 @@ static X11ModeSave *x11_mode_save(SDL_DisplayID id)
             /* light the crtc up again the way it was */
             free(r);
             r = X11_xcb_randr_set_crtc_config_reply(
-                x11.conn,
-                X11_xcb_randr_set_crtc_config(x11.conn, crtc, XCB_CURRENT_TIME, cfg, ci->x, ci->y, was,
+                sdlop_x11.conn,
+                X11_xcb_randr_set_crtc_config(sdlop_x11.conn, crtc, XCB_CURRENT_TIME, cfg, ci->x, ci->y, was,
                                               ci->rotation, 1, &out),
                 NULL);
         }
         free(r);
     }
-    X11_xcb_ungrab_server(x11.conn);
+    X11_xcb_ungrab_server(sdlop_x11.conn);
     x11_flush();
     if (!ok) {
         SDL_SetError("XRandR refused the mode switch");
         goto done;
     }
     if (to_desktop) {
-        *save = x11.mode_saves[--x11.num_mode_saves];
-    } else if (!save && x11.num_mode_saves < (int)SDL_arraysize(x11.mode_saves)) {
-        x11.mode_saves[x11.num_mode_saves].display_id = id;
-        x11.mode_saves[x11.num_mode_saves].desktop_mode = was;
-        x11.num_mode_saves++;
+        *save = sdlop_x11.mode_saves[--sdlop_x11.num_mode_saves];
+    } else if (!save && sdlop_x11.num_mode_saves < (int)SDL_arraysize(sdlop_x11.mode_saves)) {
+        sdlop_x11.mode_saves[sdlop_x11.num_mode_saves].display_id = id;
+        sdlop_x11.mode_saves[sdlop_x11.num_mode_saves].desktop_mode = was;
+        sdlop_x11.num_mode_saves++;
     }
 
 done:
@@ -444,7 +444,7 @@ done:
         /* bounds follow now (fullscreen windows are fitted to them), not
          * when the RandR notify comes round */
         x11_update_displays(true);
-        x11.displays_dirty = false;
+        sdlop_x11.displays_dirty = false;
     }
     return ok;
 }
@@ -454,20 +454,20 @@ done:
     if (!SDLOP_X11_HAVE(RANDR)) {
         return;
     }
-    const xcb_query_extension_reply_t *ext = X11_xcb_get_extension_data(x11.conn, X11_xcb_randr_id);
+    const xcb_query_extension_reply_t *ext = X11_xcb_get_extension_data(sdlop_x11.conn, X11_xcb_randr_id);
     if (!ext || !ext->present) {
         return;
     }
     xcb_randr_query_version_reply_t *v =
-        X11_xcb_randr_query_version_reply(x11.conn, X11_xcb_randr_query_version(x11.conn, 1, 5), NULL);
+        X11_xcb_randr_query_version_reply(sdlop_x11.conn, X11_xcb_randr_query_version(sdlop_x11.conn, 1, 5), NULL);
     if (!v) {
         return;
     }
-    x11.has_randr = true;
-    x11.randr_event_base = ext->first_event;
-    x11.randr_monitors = v->major_version > 1 || (v->major_version == 1 && v->minor_version >= 5);
+    sdlop_x11.has_randr = true;
+    sdlop_x11.randr_event_base = ext->first_event;
+    sdlop_x11.randr_monitors = v->major_version > 1 || (v->major_version == 1 && v->minor_version >= 5);
     free(v);
-    X11_xcb_randr_select_input(x11.conn, x11.root,
+    X11_xcb_randr_select_input(sdlop_x11.conn, sdlop_x11.root,
                                XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE | XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE |
                                    XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE);
 }

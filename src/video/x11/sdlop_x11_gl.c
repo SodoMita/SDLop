@@ -25,7 +25,7 @@
   Framebuffer config: the driver's best glXChooseFBConfig match for the
   SDL_GL_* sizes, and SDL_WINDOW_OPENGL windows are created with its X
   visual (stock SDL3's X11_GL_GetVisual), so e.g. RGB888 + depth 0 is
-  honoured; see glx_pick_config.
+  honoured; see x11_glx_pick_config.
 
   GLX context attributes, each sent only when the extension is present:
   GLX_ARB_create_context_robustness (SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG,
@@ -41,7 +41,7 @@
     1. EGL_PLATFORM_XCB_EXT on SDLop's own xcb connection (Mesa >= 21)
     2. EGL_PLATFORM_X11_EXT on the private Xlib connection
     3. eglGetDisplay(Display *)
-  SDLOP_X11_EGL_PLATFORM=x11 skips (1), which is how (2) is tested.
+  SDLOP_X11_EGL_PLATFORM=sdlop_x11 skips (1), which is how (2) is tested.
 
   Without a GPU Mesa routes all of this to llvmpipe.
 
@@ -76,8 +76,8 @@ static bool current_is_glx(void);
 typedef struct _XDisplay XDisplay_;
 typedef XDisplay_ *(*PFN_XOpenDisplay_)(const char *);
 typedef int (*PFN_XCloseDisplay_)(XDisplay_ *);
- void *xlib_handle;
- XDisplay_ *xlib_display;
+ void *sdlop_xlib_handle;
+ XDisplay_ *sdlop_xlib_display;
 static PFN_XCloseDisplay_ p_XCloseDisplay;
 
 #if SDLOP_HAVE_EGL
@@ -89,7 +89,7 @@ static const bool egl_initialized = false;
 #endif
  int x11_swap_interval = 0;
 
- bool has_extension(const char *list, const char *ext)
+ bool x11_has_extension(const char *list, const char *ext)
 {
     if (!list) {
         return false;
@@ -103,30 +103,30 @@ static const bool egl_initialized = false;
     return false;
 }
 
- XDisplay_ *open_private_xlib_display(void)
+ XDisplay_ *x11_open_private_xlib_display(void)
 {
-    if (xlib_display) {
-        return xlib_display;
+    if (sdlop_xlib_display) {
+        return sdlop_xlib_display;
     }
-    if (!xlib_handle) {
+    if (!sdlop_xlib_handle) {
         const char *name = SDL_GetHint("SDLOP_LIB_X11");
-        xlib_handle = dlopen(name && *name ? name : "libX11.so.6", RTLD_NOW | RTLD_LOCAL);
-        if (!xlib_handle) {
+        sdlop_xlib_handle = dlopen(name && *name ? name : "libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+        if (!sdlop_xlib_handle) {
             SDL_SetError("OpenGL on X11 needs libX11 (GLX, or EGL without EGL_EXT_platform_xcb): %s", dlerror());
             return NULL;
         }
     }
-    PFN_XOpenDisplay_ open_display = (PFN_XOpenDisplay_)dlsym(xlib_handle, "XOpenDisplay");
-    p_XCloseDisplay = (PFN_XCloseDisplay_)dlsym(xlib_handle, "XCloseDisplay");
+    PFN_XOpenDisplay_ open_display = (PFN_XOpenDisplay_)dlsym(sdlop_xlib_handle, "XOpenDisplay");
+    p_XCloseDisplay = (PFN_XCloseDisplay_)dlsym(sdlop_xlib_handle, "XCloseDisplay");
     if (!open_display || !p_XCloseDisplay) {
         SDL_SetError("libX11 lacks XOpenDisplay/XCloseDisplay");
         return NULL;
     }
-    xlib_display = open_display(NULL);
-    if (!xlib_display) {
+    sdlop_xlib_display = open_display(NULL);
+    if (!sdlop_xlib_display) {
         SDL_SetError("XOpenDisplay failed for the OpenGL connection");
     }
-    return xlib_display;
+    return sdlop_xlib_display;
 }
 
 #if SDLOP_HAVE_EGL
@@ -153,18 +153,18 @@ static bool ensure_egl_display(void)
     bool allow_xcb = !(force && strcmp(force, "x11") == 0);
     const char *platform = "?";
 
-    if (get_platform_display && allow_xcb && has_extension(client_ext, "EGL_EXT_platform_xcb")) {
+    if (get_platform_display && allow_xcb && x11_has_extension(client_ext, "EGL_EXT_platform_xcb")) {
         EGLint attribs[] = { EGL_PLATFORM_XCB_SCREEN_EXT, SDLOP_X11_GetScreenNumber(), EGL_NONE };
         egl_display = SDLOP_EGL_PlatformDisplay(EGL_PLATFORM_XCB_EXT, conn, attribs);
         platform = "xcb";
     }
     if (egl_display == EGL_NO_DISPLAY) {
-        XDisplay_ *dpy = open_private_xlib_display();
+        XDisplay_ *dpy = x11_open_private_xlib_display();
         if (!dpy) {
             return false;
         }
-        if (get_platform_display && (has_extension(client_ext, "EGL_EXT_platform_x11") ||
-                                     has_extension(client_ext, "EGL_KHR_platform_x11"))) {
+        if (get_platform_display && (x11_has_extension(client_ext, "EGL_EXT_platform_x11") ||
+                                     x11_has_extension(client_ext, "EGL_KHR_platform_x11"))) {
             EGLint attribs[] = { EGL_PLATFORM_X11_SCREEN_EXT, SDLOP_X11_GetScreenNumber(), EGL_NONE };
             egl_display = SDLOP_EGL_PlatformDisplay(EGL_PLATFORM_X11_EXT, dpy, attribs);
             platform = "x11";
@@ -544,23 +544,23 @@ static void egl_Quit(void)
  * asked, and a refused request falls back to EGL in CreateContext. */
 static bool want_glx(void)
 {
-    if (force_egl()) {
+    if (x11_force_egl()) {
         return false;
     }
     if (sdlop_glattrs.profile_mask != SDL_GL_CONTEXT_PROFILE_ES) {
-        return glx_init();
+        return x11_glx_init();
     }
     if (SDL_GetHintBoolean(SDL_HINT_OPENGL_ES_DRIVER, false)) {
         return false;
     }
-    if (!glx_init()) {
+    if (!x11_glx_init()) {
         return false;
     }
-    if (glx.has_es_profile) {
+    if (x11_glx.has_es_profile) {
         return true;
     }
     /* GLX_EXT_create_context_es2_profile alone only defines ES 2.0 */
-    if (glx.has_es2_profile && sdlop_glattrs.major_version == 2 && sdlop_glattrs.minor_version == 0) {
+    if (x11_glx.has_es2_profile && sdlop_glattrs.major_version == 2 && sdlop_glattrs.minor_version == 0) {
         return true;
     }
     return SDL_SetError("GLX has no OpenGL ES %d.%d profile", sdlop_glattrs.major_version, sdlop_glattrs.minor_version);
@@ -588,7 +588,7 @@ xcb_visualid_t SDLOP_X11_GL_ChooseWindowVisual(bool transparent)
     /* EGL contexts keep the default visual: EGL's configs carry the visual
      * of the window they are created for, so pick_config honours the
      * request on it already */
-    if (want_glx() && glx_pick_config(0, &config, &visual, transparent)) {
+    if (want_glx() && x11_glx_pick_config(0, &config, &visual, transparent)) {
         SDL_LogDebug(SDL_LOG_CATEGORY_VIDEO, "SDLop: GL window visual 0x%x (default 0x%x)", (unsigned)visual,
                      (unsigned)SDLOP_X11_GetVisual());
     } else {
@@ -616,8 +616,8 @@ void *SDLOP_X11_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
     const bool es = sdlop_glattrs.profile_mask == SDL_GL_CONTEXT_PROFILE_ES;
     if (want_glx()) {
         GLXFBConfig_ probe = NULL;
-        if (glx_pick_config(visual, &probe, NULL, false)) {
-            void *ctx = glx_CreateContext(visual);
+        if (x11_glx_pick_config(visual, &probe, NULL, false)) {
+            void *ctx = x11_glx_CreateContext(visual);
             if (ctx || !es) {
                 /* desktop GL: a refused version is the answer, as in stock */
                 return ctx;
@@ -627,7 +627,7 @@ void *SDLOP_X11_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
             SDL_ClearError();
             return egl_CreateContext(visual);
         }
-        if (glx_no_match) {
+        if (x11_glx_no_match) {
             /* GLX works but nothing satisfies the requested sizes/buffers:
              * fail like stock (X11_GL_GetVisual). EGL has no stereo, accum,
              * float or sRGB attributes and would hand out a context without
@@ -635,7 +635,7 @@ void *SDLOP_X11_GL_CreateContext(SDLop_VideoDevice *device, SDL_Window *window)
             return NULL;
         }
     }
-    if (!force_egl() && (!es || !SDL_GetHintBoolean(SDL_HINT_OPENGL_ES_DRIVER, false))) {
+    if (!x11_force_egl() && (!es || !SDL_GetHintBoolean(SDL_HINT_OPENGL_ES_DRIVER, false))) {
         /* GLX unusable here: say why, then try EGL */
         SDL_LogInfo(SDL_LOG_CATEGORY_VIDEO, "SDLop: GLX not used (%s), using EGL", SDL_GetError());
         SDL_ClearError();
@@ -650,8 +650,8 @@ bool SDLOP_X11_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, voi
     if (!glctx) {
         /* release whatever is current */
         bool ok = true;
-        if (glx.usable && glx.GetCurrentContext()) {
-            ok = glx_MakeCurrent(window, NULL);
+        if (x11_glx.usable && x11_glx.GetCurrentContext()) {
+            ok = x11_glx_MakeCurrent(window, NULL);
         }
         if (egl_initialized) {
             ok = egl_MakeCurrent(window, NULL) && ok;
@@ -667,10 +667,10 @@ bool SDLOP_X11_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, voi
             SDLOP_EGL_eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
 #endif
-        return glx_MakeCurrent(window, glctx);
+        return x11_glx_MakeCurrent(window, glctx);
     }
-    if (glx.usable && glx.GetCurrentContext()) {
-        glx.MakeCurrent(glx.dpy, 0, NULL);
+    if (x11_glx.usable && x11_glx.GetCurrentContext()) {
+        x11_glx.MakeCurrent(x11_glx.dpy, 0, NULL);
     }
     return egl_MakeCurrent(window, glctx);
 }
@@ -678,7 +678,7 @@ bool SDLOP_X11_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, voi
 bool SDLOP_X11_GL_SwapBuffers(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
-    const bool ok = current_is_glx() ? glx_SwapBuffers(window) : egl_SwapBuffers(window);
+    const bool ok = current_is_glx() ? x11_glx_SwapBuffers(window) : egl_SwapBuffers(window);
     if (ok) {
         SDLOP_X11_HandlePresent(window);
     }
@@ -693,7 +693,7 @@ void SDLOP_X11_GL_DeleteContext(SDLop_VideoDevice *device, void *context)
         return;
     }
     if (glctx->backend == X11GL_BACKEND_GLX) {
-        glx_DeleteContext(glctx);
+        x11_glx_DeleteContext(glctx);
     } else {
         egl_DeleteContext(glctx);
     }
@@ -704,12 +704,12 @@ void SDLOP_X11_GL_WindowDestroyed(SDL_Window *window)
     /* the window is destroyed on SDLop's xcb connection right after this:
      * release it on the GLX connection first and wait for the server, or
      * Mesa may still reference the drawable */
-    if (glx.usable) {
+    if (x11_glx.usable) {
         xcb_window_t xid = SDLOP_X11_GetWindowXID(window);
-        if (xid != XCB_WINDOW_NONE && glx.GetCurrentDrawable() == xid) {
-            glx.MakeCurrent(glx.dpy, 0, NULL);
+        if (xid != XCB_WINDOW_NONE && x11_glx.GetCurrentDrawable() == xid) {
+            x11_glx.MakeCurrent(x11_glx.dpy, 0, NULL);
         }
-        glx.XSync(glx.dpy, 0);
+        x11_glx.XSync(x11_glx.dpy, 0);
     }
     egl_WindowDestroyed(window);
 }
@@ -720,11 +720,11 @@ SDL_FunctionPointer SDLOP_X11_GL_GetProcAddress(SDLop_VideoDevice *device, const
     X11GLContext *cur = (X11GLContext *)SDLOP_GL_CurrentContext();
     bool use_glx = cur ? cur->backend == X11GL_BACKEND_GLX : want_glx();
     if (use_glx) {
-        SDL_FunctionPointer fn = (SDL_FunctionPointer)glx.GetProcAddress((const unsigned char *)proc);
+        SDL_FunctionPointer fn = (SDL_FunctionPointer)x11_glx.GetProcAddress((const unsigned char *)proc);
         if (fn) {
             return fn;
         }
-        return (SDL_FunctionPointer)dlsym(glx.lib, proc);
+        return (SDL_FunctionPointer)dlsym(x11_glx.lib, proc);
     }
     SDL_ClearError();
     return egl_GetProcAddress(proc);
@@ -734,24 +734,24 @@ bool SDLOP_X11_GL_SetSwapInterval(SDLop_VideoDevice *device, int interval)
 {
     (void)device;
     if (current_is_glx()) {
-        if (interval < 0 && !glx.has_swap_tear) {
+        if (interval < 0 && !x11_glx.has_swap_tear) {
             return SDL_SetError("Adaptive vsync (-1) needs GLX_EXT_swap_control_tear");
         }
         /* same order and results as stock SDL3 (SDL_x11opengl.c) */
-        if (glx.has_swap_ext) {
-            GLXDrawable_ drawable = glx.GetCurrentDrawable();
+        if (x11_glx.has_swap_ext) {
+            GLXDrawable_ drawable = x11_glx.GetCurrentDrawable();
             if (!drawable) {
                 return SDL_SetError("No current GLX drawable");
             }
-            glx.SwapIntervalEXT(glx.dpy, drawable, interval);
-        } else if (glx.has_swap_mesa) {
-            if (glx.SwapIntervalMESA((unsigned int)interval) != 0) {
+            x11_glx.SwapIntervalEXT(x11_glx.dpy, drawable, interval);
+        } else if (x11_glx.has_swap_mesa) {
+            if (x11_glx.SwapIntervalMESA((unsigned int)interval) != 0) {
                 return SDL_SetError("glXSwapIntervalMESA failed");
             }
-        } else if (glx.has_swap_sgi) {
+        } else if (x11_glx.has_swap_sgi) {
             /* 0 is invalid for SGI: stock passes it through and reports
              * the failure, so do we */
-            if (glx.SwapIntervalSGI(interval) != 0) {
+            if (x11_glx.SwapIntervalSGI(interval) != 0) {
                 return SDL_SetError("glXSwapIntervalSGI failed");
             }
         } else {
@@ -774,11 +774,11 @@ bool SDLOP_X11_GL_GetSwapInterval(SDLop_VideoDevice *device, int *interval)
  * Xlib connection so a later SDL_Init starts from scratch */
 void SDLOP_X11_GL_Quit(void)
 {
-    glx_Quit();
+    x11_glx_Quit();
     egl_Quit();
-    if (xlib_display && p_XCloseDisplay) {
-        p_XCloseDisplay(xlib_display);
+    if (sdlop_xlib_display && p_XCloseDisplay) {
+        p_XCloseDisplay(sdlop_xlib_display);
     }
-    xlib_display = NULL;
+    sdlop_xlib_display = NULL;
     x11_swap_interval = 0;
 }

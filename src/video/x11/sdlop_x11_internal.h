@@ -130,8 +130,8 @@ typedef struct X11WindowData
     /* GL */
     bool gl_active;
     void *egl_surface;
-    xcb_visualid_t visual;        /* x11.visual, the GLX config's visual or x11.argb_visual */
-    uint8_t depth;                /* depth of that visual: x11.depth, or 32 for ARGB */
+    xcb_visualid_t visual;        /* sdlop_x11.visual, the GLX config's visual or sdlop_x11.argb_visual */
+    uint8_t depth;                /* depth of that visual: sdlop_x11.depth, or 32 for ARGB */
     bool clear_explicit;          /* SDLop_SetWindowClearColor called (opaque even when ARGB) */
     xcb_colormap_t colormap;      /* own colormap for a non-default visual */
 
@@ -261,7 +261,7 @@ typedef struct X11DeviceData
     SDL_MouseID mouse_id;
 } X11DeviceData;
 
-extern X11DeviceData x11;
+extern X11DeviceData sdlop_x11;
 
 void x11_dispatch(xcb_generic_event_t *ev);
 void x11_PumpEvents(SDLop_VideoDevice *device, int timeout_ms);
@@ -364,48 +364,48 @@ void SDLOP_X11_XIM_Quit(void);
 void SDLOP_X11_HandleKeyFromIM(const xcb_key_press_event_t *kev);
 
 /* Shared between the split driver TUs (was file-local in sdlop_*). */
-SDL_Window *window_from_xid(xcb_window_t xid);
-X11WindowData *wdata(SDL_Window *window);
-bool confine_pointer(SDL_Window *window);
-bool grab_keyboard(SDL_Window *window);
-bool grab_pointer(SDL_Window *window);
-bool size_locked(SDL_Window *window);
-bool wm_running(void);
-bool wm_supports(xcb_atom_t feature);
-int get_property32(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, uint32_t max_items, uint32_t **out);
-int get_property_bytes(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, char **out);
-void activate_window(SDL_Window *window);
-void cancel_touches(SDL_Window *window);
-void destroy_barriers(void);
-void fb_fill_clear(SDL_Window *window);
-void fb_free(X11WindowData *wd);
-void fb_present(SDL_Window *window, const SDL_Rect *rects, int numrects);
-void fb_put(X11WindowData *wd, int x, int y, int w, int h);
-void handle_button(xcb_button_press_event_t *bev, bool down);
-void handle_key(const xcb_key_press_event_t *kev, bool down, bool from_im);
-void handle_motion(xcb_motion_notify_event_t *mev);
-void handle_xi_event(xcb_ge_generic_event_t *ge, size_t size);
-void handle_xkb_event(xcb_generic_event_t *ev);
-void refresh_wm_state(SDL_Window *window);
-void report_fullscreen(SDL_Window *window, bool on);
-void report_maximized(SDL_Window *window, bool on);
-void report_minimized(SDL_Window *window, bool on);
-void request_net_wm_state(SDL_Window *window, bool add, xcb_atom_t a, xcb_atom_t b);
-void select_raw_motion(bool on);
-void select_touch(xcb_window_t xid);
-void send_client_message(xcb_window_t w, xcb_atom_t type, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4);
-void send_moveresize(SDL_Window *window, int16_t root_x, int16_t root_y, uint32_t direction);
-void send_to_root(X11Event32 *ev);
-void set_keyboard_focus(SDL_Window *window);
-void set_motif_decorations(SDL_Window *window, bool decorated);
-void set_property(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, uint8_t format, uint32_t count, const void *data);
-void set_size_hints(SDL_Window *window, bool lock_size, bool position);
-void set_title(SDL_Window *window);
-void set_wm_hints(SDL_Window *window);
-void set_wm_hints_urgent(SDL_Window *window, bool urgent);
-void update_hit_test(SDL_Window *window, int x, int y, bool force);
-void warp_to_center(SDL_Window *window);
-void write_initial_net_wm_state(SDL_Window *window);
+SDL_Window *x11_window_from_xid(xcb_window_t xid);
+X11WindowData *x11_wdata(SDL_Window *window);
+bool x11_confine_pointer(SDL_Window *window);
+bool x11_grab_keyboard(SDL_Window *window);
+bool x11_grab_pointer(SDL_Window *window);
+bool x11_size_locked(SDL_Window *window);
+bool x11_wm_running(void);
+bool x11_wm_supports(xcb_atom_t feature);
+int x11_get_property32(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, uint32_t max_items, uint32_t **out);
+int x11_get_property_bytes(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, char **out);
+void x11_activate_window(SDL_Window *window);
+void x11_cancel_touches(SDL_Window *window);
+void x11_destroy_barriers(void);
+void x11_fb_fill_clear(SDL_Window *window);
+void x11_fb_free(X11WindowData *wd);
+void x11_fb_present(SDL_Window *window, const SDL_Rect *rects, int numrects);
+void x11_fb_put(X11WindowData *wd, int x, int y, int w, int h);
+void x11_handle_button(xcb_button_press_event_t *bev, bool down);
+void x11_handle_key(const xcb_key_press_event_t *kev, bool down, bool from_im);
+void x11_handle_motion(xcb_motion_notify_event_t *mev);
+void x11_handle_xi_event(xcb_ge_generic_event_t *ge, size_t size);
+void x11_handle_xkb_event(xcb_generic_event_t *ev);
+void x11_refresh_wm_state(SDL_Window *window);
+void x11_report_fullscreen(SDL_Window *window, bool on);
+void x11_report_maximized(SDL_Window *window, bool on);
+void x11_report_minimized(SDL_Window *window, bool on);
+void x11_request_net_wm_state(SDL_Window *window, bool add, xcb_atom_t a, xcb_atom_t b);
+void x11_select_raw_motion(bool on);
+void x11_select_touch(xcb_window_t xid);
+void x11_send_client_message(xcb_window_t w, xcb_atom_t type, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4);
+void x11_send_moveresize(SDL_Window *window, int16_t root_x, int16_t root_y, uint32_t direction);
+void x11_send_to_root(X11Event32 *ev);
+void x11_set_keyboard_focus(SDL_Window *window);
+void x11_set_motif_decorations(SDL_Window *window, bool decorated);
+void x11_set_property(xcb_window_t w, xcb_atom_t prop, xcb_atom_t type, uint8_t format, uint32_t count, const void *data);
+void x11_set_size_hints(SDL_Window *window, bool lock_size, bool position);
+void x11_set_title(SDL_Window *window);
+void x11_set_wm_hints(SDL_Window *window);
+void x11_set_wm_hints_urgent(SDL_Window *window, bool urgent);
+void x11_update_hit_test(SDL_Window *window, int x, int y, bool force);
+void x11_warp_to_center(SDL_Window *window);
+void x11_write_initial_net_wm_state(SDL_Window *window);
 void x11_PumpEvents(SDLop_VideoDevice *device, int timeout_ms);
 void x11_dispatch(xcb_generic_event_t *ev);
 void x11_flush(void);
@@ -421,7 +421,7 @@ void x11_update_displays(bool send_events);
 #define NET_WM_MOVERESIZE_MOVE 8
 
 SDL_MouseButtonFlags x11_GetGlobalMouseState(SDLop_VideoDevice *device, float *x, float *y);
-bool trigger_hit_test(SDL_Window *window, int16_t root_x, int16_t root_y);
+bool x11_trigger_hit_test(SDL_Window *window, int16_t root_x, int16_t root_y);
 bool x11_CaptureMouse(SDLop_VideoDevice *device, SDL_Window *window);
 bool x11_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
 bool x11_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);

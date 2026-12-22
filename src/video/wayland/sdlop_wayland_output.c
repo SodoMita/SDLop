@@ -92,7 +92,7 @@ static void output_done(void *data, struct wl_output *output)
     /* an output scale change rescales windows on it (without a better
      * scale source) */
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
-        window_update_output_scale(w);
+        wayland_window_update_output_scale(w);
     }
 }
 
@@ -112,7 +112,7 @@ static void output_description(void *data, struct wl_output *output, const char 
     (void)data; (void)output; (void)description;
 }
 
- const struct wl_output_listener output_listener = {
+ const struct wl_output_listener wayland_output_listener = {
     output_geometry,
     output_mode,
     output_done,
@@ -134,7 +134,7 @@ static void surface_enter(void *data, struct wl_surface *surface, struct wl_outp
     if (!known && wd->num_entered < (int)SDL_arraysize(wd->entered)) {
         wd->entered[wd->num_entered++] = output;
     }
-    window_update_output_scale(window);
+    wayland_window_update_output_scale(window);
 }
 
  void wayland_GetWindowSizeInPixels(SDLop_VideoDevice *device, SDL_Window *window, int *w, int *h)
@@ -169,7 +169,7 @@ static void surface_enter(void *data, struct wl_surface *surface, struct wl_outp
     return SDLOP_Wayland_TextInput_ClearComposition(window);
 }
 
- void window_forget_output(SDL_Window *window, struct wl_output *output)
+ void wayland_window_forget_output(SDL_Window *window, struct wl_output *output)
 {
     WaylandWindowData *wd = (WaylandWindowData *)window->driverdata;
     for (int i = 0; i < wd->num_entered; i++) {
@@ -187,10 +187,10 @@ static void surface_leave(void *data, struct wl_surface *surface, struct wl_outp
 {
     SDL_Window *window = (SDL_Window *)data;
     (void)surface;
-    window_forget_output(window, output);
+    wayland_window_forget_output(window, output);
     /* the scale follows the remaining outputs; on none it stays until the
      * next enter (SDL3 behavior) */
-    window_update_output_scale(window);
+    wayland_window_update_output_scale(window);
 }
 
 static void surface_preferred_buffer_scale(void *data, struct wl_surface *surface, int32_t factor)
@@ -200,17 +200,17 @@ static void surface_preferred_buffer_scale(void *data, struct wl_surface *surfac
     (void)surface;
     if (wd && !wd->fractional) { /* the fractional scale wins (stock) */
         wd->buffer_scale_received = true;
-        window_set_scale_factor(window, (double)factor);
+        wayland_window_set_scale_factor(window, (double)factor);
     }
 }
 
 static void fractional_preferred_scale(void *data, struct wp_fractional_scale_v1 *fractional, uint32_t scale)
 {
     (void)fractional;
-    window_set_scale_factor((SDL_Window *)data, (double)scale / 120.0);
+    wayland_window_set_scale_factor((SDL_Window *)data, (double)scale / 120.0);
 }
 
- const struct wp_fractional_scale_v1_listener fractional_listener = {
+ const struct wp_fractional_scale_v1_listener wayland_fractional_listener = {
     fractional_preferred_scale,
 };
 
@@ -219,7 +219,7 @@ static void surface_preferred_buffer_transform(void *data, struct wl_surface *su
     (void)data; (void)surface; (void)transform;
 }
 
- const struct wl_surface_listener surface_listener = {
+ const struct wl_surface_listener wayland_surface_listener = {
     surface_enter,
     surface_leave,
     surface_preferred_buffer_scale,

@@ -425,7 +425,7 @@ static void kmsdrm_vt_console_release(void)
  * check vt_active, so they cannot touch the CRTC while another VT is active. */
 static void kmsdrm_vt_release(void)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     vid->vt_active = false;
     vid->vt_acquire_pending = false;
 
@@ -506,7 +506,7 @@ static void kmsdrm_vt_console_take(void)
 
 static void kmsdrm_vt_acquire(void)
 {
-    KMSDRM_DeviceData *vid = &kmsdrm;
+    KMSDRM_DeviceData *vid = &sdlop_kmsdrm;
     kmsdrm_vt_console_take();
     if (!kmsdrm_ensure_master(vid)) {
         /* The VT is ours but the DRM device is not: stay inactive and retry

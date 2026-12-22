@@ -163,10 +163,10 @@ typedef struct SavedEGLState
     EGLenum api;
 } SavedEGLState;
 
-void save_egl_state(SavedEGLState *s);
-void restore_egl_state(const SavedEGLState *s);
-extern SDLOP_GLOffloadState offload;
-SDL_FunctionPointer lookup_gl_proc(const char *proc);
+void SDLOP_save_egl_state(SavedEGLState *s);
+void SDLOP_restore_egl_state(const SavedEGLState *s);
+extern SDLOP_GLOffloadState sdlop_gl_offload;
+SDL_FunctionPointer SDLOP_lookup_gl_proc(const char *proc);
 #endif /* SDLOP_HAVE_EGL */
 
 #endif /* sdlop_gl_offload_internal_h_ */

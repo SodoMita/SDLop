@@ -59,6 +59,11 @@ int main(void) {
 
 ## Architecture
 
+Internal symbols follow the namespacing rules in
+[docs/naming-conventions.md](docs/naming-conventions.md) (the static archive
+shares a namespace with the host application, so nothing internal may stay
+bare).
+
 ```
             ┌──────────────────────────────────────────────────────┐
             │                 input worker thread                  │

@@ -57,7 +57,7 @@ void *SDLOP_AllocateTemporaryMemory(size_t size)
     return mem;
 }
 
- void free_temp_list(TempMem *list)
+ void SDLOP_free_temp_list(TempMem *list)
 {
     while (list) {
         TempMem *e = list;
@@ -71,7 +71,7 @@ void SDLOP_FreeTemporaryMemory(void)
 {
     TempMem *list = thread_temp;
     thread_temp = NULL;
-    free_temp_list(list);
+    SDLOP_free_temp_list(list);
 }
 
 static TempMem *claim_pointer(const void *ptr, TempMem *list)
@@ -131,12 +131,12 @@ static void give_memory_to_thread(TempMem *list)
 #define SDLOP_EVENT_QUEUE_SIZE 8192 /* power of two */
 
 static SDLOP_EventSlot event_queue[SDLOP_EVENT_QUEUE_SIZE];
- Uint32 queue_head; /* next write index */
- Uint32 queue_tail; /* next read index */
+ Uint32 SDLOP_queue_head; /* next write index */
+ Uint32 SDLOP_queue_tail; /* next read index */
 
 static inline Uint32 queue_count(void)
 {
-    return queue_head - queue_tail;
+    return SDLOP_queue_head - SDLOP_queue_tail;
 }
 
 Uint32 SDLOP_EventQueueFree(void)
@@ -144,7 +144,7 @@ Uint32 SDLOP_EventQueueFree(void)
     return SDLOP_EVENT_QUEUE_SIZE - queue_count();
 }
 
- inline SDLOP_EventSlot *slot_at(Uint32 i)
+ inline SDLOP_EventSlot *SDLOP_slot_at(Uint32 i)
 {
     return &event_queue[i & (SDLOP_EVENT_QUEUE_SIZE - 1)];
 }
@@ -171,37 +171,37 @@ static bool queue_add_with_memory(const SDL_Event *event, TempMem *memory)
         give_memory_to_thread(memory); /* freed at the next pump */
         return SDL_SetError("Event queue is full (%d events)", SDLOP_EVENT_QUEUE_SIZE);
     }
-    SDLOP_EventSlot *slot = slot_at(queue_head);
+    SDLOP_EventSlot *slot = SDLOP_slot_at(SDLOP_queue_head);
     store_event(slot, event);
     slot->memory = memory;
-    queue_head++;
+    SDLOP_queue_head++;
     return true;
 }
 
- bool queue_add(const SDL_Event *event)
+ bool SDLOP_queue_add(const SDL_Event *event)
 {
     return queue_add_with_memory(event, claim_event_memory(event));
 }
 
 /* an event leaves the queue: its memory goes to the reading thread */
- void release_slot(SDLOP_EventSlot *slot)
+ void SDLOP_release_slot(SDLOP_EventSlot *slot)
 {
     give_memory_to_thread(slot->memory);
     slot->memory = NULL;
 }
 
 /* remove entry i (absolute index) keeping order */
- void queue_cut(Uint32 i)
+ void SDLOP_queue_cut(Uint32 i)
 {
-    for (Uint32 j = i; j + 1 != queue_head; j++) {
-        SDLOP_EventSlot *dst = slot_at(j);
-        SDLOP_EventSlot *src = slot_at(j + 1);
+    for (Uint32 j = i; j + 1 != SDLOP_queue_head; j++) {
+        SDLOP_EventSlot *dst = SDLOP_slot_at(j);
+        SDLOP_EventSlot *src = SDLOP_slot_at(j + 1);
         *dst = *src;
         if (dst->event.type == SDL_EVENT_TEXT_INPUT && src->event.text.text == src->textbuf) {
             dst->event.text.text = dst->textbuf;
         }
     }
-    queue_head--;
+    SDLOP_queue_head--;
 }
 
 /* ------------------------------------------------------------------ */
@@ -210,12 +210,12 @@ static bool queue_add_with_memory(const SDL_Event *event, TempMem *memory)
 
 #define SDLOP_SIDE_QUEUE_MAX 4096
 
-SDLOP_STATIC_MUTEX(side_lock);
- SideEvent *side_queue;
-int side_count, side_capacity;
- _Atomic int side_pending;
+SDLOP_STATIC_MUTEX(SDLOP_side_lock);
+ SideEvent *SDLOP_side_queue;
+int SDLOP_side_count, SDLOP_side_capacity;
+ _Atomic int SDLOP_side_pending;
 
- void wake_main_thread(void)
+ void SDLOP_wake_main_thread(void)
 {
     if (sdlop.wake_fd >= 0) {
         uint64_t one = 1;
@@ -228,129 +228,129 @@ int side_count, side_capacity;
 #endif
 }
 
- bool side_push(const SDL_Event *event)
+ bool SDLOP_side_push(const SDL_Event *event)
 {
-    SDLOP_MUTEX_LOCK(SDLOP_SM(&side_lock));
-    if (side_count >= SDLOP_SIDE_QUEUE_MAX) {
-        SDLOP_MUTEX_UNLOCK(SDLOP_SM(&side_lock));
+    SDLOP_MUTEX_LOCK(SDLOP_SM(&SDLOP_side_lock));
+    if (SDLOP_side_count >= SDLOP_SIDE_QUEUE_MAX) {
+        SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_side_lock));
         return SDL_SetError("Event queue is full");
     }
-    if (side_count == side_capacity) {
-        int cap = side_capacity ? side_capacity * 2 : 64;
-        SideEvent *q = (SideEvent *)realloc(side_queue, sizeof(SideEvent) * (size_t)cap);
+    if (SDLOP_side_count == SDLOP_side_capacity) {
+        int cap = SDLOP_side_capacity ? SDLOP_side_capacity * 2 : 64;
+        SideEvent *q = (SideEvent *)realloc(SDLOP_side_queue, sizeof(SideEvent) * (size_t)cap);
         if (!q) {
-            SDLOP_MUTEX_UNLOCK(SDLOP_SM(&side_lock));
+            SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_side_lock));
             return SDL_OutOfMemory();
         }
-        side_queue = q;
-        side_capacity = cap;
+        SDLOP_side_queue = q;
+        SDLOP_side_capacity = cap;
     }
-    SideEvent *se = &side_queue[side_count++];
+    SideEvent *se = &SDLOP_side_queue[SDLOP_side_count++];
     se->event = *event;
     se->memory = claim_event_memory(event);
     if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text) {
         SDL_strlcpy(se->text, event->text.text, sizeof(se->text));
         se->event.text.text = se->text;
     }
-    side_pending = side_count;
-    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&side_lock));
-    wake_main_thread();
+    SDLOP_side_pending = SDLOP_side_count;
+    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_side_lock));
+    SDLOP_wake_main_thread();
     return true;
 }
 
 /* main thread: move side-queued events into the ring */
- void merge_side_queue(void)
+ void SDLOP_merge_side_queue(void)
 {
-    if (!side_pending) {
+    if (!SDLOP_side_pending) {
         return;
     }
-    SDLOP_MUTEX_LOCK(SDLOP_SM(&side_lock));
+    SDLOP_MUTEX_LOCK(SDLOP_SM(&SDLOP_side_lock));
     int i = 0;
-    for (; i < side_count; i++) {
+    for (; i < SDLOP_side_count; i++) {
         if (queue_count() >= SDLOP_EVENT_QUEUE_SIZE) {
             break; /* keep the rest for later */
         }
-        queue_add_with_memory(&side_queue[i].event, side_queue[i].memory);
+        queue_add_with_memory(&SDLOP_side_queue[i].event, SDLOP_side_queue[i].memory);
     }
     if (i > 0) {
-        memmove(side_queue, side_queue + i, sizeof(SideEvent) * (size_t)(side_count - i));
-        side_count -= i;
-        for (int k = 0; k < side_count; k++) {
-            if (side_queue[k].event.type == SDL_EVENT_TEXT_INPUT && side_queue[k].event.text.text) {
-                side_queue[k].event.text.text = side_queue[k].text;
+        memmove(SDLOP_side_queue, SDLOP_side_queue + i, sizeof(SideEvent) * (size_t)(SDLOP_side_count - i));
+        SDLOP_side_count -= i;
+        for (int k = 0; k < SDLOP_side_count; k++) {
+            if (SDLOP_side_queue[k].event.type == SDL_EVENT_TEXT_INPUT && SDLOP_side_queue[k].event.text.text) {
+                SDLOP_side_queue[k].event.text.text = SDLOP_side_queue[k].text;
             }
         }
     }
-    side_pending = side_count;
-    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&side_lock));
+    SDLOP_side_pending = SDLOP_side_count;
+    SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_side_lock));
 }
 
 /* ------------------------------------------------------------------ */
 /* Filter / watchers                                                   */
 /* ------------------------------------------------------------------ */
 
- SDLOP_MUTEX_T watch_lock;
+ SDLOP_MUTEX_T SDLOP_watch_lock;
 static SDLOP_ONCE_T watch_once = SDLOP_ONCE_INIT;
- EventWatcher event_filter;
- EventWatcher *watchers;
- int num_watchers;
+ EventWatcher SDLOP_event_filter;
+ EventWatcher *SDLOP_watchers;
+ int SDLOP_num_watchers;
 static int dispatch_depth;     /* removal while dispatching is deferred */
- bool watchers_dirty;
+ bool SDLOP_watchers_dirty;
 
 static void init_watch_lock(void)
 {
-    SDLOP_MUTEX_INIT_RECURSIVE(&watch_lock);
+    SDLOP_MUTEX_INIT_RECURSIVE(&SDLOP_watch_lock);
 }
 
- void watch_lock_acquire(void)
+ void SDLOP_watch_lock_acquire(void)
 {
     SDLOP_ONCE(&watch_once, init_watch_lock);
-    SDLOP_MUTEX_LOCK(&watch_lock);
+    SDLOP_MUTEX_LOCK(&SDLOP_watch_lock);
 }
 
 static void compact_watchers(void)
 {
     int n = 0;
-    for (int i = 0; i < num_watchers; i++) {
-        if (!watchers[i].removed) {
-            watchers[n++] = watchers[i];
+    for (int i = 0; i < SDLOP_num_watchers; i++) {
+        if (!SDLOP_watchers[i].removed) {
+            SDLOP_watchers[n++] = SDLOP_watchers[i];
         }
     }
-    num_watchers = n;
-    watchers_dirty = false;
+    SDLOP_num_watchers = n;
+    SDLOP_watchers_dirty = false;
 }
 
 /* returns false when the filter dropped the event */
- bool dispatch_watchers(SDL_Event *event)
+ bool SDLOP_dispatch_watchers(SDL_Event *event)
 {
-    if (!event_filter.callback && !num_watchers) {
+    if (!SDLOP_event_filter.callback && !SDLOP_num_watchers) {
         return true; /* lock-free fast path: nothing registered */
     }
     bool keep = true;
-    watch_lock_acquire();
-    if (event_filter.callback && !event_filter.callback(event_filter.userdata, event)) {
+    SDLOP_watch_lock_acquire();
+    if (SDLOP_event_filter.callback && !SDLOP_event_filter.callback(SDLOP_event_filter.userdata, event)) {
         keep = false;
-    } else if (num_watchers) {
+    } else if (SDLOP_num_watchers) {
         dispatch_depth++;
-        for (int i = 0; i < num_watchers; i++) {
-            if (!watchers[i].removed) {
-                watchers[i].callback(watchers[i].userdata, event);
+        for (int i = 0; i < SDLOP_num_watchers; i++) {
+            if (!SDLOP_watchers[i].removed) {
+                SDLOP_watchers[i].callback(SDLOP_watchers[i].userdata, event);
             }
         }
-        if (--dispatch_depth == 0 && watchers_dirty) {
+        if (--dispatch_depth == 0 && SDLOP_watchers_dirty) {
             compact_watchers();
         }
     }
-    SDLOP_MUTEX_UNLOCK(&watch_lock);
+    SDLOP_MUTEX_UNLOCK(&SDLOP_watch_lock);
     return keep;
 }
 
 void SDL_SetEventFilter(SDL_EventFilter filter, void *userdata)
 {
-    watch_lock_acquire();
-    event_filter.callback = filter;
-    event_filter.userdata = userdata;
-    SDLOP_MUTEX_UNLOCK(&watch_lock);
+    SDLOP_watch_lock_acquire();
+    SDLOP_event_filter.callback = filter;
+    SDLOP_event_filter.userdata = userdata;
+    SDLOP_MUTEX_UNLOCK(&SDLOP_watch_lock);
     if (filter) {
         /* SDL3: cut currently queued events the new filter rejects */
         SDL_FilterEvents(filter, userdata);
@@ -359,10 +359,10 @@ void SDL_SetEventFilter(SDL_EventFilter filter, void *userdata)
 
 bool SDL_GetEventFilter(SDL_EventFilter *filter, void **userdata)
 {
-    watch_lock_acquire();
-    SDL_EventFilter f = event_filter.callback;
-    void *u = event_filter.userdata;
-    SDLOP_MUTEX_UNLOCK(&watch_lock);
+    SDLOP_watch_lock_acquire();
+    SDL_EventFilter f = SDLOP_event_filter.callback;
+    void *u = SDLOP_event_filter.userdata;
+    SDLOP_MUTEX_UNLOCK(&SDLOP_watch_lock);
     if (filter) {
         *filter = f;
     }
@@ -377,35 +377,35 @@ bool SDL_AddEventWatch(SDL_EventFilter filter, void *userdata)
     if (!filter) {
         return SDL_InvalidParamError("filter");
     }
-    watch_lock_acquire();
-    EventWatcher *w = (EventWatcher *)SDL_realloc(watchers, sizeof(EventWatcher) * (size_t)(num_watchers + 1));
+    SDLOP_watch_lock_acquire();
+    EventWatcher *w = (EventWatcher *)SDL_realloc(SDLOP_watchers, sizeof(EventWatcher) * (size_t)(SDLOP_num_watchers + 1));
     if (!w) {
-        SDLOP_MUTEX_UNLOCK(&watch_lock);
+        SDLOP_MUTEX_UNLOCK(&SDLOP_watch_lock);
         return false;
     }
-    watchers = w;
-    watchers[num_watchers].callback = filter;
-    watchers[num_watchers].userdata = userdata;
-    watchers[num_watchers].removed = false;
-    num_watchers++;
-    SDLOP_MUTEX_UNLOCK(&watch_lock);
+    SDLOP_watchers = w;
+    SDLOP_watchers[SDLOP_num_watchers].callback = filter;
+    SDLOP_watchers[SDLOP_num_watchers].userdata = userdata;
+    SDLOP_watchers[SDLOP_num_watchers].removed = false;
+    SDLOP_num_watchers++;
+    SDLOP_MUTEX_UNLOCK(&SDLOP_watch_lock);
     return true;
 }
 
 void SDL_RemoveEventWatch(SDL_EventFilter filter, void *userdata)
 {
-    watch_lock_acquire();
-    for (int i = 0; i < num_watchers; i++) {
-        if (!watchers[i].removed && watchers[i].callback == filter && watchers[i].userdata == userdata) {
-            watchers[i].removed = true;
-            watchers_dirty = true;
+    SDLOP_watch_lock_acquire();
+    for (int i = 0; i < SDLOP_num_watchers; i++) {
+        if (!SDLOP_watchers[i].removed && SDLOP_watchers[i].callback == filter && SDLOP_watchers[i].userdata == userdata) {
+            SDLOP_watchers[i].removed = true;
+            SDLOP_watchers_dirty = true;
             break;
         }
     }
-    if (dispatch_depth == 0 && watchers_dirty) {
+    if (dispatch_depth == 0 && SDLOP_watchers_dirty) {
         compact_watchers();
     }
-    SDLOP_MUTEX_UNLOCK(&watch_lock);
+    SDLOP_MUTEX_UNLOCK(&SDLOP_watch_lock);
 }
 
 void SDL_FilterEvents(SDL_EventFilter filter, void *userdata)
@@ -413,16 +413,16 @@ void SDL_FilterEvents(SDL_EventFilter filter, void *userdata)
     if (!filter) {
         return;
     }
-    merge_side_queue();
-    Uint32 keep = queue_tail;
-    for (Uint32 i = queue_tail; i != queue_head; i++) {
-        SDLOP_EventSlot *src = slot_at(i);
+    SDLOP_merge_side_queue();
+    Uint32 keep = SDLOP_queue_tail;
+    for (Uint32 i = SDLOP_queue_tail; i != SDLOP_queue_head; i++) {
+        SDLOP_EventSlot *src = SDLOP_slot_at(i);
         if (!filter(userdata, &src->event)) {
-            release_slot(src);
+            SDLOP_release_slot(src);
             continue;
         }
         if (keep != i) {
-            SDLOP_EventSlot *dst = slot_at(keep);
+            SDLOP_EventSlot *dst = SDLOP_slot_at(keep);
             *dst = *src;
             if (dst->event.type == SDL_EVENT_TEXT_INPUT && src->event.text.text == src->textbuf) {
                 dst->event.text.text = dst->textbuf;
@@ -430,19 +430,19 @@ void SDL_FilterEvents(SDL_EventFilter filter, void *userdata)
         }
         keep++;
     }
-    queue_head = keep;
+    SDLOP_queue_head = keep;
 }
 
 /* ------------------------------------------------------------------ */
 /* Enabled / disabled event types (SDL3: 256 blocks of 256 bits)       */
 
-DisabledBlock *disabled_events[256];
+DisabledBlock *SDLOP_disabled_events[256];
 
 bool SDL_EventEnabled(Uint32 type)
 {
     Uint8 hi = (Uint8)((type >> 8) & 0xff);
     Uint8 lo = (Uint8)(type & 0xff);
-    if (disabled_events[hi] && (disabled_events[hi]->bits[lo / 32] & (1u << (lo & 31)))) {
+    if (SDLOP_disabled_events[hi] && (SDLOP_disabled_events[hi]->bits[lo / 32] & (1u << (lo & 31)))) {
         return false;
     }
     return true;
@@ -460,15 +460,15 @@ void SDL_SetEventEnabled(Uint32 type, bool enabled)
     }
     if (enabled != SDL_EventEnabled(type)) {
         if (enabled) {
-            if (disabled_events[hi]) {
-                disabled_events[hi]->bits[lo / 32] &= ~(1u << (lo & 31));
+            if (SDLOP_disabled_events[hi]) {
+                SDLOP_disabled_events[hi]->bits[lo / 32] &= ~(1u << (lo & 31));
             }
         } else {
-            if (!disabled_events[hi]) {
-                disabled_events[hi] = (DisabledBlock *)calloc(1, sizeof(DisabledBlock));
+            if (!SDLOP_disabled_events[hi]) {
+                SDLOP_disabled_events[hi] = (DisabledBlock *)calloc(1, sizeof(DisabledBlock));
             }
-            if (disabled_events[hi]) {
-                disabled_events[hi]->bits[lo / 32] |= (1u << (lo & 31));
+            if (SDLOP_disabled_events[hi]) {
+                SDLOP_disabled_events[hi]->bits[lo / 32] |= (1u << (lo & 31));
                 SDL_FlushEvent(type);
             }
         }
