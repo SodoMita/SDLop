@@ -312,6 +312,7 @@ if(SDLOP_WEB_BUILD)
     src/sensor/SDL_sensor_windows.c
     src/sensor/SDL_sensor_web.c
     src/SDL_filesystem.c
+    src/SDL_filesystem_ops.c
     src/SDL_userfolders.c
     src/SDL_main.c
     src/internal/sdlop_platform.c
@@ -845,6 +846,7 @@ if(ANDROID)
     src/sensor/SDL_sensor_windows.c
     src/sensor/SDL_sensor_web.c
     src/SDL_filesystem.c
+    src/SDL_filesystem_ops.c
     src/SDL_userfolders.c
     src/SDL_main.c
     src/SDL_rect.c
@@ -1249,6 +1251,7 @@ set(SDLop_SOURCES
   src/sensor/SDL_sensor_windows.c
   src/sensor/SDL_sensor_web.c
   src/SDL_filesystem.c
+  src/SDL_filesystem_ops.c
   src/SDL_userfolders.c
   src/SDL_main.c
   src/SDL_rect.c
