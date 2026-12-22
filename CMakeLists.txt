@@ -897,6 +897,7 @@ if(ANDROID)
     src/video/sdlop_vk_offload_readback.c
     src/video/sdlop_vk_offload_wrap.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_probe.c
     src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_egl_dyn.c
@@ -1302,6 +1303,7 @@ set(SDLop_SOURCES
   src/internal/sdlop_evdev_poll.c
   src/sdlop_xkb_dyn.c
   src/video/sdlop_gl_offload.c
+  src/video/sdlop_gl_offload_probe.c
   src/video/sdlop_gl_offload_readback.c
   src/video/sdlop_gpu_select.c
   src/video/sdlop_vk_offload.c
@@ -1486,6 +1488,7 @@ if(WIN32)
     src/sdlop_xkb_dyn.c
     src/video/sdlop_egl_dyn.c
     src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_probe.c
     src/video/sdlop_gl_offload_readback.c
     src/video/sdlop_gpu_select.c
     src/video/sdlop_vk_offload.c

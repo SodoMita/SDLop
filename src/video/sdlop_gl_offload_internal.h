@@ -163,6 +163,9 @@ typedef struct SavedEGLState
     EGLenum api;
 } SavedEGLState;
 
+bool SDLOP_pick_offload_config(EGLDisplay dpy, uint32_t api, bool is_pbuffer,
+                               uint32_t visual_id, int r, int g, int b, int a,
+                               int depth, int stencil, int samples, EGLConfig *out);
 void SDLOP_save_egl_state(SavedEGLState *s);
 void SDLOP_restore_egl_state(const SavedEGLState *s);
 extern SDLOP_GLOffloadState sdlop_gl_offload;
