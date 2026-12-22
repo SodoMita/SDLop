@@ -325,6 +325,11 @@ const char *const *SDLOP_KMSDRM_Vulkan_GetInstanceExtensions(SDLop_VideoDevice *
 /* shared bits for the Vulkan module (sdlop_kmsdrm_vulkan.c) */
 int KMSDRM_ModeRefreshMHz(const drmModeModeInfo *m);
 
+void kmsdrm_PumpEvents(SDLop_VideoDevice *device, int timeout_ms);
+int kmsdrm_GetEventFD(SDLop_VideoDevice *device);
+void kmsdrm_event_wake_init(KMSDRM_DeviceData *vid);
+void kmsdrm_event_wake_quit(KMSDRM_DeviceData *vid);
+
 /* Shared between the split driver TUs. */
 bool KMSDRM_CrtcGetVrr(int fd, uint32_t crtc_id);
 bool kmsdrm_is_permission_error(int err);

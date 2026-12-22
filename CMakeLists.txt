@@ -1336,6 +1336,7 @@ endif()
 if(SDL_KMSDRM)
   list(APPEND SDLop_SOURCES
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_events.c
     src/video/kmsdrm/sdlop_kmsdrm_vt.c
     src/video/kmsdrm/sdlop_kmsdrm_display.c
     src/video/kmsdrm/sdlop_kmsdrm_scanout.c
@@ -1444,6 +1445,7 @@ if(WIN32)
     src/video/wayland/sdlop_wayland_tablet.c
     src/video/wayland/sdlop_wayland_textinput.c
     src/video/kmsdrm/sdlop_kmsdrm.c
+    src/video/kmsdrm/sdlop_kmsdrm_events.c
     src/video/kmsdrm/sdlop_kmsdrm_vt.c
     src/video/kmsdrm/sdlop_kmsdrm_display.c
     src/video/kmsdrm/sdlop_kmsdrm_scanout.c
