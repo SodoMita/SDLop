@@ -1417,6 +1417,7 @@ if(WIN32)
     src/internal/sdlop_rawinput_win32.c
     src/SDL_win32_keymap.c
     src/video/windows/sdlop_windows.c
+    src/video/windows/sdlop_windows_clipboard.c
     src/video/windows/sdlop_windows_keyboard.c
     src/video/windows/sdlop_windows_msg.c
     src/video/windows/sdlop_windows_window.c
