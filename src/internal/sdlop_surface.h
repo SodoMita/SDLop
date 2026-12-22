@@ -96,4 +96,7 @@ void SDLgfx_rotozoomSurfaceSizeTrig(int width, int height, double angle, const S
 SDL_Surface *SDLgfx_rotateSurface(SDL_Surface *src, double angle, int smooth, int flipx, int flipy,
                                   const SDL_Rect *rect_dest, double cangle, double sangle, const SDL_FPoint *center);
 
-#endif
+#endif/* Shared between the split driver TUs. */
+bool SDLOP_InitializeSurface(SDL_Surface *surface, int width, int height, SDL_PixelFormat format, SDL_Colorspace colorspace, SDL_PropertiesID props, void *pixels, int pitch, bool onstack);
+void SDLOP_ConvertColorkeyToAlpha(SDL_Surface *surface, bool ignore_alpha);
+

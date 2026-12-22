@@ -1,9 +1,4 @@
-/*
-  SDLop - internal shared definitions.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - internal shared definitions. Zlib license, see LICENSE. */
 
 #ifndef sdlop_internal_h_
 #define sdlop_internal_h_
@@ -14,6 +9,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
+#include <strings.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -513,6 +511,22 @@ void SDLOP_GetEGLAttributeCallbacks(SDL_EGLAttribArrayCallback *platform, SDL_EG
                                     SDL_EGLIntArrayCallback *context, void **userdata); /* SDL_gl.c */
 void SDLOP_AssertionsQuit(void);       /* SDL_misc.c, from SDL_Quit */
 bool SDLOP_WindowValid(SDL_Window *window);   /* in the window list */
+
+/* CHECK_WINDOW_MAGIC */
+#define CHECK_WINDOW(window, retval)                     \
+    if (!sdlop.video) {                                  \
+        SDL_SetError("Video subsystem has not been initialized"); \
+        return retval;                                   \
+    }                                                    \
+    if (!SDLOP_WindowValid(window)) {                    \
+        SDL_SetError("Invalid window");                  \
+        return retval;                                   \
+    }
+#define CHECK_WINDOW_NOT_POPUP(window, retval)           \
+    if (SDLOP_WINDOW_IS_POPUP(window)) {                 \
+        SDL_SetError("Operation invalid on popup windows"); \
+        return retval;                                   \
+    }
 SDL_Window *SDLOP_GetFocusedKeyboardWindow(void);
 SDL_WindowID SDLOP_FocusWindowID(void);   /* focused window id or 0 */
 
@@ -564,6 +578,8 @@ void SDLOP_SendQuitEvent(void);
 
 /* Display list management (used by backends). Bounds are laid out
  * left-to-right on every add/remove, like SDL3. */
+SDLop_Display *SDLOP_DisplayByID(SDL_DisplayID displayID);
+void SDLOP_FinalizeDisplayMode(SDL_DisplayMode *mode);
 SDL_DisplayID SDLOP_AddDisplay(const char *name, int w, int h, int refresh_mhz,
                                SDL_DisplayOrientation natural_orientation,
                                void *internal, bool send_event);
@@ -861,5 +877,13 @@ static inline void SDLOP_EvdevSensorsInit(void) {}
 static inline void SDLOP_EvdevSensorsQuit(void) {}
 static inline void SDLOP_RawInputAddSensors(void) {}
 #endif
+
+/* Shared between the split driver TUs. */
+extern SDLOP_StaticMutex fs_lock;
+extern char *cached_user_folders[SDL_FOLDER_COUNT];
+extern char *cached_base_path;
+
+/* Shared between the split driver TUs. */
+char **child_environment(const char *const *extra);
 
 #endif /* sdlop_internal_h_ */

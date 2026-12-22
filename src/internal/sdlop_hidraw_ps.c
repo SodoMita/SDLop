@@ -21,8 +21,6 @@
 
 #include "internal/sdlop_hidraw_ps.h"
 
-#include <string.h>
-
 /* Sony's USB vendor id. */
 #define SDLOP_USB_VENDOR_SONY 0x054c
 
@@ -812,4 +810,3 @@ int SDLOP_PS_BuildLED(int model, Uint16 bus, Uint8 r, Uint8 g, Uint8 b, Uint8 *b
         return 0;
     }
 }
-

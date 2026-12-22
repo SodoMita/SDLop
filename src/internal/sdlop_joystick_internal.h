@@ -1,10 +1,5 @@
-/*
-  SDLop - internal joystick object model shared by the public API and the
-  Linux evdev backend.
+/* SDLop - internal joystick object model shared by the public API and the Linux evdev backend. Zlib license, see LICENSE. */
 
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
 #ifndef sdloP_joystick_internal_h_
 #define sdloP_joystick_internal_h_
 
@@ -212,7 +207,6 @@ struct SDL_Joystick
     struct SDL_Joystick *next;
 };
 
-
 struct SDL_Gamepad
 {
     Uint32 magic;
@@ -353,4 +347,26 @@ bool SDLOP_GamepadMappingLookup(SDLop_GamepadMapping *mapping, bool is_axis,
 void SDLOP_RefreshGamepadMappings(void);
 void SDLOP_GamepadMappingsQuit(void);
 
+/* State and helpers shared by SDL_joystick.c and SDL_gamepad.c (the split
+ * follows SDL3's src/joystick layout). Defined in SDL_joystick.c. */
+extern SDL_Joystick *joysticks;
+extern SDL_Gamepad *gamepads;
+extern bool gamepad_events_enabled;
+bool no_gamepad(SDL_JoystickID instance_id);
+SDL_GUID zero_guid(void);
+void sdloP_destroy_joystick(SDL_Joystick *joystick);
+SDL_Gamepad *sdloP_gamepad_from_joystick(SDL_Joystick *joystick);
+void sdloP_setup_gamepad(SDL_Joystick *j);
+bool sdloP_gamepad_axis_from_joystick(SDL_Joystick *j, int g, Sint16 *out, bool clamp_half);
+bool sdloP_bad_gamepad(SDL_Gamepad *gamepad);
+
+/* Shared between the split driver TUs. */
+bool sdloP_bad_joystick(SDL_Joystick *joystick);
+extern bool joystick_events_enabled;
+void sdloP_apply_stored_mapping(SDL_Joystick *j);
+void sdloP_push_input(SDL_Event *event);
+void sdloP_release_joystick(SDL_Joystick *joystick);
+
 #endif /* sdloP_joystick_internal_h_ */
+
+void sdloP_free_virtual_state(SDLop_VirtualJoystickState *vs);

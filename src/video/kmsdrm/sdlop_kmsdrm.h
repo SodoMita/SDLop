@@ -1,9 +1,4 @@
-/*
-  SDLop - KMS/DRM video driver internals.
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - KMS/DRM video driver internals. Zlib license, see LICENSE. */
 
 #ifndef sdlop_kmsdrm_h_
 #define sdlop_kmsdrm_h_
@@ -16,9 +11,26 @@
 #include <gbm.h>
 #include "../sdlop_egl_dyn.h"
 #include <SDL3/SDL.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#include <sys/epoll.h>
+#include <linux/netlink.h>
+#include <linux/vt.h>
+#include <linux/major.h>
+#include <linux/kd.h>
+#endif
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <sys/ioctl.h>
 
 #if !SDLOP_HAVE_EGL
 typedef void *EGLSurface;
+typedef void *EGLContext;
 #ifndef EGL_NO_SURFACE
 #define EGL_NO_SURFACE ((EGLSurface)0)
 #endif
@@ -212,6 +224,30 @@ typedef struct KMSDRM_DeviceData
     KMSDRM_Flip *flips;             /* all page flips the kernel may still signal */
 } KMSDRM_DeviceData;
 
+typedef struct SDLOP_GLOffloadContext SDLOP_GLOffloadContext;
+
+typedef struct kmsdrm_gl_context
+{
+    EGLContext ctx;
+    uint32_t api; /* EGL_OPENGL_API or EGL_OPENGL_ES_API */
+    bool is_offload;
+    SDLOP_GLOffloadContext *offload_ctx;
+} KMSDRMGLContext;
+
+typedef struct KMSDRM_PrimeFBInfo
+{
+    int drm_fd;
+    uint32_t fb_id;
+    uint32_t gem_handle;
+} KMSDRM_PrimeFBInfo;
+
+bool gl_is_permission_error(int err);
+extern KMSDRM_DeviceData kmsdrm;
+
+void KMSDRM_XCursorQuit(void);
+void kmsdrm_hide_cursor(KMSDRM_DisplayData *dd);
+void kmsdrm_refresh_cursors(void);
+
 /* DRM master helper shared by the GL path */
 bool kmsdrm_ensure_master(KMSDRM_DeviceData *vid);
 
@@ -288,5 +324,59 @@ const char *const *SDLOP_KMSDRM_Vulkan_GetInstanceExtensions(SDLop_VideoDevice *
 
 /* shared bits for the Vulkan module (sdlop_kmsdrm_vulkan.c) */
 int KMSDRM_ModeRefreshMHz(const drmModeModeInfo *m);
+
+/* Shared between the split driver TUs. */
+bool KMSDRM_CrtcGetVrr(int fd, uint32_t crtc_id);
+bool is_permission_error(int err);
+bool kmsdrm_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+bool kmsdrm_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);
+bool kmsdrm_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+bool kmsdrm_connector_check_vrr_capable(int fd, uint32_t connector_id, const char *name);
+bool kmsdrm_create_dumb(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata, uint32_t w, uint32_t h);
+bool kmsdrm_ensure_cursor_bo(KMSDRM_DisplayData *dd);
+bool kmsdrm_init_displays(void);
+bool kmsdrm_present_sw(KMSDRM_DeviceData *vid, SDL_Window *window);
+drmModeModeInfo kmsdrm_select_mode_for_window(SDL_Window *window, KMSDRM_DisplayData *dd, bool fullscreen);
+int KMSDRM_ConnectorGetOrientation(int fd, uint32_t connector_id);
+int flip_timeout_ms(void);
+void KMSDRM_CrtcSetVrr(int fd, uint32_t crtc_id, bool enabled);
+void kmsdrm_FreeCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+void kmsdrm_blend_sw_cursor(KMSDRM_WindowData *windata);
+void kmsdrm_cursor_dumb_free(KMSDRM_DisplayData *dd);
+void kmsdrm_cursor_state_reset(void);
+void kmsdrm_deinit_displays(void);
+void kmsdrm_destroy_dumb(KMSDRM_DeviceData *vid, KMSDRM_WindowData *windata);
+void kmsdrm_fill_sw(KMSDRM_WindowData *windata, uint32_t w, uint32_t h, uint32_t argb);
+void kmsdrm_flip_drain(KMSDRM_DeviceData *vid);
+void kmsdrm_flip_reap(KMSDRM_DeviceData *vid);
+void kmsdrm_log(const char *fmt, ...);
+void kmsdrm_move_cursor(KMSDRM_DisplayData *dd, float x, float y);
+void kmsdrm_restore_original_mode(KMSDRM_DeviceData *vid, KMSDRM_DisplayData *dd);
+void kmsdrm_show_cursor(KMSDRM_DisplayData *dd);
+
+/* Shared between the split driver TUs. */
+bool kmsdrm_Init(SDLop_VideoDevice *device);
+bool kmsdrm_vt_init(void);
+extern int kmsdrm_vt_pipe[2];
+extern bool kmsdrm_vt_refused;
+extern int kmsdrm_vt_console_fd;
+extern int kmsdrm_vt_num;
+int kmsdrm_vt_active_number(int fd);
+void kmsdrm_vt_check(void);
+void kmsdrm_vt_finish_acquire(KMSDRM_DeviceData *vid);
+void kmsdrm_vt_shutdown(void);
+
+/* Shared between the split driver TUs. */
+KMSDRM_DeviceData *vid(void);
+KMSDRM_PrimeFBInfo *kmsdrm_prime_fb_from_bo(int drm_fd, struct gbm_bo *bo);
+bool ensure_egl_display(void);
+bool kmsdrm_can_try_prime(KMSDRM_DeviceData *dev);
+bool kmsdrm_double_buffer(void);
+bool kmsdrm_gl_create_surfaces(SDLop_VideoDevice *device, SDL_Window *window);
+extern bool kmsdrm_offload_decided;
+extern bool kmsdrm_prime_disabled;
+extern bool kmsdrm_use_offload;
+extern int swap_interval;
+void kmsdrm_release_prime_bos(KMSDRM_WindowData *windata);
 
 #endif /* sdlop_kmsdrm_h_ */

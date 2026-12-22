@@ -23,7 +23,6 @@
 
 #include "sdlop_x11_internal.h"
 
-#include <string.h>
 
 static struct
 {
@@ -74,7 +73,7 @@ static bool ensure_atoms(void)
     return ok;
 }
 
-static SDL_Window *window_from_xid(xcb_window_t xid)
+static SDL_Window *dnd_window_from_xid(xcb_window_t xid)
 {
     for (SDL_Window *w = sdlop.windows; w; w = w->next) {
         if (SDLOP_X11_GetWindowXID(w) == xid) {
@@ -118,7 +117,7 @@ static xcb_atom_t pick_target(const xcb_atom_t *atoms, size_t count)
     return preferred != XCB_ATOM_NONE ? preferred : fallback;
 }
 
-static void send_client_message(xcb_window_t to, xcb_atom_t type, uint32_t l0, uint32_t l1, uint32_t l2, uint32_t l3,
+static void dnd_send_client_message(xcb_window_t to, xcb_atom_t type, uint32_t l0, uint32_t l1, uint32_t l2, uint32_t l3,
                                 uint32_t l4)
 {
     xcb_client_message_event_t m;
@@ -138,7 +137,7 @@ static void send_client_message(xcb_window_t to, xcb_atom_t type, uint32_t l0, u
 static void finish(bool accepted)
 {
     if (dnd.source) {
-        send_client_message(dnd.source, dnd.XdndFinished, dnd.xwindow, accepted ? 1 : 0,
+        dnd_send_client_message(dnd.source, dnd.XdndFinished, dnd.xwindow, accepted ? 1 : 0,
                             accepted ? dnd.XdndActionCopy : XCB_ATOM_NONE, 0, 0);
         X11_xcb_flush(conn());
     }
@@ -154,7 +153,7 @@ static void finish(bool accepted)
 static void deliver(char *data)
 {
     /* the window may have been destroyed meanwhile */
-    SDLOP_SendDropPayload(window_from_xid(dnd.xwindow), dnd.target == dnd.uri_list, data);
+    SDLOP_SendDropPayload(dnd_window_from_xid(dnd.xwindow), dnd.target == dnd.uri_list, data);
 }
 
 /* property SDL_DND of the drop window, deleted after reading */
@@ -205,7 +204,7 @@ bool SDLOP_X11_DnD_HandleEvent(xcb_generic_event_t *ev)
         xcb_client_message_event_t *cm = (xcb_client_message_event_t *)ev;
         const uint32_t *l = cm->data.data32;
         if (cm->type == dnd.XdndEnter) {
-            dnd.window = window_from_xid(cm->window);
+            dnd.window = dnd_window_from_xid(cm->window);
             dnd.xwindow = cm->window;
             dnd.source = l[0];
             dnd.version = (int)(l[1] >> 24);
@@ -243,7 +242,7 @@ bool SDLOP_X11_DnD_HandleEvent(xcb_generic_event_t *ev)
                 SDLOP_SendDropPosition(dnd.window, (float)tr->dst_x, (float)tr->dst_y);
             }
             free(tr);
-            send_client_message(dnd.source, dnd.XdndStatus, cm->window, dnd.target != XCB_ATOM_NONE ? 1 : 0, 0, 0,
+            dnd_send_client_message(dnd.source, dnd.XdndStatus, cm->window, dnd.target != XCB_ATOM_NONE ? 1 : 0, 0, 0,
                                 dnd.XdndActionCopy);
             X11_xcb_flush(conn());
             return true;

@@ -12,7 +12,6 @@
 
 #include "internal/sdlop_internal.h"
 
-#include <string.h>
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* no <strings.h> on MSVC; sdlop_msvc_compat.h provides the macros */
 #if !defined(_MSC_VER) /* MSVC has no <strings.h>; the build force-includes sdlop_msvc_compat.h */
@@ -281,7 +280,6 @@ void SDLOP_SendEditingTextCandidates(char **candidates, int num_candidates, int 
     SDLOP_PushEventInternal(&event);
 }
 
-
 /* ------------------------------------------------------------------ */
 /* Scancode / key names (generated, SDL3-style)                        */
 /* ------------------------------------------------------------------ */
@@ -489,4 +487,3 @@ SDL_Keycode SDL_GetKeyFromName(const char *name)
 
     return SDLK_UNKNOWN;
 }
-

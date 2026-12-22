@@ -33,13 +33,9 @@
 #include "sdlop_wayland_dyn.h"
 #include "primary-selection-client-protocol.h"
 
-#include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <string.h>
-#include <unistd.h>
 
 static const char *const text_mime_types[] = {
     "text/plain;charset=utf-8",
@@ -442,7 +438,7 @@ static void device_data_offer(void *data, struct wl_data_device *device, struct 
     wl_data_offer_add_listener(id, &offer_listener, o);
 }
 
-static SDL_Window *window_from_surface(struct wl_surface *surface)
+ SDL_Window *clip_window_from_surface(struct wl_surface *surface)
 {
     for (SDL_Window *w = sdlop.windows; surface && w; w = w->next) {
         if (SDLOP_Wayland_GetWindowSurfaceHandle(w) == surface) {
@@ -495,7 +491,7 @@ static void device_enter(void *data, struct wl_data_device *device, uint32_t ser
     (void)device;
     dnd_end();
     wc.dnd = id ? (Offer *)wl_data_offer_get_user_data(id) : NULL;
-    wc.dnd_window = window_from_surface(surface);
+    wc.dnd_window = clip_window_from_surface(surface);
     if (!wc.dnd) {
         return; /* a drag of our own without data */
     }

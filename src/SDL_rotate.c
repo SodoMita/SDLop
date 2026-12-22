@@ -603,4 +603,3 @@ SDL_Surface *SDLgfx_rotateSurface(SDL_Surface *src, double angle, int smooth, in
     // Return rotated surface
     return rz_dst;
 }
-

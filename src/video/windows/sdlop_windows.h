@@ -1,10 +1,4 @@
-/*
-  SDLop - private definitions for the Win32 video driver (and its WGL and
-  Vulkan WSI halves).
-
-  This software is provided 'as-is', without any express or implied
-  warranty (zlib license, see LICENSE).
-*/
+/* SDLop - private definitions for the Win32 video driver (and its WGL and Vulkan WSI halves). Zlib license, see LICENSE. */
 
 #ifndef sdlop_windows_h_
 #define sdlop_windows_h_
@@ -16,6 +10,11 @@
 #include <windows.h>
 #include <imm.h>
 #include <stdint.h>
+#include <imm.h>
+#include <windowsx.h>
+#include <shellapi.h>
+
+#define SDLOP_WIN32_CLASS L"SDLop_Window"
 
 /* Per-window Win32 state (SDL_Window::driverdata). */
 typedef struct SDLop_Win32WindowData
@@ -131,5 +130,86 @@ bool SDLOP_Win32VulkanGetPresentationSupport(SDLop_VideoDevice *device, void *in
                                              void *physical_device, Uint32 queue_family);
 
 #endif /* _WIN32 */
+
+/* Shared between the split driver TUs. */
+void win32_update_display_scale(SDL_Window *window, Uint32 dpi);
+LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+SDL_Window *window_from_hwnd(HWND hwnd);
+Uint64 timestamp_from_msg(void);
+bool win32_CreateWindow(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_SetWindowPosition(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_SetWindowSize(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_SetWindowTitle(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_run_hit_test(SDL_Window *window, LPARAM lparam, LRESULT *result);
+extern UINT WM_TASKBARBUTTONCREATED;
+void SDLCALL win32_raw_keyboard_hint_changed(void *userdata, const char *name, const char *old_value, const char *new_value);
+void SDLCALL win32_raw_keyboard_inputsink_hint_changed(void *userdata, const char *name, const char *old_value, const char *new_value);
+void SDLCALL win32_raw_keyboard_nohotkeys_hint_changed(void *userdata, const char *name, const char *old_value, const char *new_value);
+void destroy_dib(SDLop_Win32WindowData *data);
+void handle_size(SDL_Window *window, WPARAM wparam);
+void release_cursor_clip(SDLop_Win32WindowData *data);
+void send_mouse_button(const MSG *msg);
+void send_mouse_motion(const MSG *msg, bool relative);
+void set_focus(SDL_Window *window, bool focused);
+void set_mouse_focus(SDL_Window *window, bool focused);
+void update_metrics(SDL_Window *window);
+void win32_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_HideWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_MaximizeWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_MinimizeWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_RestoreWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_adjust_window_rect_for_style(SDL_Window *window, DWORD style, DWORD exstyle, RECT *rc);
+void win32_constrain_aspect(SDL_Window *window, RECT *rect);
+void win32_register_raw_keyboard(void);
+
+/* Shared between the split driver TUs. */
+bool win32_CreateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface **surface);
+bool win32_GetWindowBordersSize(SDLop_VideoDevice *device, SDL_Window *window, int *top, int *left, int *bottom, int *right);
+bool win32_SetDisplayMode(SDLop_VideoDevice *device, SDLop_Display *display, const SDL_DisplayMode *mode);
+bool win32_SetWindowFullscreen(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_SetWindowIcon(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *icon);
+bool win32_SetWindowKeyboardGrab(SDLop_VideoDevice *device, SDL_Window *window, bool grabbed);
+bool win32_SetWindowMouseGrab(SDLop_VideoDevice *device, SDL_Window *window, bool grabbed);
+bool win32_SetWindowMouseRect(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_SetWindowOpacity(SDLop_VideoDevice *device, SDL_Window *window, float opacity);
+bool win32_SetWindowRelativeMouseMode(SDLop_VideoDevice *device, SDL_Window *window, bool enabled);
+bool win32_UpdateWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, const SDL_Rect *rects, int numrects);
+void win32_DestroyWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_RaiseWindow(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_SetWindowAlwaysOnTop(SDLop_VideoDevice *device, SDL_Window *window, bool on_top);
+void win32_SetWindowBordered(SDLop_VideoDevice *device, SDL_Window *window, bool bordered);
+void win32_SetWindowClearColor(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_SetWindowMaximumSize(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_SetWindowMinimumSize(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_SetWindowResizable(SDLop_VideoDevice *device, SDL_Window *window, bool resizable);
+
+/* Shared between the split driver TUs. */
+SDL_MouseButtonFlags win32_GetGlobalMouseState(SDLop_VideoDevice *device, float *x, float *y);
+bool win32_CaptureMouse(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_ClearComposition(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_CreateCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+bool win32_FlashWindow(SDLop_VideoDevice *device, SDL_Window *window, SDL_FlashOperation operation);
+bool win32_ResizeWindowFramebuffer(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *surface);
+bool win32_SetWindowHitTest(SDLop_VideoDevice *device, SDL_Window *window, bool enabled);
+bool win32_ShowCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+bool win32_StartTextInput(SDLop_VideoDevice *device, SDL_Window *window, SDL_PropertiesID props);
+bool win32_StopTextInput(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_SuspendScreenSaver(SDLop_VideoDevice *device);
+bool win32_UpdateTextInputArea(SDLop_VideoDevice *device, SDL_Window *window);
+bool win32_UpdateWindowShape(SDLop_VideoDevice *device, SDL_Window *window, SDL_Surface *shape);
+bool win32_WarpMouse(SDLop_VideoDevice *device, SDL_Window *window, float x, float y);
+bool win32_WarpMouseGlobal(SDLop_VideoDevice *device, float x, float y);
+void *win32_GetWindowICCProfile(SDLop_VideoDevice *device, SDL_Window *window, size_t *size);
+void win32_FreeCursor(SDLop_VideoDevice *device, SDL_Cursor *cursor);
+void win32_SetWindowAspectRatio(SDLop_VideoDevice *device, SDL_Window *window);
+void win32_ShowWindowSystemMenu(SDLop_VideoDevice *device, SDL_Window *window, int x, int y);
+
+/* Shared between the split driver TUs. */
+SDL_SystemTheme win32_GetSystemTheme(SDLop_VideoDevice *device);
+bool win32_SetWindowFocusable(SDLop_VideoDevice *device, SDL_Window *window, bool focusable);
+bool win32_SetWindowModal(SDLop_VideoDevice *device, SDL_Window *window, bool modal);
+bool win32_SetWindowParent(SDLop_VideoDevice *device, SDL_Window *window, SDL_Window *parent);
+void win32_AcceptDragAndDrop(SDL_Window *window, bool accept);
 
 #endif /* sdlop_windows_h_ */
