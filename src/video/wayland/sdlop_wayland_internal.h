@@ -290,6 +290,10 @@ typedef struct WaylandCursor
     uint32_t shape; /* wp_cursor_shape_device_v1 shape of a system cursor, 0 = none */
 } WaylandCursor;
 
+extern const struct xdg_surface_listener wayland_xsurface_listener;
+extern const struct xdg_toplevel_listener wayland_toplevel_listener;
+void wayland_window_cancel_frame(WaylandWindowData *wd);
+
 /* Shared between the split driver TUs. */
 float wayland_output_scale(struct wl_output *output);
 extern WaylandCursor *wayland_hit_test_cursors[SDL_HITTEST_RESIZE_LEFT + 1];

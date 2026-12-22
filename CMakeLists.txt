@@ -1317,6 +1317,7 @@ set(SDLop_SOURCES
 if(SDL_WAYLAND)
   list(APPEND SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_xdg.c
     src/video/wayland/sdlop_wayland_keyboard.c
     src/video/wayland/sdlop_wayland_pointer.c
     src/video/wayland/sdlop_wayland_touch.c
@@ -1427,6 +1428,7 @@ if(WIN32)
     src/internal/sdlop_dbus_stub_win32.c)
   list(REMOVE_ITEM SDLop_SOURCES
     src/video/wayland/sdlop_wayland.c
+    src/video/wayland/sdlop_wayland_xdg.c
     src/video/wayland/sdlop_wayland_keyboard.c
     src/video/wayland/sdlop_wayland_pointer.c
     src/video/wayland/sdlop_wayland_touch.c
