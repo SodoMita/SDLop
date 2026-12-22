@@ -273,6 +273,10 @@ if(SDLOP_WEB_BUILD)
   set(SDLop_WEB_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_malloc.c
+    src/SDL_qsort.c
+    src/SDL_random.c
+    src/SDL_crc.c
     src/SDL_getenv.c
     src/SDL_string.c
     src/SDL_iconv.c
@@ -790,6 +794,10 @@ if(ANDROID)
   set(SDLop_ANDROID_SOURCES
     src/SDLop_core.c
     src/SDL_stdlib.c
+    src/SDL_malloc.c
+    src/SDL_qsort.c
+    src/SDL_random.c
+    src/SDL_crc.c
     src/SDL_getenv.c
     src/SDL_string.c
     src/SDL_iconv.c
@@ -1198,6 +1206,10 @@ endif()  # NOT WIN32: POSIX dependencies
 set(SDLop_SOURCES
   src/SDLop_core.c
   src/SDL_stdlib.c
+  src/SDL_malloc.c
+  src/SDL_qsort.c
+  src/SDL_random.c
+  src/SDL_crc.c
   src/SDL_getenv.c
   src/SDL_string.c
   src/SDL_iconv.c
