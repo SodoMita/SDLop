@@ -66,7 +66,7 @@ static bool keymap_from_xkbcommon_x11(void)
     return ok;
 }
 
-/* without libxkbcommon-sdlop_x11: compile the server's RMLVO names locally */
+/* without libxkbcommon-x11: compile the server's RMLVO names locally */
 static bool keymap_from_rules_names(void)
 {
     if (!SDLOP_Xkb_LoadSymbols()) {

@@ -3,7 +3,7 @@
 
   Ported from nyorain/swa's X11 backend (xcb event handling, EWMH window
   states, WM_DELETE_WINDOW/_NET_WM_PING, MIT-SHM buffer surfaces, XKB key
-  handling with xkbcommon-sdlop_x11), with behavioural details taken from SDL3's
+  handling with xkbcommon-x11), with behavioural details taken from SDL3's
   X11 driver: the "legacy" fullscreen path for sessions without a window
   manager, _NET_WM_STATE -> window flag mapping, focus/crossing filters,
   StaticGravity positioning and Xft.dpi content scale.

@@ -21,7 +21,7 @@ typedef struct X11GLContext
     EGLenum api; /* EGL_OPENGL_API or EGL_OPENGL_ES_API */
 #endif
     /* GLX */
-    void *x11_glx_ctx; /* GLXContext */
+    void *glx_ctx; /* GLXContext */
 } X11GLContext;
 
 typedef struct _XDisplay XDisplay_;

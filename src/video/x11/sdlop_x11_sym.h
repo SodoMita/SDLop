@@ -13,7 +13,7 @@
     XCB     libxcb.so.1             required - core protocol
     SHM     libxcb-shm.so.0         optional - MIT-SHM software framebuffer
     XKB     libxcb-xkb.so.1         optional - keymap/state events, detectable repeat
-    XKBX11  libxkbcommon-sdlop_x11.so.0   optional - server keymap -> xkbcommon
+    XKBX11  libxkbcommon-x11.so.0   optional - server keymap -> xkbcommon
     XINPUT  libxcb-xinput.so.0      optional - XI2 raw motion (relative mouse), touch, pens
     RANDR   libxcb-randr.so.0       optional - monitors, modes, refresh rates
     RENDER  libxcb-render.so.0      optional - ARGB cursors
