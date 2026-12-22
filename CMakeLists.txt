@@ -1309,6 +1309,7 @@ set(SDLop_SOURCES
   src/video/sdlop_vk_offload_wrap.c
   src/video/sdlop_egl_dyn.c
   src/video/sdlop_xcursor.c
+  src/video/sdlop_xcursor_system.c
   src/video/dummy/sdlop_dummy.c
   src/video/offscreen/sdlop_offscreen.c
   src/video/offscreen/sdlop_offscreen_gl.c
@@ -1476,6 +1477,7 @@ if(WIN32)
     src/video/x11/sdlop_x11_vulkan.c
     src/video/sdlop_evdev.c
     src/video/sdlop_xcursor.c
+    src/video/sdlop_xcursor_system.c
     src/internal/sdlop_evdev.c
     src/internal/sdlop_evdev_sensor.c
     src/internal/sdlop_evdev_worker.c
