@@ -292,6 +292,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_tls.c
     src/SDL_atomic.c
     src/SDL_mutex.c
     src/SDL_misc.c
@@ -817,6 +818,7 @@ if(ANDROID)
     src/SDL_clipboard.c
     src/SDL_dropevents.c
     src/SDL_thread.c
+    src/SDL_tls.c
     src/SDL_atomic.c
     src/SDL_mutex.c
     src/SDL_misc.c
@@ -1230,6 +1232,7 @@ set(SDLop_SOURCES
   src/SDL_clipboard.c
   src/SDL_dropevents.c
   src/SDL_thread.c
+  src/SDL_tls.c
   src/SDL_atomic.c
   src/SDL_mutex.c
   src/SDL_misc.c
