@@ -325,6 +325,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_keyboard_web.c
     src/SDL_keynames.c
     src/SDL_mouse.c
+    src/SDL_cursor.c
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
@@ -857,6 +858,7 @@ if(ANDROID)
     src/SDL_keyboard_layout.c
     src/SDL_keynames.c
     src/SDL_mouse.c
+    src/SDL_cursor.c
     src/SDL_pen.c
     src/SDL_devices.c
     src/SDL_video.c
@@ -1260,6 +1262,7 @@ set(SDLop_SOURCES
   src/SDL_keyboard_layout.c
   src/SDL_keynames.c
   src/SDL_mouse.c
+  src/SDL_cursor.c
   src/SDL_pen.c
   src/SDL_devices.c
   src/SDL_video.c
