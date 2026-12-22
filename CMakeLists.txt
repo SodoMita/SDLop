@@ -333,6 +333,7 @@ if(SDLOP_WEB_BUILD)
     src/SDL_window.c
     src/SDL_display.c
     src/SDL_surface.c
+    src/SDL_window_surface.c
     src/SDL_surface_convert.c
     src/SDL_stretch.c
     src/SDL_fillrect.c
@@ -876,6 +877,7 @@ if(ANDROID)
     src/internal/sdlop_evdev_poll.c
     src/internal/sdlop_dbus_stub_android.c
     src/SDL_surface.c
+    src/SDL_window_surface.c
     src/SDL_surface_convert.c
     src/SDL_stretch.c
     src/SDL_fillrect.c
@@ -1278,6 +1280,7 @@ set(SDLop_SOURCES
   src/internal/sdlop_platform.c
   src/SDL_dialog.c
   src/SDL_surface.c
+  src/SDL_window_surface.c
   src/SDL_surface_convert.c
   src/SDL_stretch.c
   src/SDL_fillrect.c
