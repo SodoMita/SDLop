@@ -45,6 +45,28 @@ SDLOP_WebSensor SDLOP_web_sensors[SDLOP_WEB_SENSOR_COUNT] = {
     { SDL_SENSOR_GYRO, { 0, 0, 0 }, false, 0 },
 };
 
+/* One reading from the page (web/sdlop.mjs -> sdlop_web_on_sensor). It arrives
+ * on the DOM path - a plain stack, since the runtime counts every handler that
+ * way - so it only stores the numbers: Update() publishes them from the event
+ * pump, which is where SDL3's emscripten backend hands them over too. The
+ * values are already in SDL units and axes (m/s^2 with the gravity part
+ * re-normalized to SDL_STANDARD_GRAVITY, rad/s for the gyroscope).
+ * Defined here, next to the sdlop_web_host.h include above: the header is
+ * what carries the export_name("sdlop_web_on_sensor") attribute, and losing
+ * it silently drops the reading on the floor (the JS side calls a wasm
+ * export that no longer exists). */
+void SDLOP_WebOnSensor(int kind, double x, double y, double z)
+{
+    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
+        return; /* not a kind this backend reports */
+    }
+    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
+    entry->data[0] = (float)x;
+    entry->data[1] = (float)y;
+    entry->data[2] = (float)z;
+    entry->new_data = true;
+}
+
 static bool SDLOP_web_sensor_present(SDL_SensorType kind)
 {
     return sdlop_host_sensor_available(kind) != 0;

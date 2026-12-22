@@ -730,26 +730,6 @@ void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_
     }
 }
 
-#ifdef SDLOP_WEB
-/* One reading from the page (web/sdlop.mjs -> sdlop_web_on_sensor). It arrives
- * on the DOM path - a plain stack, since the runtime counts every handler that
- * way - so it only stores the numbers: Update() publishes them from the event
- * pump, which is where SDL3's emscripten backend hands them over too. The
- * values are already in SDL units and axes (m/s^2 with the gravity part
- * re-normalized to SDL_STANDARD_GRAVITY, rad/s for the gyroscope). */
-void SDLOP_WebOnSensor(int kind, double x, double y, double z)
-{
-    if (kind != SDL_SENSOR_ACCEL && kind != SDL_SENSOR_GYRO) {
-        return; /* not a kind this backend reports */
-    }
-    SDLOP_WebSensor *entry = &SDLOP_web_sensors[kind == SDL_SENSOR_ACCEL ? 0 : 1];
-    entry->data[0] = (float)x;
-    entry->data[1] = (float)y;
-    entry->data[2] = (float)z;
-    entry->new_data = true;
-}
-#endif /* SDLOP_WEB */
-
 #ifndef __linux__
 bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata)
 {
