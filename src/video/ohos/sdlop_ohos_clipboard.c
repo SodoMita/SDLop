@@ -32,7 +32,6 @@
 
 /* UDMF MIME types, spelled as the platform spells them. */
 #define OHOS_MIME_TEXT_PLAIN "text/plain"
-#define OHOS_MIME_HTML "text/html"
 
 /* SDL's mime for UTF-8 text (SDL_clipboard.c). */
 static const char *const ohos_offer_mime_types[] = { "text/plain;charset=utf-8" };
@@ -186,10 +185,13 @@ bool SDLOP_OHOS_HasClipboardData(SDLop_VideoDevice *device, const char *mime_typ
     if (!pb) {
         return false;
     }
-    /* HasType/HasData describe the pasteboard without transferring its content,
-     * so unlike reading they do not need the restricted permission. That is the
-     * difference between SDL_HasClipboardText() being truthful and being wrong. */
-    const bool has = OH_Pasteboard_HasType(pb, OHOS_MIME_TEXT_PLAIN) || OH_Pasteboard_HasData(pb);
+    /* HasType describes the pasteboard without transferring its content, so
+     * unlike reading it does not need the restricted permission. That is the
+     * difference between SDL_HasClipboardText() being truthful and being
+     * wrong. There is deliberately no HasData fallback: HasData is true for
+     * any content at all, so an image-only clipboard would claim to hold
+     * text that GetClipboardData then cannot produce. */
+    const bool has = OH_Pasteboard_HasType(pb, OHOS_MIME_TEXT_PLAIN);
     OH_Pasteboard_Destroy(pb);
     return has;
 }

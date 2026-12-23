@@ -142,8 +142,11 @@ static void ohos_HandleKey(const SDLOP_OhosEvent *ev)
     if (sc == SDL_SCANCODE_UNKNOWN) {
         return;
     }
-    /* ArkUI reports key repeat as a fresh DOWN carrying LONG_PRESS rather than a
-     * repeat count, so the repeat bit comes straight from the event. */
+    /* No repeat on this platform: the NDK's key action is DOWN/UP only and
+     * the NAPI layer always sends data2 = 0 (SDL_DispatchKeyEvent has the
+     * details), so the repeat argument is false for every event today. It
+     * stays wired to data2 rather than hardcoded so a future SDK repeat
+     * bit has somewhere to land. */
     SDLOP_SendKeyboardKey(ev->down, ev->data2 != 0, sc, 0,
                           ev->timestamp_ns ? ev->timestamp_ns : SDLOP_MonotonicNS());
 }

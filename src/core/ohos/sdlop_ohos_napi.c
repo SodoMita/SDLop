@@ -176,7 +176,7 @@ static int ohos_touch_action(OH_NativeXComponent_TouchEventType type)
     case OH_NATIVEXCOMPONENT_UP:     return SDLOP_OHOS_ACT_UP;
     case OH_NATIVEXCOMPONENT_MOVE:   return SDLOP_OHOS_ACT_MOVE;
     case OH_NATIVEXCOMPONENT_CANCEL: return SDLOP_OHOS_ACT_CANCEL;
-    default:                         return SDLOP_OHOS_ACT_CANCEL;
+    default:                         return SDLOP_OHOS_ACT_NONE;
     }
 }
 
@@ -258,10 +258,14 @@ static void SDL_DispatchTouchEvent(OH_NativeXComponent *component, void *window)
      * does not rewrite the first finger's state. */
     for (uint32_t i = 0; i < touch.numPoints; i++) {
         const OH_NativeXComponent_TouchPoint *pt = &touch.touchPoints[i];
+        const int action = ohos_touch_action(pt->type);
+        if (action == SDLOP_OHOS_ACT_NONE) {
+            continue; /* unknown touch type: drop the point - inventing a CANCEL for it would cancel live fingers */
+        }
         SDLOP_OhosEvent ev;
         memset(&ev, 0, sizeof(ev));
         ev.type = SDLOP_OHOS_EVENT_TOUCH;
-        ev.action = ohos_touch_action(pt->type);
+        ev.action = action;
         ev.pointer_id = pt->id;
         /* x/y are component-relative in logical units; sdlop_ohos.c normalises
          * them against the window's logical size (screenX/screenY are display
@@ -358,7 +362,7 @@ static void SDL_DispatchKeyEvent(OH_NativeXComponent *component, void *window)
      * OpenHarmony backend does too; verifying whether the repeats arrive at all
      * (and whether they carry distinct timestamps) is a device task. */
     ev.data2 = 0;
-    if (ev.down && ev.data2 == 0) {
+    if (ev.down) {
         int64_t ts = 0;
         if (OH_NativeXComponent_GetKeyEventTimestamp(keyEvent, &ts) == OH_NATIVEXCOMPONENT_RESULT_SUCCESS && ts > 0) {
             ev.timestamp_ns = (Uint64)ts;
