@@ -79,10 +79,12 @@ static void process_batch(SDLOP_RawDevice *dev, const struct input_event *batch,
             for (int c = 0; c < set->count; ++c) {
                 set->entries[c].cb(&out[k], set->entries[c].userdata);
             }
+            atomic_store_explicit(&dev->event_count, ++(*event_count), memory_order_relaxed);
         }
+    } else {
+        *event_count += n_out;
+        atomic_store_explicit(&dev->event_count, *event_count, memory_order_relaxed);
     }
-    *event_count += n_out;
-    atomic_store_explicit(&dev->event_count, *event_count, memory_order_relaxed);
 #else
     for (int j = 0; j < count; ++j) {
         const struct input_event *ie = &batch[j];

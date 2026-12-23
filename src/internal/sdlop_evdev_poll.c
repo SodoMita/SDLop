@@ -601,63 +601,121 @@ void SDLOP_RawInputPump(void)
     if (atomic_load_explicit(&sdlop_evdev_raw.sdl_dirty_mask, memory_order_acquire)) {
         unsigned int mask = atomic_exchange_explicit(&sdlop_evdev_raw.sdl_dirty_mask, 0, memory_order_acquire);
         unsigned int remaining = 0;
-        SDLop_RawEvent batch[SDLOP_MAX_EVENTS_PER_READ];
         int n = 0;
-        while (mask) {
+        if (mask && (mask & (mask - 1)) == 0) {
+            /* Single-device fast path: bulk pop with zero merge overhead. */
             int i = __builtin_ctz(mask);
-            mask &= mask - 1;
-            if (i >= sdlop_evdev_raw.num_devices) {
-                continue;
+            if (i < sdlop_evdev_raw.num_devices) {
+                SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+                SDLop_RawEvent batch[SDLOP_MAX_EVENTS_PER_READ];
+                for (;;) {
+                    uint32_t popped;
+                    if (SDLOP_PREDICT_FALSE(sdlop_evdev_raw.have_sync)) {
+                        uint64_t head = atomic_load_explicit(&dev->sdl_ring.head, memory_order_acquire);
+                        pump_recovery();
+                        if (atomic_load_explicit(&dev->sdl_ring.tail, memory_order_relaxed) == head) {
+                            break;
+                        }
+                        popped = SDLOP_RingPop(&dev->sdl_ring, &batch[0]) ? 1u : 0u;
+                    } else {
+                        uint32_t want = (uint32_t)(SDLOP_SDL_RING_SIZE - n);
+                        if (want > SDLOP_MAX_EVENTS_PER_READ) {
+                            want = SDLOP_MAX_EVENTS_PER_READ;
+                        }
+                        popped = SDLOP_RingPopBatch(&dev->sdl_ring, batch, want);
+                    }
+                    if (!popped) {
+                        break;
+                    }
+                    for (uint32_t k = 0; k < popped; ++k) {
+                        const SDLop_RawEvent *ev = &batch[k];
+                        if (sdlop_evdev_raw.fallback_pending || dev->removal_done) {
+                            /* Native callbacks/poll ring stay global; no SDL source mixing. */
+                        } else if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
+                            begin_sync(dev, true);
+                        } else if (ev->type == SDLOP_EV_SENSOR) {
+                            sdlop_pump_sensor(ev);
+                        } else if (dev->syncing) {
+                            if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+                                dev->wait_report = false;
+                            }
+                        } else if (ev->type == EV_KEY) {
+                            pump_key(ev, false);
+                        } else {
+                            pump_event(ev, false);
+                        }
+                    }
+                    n += (int)popped;
+                    if (n >= SDLOP_SDL_RING_SIZE) {
+                        if (!SDLOP_RingEmpty(&dev->sdl_ring)) {
+                            remaining |= mask;
+                        }
+                        break;
+                    }
+                }
             }
-            if (n >= SDLOP_SDL_RING_SIZE) {
-                remaining |= (1u << i) | mask;
-                break;
+        } else {
+            /* Multi-device path: merge by timestamp_ns so cross-device chords
+             * (e.g. Shift+A across two keyboards, Ctrl+click across keyboard
+             * and mouse) are delivered in chronological order. */
+            int active[SDLOP_MAX_DEVICES];
+            SDLop_RawEvent heads[SDLOP_MAX_DEVICES];
+            int n_active = 0;
+            while (mask) {
+                int i = __builtin_ctz(mask);
+                mask &= mask - 1;
+                if (i >= sdlop_evdev_raw.num_devices) {
+                    continue;
+                }
+                if (SDLOP_RingPeek(&sdlop_evdev_raw.devices[i].sdl_ring, &heads[n_active])) {
+                    active[n_active++] = i;
+                }
             }
-            SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
-            for (;;) {
-                uint32_t popped;
+            while (n < SDLOP_SDL_RING_SIZE && n_active > 0) {
+                int best = 0;
+                Uint64 best_ts = heads[0].timestamp_ns;
+                for (int k = 1; k < n_active; ++k) {
+                    if (heads[k].timestamp_ns < best_ts) {
+                        best_ts = heads[k].timestamp_ns;
+                        best = k;
+                    }
+                }
+                int dev_idx = active[best];
+                SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[dev_idx];
                 if (SDLOP_PREDICT_FALSE(sdlop_evdev_raw.have_sync)) {
                     uint64_t head = atomic_load_explicit(&dev->sdl_ring.head, memory_order_acquire);
                     pump_recovery();
                     if (atomic_load_explicit(&dev->sdl_ring.tail, memory_order_relaxed) == head) {
-                        break;
+                        active[best] = active[--n_active];
+                        heads[best] = heads[n_active];
+                        continue;
                     }
-                    popped = SDLOP_RingPop(&dev->sdl_ring, &batch[0]) ? 1u : 0u;
+                }
+                SDLop_RawEvent ev = heads[best];
+                SDLOP_RingConsume(&dev->sdl_ring);
+                if (!SDLOP_RingPeek(&dev->sdl_ring, &heads[best])) {
+                    active[best] = active[--n_active];
+                    heads[best] = heads[n_active];
+                }
+                if (sdlop_evdev_raw.fallback_pending || dev->removal_done) {
+                    /* Native callbacks/poll ring stay global; no SDL source mixing. */
+                } else if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                    begin_sync(dev, true);
+                } else if (ev.type == SDLOP_EV_SENSOR) {
+                    sdlop_pump_sensor(&ev);
+                } else if (dev->syncing) {
+                    if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                        dev->wait_report = false;
+                    }
+                } else if (ev.type == EV_KEY) {
+                    pump_key(&ev, false);
                 } else {
-                    uint32_t want = (uint32_t)(SDLOP_SDL_RING_SIZE - n);
-                    if (want > SDLOP_MAX_EVENTS_PER_READ) {
-                        want = SDLOP_MAX_EVENTS_PER_READ;
-                    }
-                    popped = SDLOP_RingPopBatch(&dev->sdl_ring, batch, want);
+                    pump_event(&ev, false);
                 }
-                if (!popped) {
-                    break;
-                }
-                for (uint32_t k = 0; k < popped; ++k) {
-                    const SDLop_RawEvent *ev = &batch[k];
-                    if (sdlop_evdev_raw.fallback_pending || dev->removal_done) {
-                        /* Native callbacks/poll ring stay global; no SDL source mixing. */
-                    } else if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
-                        begin_sync(dev, true);
-                    } else if (ev->type == SDLOP_EV_SENSOR) {
-                        sdlop_pump_sensor(ev);
-                    } else if (dev->syncing) {
-                        if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
-                            dev->wait_report = false;
-                        }
-                    } else if (ev->type == EV_KEY) {
-                        pump_key(ev, false);
-                    } else {
-                        pump_event(ev, false);
-                    }
-                }
-                n += (int)popped;
-                if (n >= SDLOP_SDL_RING_SIZE) {
-                    if (!SDLOP_RingEmpty(&dev->sdl_ring)) {
-                        remaining |= (1u << i);
-                    }
-                    break;
-                }
+                ++n;
+            }
+            for (int k = 0; k < n_active; ++k) {
+                remaining |= (1u << active[k]);
             }
         }
         if (remaining) {

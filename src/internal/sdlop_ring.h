@@ -121,6 +121,25 @@ static inline bool SDLOP_RingPop(SDLOP_Ring *ring, void *elem)
     return true;
 }
 
+static inline bool SDLOP_RingPeek(SDLOP_Ring *ring, void *elem)
+{
+    uint64_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    if (tail == ring->cached_head) {
+        ring->cached_head = atomic_load_explicit(&ring->head, memory_order_acquire);
+        if (tail == ring->cached_head) {
+            return false;
+        }
+    }
+    memcpy(elem, ring->data + (uint32_t)(tail & ring->mask) * ring->elem_size, ring->elem_size);
+    return true;
+}
+
+static inline void SDLOP_RingConsume(SDLOP_Ring *ring)
+{
+    uint64_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    atomic_store_explicit(&ring->tail, tail + 1, memory_order_release);
+}
+
 /* Consumer-only bulk pop: one acquire/release pair for the entire batch.
  * The producer cannot reuse any copied slot until tail is published below.
  * A snapshot of head bounds the read; newly arriving events wait for the

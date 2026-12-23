@@ -166,6 +166,14 @@ typedef struct SDLOP_RawState
     int supervisor_fd;   /* shutdown token for the supervisor thread */
     pthread_t supervisor_thread;
     bool supervisor_started;
+    /* Preserved across SDLOP_RawInputQuit() so SDLop_GetRawEventCount(),
+     * SDLop_GetRawInputStats(), and unread SDLop_PollRawEvents() survive quit. */
+    Uint64 final_event_count;
+    Uint64 final_sdl_dropped;
+    Uint64 final_poll_dropped;
+    SDLop_RawEvent *quit_poll_buf;
+    int quit_poll_head;
+    int quit_poll_count;
 #endif
 } SDLOP_RawState;
 
