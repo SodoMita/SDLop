@@ -43,6 +43,11 @@ src/internal/sdlop_rawinput_stub_ohos.c
 # must still compile with evdev switched off (SDLOP_HAVE_EVDEV=0) and with the
 # raw-input entry points coming from the stub instead of sdlop_evdev.c. The
 # defines below are what the if(OHOS) branch of CMakeLists.txt passes.
+# The group after SDL_joystick_dummy_backend.c calls into the D-Bus stub
+# and the gamepad mapping tables: the gate is syntax-only and cannot see
+# undefined symbols, but it can at least keep those files compiling under
+# the OHOS defines (the object-level symbol check in
+# docs/harmonyos-status.md covers the link itself).
 CORE="
 src/SDLop_core.c
 src/SDL_video.c
@@ -54,6 +59,12 @@ src/SDL_surface.c
 src/SDL_main.c
 src/SDL_power.c
 src/SDL_joystick_dummy_backend.c
+src/SDL_gamepad.c
+src/SDL_gamepad_mapping.c
+src/SDL_desktop.c
+src/SDL_dialog.c
+src/SDL_ime_dbus.c
+src/internal/sdlop_dbus_stub_android.c
 src/SDL_gl.c
 src/SDL_vulkan.c
 src/sensor/SDL_sensor.c

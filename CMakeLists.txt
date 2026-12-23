@@ -941,8 +941,9 @@ endif()
 #   cmake -B build-ohos -DCMAKE_TOOLCHAIN_FILE=$OHOS_SDK/native/build/cmake/ohos.toolchain.cmake \
 #         -DOHOS_ARCH=arm64-v8a -DOHOS_STL=c++_shared -DSDLop_BUILD_TESTS=OFF
 #
-# No X11, no Wayland, no xkbcommon, no dbus and - unlike every other branch in
-# this file - no evdev. An OHOS application has no /dev/input to read: the
+# No X11, no Wayland, no xkbcommon and - unlike every other branch in this
+# file - no evdev and no real D-Bus either (the shared Android stub supplies
+# not-connected refusals; see the source list). An OHOS application has no /dev/input to read: the
 # multimodal-input service owns the device nodes, and the ArkUI callbacks are
 # the only input a sandboxed app can receive. That is a platform fact, not a
 # configuration choice, which is why sdlop_evdev*.c and SDL_joystick_evdev.c are
@@ -997,6 +998,9 @@ if(OHOS OR CMAKE_SYSTEM_NAME STREQUAL "OHOS" OR CMAKE_SYSTEM_NAME STREQUAL "Open
     # Android branch above documents what happens when it does not.
     src/SDL_joystick_dummy_backend.c
     src/SDL_gamepad.c
+    # SDL_gamepad.c references the mapping tables: the Android and generic
+    # branches both carry this file, and omitting it loses the link.
+    src/SDL_gamepad_mapping.c
     src/SDL_haptic.c
     src/SDL_haptic_dummy.c
     src/sensor/SDL_sensor.c
@@ -1026,6 +1030,11 @@ if(OHOS OR CMAKE_SYSTEM_NAME STREQUAL "OHOS" OR CMAKE_SYSTEM_NAME STREQUAL "Open
     src/SDL_desktop.c
     src/SDL_dialog.c
     src/SDL_ime_dbus.c
+    # D-Bus session bus: there is no real one on OHOS, but SDL_desktop.c,
+    # SDL_dialog.c and SDL_ime_dbus.c call into it unconditionally. The
+    # shared Android stub (its guard also covers __OHOS__; the refusals are
+    # platform-neutral) supplies the not-connected answers they fall back on.
+    src/internal/sdlop_dbus_stub_android.c
     src/internal/sdlop_platform.c
     # Raw input: stubbed, not compiled (see the branch comment).
     src/internal/sdlop_rawinput_stub_ohos.c
