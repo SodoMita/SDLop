@@ -1,8 +1,9 @@
 /* SDLop - thread-local storage (SDL_GetTLS/SDL_SetTLS/SDL_CleanupTLS)
    and the per-thread persistent-string pool built on it, split from
    SDL_thread.c (SDL3 keeps TLS in src/thread/SDL_thread.c plus the
-   per-platform SDL_systls.c; SDLop's three backends - pthread key,
-   Windows FLS and the single-slot web fallback - stay together here).
+   per-platform SDL_systls.c; SDLop's backends - pthread key, Windows FLS,
+   the single-slot web fallback and the _Thread_local threaded-web slot -
+   stay together here).
    Zlib license, see LICENSE. */
 
 #ifndef _GNU_SOURCE
@@ -45,6 +46,27 @@ static void tls_thread_exit(void *ptr);
 static void tls_init(void)
 {
     tls_key = FlsAlloc(tls_thread_exit);
+}
+#elif defined(SDLOP_WEB_THREADS)
+/* Thread-local storage via _Thread_local: every wasm instance has its own
+ * globals, and the bootstrap (sdlop_web_thread_init on the main instance,
+ * sdlop_web_thread_start on a worker) points __tls_base at a host-allocated
+ * region for that instance. The table lives in that region, so a worker and
+ * the main thread never share it. Keys are ints shared by all instances
+ * (SDL_TLSID is global by contract); the per-key data is per instance. */
+typedef int sdlop_tls_key;
+static _Thread_local void *tls_slot;
+static void tls_ensure_init(void)
+{
+}
+static void *tls_get(void)
+{
+    return tls_slot;
+}
+static int tls_set(void *value)
+{
+    tls_slot = value;
+    return 0;
 }
 #elif defined(SDLOP_WEB)
 /* One thread, so thread-local storage is a single slot. This also keeps

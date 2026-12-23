@@ -231,7 +231,11 @@ of its own, created on first present.
 
 * one thread: `SDL_CreateThread()` fails as on any threadless platform and
   semaphores are counters. The mutex/once/rwlock/TLS primitives compile to plain
-  code, so the link does not depend on a wasi-libc's pthread stubs.
+  code, so the link does not depend on a wasi-libc's pthread stubs. (An opt-in
+  threaded variant exists: `-DSDLOP_WEB_THREADS=ON` builds real WebAssembly
+  threads on shared memory - see the "Threads (opt-in)" section in the README
+  and `docs/web-threads-design.md`. The default build described here stays
+  threadless.)
 * sleeping needs the host. With JSPI (`WebAssembly.Suspending`/`promising`,
   auto-detected) `SDL_Delay` really is a timer and the page keeps running;
   without it the same call spins and blocks the page. `SDL_MAIN_USE_CALLBACKS`
