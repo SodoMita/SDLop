@@ -126,6 +126,8 @@ const char *SDLOP_GetExeName(void)
             const char *base = strrchr(path, '\\');
             SDL_strlcpy(name, base ? base + 1 : path, sizeof(name));
         }
+#elif defined(SDLOP_KOS)
+        /* no /proc, no exe query; the app name comes from metadata */
 #elif !defined(SDLOP_WEB)
         char path[1024];
         ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);

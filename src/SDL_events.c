@@ -353,9 +353,10 @@ void SDL_PumpEvents(void)
         }
     }
 
-#if SDLOP_WEB
+#if defined(SDLOP_WEB) || defined(SDLOP_KOS)
     /* the web build has no timer thread: SDL_AddTimer() callbacks fire here,
-     * once per pump (i.e. once per frame in a callback-model app) */
+     * once per pump (i.e. once per frame in a callback-model app). KolibriOS
+     * is single-threaded for the same reason and uses the same pump. */
     SDLOP_WebPumpTimers();
 #endif
 

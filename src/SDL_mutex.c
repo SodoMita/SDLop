@@ -232,8 +232,9 @@ typedef clockid_t SDLop_ClockID;
 
 static void abs_timeout_clock(Sint64 timeout_ns, struct timespec *ts, SDLop_ClockID clk)
 {
-#if defined(_WIN32) || defined(SDLOP_WEB)
-    /* wasi has only CLOCK_MONOTONIC/CLOCK_REALTIME and no process clocks */
+#if defined(_WIN32) || defined(SDLOP_WEB) || defined(SDLOP_KOS)
+    /* wasi has only CLOCK_MONOTONIC/CLOCK_REALTIME and no process clocks;
+     * KolibriOS has no process clocks either (and the wait never blocks) */
     (void)clk;
     SDLOP_DeadlineFromNS(ts, SDLOP_MonotonicNowNS() + timeout_ns);
 #else

@@ -36,6 +36,9 @@ static SDLop_VideoDevice *const video_drivers[] = {
 #if SDLop_VIDEO_FBDEV && defined(__linux__)
     &SDLop_fbdev_device,
 #endif
+#if SDLop_VIDEO_KOLIBRI
+    &SDLop_kolibri_device,
+#endif
     &SDLop_dummy_device,
     /* Explicit-only (SDL_VIDEODRIVER=offscreen): listed after dummy so the
      * automatic fallback still ends at dummy, as before. */
