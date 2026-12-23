@@ -40,9 +40,7 @@
 
 #ifndef _WIN32
 
-/* ------------------------------------------------------------------ */
-/* POSIX                                                               */
-/* ------------------------------------------------------------------ */
+#if !defined(SDLOP_WEB) && !defined(SDLOP_KOS)
 
 #include <errno.h>
 #include <pthread.h>
@@ -53,6 +51,8 @@
 #if !defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP) && !defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER)
 #include <stdatomic.h>
 #endif
+
+#endif /* !web && !KOS */
 
 /* CLOCK_MONOTONIC is POSIX.1-2008 and present on every target SDLop
  * supports now; fall back to CLOCK_REALTIME where a libc is too old
@@ -148,6 +148,98 @@ typedef struct SDLOP_COND_T
 #define SDLOP_COND_WAIT(c, m)           (((void)(c)), ((void)(m)), ETIMEDOUT)
 #define SDLOP_COND_WAIT_UNTIL(c, m, ts) (((void)(c)), ((void)(m)), ((void)(ts)), ETIMEDOUT)
 #define SDLOP_COND_TIMEDOUT             ETIMEDOUT
+
+#define SDLOP_YIELD() ((void)0)
+
+#elif defined(SDLOP_KOS)
+/* KolibriOS builds are single-threaded for the same reason the web build is:
+ * the kernel's SysFn51.1 threads have no SDLop-side synchronization story and
+ * the event/timer model runs everything on the main thread (the same
+ * SDLOP_WebPumpTimers pattern), so every primitive below is a no-op or a
+ * counter. Defining them here keeps pthread symbols out of the link, which a
+ * kolibri-libc based toolchain cannot provide. */
+
+typedef struct SDLOP_MUTEX_T
+{
+    int unused; /* only there so SDLOP_SM(&mutex) has an address */
+} SDLOP_MUTEX_T;
+
+#define SDLOP_MUTEX_INIT_ONCE(m)      ((void)(m))
+#define SDLOP_MUTEX_INIT_PLAIN(m)     ((void)(m))
+#define SDLOP_MUTEX_INIT_RECURSIVE(m) ((void)(m))
+#define SDLOP_MUTEX_DESTROY(m)        ((void)(m))
+#define SDLOP_MUTEX_LOCK(m)           ((void)(m))
+#define SDLOP_MUTEX_UNLOCK(m)         ((void)(m))
+/* there is no other thread to lose the race to */
+#define SDLOP_MUTEX_TRYLOCK(m)        (((void)(m)), true)
+
+typedef struct SDLOP_StaticMutex
+{
+    SDLOP_MUTEX_T id;
+} SDLOP_StaticMutex;
+#define SDLOP_STATIC_MUTEX(name) SDLOP_StaticMutex name = { { 0 } }
+#define SDLOP_SM(m)              (&(m)->id)
+
+typedef struct SDLOP_ONCE_T
+{
+    bool done;
+} SDLOP_ONCE_T;
+#define SDLOP_ONCE_INIT { false }
+static inline void SDLOP_OnceRun(SDLOP_ONCE_T *once, void (*fn)(void))
+{
+    if (!once->done) {
+        once->done = true;
+        fn();
+    }
+}
+#define SDLOP_ONCE(once, fn) SDLOP_OnceRun((once), (fn))
+
+typedef struct SDLOP_RWLOCK_T
+{
+    int unused;
+} SDLOP_RWLOCK_T;
+#define SDLOP_RWLOCK_INIT_ONCE(r)   ((void)(r))
+#define SDLOP_RWLOCK_DESTROY(r)     ((void)(r))
+#define SDLOP_RWLOCK_RDLOCK(r)      ((void)(r))
+#define SDLOP_RWLOCK_WRLOCK(r)      ((void)(r))
+#define SDLOP_RWLOCK_RDLOCK_TRY(r)  (((void)(r)), true)
+#define SDLOP_RWLOCK_WRLOCK_TRY(r)  (((void)(r)), true)
+#define SDLOP_RWLOCK_UNLOCK(r)      ((void)(r))
+
+typedef struct SDLOP_COND_T
+{
+    int unused;
+} SDLOP_COND_T;
+#define SDLOP_COND_CLOCK 0 /* waits never block; no clock id */
+#define SDLOP_COND_INIT(c)    ((void)(c))
+#define SDLOP_COND_DESTROY(c) ((void)(c))
+#define SDLOP_COND_SIGNAL(c)    ((void)(c))
+#define SDLOP_COND_BROADCAST(c) ((void)(c))
+/* 1, not ETIMEDOUT: kolibri-libc's errno set is minimal and nobody can
+ * signal a single-threaded wait anyway */
+#define SDLOP_COND_TIMEDOUT 1
+
+/* Small functions rather than comma expressions: the waits are used both as
+ * statements and as the value of `rc ==`, and a constant comma expression as
+ * a statement trips -Wunused-value. */
+static inline int SDLOP_CondWaitNoop(SDLOP_COND_T *c, SDLOP_MUTEX_T *m)
+{
+    (void)c;
+    (void)m;
+    return SDLOP_COND_TIMEDOUT;
+}
+
+static inline int SDLOP_CondWaitUntilNoop(SDLOP_COND_T *c, SDLOP_MUTEX_T *m,
+                                          const struct timespec *ts)
+{
+    (void)c;
+    (void)m;
+    (void)ts;
+    return SDLOP_COND_TIMEDOUT;
+}
+
+#define SDLOP_COND_WAIT(c, m)           SDLOP_CondWaitNoop((c), (m))
+#define SDLOP_COND_WAIT_UNTIL(c, m, ts) SDLOP_CondWaitUntilNoop((c), (m), (ts))
 
 #define SDLOP_YIELD() ((void)0)
 
@@ -319,6 +411,70 @@ static inline bool SDLOP_SemWait(SDLOP_SEM_T *sem)
 {
     if (sem->count == 0) {
         SDL_SetError("Cannot wait on a semaphore in a single-threaded web build");
+        return false;
+    }
+    --sem->count;
+    return true;
+}
+
+static inline bool SDLOP_SemWaitUntil(SDLOP_SEM_T *sem, const struct timespec *deadline)
+{
+    (void)deadline;
+    return SDLOP_SemWait(sem);
+}
+
+static inline Uint32 SDLOP_SemValue(SDLOP_SEM_T *sem)
+{
+    return sem->count;
+}
+
+#define SDLOP_SEM_INIT(s, v)  SDLOP_SemInit((s), (Uint32)(v))
+#define SDLOP_SEM_DESTROY(s)  SDLOP_SemDestroy(s)
+#define SDLOP_SEM_POST(s)     SDLOP_SemPost(s)
+#define SDLOP_SEM_TRYWAIT(s)  SDLOP_SemTryWait(s)
+#define SDLOP_SEM_WAIT(s)     SDLOP_SemWait(s)
+
+#elif defined(SDLOP_KOS)
+/* Same single-threaded counter semantics as the web build: posts always
+ * succeed, a wait that would have to block reports the timeout. */
+typedef struct SDLOP_SEM_T
+{
+    Uint32 count;
+} SDLOP_SEM_T;
+
+#define SDLOP_SEM_CLOCK 0 /* waits never block; no clock id */
+
+static inline bool SDLOP_SemInit(SDLOP_SEM_T *sem, Uint32 initial_value)
+{
+    sem->count = initial_value;
+    return true;
+}
+
+static inline void SDLOP_SemDestroy(SDLOP_SEM_T *sem)
+{
+    sem->count = 0;
+}
+
+static inline void SDLOP_SemPost(SDLOP_SEM_T *sem)
+{
+    if (sem->count != 0xFFFFFFFFu) {
+        ++sem->count;
+    }
+}
+
+static inline bool SDLOP_SemTryWait(SDLOP_SEM_T *sem)
+{
+    if (sem->count == 0) {
+        return false;
+    }
+    --sem->count;
+    return true;
+}
+
+static inline bool SDLOP_SemWait(SDLOP_SEM_T *sem)
+{
+    if (sem->count == 0) {
+        SDL_SetError("Cannot wait on a semaphore in a single-threaded KolibriOS build");
         return false;
     }
     --sem->count;
@@ -529,6 +685,8 @@ static inline Uint32 SDLOP_SemValue(sem_t *sem)
 
 /* --- sleep / yield ----------------------------------------------- */
 
+#if !defined(SDLOP_KOS)
+
 /* Relative sleep, restarted after a signal. */
 #define SDLOP_SLEEP_NS(ns) do {                                          \
         struct timespec _r, _rem;                                        \
@@ -561,6 +719,24 @@ static inline Uint32 SDLOP_SemValue(sem_t *sem)
         }                                                                \
     } while (0)
 #endif
+
+#else /* KolibriOS */
+
+/* SysFn5 sleeps in 1/100 s ticks; the implementation in sdlop_platform.c
+ * rounds to whole ticks and keeps the "at least ns" contract. */
+void SDLOP_SleepKOSNS(Sint64 ns);
+
+#define SDLOP_SLEEP_NS(ns) SDLOP_SleepKOSNS((Sint64)(ns))
+
+#define SDLOP_SLEEP_UNTIL_NS(abs_ns)                                     \
+    do {                                                                 \
+        const Sint64 _delta = (Sint64)(abs_ns) - SDLOP_MonotonicNowNS(); \
+        if (_delta > 0) {                                                \
+            SDLOP_SleepKOSNS(_delta);                                    \
+        }                                                                \
+    } while (0)
+
+#endif /* !KOS */
 
 /* --- thread id from a handle ------------------------------------- */
 

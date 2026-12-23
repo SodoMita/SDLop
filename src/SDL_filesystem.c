@@ -23,6 +23,10 @@
 
 #include <SDL3/SDL_filesystem.h>
 
+#if defined(SDLOP_KOS)
+#include "internal/sdlop_kolibri_syscalls.h"
+#endif
+
 #ifndef _WIN32
 #include <dirent.h>
 #include <fcntl.h>
@@ -127,7 +131,7 @@ char *SDLOP_cached_user_folders[SDL_FOLDER_COUNT];
 /* Base / pref path                                                    */
 /* ------------------------------------------------------------------ */
 
-#if !defined(_WIN32) && !defined(SDLOP_WEB)
+#if !defined(_WIN32) && !defined(SDLOP_WEB) && !defined(SDLOP_KOS)
 static char *fs_read_symlink(const char *path)
 {
     size_t len = 256;
@@ -219,6 +223,11 @@ char *SDLOP_ReadExePath(void)
     }
 #elif defined(SDLOP_WEB)
     SDL_SetError("Executable path unavailable in the web build");
+    return NULL;
+#elif defined(SDLOP_KOS)
+    /* KolibriOS exposes no executable-path query through int 0x40 (there is
+     * no /proc); SDL_GetBasePath() falls back to the process cwd there. */
+    SDL_SetError("Executable path unavailable in the KolibriOS build");
     return NULL;
 #else
     char *result = NULL;
@@ -366,6 +375,35 @@ const char *SDL_GetBasePath(void)
 {
     SDLOP_MUTEX_LOCK(SDLOP_SM(&SDLOP_fs_lock));
     if (!SDLOP_cached_base_path) {
+#if defined(SDLOP_KOS)
+        /* KolibriOS has no /proc and no executable-path query; the loader
+         * starts apps with the cwd set to the app's directory (SysFn30.2),
+         * so that is the base path the same way the SDL2 port uses it. */
+        char cwd[1024];
+        SDLOP_KOS_GetCWD(cwd, sizeof(cwd));
+        if (cwd[0]) {
+            if (cwd[0] != '/') {
+                char *abs = NULL;
+                if (SDL_asprintf(&abs, "/%s", cwd) > 0 && abs) {
+                    SDLOP_cached_base_path = abs;
+                }
+            } else {
+                SDLOP_cached_base_path = SDL_strdup(cwd);
+            }
+            /* keep the trailing '/', as stock SDL */
+            const size_t len = strlen(SDLOP_cached_base_path);
+            if (len > 0 && SDLOP_cached_base_path[len - 1] != '/') {
+                char *tmp = NULL;
+                if (SDL_asprintf(&tmp, "%s/", SDLOP_cached_base_path) > 0 && tmp) {
+                    SDL_free(SDLOP_cached_base_path);
+                    SDLOP_cached_base_path = tmp;
+                }
+            }
+        }
+        if (!SDLOP_cached_base_path) {
+            SDL_SetError("Couldn't determine the KolibriOS working directory");
+        }
+#else
         char *path = SDLOP_ReadExePath();
         if (path) {
             char *slash = strrchr(path, '/');
@@ -377,6 +415,7 @@ const char *SDL_GetBasePath(void)
                 SDL_SetError("Executable path is not absolute");
             }
         }
+#endif
     }
     const char *result = SDLOP_cached_base_path;
     SDLOP_MUTEX_UNLOCK(SDLOP_SM(&SDLOP_fs_lock));
@@ -393,7 +432,29 @@ char *SDL_GetPrefPath(const char *org, const char *app)
         org = "";
     }
 
-#ifdef _WIN32
+#if defined(SDLOP_KOS)
+    /* KolibriOS has no $HOME/$XDG_DATA_HOME; the SDL2 port puts prefs next
+     * to the app (the cwd). The trailing '/' stays, as stock SDL. */
+    const char *base = SDL_GetBasePath();
+    if (!base) {
+        return NULL;
+    }
+    const size_t len = strlen(base) + strlen(org) + strlen(app) + 4;
+    char *result = (char *)SDL_malloc(len);
+    if (!result) {
+        return NULL;
+    }
+    if (*org) {
+        (void)SDL_snprintf(result, len, "%s%s/%s/", base, org, app);
+    } else {
+        (void)SDL_snprintf(result, len, "%s%s/", base, app);
+    }
+    if (!SDL_CreateDirectory(result)) {
+        SDL_free(result);
+        return NULL;
+    }
+    return result;
+#elif defined(_WIN32)
     /* SDL3 on Windows: %APPDATA%\org\app\ (FOLDERID_RoamingAppData) */
     PWSTR roaming = NULL;
     char *envr;

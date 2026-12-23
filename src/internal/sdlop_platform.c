@@ -7,6 +7,9 @@
 */
 
 #include "internal/sdlop_internal.h"
+#if defined(SDLOP_KOS)
+#include "internal/sdlop_kolibri_syscalls.h"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Clock (both platforms)                                              */
@@ -35,13 +38,22 @@ static BOOL CALLBACK sdloP_clock_init(PINIT_ONCE once, PVOID param, PVOID *conte
 
 Sint64 SDLOP_MonotonicNowNS(void)
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     LARGE_INTEGER now;
     InitOnceExecuteOnce(&sdloP_clock_once, sdloP_clock_init, NULL, NULL);
     QueryPerformanceCounter(&now);
     const LONGLONG ticks = now.QuadPart - sdloP_clock_start.QuadPart;
     return (Sint64)(ticks / sdloP_clock_freq.QuadPart) * 1000000000ll +
            (Sint64)((ticks % sdloP_clock_freq.QuadPart) * 1000000000ll / sdloP_clock_freq.QuadPart);
+#elif defined(SDLOP_KOS)
+    /* SysFn26.9 returns 1/100 s ticks since boot. The kernel exposes no
+     * higher-resolution monotonic source through int 0x40, so this floors to
+     * 10 ms; when a toolchain with the nanosecond counters (SysFn26 is the
+     * old interface, heap-based high-res timers exist on newer kernels)
+     * becomes the build target, upgrade here. The tick origin is the process
+     * start, like clock_gettime()'s boot origin. */
+    const Uint32 ticks = SDLOP_KOS_Syscall1(26, 9);
+    return (Sint64)ticks * 10000000ll;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -329,3 +341,24 @@ void SDLOP_SleepUntilNS(Sint64 abs_ns)
 }
 
 #endif /* _WIN32 */
+
+#if defined(SDLOP_KOS)
+
+/* ------------------------------------------------------------------ */
+/* KolibriOS sleep: SysFn5 takes 1/100 s ticks                         */
+/* ------------------------------------------------------------------ */
+
+void SDLOP_SleepKOSNS(Sint64 ns)
+{
+    if (ns <= 0) {
+        return;
+    }
+    /* round up: SysFn5 sleeps at least the requested tick count */
+    Uint32 ticks = (Uint32)((ns + 9999999ll) / 10000000ll);
+    if (ticks == 0) {
+        ticks = 1;
+    }
+    SDLOP_KOS_Syscall(5, (int)ticks, 0, 0, 0, 0);
+}
+
+#endif /* SDLOP_KOS */

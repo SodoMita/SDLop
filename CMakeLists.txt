@@ -116,6 +116,7 @@ option(SDLop_BUILD_EXAMPLES "Build SDLop examples" ON)
 option(SDLop_BUILD_TESTS "Build SDLop tests" ON)
 option(SDLop_BUILD_BENCHMARKS "Build SDLop benchmarks (incl. SDL3 comparison)" ON)
 option(SDLop_BUILD_TOOLS "Build developer tools (wl_injector, behaviour probes)" ${SDLop_BUILD_TESTS})
+option(SDLOP_KOS_BUILD "Build the KolibriOS (int 0x40) backend; needs a kos32-gcc toolchain" OFF)
 
 # Linux input worker backend. epoll (default) multiplexes all device fds on
 # one thread; threads uses one poll/blocking-read thread per device instead.
@@ -928,6 +929,114 @@ if(ANDROID)
   endif()
 
   # This branch returns too - see the web branch above.
+  sdlop_enable_lto(sdlop)
+  set(SDLOP_TEST_LIB sdlop)
+  return()
+endif()
+
+# ---------------------------------------------------------------------------
+# KolibriOS build (i686, kos32-gcc + kolibri-libc): int 0x40 video + events.
+#
+# KolibriOS is a single-threaded target (the web model): no pthreads - the
+# platform primitives are no-ops, the event pump polls SysFn10/11/23 and
+# timers run on the main thread. Enable with the KolibriOS gcc toolchain in
+# PATH, e.g.:
+#   cmake -B build-kos -DCMAKE_SYSTEM_NAME=Generic -DSDLOP_KOS_BUILD=ON
+#         -DCMAKE_C_COMPILER=kos32-gcc -DSDLop_BUILD_TESTS=OFF
+# ---------------------------------------------------------------------------
+if(SDLOP_KOS_BUILD)
+  set(SDLop_KOS_SOURCES
+    src/SDLop_core.c
+    src/SDL_stdlib.c
+    src/SDL_malloc.c
+    src/SDL_qsort.c
+    src/SDL_random.c
+    src/SDL_crc.c
+    src/SDL_getenv.c
+    src/SDL_string.c
+    src/SDL_iconv.c
+    src/SDL_error.c
+    src/SDL_log.c
+    src/SDL_timer.c
+    src/SDL_events.c
+    src/SDL_events_queue.c
+    src/SDL_properties.c
+    src/SDL_hints.c
+    src/SDL_events_desc.c
+    src/SDL_events_categories.c
+    src/SDL_clipboard.c
+    src/SDL_dropevents.c
+    src/SDL_thread.c
+    src/SDL_tls.c
+    src/SDL_atomic.c
+    src/SDL_mutex.c
+    src/SDL_misc.c
+    src/SDL_guid.c
+    src/SDL_power.c
+    src/SDL_assert.c
+    src/SDL_messagebox.c
+    src/SDL_dbus.c
+    src/SDL_dbus_marshal.c
+    src/SDL_desktop.c
+    src/SDL_dialog.c
+    src/SDL_ime_dbus.c
+    src/SDL_joystick.c
+    src/SDL_joystick_objects.c
+    src/SDL_gamepad.c
+    src/SDL_gamepad_mapping.c
+    src/SDL_joystick_dummy_backend.c
+    src/SDL_haptic.c
+    src/SDL_haptic_dummy.c
+    src/sensor/SDL_sensor.c
+    src/SDL_filesystem.c
+    src/SDL_filesystem_ops.c
+    src/SDL_userfolders.c
+    src/SDL_main.c
+    src/internal/sdlop_platform.c
+    src/SDL_rect.c
+    src/SDL_pixels.c
+    src/SDL_pixels_colorspace.c
+    src/SDL_palette.c
+    src/SDL_blit.c
+    src/SDL_blit_float.c
+    src/SDL_rotate.c
+    src/SDL_keyboard.c
+    src/SDL_keyboard_layout.c
+    src/SDL_keynames.c
+    src/SDL_mouse.c
+    src/SDL_cursor.c
+    src/SDL_pen.c
+    src/SDL_devices.c
+    src/SDL_video.c
+    src/SDL_window.c
+    src/SDL_display.c
+    src/SDL_surface.c
+    src/SDL_window_surface.c
+    src/SDL_surface_convert.c
+    src/SDL_stretch.c
+    src/SDL_fillrect.c
+    src/SDL_surface_pixels.c
+    src/video/dummy/sdlop_dummy.c
+    src/video/offscreen/sdlop_offscreen.c
+    src/video/offscreen/sdlop_offscreen_gl.c
+    src/video/kolibri/sdlop_kolibri.c
+    src/video/kolibri/sdlop_kolibri_events.c)
+
+  add_library(sdlop STATIC ${SDLop_KOS_SOURCES})
+  add_library(SDLop::SDLop ALIAS sdlop)
+  target_include_directories(sdlop PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_include_directories(sdlop PRIVATE src)
+  target_compile_definitions(sdlop PUBLIC
+    SDLOP_KOS=1 SDLop_VIDEO_KOLIBRI=1 SDLop_VIDEO_DUMMY=1)
+  set(SDLop_KOS_SUBSYSTEM_DEFS)
+  foreach(_sub JOYSTICK HAPTIC SENSOR VIDEO DIALOG)
+    if(NOT SDL_${_sub})
+      list(APPEND SDLop_KOS_SUBSYSTEM_DEFS SDL_${_sub}_DISABLED=1)
+    endif()
+  endforeach()
+  target_compile_definitions(sdlop PRIVATE ${SDLop_KOS_SUBSYSTEM_DEFS})
+  # kolibri-libc supplies libc/libm; no pthread, no dl, nothing else to link.
   sdlop_enable_lto(sdlop)
   set(SDLOP_TEST_LIB sdlop)
   return()
