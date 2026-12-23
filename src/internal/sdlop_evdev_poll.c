@@ -469,9 +469,17 @@ static void request_snapshot(SDLOP_RawDevice *dev)
 static void pump_recovery(void)
 {
     bool any = false;
+#ifndef SDLOP_THREADS_BACKEND
     uint64_t tail = atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.tail, memory_order_relaxed);
+#endif
     for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
         SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+#ifdef SDLOP_THREADS_BACKEND
+        uint64_t tail = atomic_load_explicit(&dev->sdl_ring.tail, memory_order_relaxed);
+        uint64_t observed_dropped = dev->observed_dropped;
+#else
+        uint64_t observed_dropped = sdlop_evdev_raw.observed_dropped;
+#endif
         if ((sdlop_evdev_raw.fallback_pending || atomic_load_explicit(&dev->disconnected, memory_order_acquire)) &&
             !dev->removal_done) {
             dev->hi_res_x = dev->hi_res_y = 0;
@@ -491,7 +499,7 @@ static void pump_recovery(void)
         }
         if (dev->requested && atomic_load_explicit(&dev->snapshot_ready, memory_order_acquire)) {
             if (dev->request_generation != dev->sync_generation ||
-                dev->snapshot_dropped < sdlop_evdev_raw.observed_dropped || !dev->snapshot_ok) {
+                dev->snapshot_dropped < observed_dropped || !dev->snapshot_ok) {
                 /* Never turn a failed query into an all-keys-up snapshot.
                  * Retry failures at most every 100ms while pumping. */
                 bool failed = !dev->snapshot_ok;
@@ -578,6 +586,85 @@ void SDLOP_RawInputPump(void)
             sdlop_evdev_raw.fallback_pending |= sdlop_evdev_raw.winsys && !(keyboard && pointer);
         }
     }
+#ifdef SDLOP_THREADS_BACKEND
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; i++) {
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+        uint64_t dropped = atomic_load_explicit(&dev->sdl_dropped, memory_order_acquire);
+        if (dropped != dev->observed_dropped) {
+            dev->observed_dropped = dropped;
+            begin_sync(dev, false);
+        }
+    }
+    if (sdlop_evdev_raw.have_sync) {
+        pump_recovery();
+    }
+    if (atomic_load_explicit(&sdlop_evdev_raw.sdl_dirty_mask, memory_order_acquire)) {
+        unsigned int mask = atomic_exchange_explicit(&sdlop_evdev_raw.sdl_dirty_mask, 0, memory_order_acquire);
+        unsigned int remaining = 0;
+        SDLop_RawEvent batch[SDLOP_MAX_EVENTS_PER_READ];
+        int n = 0;
+        while (mask) {
+            int i = __builtin_ctz(mask);
+            mask &= mask - 1;
+            if (i >= sdlop_evdev_raw.num_devices) {
+                continue;
+            }
+            if (n >= SDLOP_SDL_RING_SIZE) {
+                remaining |= (1u << i) | mask;
+                break;
+            }
+            SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+            for (;;) {
+                uint32_t popped;
+                if (SDLOP_PREDICT_FALSE(sdlop_evdev_raw.have_sync)) {
+                    uint64_t head = atomic_load_explicit(&dev->sdl_ring.head, memory_order_acquire);
+                    pump_recovery();
+                    if (atomic_load_explicit(&dev->sdl_ring.tail, memory_order_relaxed) == head) {
+                        break;
+                    }
+                    popped = SDLOP_RingPop(&dev->sdl_ring, &batch[0]) ? 1u : 0u;
+                } else {
+                    uint32_t want = (uint32_t)(SDLOP_SDL_RING_SIZE - n);
+                    if (want > SDLOP_MAX_EVENTS_PER_READ) {
+                        want = SDLOP_MAX_EVENTS_PER_READ;
+                    }
+                    popped = SDLOP_RingPopBatch(&dev->sdl_ring, batch, want);
+                }
+                if (!popped) {
+                    break;
+                }
+                for (uint32_t k = 0; k < popped; ++k) {
+                    const SDLop_RawEvent *ev = &batch[k];
+                    if (sdlop_evdev_raw.fallback_pending || dev->removal_done) {
+                        /* Native callbacks/poll ring stay global; no SDL source mixing. */
+                    } else if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
+                        begin_sync(dev, true);
+                    } else if (ev->type == SDLOP_EV_SENSOR) {
+                        sdlop_pump_sensor(ev);
+                    } else if (dev->syncing) {
+                        if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+                            dev->wait_report = false;
+                        }
+                    } else if (ev->type == EV_KEY) {
+                        pump_key(ev, false);
+                    } else {
+                        pump_event(ev, false);
+                    }
+                }
+                n += (int)popped;
+                if (n >= SDLOP_SDL_RING_SIZE) {
+                    if (!SDLOP_RingEmpty(&dev->sdl_ring)) {
+                        remaining |= (1u << i);
+                    }
+                    break;
+                }
+            }
+        }
+        if (remaining) {
+            atomic_fetch_or_explicit(&sdlop_evdev_raw.sdl_dirty_mask, remaining, memory_order_release);
+        }
+    }
+#else
     uint64_t dropped = atomic_load_explicit(&sdlop_evdev_raw.sdl_dropped, memory_order_acquire);
     if (dropped != sdlop_evdev_raw.observed_dropped) {
         sdlop_evdev_raw.observed_dropped = dropped;
@@ -626,6 +713,7 @@ void SDLOP_RawInputPump(void)
             break;
         }
     }
+#endif
     SDLOP_KeyboardProcessRepeats();
 }
 

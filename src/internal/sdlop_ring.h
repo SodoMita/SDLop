@@ -69,6 +69,42 @@ static inline bool SDLOP_RingPush(SDLOP_Ring *ring, const void *elem)
     return true;
 }
 
+/* Producer-only bulk push: one release store for the entire batch.
+ * Pushes as many elements as fit; counts any overflow in dropped. */
+static inline uint32_t SDLOP_RingPushBatch(SDLOP_Ring *ring, const void *elems, uint32_t count)
+{
+    if (!count) {
+        return 0;
+    }
+    uint64_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    uint64_t capacity = (uint64_t)ring->mask + 1;
+    uint64_t free_space = capacity - (head - ring->cached_tail);
+    if (free_space < count) {
+        ring->cached_tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+        free_space = capacity - (head - ring->cached_tail);
+    }
+    uint32_t push = count <= free_space ? count : (uint32_t)free_space;
+    if (push < count) {
+        atomic_fetch_add_explicit(&ring->dropped, (uint64_t)(count - push), memory_order_relaxed);
+    }
+    if (!push) {
+        return 0;
+    }
+    uint32_t index = (uint32_t)head & ring->mask;
+    uint32_t first = ring->mask + 1 - index;
+    if (first > push) {
+        first = push;
+    }
+    size_t first_bytes = (size_t)first * ring->elem_size;
+    memcpy(ring->data + (size_t)index * ring->elem_size, elems, first_bytes);
+    if (first < push) {
+        memcpy(ring->data, (const unsigned char *)elems + first_bytes,
+               (size_t)(push - first) * ring->elem_size);
+    }
+    atomic_store_explicit(&ring->head, head + push, memory_order_release);
+    return push;
+}
+
 static inline bool SDLOP_RingPop(SDLOP_Ring *ring, void *elem)
 {
     uint64_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);

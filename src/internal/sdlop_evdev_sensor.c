@@ -39,10 +39,6 @@ static void sdlop_sensor_dispatch(const SDLOP_RawDevice *dev)
     }
 }
 
-#ifdef SDLOP_THREADS_BACKEND
-static bool spawn_device_thread(int index);
-#endif
-
  void sdlop_sensor_record(SDLOP_RawDevice *dev, const struct input_event *ie)
 {
     if (ie->type == EV_ABS) {
@@ -78,17 +74,20 @@ static bool spawn_device_thread(int index);
         ev2.code = 0;
         ev2.value = 0;
         ev2.timestamp_ns = dev->sensor_timestamp_ns;
-        SDLOP_PUBLISH_LOCK();
+#ifdef SDLOP_THREADS_BACKEND
+        /* Per-device lock-free SPSC rings: sole writer is this device thread. */
+        SDLOP_RingPush(&dev->sdl_ring, &ev2);
+        SDLOP_RingPush(&dev->poll_ring, &ev2);
+        atomic_store_explicit(&dev->event_count,
+                              atomic_load_explicit(&dev->event_count, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
+#else
         SDLOP_RingPush(&sdlop_evdev_raw.sdl_ring, &ev2);
         SDLOP_RingPush(&sdlop_evdev_raw.poll_ring, &ev2);
-#ifdef SDLOP_THREADS_BACKEND
-        atomic_fetch_add_explicit(&sdlop_evdev_raw.event_count, 1, memory_order_relaxed);
-#else
         atomic_store_explicit(&sdlop_evdev_raw.event_count,
                               atomic_load_explicit(&sdlop_evdev_raw.event_count, memory_order_relaxed) + 1,
                               memory_order_relaxed);
 #endif
-        SDLOP_PUBLISH_UNLOCK();
     }
 }
 
@@ -218,7 +217,7 @@ void SDLOP_RawInputAddSensors(void)
     int before = sdlop_evdev_raw.num_devices;
     sdlop_evdev_open_input_devices(true);
     for (int i = before; i < sdlop_evdev_raw.num_devices; ++i) {
-        if (!spawn_device_thread(i)) {
+        if (!sdlop_evdev_spawn_device_thread(i)) {
             SDL_SetError("Could not start device input thread");
             return;
         }
