@@ -1,0 +1,88 @@
+#!/bin/sh
+# SDLop - HarmonyOS / OpenHarmony compile gate (host syntax check).
+#
+# There is no OHOS cross-compiler in this sandbox or in the free CI runners, and
+# the NDK is a ~2 GB download (docs/harmonyos-research.md section 2), so what can
+# be checked here is that every OHOS source file *parses and type-checks* against
+# the platform's own public headers. tools/fetch_ohos_headers.sh locates them:
+# an installed SDK/NDK sysroot if there is one, otherwise a download of the public
+# header repository into external/ohos-headers (gitignored - it is a build
+# cache, not something this tree carries).
+#
+# What this catches: wrong enumerator spelling (the OH KeyCode enum and the UDMF
+# record getters are full of these), wrong function signatures, missing
+# declarations, the bool-vs-pointer return mistakes that a void *GL_CreateContext
+# invites. What it cannot catch: link errors (the real NDK sysroot decides),
+# ABI behaviour, and anything that only shows up on a device.
+#
+# A real cross-build is `cmake -B build-ohos -DCMAKE_TOOLCHAIN_FILE=...` with the
+# SDK's toolchain file; that is the CI job described in docs/harmonyos-status.md.
+#
+# Usage: tests/run_ohos_compile_check.sh [CC]
+set -eu
+
+CC="${1:-${CC:-cc}}"
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+INC=$(sh "$ROOT/tools/fetch_ohos_headers.sh" --quiet) || {
+    echo "ohos compile gate: no OpenHarmony headers available (see the message above)" >&2
+    exit 1
+}
+echo "headers: $INC"
+
+SRC="
+src/video/ohos/sdlop_ohos.c
+src/video/ohos/sdlop_ohos_window.c
+src/video/ohos/sdlop_ohos_vulkan.c
+src/video/ohos/sdlop_ohos_opengl.c
+src/video/ohos/sdlop_ohos_clipboard.c
+src/core/ohos/sdlop_ohos_napi.c
+src/internal/sdlop_rawinput_stub_ohos.c
+"
+
+# The core files whose behaviour changes under the OHOS platform defines: they
+# must still compile with evdev switched off (SDLOP_HAVE_EVDEV=0) and with the
+# raw-input entry points coming from the stub instead of sdlop_evdev.c. The
+# defines below are what the if(OHOS) branch of CMakeLists.txt passes.
+CORE="
+src/SDLop_core.c
+src/SDL_video.c
+src/SDL_keyboard.c
+src/SDL_thread.c
+src/SDL_atomic.c
+src/SDL_mutex.c
+src/SDL_surface.c
+src/SDL_main.c
+src/SDL_power.c
+src/SDL_joystick_dummy_backend.c
+src/SDL_gl.c
+src/SDL_vulkan.c
+src/sensor/SDL_sensor.c
+src/video/sdlop_egl_dyn.c
+src/video/sdlop_gl_offload.c
+"
+
+fail=0
+for f in $SRC $CORE; do
+    # -DEGL_NO_X11: the Khronos eglplatform.h otherwise wants X11
+    # headers, which this platform does not have either.
+    # -I"$INC": the OHOS headers, or nothing compiles.
+    # -DSDLOP_OHOS_HAVE_LOCK_CURSOR: exercise the API-22 relative-mouse branch
+    # too, so it cannot rot into an uncompiled block of code. No SDLOP_HAVE_*
+    # defines are passed: like the Android branch, the OHOS branch of CMake leaves
+    # sdlop_portable.h's fallback block in charge, so this checks that path.
+    if out=$("$CC" -fsyntax-only -std=gnu17 -Wall -Wextra -Wno-unused-parameter \
+                 -D_GNU_SOURCE -D__OHOS__ -DSDLOP_OHOS_HAVE_LOCK_CURSOR -DEGL_NO_X11 \
+                 -DSDLop_VIDEO_OHOS=1 \
+                 -I"$ROOT/include" -I"$ROOT/src" -I"$INC" "$ROOT/$f" 2>&1); then
+        printf 'ok       %s\n' "$f"
+    else
+        printf 'FAILED   %s\n' "$f"
+        printf '%s\n' "$out" | sed 's/^/         /'
+        fail=1
+    fi
+done
+
+if [ "$fail" -eq 0 ]; then
+    echo "ohos compile gate: all sources type-check against the OHOS platform headers"
+fi
+exit "$fail"

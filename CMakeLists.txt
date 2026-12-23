@@ -934,6 +934,185 @@ if(ANDROID)
 endif()
 
 # ---------------------------------------------------------------------------
+# HarmonyOS / OpenHarmony build: single-window video driver fed by ArkUI
+# XComponent callbacks. Cross-compile with the SDK's own CMake and toolchain
+# file (the NDK's, not the host's - see docs/harmonyos-research.md section 2):
+#   $OHOS_SDK/native/build/cmake/
+#   cmake -B build-ohos -DCMAKE_TOOLCHAIN_FILE=$OHOS_SDK/native/build/cmake/ohos.toolchain.cmake \
+#         -DOHOS_ARCH=arm64-v8a -DOHOS_STL=c++_shared -DSDLop_BUILD_TESTS=OFF
+#
+# No X11, no Wayland, no xkbcommon, no dbus and - unlike every other branch in
+# this file - no evdev. An OHOS application has no /dev/input to read: the
+# multimodal-input service owns the device nodes, and the ArkUI callbacks are
+# the only input a sandboxed app can receive. That is a platform fact, not a
+# configuration choice, which is why sdlop_evdev*.c and SDL_joystick_evdev.c are
+# absent from the source list below and sdlop_rawinput_stub_ohos.c supplies the
+# raw-input entry points instead (docs/harmonyos-status.md has the consequences
+# for what SDLop guarantees on this platform).
+# ---------------------------------------------------------------------------
+if(OHOS OR CMAKE_SYSTEM_NAME STREQUAL "OHOS" OR CMAKE_SYSTEM_NAME STREQUAL "OpenHarmony")
+  # SDLop_INPUT_BACKEND selects between two evdev worker designs, and neither
+  # exists here. Saying so beats letting the option silently do nothing.
+  if(NOT SDLop_INPUT_BACKEND STREQUAL "epoll")
+    message(FATAL_ERROR
+      "SDLop_INPUT_BACKEND=${SDLop_INPUT_BACKEND} is meaningless for HarmonyOS: this build has no "
+      "evdev worker at all (input comes from ArkUI XComponent callbacks). Use -DSDLop_INPUT_BACKEND=epoll.")
+  endif()
+
+  set(SDLop_OHOS_SOURCES
+    src/SDLop_core.c
+    src/SDL_stdlib.c
+    src/SDL_malloc.c
+    src/SDL_qsort.c
+    src/SDL_random.c
+    src/SDL_crc.c
+    src/SDL_getenv.c
+    src/SDL_string.c
+    src/SDL_iconv.c
+    src/SDL_error.c
+    src/SDL_log.c
+    src/SDL_timer.c
+    src/SDL_events.c
+    src/SDL_events_queue.c
+    src/SDL_properties.c
+    src/SDL_hints.c
+    src/SDL_events_desc.c
+    src/SDL_events_categories.c
+    src/SDL_clipboard.c
+    src/SDL_dropevents.c
+    src/SDL_thread.c
+    src/SDL_tls.c
+    src/SDL_atomic.c
+    src/SDL_mutex.c
+    src/SDL_misc.c
+    src/SDL_guid.c
+    src/SDL_power.c
+    src/SDL_assert.c
+    src/SDL_messagebox.c
+    src/SDL_joystick.c
+    src/SDL_joystick_objects.c
+    # The dummy joystick backend, not evdev: HarmonyOS gamepads reach an app
+    # through GameControllerKit (libohgame_controller), which is a later
+    # milestone. SDLOP_JoystickPump() must exist for the link either way - the
+    # Android branch above documents what happens when it does not.
+    src/SDL_joystick_dummy_backend.c
+    src/SDL_gamepad.c
+    src/SDL_haptic.c
+    src/SDL_haptic_dummy.c
+    src/sensor/SDL_sensor.c
+    src/sensor/SDL_sensor_windows.c
+    src/sensor/SDL_sensor_web.c
+    src/SDL_filesystem.c
+    src/SDL_filesystem_ops.c
+    src/SDL_userfolders.c
+    src/SDL_main.c
+    src/SDL_rect.c
+    src/SDL_pixels.c
+    src/SDL_pixels_colorspace.c
+    src/SDL_palette.c
+    src/SDL_blit.c
+    src/SDL_blit_float.c
+    src/SDL_rotate.c
+    src/SDL_keyboard.c
+    src/SDL_keyboard_layout.c
+    src/SDL_keynames.c
+    src/SDL_mouse.c
+    src/SDL_cursor.c
+    src/SDL_pen.c
+    src/SDL_devices.c
+    src/SDL_video.c
+    src/SDL_window.c
+    src/SDL_display.c
+    src/SDL_desktop.c
+    src/SDL_dialog.c
+    src/SDL_ime_dbus.c
+    src/internal/sdlop_platform.c
+    # Raw input: stubbed, not compiled (see the branch comment).
+    src/internal/sdlop_rawinput_stub_ohos.c
+    src/SDL_surface.c
+    src/SDL_window_surface.c
+    src/SDL_surface_convert.c
+    src/SDL_stretch.c
+    src/SDL_fillrect.c
+    src/SDL_surface_pixels.c
+    src/SDL_gl.c
+    src/SDL_vulkan.c
+    src/video/dummy/sdlop_dummy.c
+    src/video/offscreen/sdlop_offscreen.c
+    src/video/offscreen/sdlop_offscreen_gl.c
+    src/video/sdlop_vk_offload.c
+    src/video/sdlop_vk_offload_readback.c
+    src/video/sdlop_vk_offload_wrap.c
+    src/video/sdlop_gl_offload.c
+    src/video/sdlop_gl_offload_probe.c
+    src/video/sdlop_gl_offload_readback.c
+    src/video/sdlop_gpu_select.c
+    src/video/sdlop_egl_dyn.c
+    src/video/ohos/sdlop_ohos.c
+    src/video/ohos/sdlop_ohos_window.c
+    src/video/ohos/sdlop_ohos_vulkan.c
+    src/video/ohos/sdlop_ohos_opengl.c
+    src/video/ohos/sdlop_ohos_clipboard.c
+    src/core/ohos/sdlop_ohos_napi.c
+  )
+
+  add_library(sdlop STATIC ${SDLop_OHOS_SOURCES})
+  add_library(SDLop::SDLop ALIAS sdlop)
+  target_include_directories(sdlop PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_include_directories(sdlop PRIVATE src)
+  target_compile_definitions(sdlop PUBLIC SDLop_VIDEO_OHOS=1)
+  # The SDK's musl sysroot exports neither <iconv.h> nor a shared-memory
+  # namespace this build needs; SDLOP_HAVE_EVDEV is 0 (sdlop_portable.h), so no
+  # evdev symbol is referenced. Probing these here rather than relying on the
+  # fallback block keeps the definition in one place, as the Android branch does.
+  target_compile_definitions(sdlop PRIVATE
+    SDLOP_HAVE_MEMFD_CREATE=0 SDLOP_HAVE_SHM_OPEN=0 SDLOP_HAVE_ICONV=0)
+  # NDK libraries, by the names the SDK's link directories use. Each one is
+  # load-bearing: ace_napi (Node-API), ace_ndk (ArkUI XComponent + UIInputEvent),
+  # native_window (OHNativeWindow refcounting), native_display_manager (display
+  # metrics), window_manager (system bars, keep-screen-on, cursor lock),
+  # pasteboard + udmf (clipboard). hilog is not linked because nothing calls
+  # OH_LOG_Print: SDL_Log() writes to stderr, and `hdc shell hilog` / the device
+  # console already capture that for an app.
+  #
+  # Verified by CI at link time (tests/run_abi_check.sh plus `nm -u` on the
+  # result); if the SDK renames one, that is the build that says so.
+  target_link_libraries(sdlop PUBLIC
+    libace_napi.z.so
+    libace_ndk.z.so
+    libnative_window.so
+    libnative_display_manager.so
+    libnative_window_manager.so
+    libpasteboard.so
+    libudmf.so
+    m
+    pthread)
+
+  # Relative mouse mode needs OH_WindowManager_LockCursor, which is @since 22;
+  # off unless the SDK being used actually has it (the CMake probe below is what
+  # decides, so an API-16 build cannot accidentally gain a link dependency).
+  include(CheckCSourceCompiles)
+  check_c_source_compiles("
+    #include <window_manager/oh_window.h>
+    int main(void) { return (int)OH_WindowManager_LockCursor(0, 0); }
+  " SDLOP_OHOS_HAVE_LOCK_CURSOR)
+  if(SDLOP_OHOS_HAVE_LOCK_CURSOR)
+    target_compile_definitions(sdlop PRIVATE SDLOP_OHOS_HAVE_LOCK_CURSOR=1)
+  endif()
+
+  # No example here yet. examples/android_vulkan_window/ is the model, but an
+  # OHOS example needs an hvigor project (module.json5, EntryAbility.ets,
+  # build-profile.json5) next to the C++, which is the packaging step described
+  # in docs/harmonyos-research.md section 11 and not built yet.
+
+  # This branch returns too - see the web branch above.
+  sdlop_enable_lto(sdlop)
+  set(SDLOP_TEST_LIB sdlop)
+  return()
+endif()
+
+# ---------------------------------------------------------------------------
 # Dependencies
 #
 # SDLop dlopen-s every optional library at run time (wayland-client,

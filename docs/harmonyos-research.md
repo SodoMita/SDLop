@@ -1,6 +1,15 @@
 # HarmonyOS / OpenHarmony support: what it would take
 
-**Status:** research only — no code written. 2026-12-23.
+> **Status update:** implementation has started. The first pass (video driver,
+> NAPI/ArkUI input, Vulkan/EGL, clipboard, platform defines, `if(OHOS)` CMake
+> branch, evdev removal) is in `src/video/ohos/`, `src/core/ohos/` and
+> `src/internal/sdlop_rawinput_stub_ohos.c`; what it covers and what it does not -
+> including the fact that none of it has run on a device - is
+> [harmonyos-status.md](harmonyos-status.md). This document remains the research
+> record: toolchain, upstream comparison, packaging and the effort estimates.
+
+
+**Status:** research record; first implementation pass landed 2026-12-23 (see the note above).
 **Scope:** everything needed to add an `ohos` (HarmonyOS NEXT / OpenHarmony) platform
 backend to SDLop, mapped against what this tree already does and against the
 reference implementation that landed upstream.

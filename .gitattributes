@@ -24,3 +24,4 @@
 *.dll binary
 *.lib binary
 *.wasm binary
+

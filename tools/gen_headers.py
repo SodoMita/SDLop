@@ -63,6 +63,31 @@ APP_PROVIDED = {"SDL_main", "SDL_AppInit", "SDL_AppIterate", "SDL_AppEvent", "SD
 # them here makes regeneration idempotent instead of silently dropping a
 # hand-patched header (the original patch was lost this way once already).
 HEADER_PATCHES = {
+    "SDL_platform_defines.h": [
+        # HarmonyOS support: upstream's own define (SDL 3.6.0), added after the
+        # Android block so the ordering of the #undefs stays as upstream wrote it.
+        # Without this entry a regeneration silently drops the platform define,
+        # which is the failure mode this dict exists to prevent.
+        ("#define SDL_PLATFORM_ANDROID 1\n#undef SDL_PLATFORM_LINUX\n#endif\n",
+         "#define SDL_PLATFORM_ANDROID 1\n#undef SDL_PLATFORM_LINUX\n#endif\n\n"
+         "#if defined(__OHOS__)\n\n"
+         "/**\n"
+         " * A preprocessor macro that is only defined if compiling for HarmonyOS or\n"
+         " * OpenHarmony.\n"
+         " *\n"
+         " * SDLop: HarmonyOS is not treated as Linux here even though the toolchain\n"
+         " * triples are `*-linux-ohos` and the compiler defines `__linux__`: an OHOS\n"
+         " * application has no /dev/input, no glibc, and on Huawei devices not a Linux\n"
+         " * kernel. `#undef SDL_PLATFORM_LINUX` is what upstream SDL3 does for the same\n"
+         " * reason (SDL 3.6.0), and SDL_platform_defines.h is the only place the\n"
+         " * distinction can be drawn.\n"
+         " *\n"
+         " * \\since This macro is available since SDL 3.6.0 (and SDLop 0.2).\n"
+         " */\n"
+         "#define SDL_PLATFORM_OPENHARMONY 1\n"
+         "#undef SDL_PLATFORM_LINUX\n"
+         "#endif\n"),
+    ],
     "SDL_system.h": [
         ("/* Platform specific functions for Linux*/\n#ifdef SDL_PLATFORM_LINUX\n",
          "/* Platform specific functions for Linux*/\n"

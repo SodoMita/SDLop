@@ -301,6 +301,7 @@ const void *SDLCALL SDLOP_ClipboardTextCallback(void *userdata, const char *mime
 
 /* Provided by backends */
 extern SDLop_VideoDevice SDLop_android_device;
+extern SDLop_VideoDevice SDLop_ohos_device;
 extern SDLop_VideoDevice SDLop_windows_device;
 extern SDLop_VideoDevice SDLop_web_device;
 extern SDLop_VideoDevice SDLop_wayland_device;
@@ -834,7 +835,7 @@ bool SDLOP_SensorEventsEnabled(void);
  * evdev worker/sensor source is unavailable). Declared in SDL3/SDLop.h. */
 SDL_DECLSPEC bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata);
 SDL_DECLSPEC void SDLop_UnsetSensorCallback(SDLop_SensorCallback cb);
-#if defined(__linux__)
+#if SDLOP_HAVE_EVDEV
 /* Android is Linux-kernel and the same /dev/input evdev nodes exist there;
  * whether a given process can open them is a DAC/SELinux permission question
  * (root, the 'input' group, or a permissive SELinux policy - all routinely
