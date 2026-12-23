@@ -106,13 +106,19 @@ typedef struct SDLOP_OhosEvent
  * under window_mutex so the render thread can hold a stable reference. */
 typedef struct SDLOP_OhosState
 {
-    /* One-time runtime init (ring / eventfd / mutex). Idempotent, and callable
-     * from either thread; `init_claimed` is the guard. */
+    /* One-time runtime init (ring / eventfd / density). Idempotent, and
+     * callable from either thread; `init_claimed` is the guard. window_mutex
+     * is NOT part of it: it carries a static initializer (sdlop_ohos.c) so a
+     * surface callback can lock it before this runs. */
     _Atomic bool init_claimed;
     _Atomic bool runtime_ready;
     _Atomic bool shutting_down;
     _Atomic bool main_started; /* the app thread has been spawned, once */
 
+    /* Statically initialized (PTHREAD_MUTEX_INITIALIZER), never by
+     * InitRuntime: OnSurfaceCreated can take this lock before the runtime -
+     * or the app thread - exists, and pthread_mutex_init on a mutex another
+     * thread may already hold is undefined. */
     pthread_mutex_t window_mutex;
     OHNativeWindow *native_window; /* NULL until a surface exists */
     uint64_t surface_id;
@@ -120,6 +126,9 @@ typedef struct SDLOP_OhosState
 
     OH_NativeXComponent *xcomponent; /* owned by ArkUI; dead after surface destroy */
     _Atomic int32_t window_id;       /* for OH_WindowManager_* calls; 0 = unknown */
+    _Atomic bool system_bars_hidden; /* SDL_WINDOW_FULLSCREEN as requested by the
+                                        app; written on the app thread, read on
+                                        the ArkUI thread by SDLOP_OHOS_SetWindowId */
 
     SDL_Window *window;   /* the single SDL_Window */
     SDL_DisplayID display_id;
@@ -145,9 +154,15 @@ void SDLOP_OHOS_DestroyWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void SDLOP_OHOS_ShowWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void SDLOP_OHOS_HideWindow(SDLop_VideoDevice *device, SDL_Window *window);
 void SDLOP_OHOS_RefreshWindowSurface(SDL_Window *window);
-/* Refcounted copy of the current surface for the render thread; caller
- * releases with OH_NativeWindow_NativeObjectUnreference(). */
+/* Both return a reference the CALLER owns (release with
+ * OH_NativeWindow_NativeObjectUnreference()), or NULL when there is no
+ * surface - or taking the reference failed. No borrowed returns: every
+ * caller releases unconditionally, and a borrowed pointer on one path
+ * beside an owned one on another is how the window's own reference gets
+ * stolen (premature free) or leaked. */
 OHNativeWindow *SDLOP_OHOS_AcquireNativeWindow(void);
+/* The window's current surface: its own reference if RefreshWindowSurface
+ * has installed one, else the shared state. Owned, as above. */
 OHNativeWindow *SDLOP_OHOS_GetWindowNativeWindow(SDL_Window *window);
 /* Surface ownership, called on the ArkUI thread from the XComponent callbacks.
  * Attach takes its own reference on the window ArkUI handed over (that pointer

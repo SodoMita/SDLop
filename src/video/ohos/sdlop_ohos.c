@@ -37,8 +37,15 @@
 #include <unistd.h>
 
 /* event_fd starts at -1 (not 0) so a push that somehow precedes InitRuntime
- * never writes to stdin; InitRuntime replaces it with a real eventfd. */
-SDLOP_OhosState sdlop_ohos = { .event_fd = -1 };
+ * never writes to stdin; InitRuntime replaces it with a real eventfd.
+ * window_mutex is statically initialized for the opposite reason: surface
+ * callbacks lock it from the ArkUI thread, possibly before InitRuntime has
+ * run on either thread, and a zeroed-but-uninitialized pthread mutex that
+ * another thread then pthread_mutex_inits around a lock is undefined. */
+SDLOP_OhosState sdlop_ohos = {
+    .event_fd = -1,
+    .window_mutex = PTHREAD_MUTEX_INITIALIZER
+};
 
 static int ohos_RefreshMHz(void);
 
@@ -55,7 +62,7 @@ void SDLOP_OHOS_InitRuntime(void)
     if (atomic_exchange_explicit(&sdlop_ohos.init_claimed, true, memory_order_acq_rel)) {
         return;
     }
-    pthread_mutex_init(&sdlop_ohos.window_mutex, NULL);
+    /* window_mutex deliberately not initialized here: see the state comment. */
     sdlop_ohos.event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     SDLOP_RingInit(&sdlop_ohos.event_ring, sdlop_ohos.event_storage,
                    SDL_arraysize(sdlop_ohos.event_storage), sizeof(SDLOP_OhosEvent));
@@ -661,6 +668,10 @@ static bool ohos_SetWindowFullscreen(SDLop_VideoDevice *device, SDL_Window *wind
      * already covers the screen either way (SDL3's OpenHarmony port gives the
      * flag the same meaning). */
     const bool bars = (window->flags & SDL_WINDOW_FULLSCREEN) == 0;
+    /* Recorded atomically: SDLOP_OHOS_SetWindowId reads it on the ArkUI
+     * thread to re-apply a fullscreen request that arrived before the
+     * window id did, and SDL_Window must not be touched from that thread. */
+    atomic_store_explicit(&sdlop_ohos.system_bars_hidden, !bars, memory_order_release);
     SDLOP_OHOS_SetSystemBars(bars, bars);
     return true;
 }

@@ -56,9 +56,17 @@ bool SDLOP_OHOS_AttachSurface(OHNativeWindow *raw)
     }
     pthread_mutex_lock(&sdlop_ohos.window_mutex);
     OHNativeWindow *old = sdlop_ohos.native_window;
+    if (old == raw) {
+        /* Re-attach of the surface already held (a repeated CREATED, say):
+         * the state owns a reference, so the one just taken is handed
+         * straight back - keeping it leaked one reference per re-attach. */
+        pthread_mutex_unlock(&sdlop_ohos.window_mutex);
+        OH_NativeWindow_NativeObjectUnreference(raw);
+        return true;
+    }
     sdlop_ohos.native_window = raw;
     pthread_mutex_unlock(&sdlop_ohos.window_mutex);
-    if (old && old != raw) {
+    if (old) {
         OH_NativeWindow_NativeObjectUnreference(old);
     }
     return true;
@@ -83,11 +91,11 @@ OHNativeWindow *SDLOP_OHOS_AcquireNativeWindow(void)
 {
     pthread_mutex_lock(&sdlop_ohos.window_mutex);
     OHNativeWindow *window = sdlop_ohos.native_window;
-    if (window) {
-        /* Refcount failure is not recoverable here and leaves the pointer
-         * usable for our purposes; report NULL only when there was no surface
-         * at all, which is the case callers actually handle. */
-        (void)OH_NativeWindow_NativeObjectReference(window);
+    if (window && OH_NativeWindow_NativeObjectReference(window) != 0) {
+        /* Owned-reference contract: a pointer whose reference failed to be
+ * taken must not be handed out, or the caller's unconditional
+ * release drops a reference it never took. NULL means "no surface". */
+        window = NULL;
     }
     pthread_mutex_unlock(&sdlop_ohos.window_mutex);
     return window;
@@ -163,7 +171,12 @@ void SDLOP_OHOS_RefreshWindowSurface(SDL_Window *window)
 
     OHNativeWindow *next = SDLOP_OHOS_AcquireNativeWindow();
     if (next == data->native_window) {
-        return; /* unchanged (or still no surface) */
+        /* Unchanged (or still no surface): hand the just-acquired reference
+         * straight back - returning without releasing it leaked one per call. */
+        if (next) {
+            OH_NativeWindow_NativeObjectUnreference(next);
+        }
+        return;
     }
 
     /* Order matters: the GL surface has to go before the window reference,
@@ -180,6 +193,14 @@ OHNativeWindow *SDLOP_OHOS_GetWindowNativeWindow(SDL_Window *window)
 {
     SDLOP_OhosWindowData *data = (SDLOP_OhosWindowData *)(window ? window->driverdata : NULL);
     if (data && data->native_window) {
+        /* Owned, like the fallback below: callers release unconditionally,
+         * so the common path must take its own reference instead of handing
+         * out the window's (whose release would steal the window's reference
+         * and free the surface under it). A failed reference reads as "no
+         * surface", exactly as in SDLOP_OHOS_AcquireNativeWindow. */
+        if (OH_NativeWindow_NativeObjectReference(data->native_window) != 0) {
+            return NULL;
+        }
         return data->native_window;
     }
     /* A Vulkan/EGL create can legitimately happen before the window was
@@ -232,9 +253,12 @@ static int32_t ohos_window_id_or_zero(void)
 void SDLOP_OHOS_SetWindowId(int32_t window_id)
 {
     const int32_t previous = atomic_exchange_explicit(&sdlop_ohos.window_id, window_id, memory_order_acq_rel);
-    if (window_id != 0 && window_id != previous && sdlop_ohos.window &&
-        (sdlop_ohos.window->flags & SDL_WINDOW_FULLSCREEN)) {
-        /* Late arrival: the fullscreen request was made against no id. */
+    /* This runs on the ArkUI thread: SDL_Window and its flags belong to the
+     * application thread and must not be read here. The fullscreen request
+     * is mirrored into an atomic by ohos_SetWindowFullscreen for exactly
+     * this check. Late arrival: the request was made against no id. */
+    if (window_id != 0 && window_id != previous &&
+        atomic_load_explicit(&sdlop_ohos.system_bars_hidden, memory_order_acquire)) {
         SDLOP_OHOS_SetSystemBars(false, false);
     }
 }

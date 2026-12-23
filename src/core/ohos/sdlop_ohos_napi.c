@@ -195,10 +195,14 @@ static void SDL_OnSurfaceCreated(OH_NativeXComponent *component, void *window)
     uint64_t w = 0, h = 0;
     ohos_xcomponent_size(component, window, &w, &h);
     sdlop_ohos.xcomponent = component;
+    /* Runtime first: AttachSurface locks window_mutex, and although the
+     * mutex is statically initialized (so locking is safe regardless), the
+     * ring and eventfd only exist after this. The app thread may not have
+     * reached ohos_Init yet - this callback may be the first init. */
+    SDLOP_OHOS_InitRuntime();
     if (!SDLOP_OHOS_AttachSurface((OHNativeWindow *)window)) {
         SDLOP_OHOS_LOG("OnSurfaceCreated: could not reference the native window");
     }
-    SDLOP_OHOS_InitRuntime(); /* the app thread may not have reached ohos_Init yet */
 
     SDLOP_OhosEvent ev;
     memset(&ev, 0, sizeof(ev));
@@ -214,6 +218,9 @@ static void SDL_OnSurfaceChanged(OH_NativeXComponent *component, void *window)
 {
     uint64_t w = 0, h = 0;
     ohos_xcomponent_size(component, window, &w, &h);
+    /* Idempotent: CREATED normally ran this first, but a CHANGED must
+     * never lock or push into a half-initialized runtime either. */
+    SDLOP_OHOS_InitRuntime();
     if (!SDLOP_OHOS_AttachSurface((OHNativeWindow *)window)) {
         return;
     }

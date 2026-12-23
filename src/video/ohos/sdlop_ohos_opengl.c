@@ -38,6 +38,12 @@ static struct
     EGLConfig config;
     EGLSurface surface;
     EGLContext context;
+    /* Our own reference on the OHNativeWindow gl.surface was created from
+     * (NULL with no surface). Held for the surface's lifetime: the identity
+     * comparison in EnsureSurface then cannot be fooled by a freed pointer
+     * recycled at the same address, and the window cannot die under a live
+     * EGL surface. Released after eglDestroySurface, never before. */
+    OHNativeWindow *surface_window;
     int swap_interval;
     int surface_w, surface_h;
 } gl;
@@ -48,6 +54,9 @@ static void ohos_gl_reset(void)
         SDLOP_EGL_eglMakeCurrent(gl.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (gl.surface != EGL_NO_SURFACE) {
             SDLOP_EGL_eglDestroySurface(gl.dpy, gl.surface);
+        }
+        if (gl.surface_window) {
+            OH_NativeWindow_NativeObjectUnreference(gl.surface_window);
         }
         SDLOP_EGL_eglTerminate(gl.dpy);
     }
@@ -97,6 +106,10 @@ static EGLConfig ohos_gl_choose_config(void)
     attribs[n++] = EGL_SURFACE_TYPE;
     attribs[n++] = EGL_WINDOW_BIT;
     attribs[n++] = EGL_RENDERABLE_TYPE;
+    /* Remembered by index for the retry below: this is attribs[3], and
+     * writing the ES2 bit one slot late (attribs[5], the EGL_RGB_BUFFER
+     * value) corrupts the attribute list instead of relaxing it. */
+    const int renderable_index = n;
 #ifdef EGL_OPENGL_ES3_BIT
     attribs[n++] = EGL_OPENGL_ES3_BIT;
 #else
@@ -134,7 +147,7 @@ static EGLConfig ohos_gl_choose_config(void)
     if (!SDLOP_EGL_eglChooseConfig(gl.dpy, attribs, &config, 1, &num) || num == 0 || !config) {
         /* Relax the extras once: an app asking for 16 bits of depth on a phone
          * that has 24 should still get a context. */
-        attribs[5] = EGL_OPENGL_ES2_BIT; /* in case ES3 was the bit that matched nothing */
+        attribs[renderable_index] = EGL_OPENGL_ES2_BIT; /* in case ES3 was the bit that matched nothing */
         if (!SDLOP_EGL_eglChooseConfig(gl.dpy, attribs, &config, 1, &num) || num == 0 || !config) {
             SDL_SetError("ohos: no matching EGL config (0x%x)", SDLOP_EGL_eglGetError());
             return NULL;
@@ -161,9 +174,14 @@ bool SDLOP_OHOS_GL_EnsureSurface(SDL_Window *window)
 
     const int w = sdlop_ohos.surface_w > 0 ? sdlop_ohos.surface_w : window->w;
     const int h = sdlop_ohos.surface_h > 0 ? sdlop_ohos.surface_h : window->h;
-    if (gl.surface != EGL_NO_SURFACE && gl.surface_w == w && gl.surface_h == h) {
+    /* Reuse needs identity as well as size: a rotation or backgrounding
+     * can replace the OHNativeWindow at the same pixel size, and the
+     * existing EGLSurface would still be bound to the old (possibly dead)
+     * window. gl.surface_window is our own held reference, so the
+     * comparison cannot be fooled by a recycled pointer either. */
+    if (gl.surface != EGL_NO_SURFACE && gl.surface_window == native && gl.surface_w == w && gl.surface_h == h) {
         OH_NativeWindow_NativeObjectUnreference(native);
-        return true; /* same size: the existing surface is still valid */
+        return true; /* same window, same size: the existing surface is still valid */
     }
     if (gl.surface != EGL_NO_SURFACE) {
         if (SDLOP_EGL_eglGetCurrentSurface(EGL_DRAW) == gl.surface) {
@@ -171,6 +189,10 @@ bool SDLOP_OHOS_GL_EnsureSurface(SDL_Window *window)
         }
         SDLOP_EGL_eglDestroySurface(gl.dpy, gl.surface);
         gl.surface = EGL_NO_SURFACE;
+        if (gl.surface_window) {
+            OH_NativeWindow_NativeObjectUnreference(gl.surface_window);
+            gl.surface_window = NULL;
+        }
     }
 
     EGLConfig config = ohos_gl_choose_config();
@@ -189,11 +211,16 @@ bool SDLOP_OHOS_GL_EnsureSurface(SDL_Window *window)
      * integer hop. */
     gl.surface = SDLOP_EGL_eglCreateWindowSurface(gl.dpy, config, (EGLNativeWindowType)(uintptr_t)native,
                                                  surface_attribs);
-    OH_NativeWindow_NativeObjectUnreference(native);
     if (gl.surface == EGL_NO_SURFACE) {
+        OH_NativeWindow_NativeObjectUnreference(native);
         return SDL_SetError("ohos: eglCreateWindowSurface failed: 0x%x (an 8/8/8/8 config and a live XComponent surface are both required)",
                             SDLOP_EGL_eglGetError());
     }
+    /* Keep our reference for the surface's lifetime (released by
+     * SDLOP_OHOS_GL_RetireSurface, or by the recreate path above) instead
+     * of dropping it here: it is the identity EnsureSurface compares
+     * against, and it pins the window while an EGL surface binds it. */
+    gl.surface_window = native;
     gl.surface_w = w;
     gl.surface_h = h;
     return true;
@@ -209,6 +236,13 @@ void SDLOP_OHOS_GL_RetireSurface(void)
     SDLOP_EGL_eglMakeCurrent(gl.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, gl.context);
     SDLOP_EGL_eglDestroySurface(gl.dpy, gl.surface);
     gl.surface = EGL_NO_SURFACE;
+    /* Only now may our reference on its window go: destroying an EGL
+     * surface whose native window already died is the EGL_BAD_NATIVE_WINDOW
+     * path this function exists to avoid. */
+    if (gl.surface_window) {
+        OH_NativeWindow_NativeObjectUnreference(gl.surface_window);
+        gl.surface_window = NULL;
+    }
     gl.surface_w = gl.surface_h = 0;
 }
 
@@ -262,8 +296,10 @@ bool SDLOP_OHOS_GL_MakeCurrent(SDLop_VideoDevice *device, SDL_Window *window, vo
     }
     /* A rotation or a background round-trip replaces the surface, and an
      * application that only calls MakeCurrent would otherwise keep drawing into
-     * a destroyed one, which EGL reports as nothing at all. */
-    if (gl.surface == EGL_NO_SURFACE && !SDLOP_OHOS_GL_EnsureSurface(window)) {
+     * a destroyed one, which EGL reports as nothing at all. EnsureSurface
+     * validates window identity and size even when a surface exists, so it
+     * runs unconditionally (its valid case is two comparisons). */
+    if (!SDLOP_OHOS_GL_EnsureSurface(window)) {
         return false;
     }
     if (!SDLOP_EGL_eglMakeCurrent(gl.dpy, gl.surface, gl.surface, (EGLContext)context)) {

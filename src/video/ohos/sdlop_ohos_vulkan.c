@@ -49,10 +49,11 @@ bool SDLOP_OHOS_Vulkan_CreateSurface(SDLop_VideoDevice *device, SDL_Window *wind
                                      const void *allocator, Uint64 *surface)
 {
     (void)device;
-    /* Acquire rather than borrow: the component can destroy this surface while
-     * the instance outlives it, and vkCreateSurfaceOHOS keeps no reference of
-     * its own that we can rely on. The reference is released when the window
-     * data is retired (sdlop_ohos_window.c). */
+    /* Owned reference (see SDLOP_OHOS_GetWindowNativeWindow's contract):
+     * released below, after vkCreateSurfaceOHOS returns. The window data's
+     * own reference keeps the object alive for the VkSurface's lifetime;
+     * this transient one only covers the create call, during which the
+     * component could otherwise destroy the surface under us. */
     OHNativeWindow *native_window = SDLOP_OHOS_GetWindowNativeWindow(window);
     if (!native_window) {
         return SDL_SetError("ohos: no native window for Vulkan surface creation (the XComponent surface does not exist yet, usually because of backgrounding)");
