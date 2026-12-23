@@ -123,6 +123,7 @@ int SDLOP_DBus_Parse(const Uint8 *buf, size_t len, SDLop_DBusMsg **out, size_t *
 void SDLOP_DBus_PutByte(SDLop_DBusMsg *m, Uint8 v) { (void)m; (void)v; }
 void SDLOP_DBus_PutBool(SDLop_DBusMsg *m, bool v) { (void)m; (void)v; }
 void SDLOP_DBus_PutU32(SDLop_DBusMsg *m, Uint32 v) { (void)m; (void)v; }
+void SDLOP_DBus_PutU64(SDLop_DBusMsg *m, Uint64 v) { (void)m; (void)v; }
 void SDLOP_DBus_PutDouble(SDLop_DBusMsg *m, double v) { (void)m; (void)v; }
 void SDLOP_DBus_PutString(SDLop_DBusMsg *m, const char *s) { (void)m; (void)s; }
 void SDLOP_DBus_PutSignature(SDLop_DBusMsg *m, const char *sig) { (void)m; (void)sig; }
