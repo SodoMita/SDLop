@@ -17,9 +17,10 @@ what exists, what does not, and what has **not** been run on a device.
 
 | Layer | Status |
 |---|---|
-| All 6 OHOS sources + the raw-input stub type-check against the platform's own headers | ✅ `tests/run_ohos_compile_check.sh` (host `gcc -fsyntax-only`, `-Wall -Wextra`, clean) |
+| All 6 OHOS sources + the raw-input stub (28 files with the affected core) type-check against the platform's own headers | ✅ `tests/run_ohos_compile_check.sh` (host `gcc -fsyntax-only`, `-Wall -Wextra`, clean) |
 | Host (non-OHOS) build unaffected by the `SDLOP_HAVE_EVDEV` split | ✅ same file list compiled without `__OHOS__` |
-| The gate is CI-usable without the 2 GB SDK | ✅ `tools/fetch_ohos_headers.sh` pulls ~3.7 MB of headers instead (and prefers an installed NDK when one exists) |
+| The gate is CI-usable without the 2 GB SDK, and deterministic | ✅ `tools/fetch_ohos_headers.sh` pulls ~3.7 MB of headers at pinned revisions instead (and prefers an installed NDK when one exists); its probe must compile cleanly, so a wrong same-named header fails loudly instead of passing |
+| Every symbol the OHOS branch references is defined within the branch | ✅ all 91 branch files host-compiled to objects; `nm` undefined-minus-defined is empty for `SDLOP_*`/`SDL_*` (internal completeness only - the `OH_*` platform and libc symbols are what a real link resolves next) |
 | Cross-compiled `.so` | ❌ not built — no OHOS NDK in this environment |
 | Linked `.so` (soname names, symbol availability) | ❌ not verified |
 | Anything on a device or emulator | ❌ **nothing** — no surface, no input, no frame, no pasteboard call has ever executed |
@@ -28,13 +29,17 @@ What makes the first two rows possible is `tools/fetch_ohos_headers.sh`: it find
 the platform headers rather than carrying them in this repository. Priority order
 is an explicit `SDLOP_OHOS_HEADERS`, then an installed SDK/NDK sysroot
 (`$OHOS_SDK_NATIVE/usr/include` and friends - i.e. a cross-build machine uses the
-real thing), then a download of the public header repositories
+real thing), then a download of the public header repositories at pinned revisions
 (`openharmony/interface_sdk_c`, ISC/BSD-3-clause, plus `KhronosGroup/EGL-Registry`
 only if the host has no EGL) into `external/ohos-headers/`, which is gitignored
 because it is a build cache. The SDK's repository layout differs from the include
 paths its own headers use, so the tool resolves the include closure by compiling a
-probe and copying what the compiler asked for - self-healing instead of a manifest
-that goes stale.
+probe and copying what the compiler asked for, chosen by include path and the
+including header's kit - never by basename alone, after `find | head -1` installed
+filemanagement's `error_code.h` for arkui's and a probe that only checked for
+missing files reported success over ~1,500 errors. The probe must now compile
+cleanly and a stale cache that fails it is discarded and rebuilt: self-healing
+instead of a manifest that goes stale, without the nondeterminism.
 
 None of this substitutes for a link: the checks that catch a wrong `.so` name are
 `nm -u` on a cross-built library, which needs the real NDK.
