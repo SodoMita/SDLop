@@ -185,10 +185,12 @@ Deliberately NULL, with the reason at each site in the code:
 
 ## Things that would be easy to get wrong, and how they are handled
 
-* **`timeStamp` units.** OH's touch/key timestamps are not `CLOCK_MONOTONIC`
-  nanoseconds. They are copied into the ring but *not* used as SDL timestamps
-  unless nonzero, and `ohos_Handle*` falls back to `SDLOP_MonotonicNS()`; the
-  unit question is a device check, not something to guess at.
+* **`timeStamp` units.** The OH touch/mouse/key timestamps have no documented
+  unit or epoch (the SDK headers and Huawei's API docs are both silent), so
+  none of them are used: the ring field stays 0 and `ohos_Handle*` stamps
+  with `SDLOP_MonotonicNS()`. A device check has to compare raw values
+  against a monotonic clock before they can be trusted - not something to
+  guess at.
 * **Logical units vs pixels.** XComponent coordinates are `vp`, the surface is
   `px`. `ohos_HandleResize` divides by `pixel_density` and reports both
   `SDL_EVENT_WINDOW_RESIZED` (logical) and
@@ -233,7 +235,11 @@ Deliberately NULL, with the reason at each site in the code:
 2. **`src/main/ohos/`** — no `SDL_main` module. `SDLOP_OHOS_SetAppEntry()` and
    `SDLOP_OHOS_LaunchApp()` are the seam: the video driver starts the app thread
    on the first surface, but nothing registers the entry point yet, so an app must
-   start its own thread today.
+   start its own thread today. Note the lifecycle bound this creates: the app
+   thread parks forever after `SDL_main` returns (see the gotchas above) and
+   `main_started` is once-per-process, so a destroy-to-recreate page cycle can
+   never relaunch the app - any emulator lifecycle test has to live within one
+   app-thread lifetime.
 3. **The ArkTS template.** No `android-project/` equivalent (`ohos-project/`) with
    `EntryAbility.ets`, `module.json5`, `build-profile.json5` and the XComponent
    page. The exact calls the native side expects are enumerated in
@@ -258,10 +264,13 @@ Deliberately NULL, with the reason at each site in the code:
    Android-style `assets://` question from harmonyos-research.md §5.6 is still
    open there too (`SDL_GetPlatform()` says `"OpenHarmony"` now; that was the
    cheap half of the same bug).
-8. **CI job.** No `.github/workflows` entry. The plan (compile + link + `nm -u` +
-   ELF `e_machine`, unsigned HAP via `hvigorw assembleHap`, no emulator outside
-   mainland China) is harmonyos-research.md §11; it needs a cached SDK download
-   before it is worth adding, and the runner cannot test behaviour.
+8. **CI job.** No `.github/workflows` entry yet. The object-level half exists
+   (`tests/run_ohos_compile_check.sh`, `tests/run_ohos_symbol_check.sh` - no NDK
+   needed); what remains is the plan in harmonyos-research.md §11 (SDK
+   cross-compile + link + `nm -u` allowlist + ELF `e_machine`, unsigned HAP via
+   `hvigorw assembleHap`, no emulator outside mainland China), which needs a
+   cached SDK download before it is worth adding, and the runner cannot test
+   behaviour.
 9. **Tray, message boxes, `SDL_OpenURL`, permissions.** Tray is a dummy upstream
    too. `SDL_RequestOpenHarmonyPermission()` does not exist yet, which matters
    specifically for the restricted `READ_PASTEBOARD` grant: clipboard *reads* will

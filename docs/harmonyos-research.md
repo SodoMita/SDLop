@@ -464,7 +464,15 @@ Notes:
   the images do not. Alternatives actually used by other projects: a real
   device over `hdc` (USB or `hdc tconn ip:port`), or **Oniro's OpenHarmony
   emulator / a Raspberry Pi 4B image** for the open-source variant — good for
-  booting the OS, less good for ArkUI app input. Plan CI as compile+link+symbol
+  booting the OS, less good for ArkUI app input. Since then, maintained global
+  QEMU options have appeared: the community
+  [`harmony-contrib/ohos-qemu`](https://github.com/harmony-contrib/ohos-qemu)
+  standard-system images and Eclipse Oniro's OpenHarmony 7.0 emulator
+  (accepts unsigned HAPs; needs KVM/HVF - TCG software emulation is reported
+  too slow to boot reliably, per the
+  [`cargo-ohos` docs](https://lib.rs/crates/cargo-ohos)). DevEco's phone/tablet
+  images remain gated behind mainland-China account whitelisting. Plan CI as
+  compile+link+symbol
   gates, with a documented "device bench" checklist for behaviour, exactly as
   `docs/android-status.md` had to.
 

@@ -1073,8 +1073,9 @@ if(OHOS OR CMAKE_SYSTEM_NAME STREQUAL "OHOS" OR CMAKE_SYSTEM_NAME STREQUAL "Open
   target_compile_definitions(sdlop PUBLIC SDLop_VIDEO_OHOS=1)
   # The SDK's musl sysroot exports neither <iconv.h> nor a shared-memory
   # namespace this build needs; SDLOP_HAVE_EVDEV is 0 (sdlop_portable.h), so no
-  # evdev symbol is referenced. Probing these here rather than relying on the
-  # fallback block keeps the definition in one place, as the Android branch does.
+  # evdev symbol is referenced. Setting these to 0 here - not probed, the OHOS
+  # sysroot is known to lack all three - rather than relying on the fallback
+  # block keeps the definition in one place, as the Android branch does.
   target_compile_definitions(sdlop PRIVATE
     SDLOP_HAVE_MEMFD_CREATE=0 SDLOP_HAVE_SHM_OPEN=0 SDLOP_HAVE_ICONV=0)
   # NDK libraries, by the names the SDK's link directories use. Each one is

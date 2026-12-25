@@ -16,8 +16,11 @@
   Deliberately unmapped (they reach SDL_SCANCODE_UNKNOWN and are dropped, as
   upstream does): the CJK input-mode keys (HENKAN/MUHENKAN/KATAKANA/HIRAGANA/
   ZENKAKU_HANKAKU/HANGUEL/HANJA), whose SDL3 destination depends on which
-  platform table you read, and the app-launcher keys (CALC/CALENDAR/DASHBOARD)
-  that have no SDL scancode at all. Wiring these needs a device to check the
+  platform table you read, the app-launcher keys (CALC/CALENDAR/DASHBOARD)
+  that have no SDL scancode at all, and the consumer keys SDL has no
+  scancode for either (KEY_PLAY - MEDIA_PLAY above covers the play
+  transport -, KEY_PLAYER, KEY_BRIGHTNESS_DOWN/CYCLE and kin). Wiring
+  these needs a device to check the
   key events against - see docs/harmonyos-status.md.
 
   This software is provided 'as-is', without any express or implied
@@ -110,6 +113,8 @@ static SDL_Scancode SDLOP_OHOS_ScancodeForKeyCode(OH_NativeXComponent_KeyCode co
     OHKEYMAP(AGAIN, AGAIN);
     OHKEYMAP(FIND, FIND);
     OHKEYMAP(HELP, HELP);
+    OHKEYMAP(ALTERASE, ALTERASE);
+    OHKEYMAP(CANCEL, CANCEL);
     OHKEYMAP(FRONT, FRONT);
 
     /* modifiers and locks */
@@ -193,6 +198,7 @@ static SDL_Scancode SDLOP_OHOS_ScancodeForKeyCode(OH_NativeXComponent_KeyCode co
     OHKEYMAP(MEDIA_PAUSE, MEDIA_PAUSE);
     OHKEYMAP(MEDIA_STOP, MEDIA_STOP);
     OHKEYMAP(STOPCD, MEDIA_STOP);
+    OHKEYMAP(STOP, STOP);
     OHKEYMAP(MEDIA_NEXT, MEDIA_NEXT_TRACK);
     OHKEYMAP(MEDIA_PREVIOUS, MEDIA_PREVIOUS_TRACK);
     OHKEYMAP(MEDIA_REWIND, MEDIA_REWIND);
