@@ -48,24 +48,6 @@ static struct
     int surface_w, surface_h;
 } gl;
 
-static void ohos_gl_reset(void)
-{
-    if (gl.dpy != EGL_NO_DISPLAY && gl.dpy) {
-        SDLOP_EGL_eglMakeCurrent(gl.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (gl.surface != EGL_NO_SURFACE) {
-            SDLOP_EGL_eglDestroySurface(gl.dpy, gl.surface);
-        }
-        if (gl.surface_window) {
-            OH_NativeWindow_NativeObjectUnreference(gl.surface_window);
-        }
-        SDLOP_EGL_eglTerminate(gl.dpy);
-    }
-    memset(&gl, 0, sizeof(gl));
-    gl.dpy = EGL_NO_DISPLAY;
-    gl.surface = EGL_NO_SURFACE;
-    gl.context = EGL_NO_CONTEXT;
-}
-
 static bool ohos_gl_init_display(void)
 {
     if (gl.tried) {

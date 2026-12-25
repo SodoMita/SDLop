@@ -104,8 +104,12 @@ probe_missing() {
     # same-named headers from different kits: an arkui header that includes
     # <error_code.h> wants arkui's error_code.h, not filemanagement's.
     out=$(probe_compile "$1" || true)
-    printf '%s' "$out" | grep -m1 'fatal error: .*No such file' | sed -n \
-        's#^\([^:]*\):[0-9][0-9]*:[0-9][0-9]*: fatal error: \([A-Za-z0-9_./-]*\): No such file.*#\2|\1#p'
+    # gcc: "fatal error: foo.h: No such file or directory";
+    # clang: "fatal error: 'foo.h' file not found". Both carry the
+    # including file as "<file>:<line>:<col>:" in front.
+    printf '%s' "$out" | grep -m1 'fatal error:' | sed -n \
+        -e 's#^\([^:]*\):[0-9][0-9]*:[0-9][0-9]*: fatal error: \([A-Za-z0-9_./-]*\): No such file.*#\2|\1#p' \
+        -e "s#^\([^:]*\):[0-9][0-9]*:[0-9][0-9]*: fatal error: '\([^']*\)' file not found.*#\2|\1#p"
 }
 
 probe_ok() {

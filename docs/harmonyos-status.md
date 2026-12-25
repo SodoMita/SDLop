@@ -17,10 +17,10 @@ what exists, what does not, and what has **not** been run on a device.
 
 | Layer | Status |
 |---|---|
-| All 6 OHOS sources + the raw-input stub (28 files with the affected core) type-check against the platform's own headers | ✅ `tests/run_ohos_compile_check.sh` (host `gcc -fsyntax-only`, `-Wall -Wextra`, clean) |
+| All 6 OHOS sources + the raw-input stub (28 files with the affected core) type-check against the platform's own headers | ✅ `tests/run_ohos_compile_check.sh` (host `gcc -c` to objects, `-Wall -Wextra`; OHOS-owned files `-Werror`-clean) |
 | Host (non-OHOS) build unaffected by the `SDLOP_HAVE_EVDEV` split | ✅ same file list compiled without `__OHOS__` |
 | The gate is CI-usable without the 2 GB SDK, and deterministic | ✅ `tools/fetch_ohos_headers.sh` pulls ~3.7 MB of headers at pinned revisions instead (and prefers an installed NDK when one exists); its probe must compile cleanly, so a wrong same-named header fails loudly instead of passing |
-| Every symbol the OHOS branch references is defined within the branch | ✅ all 91 branch files host-compiled to objects; `nm` undefined-minus-defined is empty for `SDLOP_*`/`SDL_*` (internal completeness only - the `OH_*` platform and libc symbols are what a real link resolves next) |
+| Every symbol the OHOS branch references is defined within the branch | ✅ `tests/run_ohos_symbol_check.sh`: all 91 branch files host-compiled to objects, `nm` undefined-minus-defined empty for `SDLOP_*`/`SDL_*` (internal completeness only - the `OH_*` platform and libc symbols are what a real link resolves next) |
 | Cross-compiled `.so` | ❌ not built — no OHOS NDK in this environment |
 | Linked `.so` (soname names, symbol availability) | ❌ not verified |
 | Anything on a device or emulator | ❌ **nothing** — no surface, no input, no frame, no pasteboard call has ever executed |
