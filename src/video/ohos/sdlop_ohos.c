@@ -48,6 +48,8 @@ SDLOP_OhosState sdlop_ohos = {
 };
 
 static int ohos_RefreshMHz(void);
+static float ohos_PixelDensity(void);
+static void ohos_ReleaseMouseButtons(float x, float y, Uint64 now);
 
 /* ------------------------------------------------------------------ */
 /* Runtime init and the cross-thread event channel                      */
@@ -92,6 +94,30 @@ void SDLOP_OHOS_PushEvent(const SDLOP_OhosEvent *ev)
 /* Input translation (application thread)                              */
 /* ------------------------------------------------------------------ */
 
+/* Held-input tracking (application thread): what the OS has told us is
+ * down, so focus loss / backgrounding / surface destruction can release
+ * it instead of leaving SDL believing a finger, key or button is still
+ * held when the window comes back - no matching up-event will ever
+ * arrive for those. */
+static SDL_FingerID ohos_active_fingers[16];
+static int ohos_num_active_fingers;
+static bool ohos_keys_down[SDL_SCANCODE_COUNT];
+
+static void ohos_TrackFinger(SDL_FingerID finger, bool down)
+{
+    for (int i = 0; i < ohos_num_active_fingers; i++) {
+        if (ohos_active_fingers[i] == finger) {
+            if (!down) {
+                ohos_active_fingers[i] = ohos_active_fingers[--ohos_num_active_fingers];
+            }
+            return;
+        }
+    }
+    if (down && ohos_num_active_fingers < (int)SDL_arraysize(ohos_active_fingers)) {
+        ohos_active_fingers[ohos_num_active_fingers++] = finger;
+    }
+}
+
 /* Touch coordinates are relative to the XComponent in logical units, which is
  * SDL_Window's space; SDLop's touch path wants 0..1. Touch ID 0 is invalid, so
  * the one HarmonyOS touchscreen is device 1 - same convention as Android. */
@@ -117,15 +143,18 @@ static void ohos_HandleTouch(const SDLOP_OhosEvent *ev)
     switch (ev->action) {
     case SDLOP_OHOS_ACT_DOWN:
         SDLOP_SendTouch(SDL_EVENT_FINGER_DOWN, touch, finger, nx, ny, 0.0f, 0.0f, ev->pressure, window->id, now);
+        ohos_TrackFinger(finger, true);
         break;
     case SDLOP_OHOS_ACT_MOVE:
         SDLOP_SendTouch(SDL_EVENT_FINGER_MOTION, touch, finger, nx, ny, 0.0f, 0.0f, ev->pressure, window->id, now);
         break;
     case SDLOP_OHOS_ACT_UP:
         SDLOP_SendTouch(SDL_EVENT_FINGER_UP, touch, finger, nx, ny, 0.0f, 0.0f, 0.0f, window->id, now);
+        ohos_TrackFinger(finger, false);
         break;
     case SDLOP_OHOS_ACT_CANCEL:
         SDLOP_SendTouch(SDL_EVENT_FINGER_CANCELED, touch, finger, nx, ny, 0.0f, 0.0f, 0.0f, window->id, now);
+        ohos_TrackFinger(finger, false);
         break;
     default:
         break;
@@ -147,6 +176,7 @@ static void ohos_HandleKey(const SDLOP_OhosEvent *ev)
      * details), so the repeat argument is false for every event today. It
      * stays wired to data2 rather than hardcoded so a future SDK repeat
      * bit has somewhere to land. */
+    ohos_keys_down[sc] = ev->down;
     SDLOP_SendKeyboardKey(ev->down, ev->data2 != 0, sc, 0,
                           ev->timestamp_ns ? ev->timestamp_ns : SDLOP_MonotonicNS());
 }
@@ -213,17 +243,47 @@ static void ohos_HandleMouse(const SDLOP_OhosEvent *ev)
         break;
     case SDLOP_OHOS_ACT_CANCEL:
         /* An interrupted grab must not leave the app holding a button. */
-        for (int i = 0; i < 5; i++) {
-            const int bit = (1 << i);
-            const Uint8 b = ohos_TranslateMouseButton(bit);
-            if (b && (ohos_mouse_buttons & bit)) {
-                SDLOP_SendMouseButton(false, b, ev->x, ev->y, now);
-            }
-        }
-        ohos_mouse_buttons = 0;
+        ohos_ReleaseMouseButtons(ev->x, ev->y, now);
         break;
     default:
         break;
+    }
+}
+
+static void ohos_ReleaseMouseButtons(float x, float y, Uint64 now)
+{
+    for (int i = 0; i < 5; i++) {
+        const int bit = (1 << i);
+        const Uint8 b = ohos_TranslateMouseButton(bit);
+        if (b && (ohos_mouse_buttons & bit)) {
+            SDLOP_SendMouseButton(false, b, x, y, now);
+        }
+    }
+    ohos_mouse_buttons = 0;
+}
+
+/* Release every held finger, key and button without an OS event to
+ * answer: focus loss, backgrounding and surface destruction all strand
+ * the "down" side of a gesture, and SDL would otherwise keep reporting
+ * it held after the round-trip (phantom button, stuck finger, latched
+ * key). Fingers are CANCELED, not UP: the system interrupted them, the
+ * user did not lift them. */
+static void ohos_ReleaseHeldInput(void)
+{
+    const Uint64 now = SDLOP_MonotonicNS();
+    ohos_ReleaseMouseButtons(sdlop.mouse_x, sdlop.mouse_y, now);
+    if (sdlop_ohos.window) {
+        for (int i = 0; i < ohos_num_active_fingers; i++) {
+            SDLOP_SendTouch(SDL_EVENT_FINGER_CANCELED, (SDL_TouchID)1, ohos_active_fingers[i],
+                            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, sdlop_ohos.window->id, now);
+        }
+    }
+    ohos_num_active_fingers = 0;
+    for (int sc = 0; sc < (int)SDL_SCANCODE_COUNT; sc++) {
+        if (ohos_keys_down[sc]) {
+            ohos_keys_down[sc] = false;
+            SDLOP_SendKeyboardKey(false, false, (SDL_Scancode)sc, 0, now);
+        }
     }
 }
 
@@ -298,7 +358,9 @@ static void ohos_SetFocused(bool focused)
         if (sdlop.mouse_focus == window) {
             sdlop.mouse_focus = NULL;
         }
-        ohos_mouse_buttons = 0;
+        /* No up-event will arrive from the OS for whatever is held right
+         * now; release it here or it sticks across the focus round-trip. */
+        ohos_ReleaseHeldInput();
     }
     SDLOP_SendWindowEvent(window, focused ? SDL_EVENT_WINDOW_FOCUS_GAINED : SDL_EVENT_WINDOW_FOCUS_LOST, 0, 0);
 }
@@ -355,7 +417,10 @@ static void ohos_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 sdlop_ohos.surface_h = ev->data2;
                 SDLOP_OHOS_RefreshWindowSurface(sdlop_ohos.window);
                 {
-                    const float density = atomic_load_explicit(&sdlop_ohos.pixel_density, memory_order_acquire);
+                    /* Re-sampled, not the cached Init value: a foldable or
+                     * display change between surfaces alters density, and
+                     * the logical size derived below depends on it. */
+                    const float density = ohos_PixelDensity();
                     const int lw = density > 0.0f ? (int)(ev->data1 / density) : ev->data1;
                     const int lh = density > 0.0f ? (int)(ev->data2 / density) : ev->data2;
                     ohos_HandleResize(lw, lh);
@@ -365,6 +430,7 @@ static void ohos_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 }
                 break;
             case SDLOP_OHOS_EVENT_SURFACE_DESTROYED:
+                ohos_ReleaseHeldInput();
                 /* Drop the render thread's reference first: everything it holds
                  * (EGL surface, Vulkan swapchain) is invalid from here on. */
                 SDLOP_OHOS_RefreshWindowSurface(sdlop_ohos.window);
@@ -388,6 +454,7 @@ static void ohos_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 ohos_SendAppEvent(SDL_EVENT_DID_ENTER_FOREGROUND);
                 break;
             case SDLOP_OHOS_EVENT_BACKGROUND:
+                ohos_ReleaseHeldInput();
                 if (sdlop_ohos.window) {
                     sdlop_ohos.window->flags |= SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_ohos.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
@@ -396,6 +463,7 @@ static void ohos_PumpEvents(SDLop_VideoDevice *device, int timeout_ms)
                 ohos_SendAppEvent(SDL_EVENT_DID_ENTER_BACKGROUND);
                 break;
             case SDLOP_OHOS_EVENT_DESTROY:
+                ohos_ReleaseHeldInput();
                 if (sdlop_ohos.window) {
                     sdlop_ohos.window->flags |= SDL_WINDOW_HIDDEN;
                     SDLOP_SendWindowEvent(sdlop_ohos.window, SDL_EVENT_WINDOW_HIDDEN, 0, 0);
@@ -675,8 +743,7 @@ static bool ohos_SetWindowFullscreen(SDLop_VideoDevice *device, SDL_Window *wind
      * thread to re-apply a fullscreen request that arrived before the
      * window id did, and SDL_Window must not be touched from that thread. */
     atomic_store_explicit(&sdlop_ohos.system_bars_hidden, !bars, memory_order_release);
-    SDLOP_OHOS_SetSystemBars(bars, bars);
-    return true;
+    return SDLOP_OHOS_SetSystemBars(bars, bars);
 }
 
 /* OH_WindowManager_LockCursor() is @since 22 and needs

@@ -253,13 +253,22 @@ static int32_t ohos_window_id_or_zero(void)
 void SDLOP_OHOS_SetWindowId(int32_t window_id)
 {
     const int32_t previous = atomic_exchange_explicit(&sdlop_ohos.window_id, window_id, memory_order_acq_rel);
+    if (window_id == 0 || window_id == previous) {
+        return;
+    }
     /* This runs on the ArkUI thread: SDL_Window and its flags belong to the
-     * application thread and must not be read here. The fullscreen request
-     * is mirrored into an atomic by ohos_SetWindowFullscreen for exactly
-     * this check. Late arrival: the request was made against no id. */
-    if (window_id != 0 && window_id != previous &&
-        atomic_load_explicit(&sdlop_ohos.system_bars_hidden, memory_order_acquire)) {
+     * application thread and must not be read here. The fullscreen and
+     * keep-screen-on requests are mirrored into atomics by their app-thread
+     * drivers for exactly this replay. Late arrival: both were made
+     * against no id. */
+    if (atomic_load_explicit(&sdlop_ohos.system_bars_hidden, memory_order_acquire)) {
         SDLOP_OHOS_SetSystemBars(false, false);
+    }
+    if (atomic_load_explicit(&sdlop_ohos.keep_screen_on_requested, memory_order_acquire)) {
+        const int32_t rc = OH_WindowManager_SetWindowKeepScreenOn(window_id, true);
+        if (rc != 0) {
+            SDL_LogVerbose(SDL_LOG_CATEGORY_VIDEO, "ohos: replaying keep-screen-on when the window id arrived failed (%d)", (int)rc);
+        }
     }
 }
 
@@ -277,16 +286,24 @@ bool SDLOP_OHOS_SetSystemBars(bool status_bar, bool navigation_bar)
     const int32_t r1 = OH_WindowManager_SetWindowStatusBarEnabled(id, status_bar, false);
     const int32_t r2 = OH_WindowManager_SetWindowNavigationBarEnabled(id, navigation_bar, false);
     if (r1 != 0 || r2 != 0) {
-        SDL_LogVerbose(SDL_LOG_CATEGORY_VIDEO, "ohos: system bar toggle failed (%d, %d)", (int)r1, (int)r2);
+        /* Failure is reported, not logged-and-forgotten: the fullscreen
+         * driver hook propagates this, and SDL_SetWindowFullscreen
+         * claiming success for bars that are still visible would lie. */
+        return SDL_SetError("ohos: OH_WindowManager_SetWindowStatusBarEnabled/NavigationBarEnabled failed (%d, %d)", (int)r1, (int)r2);
     }
     return true;
 }
 
 bool SDLOP_OHOS_SetKeepScreenOn(bool keep_on)
 {
+    /* Recorded either way: with no id yet the request is deferred and
+     * replayed by SDLOP_OHOS_SetWindowId when the id arrives (the
+     * fullscreen path has always done this; keep-screen-on did not,
+     * so an early SDL_SuspendScreenSaver silently never applied). */
+    atomic_store_explicit(&sdlop_ohos.keep_screen_on_requested, keep_on, memory_order_release);
     const int32_t id = ohos_window_id_or_zero();
     if (!id) {
-        return true;
+        return true; /* deferred, not dropped */
     }
     const int32_t rc = OH_WindowManager_SetWindowKeepScreenOn(id, keep_on);
     if (rc != 0) {

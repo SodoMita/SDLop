@@ -122,4 +122,24 @@ bool SDLop_GetRawInputStats(SDLop_RawInputStats *stats)
     return true;
 }
 
+/* Test-feed entry points (defined in sdlop_evdev_poll.c on evdev
+ * platforms): they inject into a poll loop this platform does not have,
+ * so there is nothing to feed. Defined anyway so the sdlop_internal.h
+ * declarations stay unguarded and a tests-enabled OHOS build still links;
+ * AddDevice fails exactly as the real one does with a full table. The
+ * evdev frame tests cannot meaningfully run here either way. */
+int SDLOP_RawInputTestAddDevice(bool keyboard, bool pointer, bool absolute, int min_x, int max_x, int min_y, int max_y,
+                                bool touch_is_left)
+{
+    (void)keyboard; (void)pointer; (void)absolute;
+    (void)min_x; (void)max_x; (void)min_y; (void)max_y;
+    (void)touch_is_left;
+    return -1;
+}
+
+void SDLOP_RawInputTestFeed(const SDLop_RawEvent *ev, bool winsys)
+{
+    (void)ev; (void)winsys;
+}
+
 #endif /* __OHOS__ */

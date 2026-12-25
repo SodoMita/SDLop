@@ -235,6 +235,9 @@ static void SDL_OnSurfaceChanged(OH_NativeXComponent *component, void *window)
 static void SDL_OnSurfaceDestroyed(OH_NativeXComponent *component, void *window)
 {
     (void)component; (void)window;
+    /* Defensive like CREATED/CHANGED: DetachSurface locks window_mutex,
+     * so never run it against a half-initialized runtime. */
+    SDLOP_OHOS_InitRuntime();
     SDLOP_OhosEvent ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = SDLOP_OHOS_EVENT_SURFACE_DESTROYED;
@@ -362,12 +365,14 @@ static void SDL_DispatchKeyEvent(OH_NativeXComponent *component, void *window)
      * OpenHarmony backend does too; verifying whether the repeats arrive at all
      * (and whether they carry distinct timestamps) is a device task. */
     ev.data2 = 0;
-    if (ev.down) {
-        int64_t ts = 0;
-        if (OH_NativeXComponent_GetKeyEventTimestamp(keyEvent, &ts) == OH_NATIVEXCOMPONENT_RESULT_SUCCESS && ts > 0) {
-            ev.timestamp_ns = (Uint64)ts;
-        }
-    }
+    /* ev.timestamp_ns stays 0, here and in the touch/mouse dispatchers:
+     * the OH timestamps (GetKeyEventTimestamp, TouchPoint/TouchEvent
+     * timeStamp, MouseEvent::timestamp) have no documented unit or epoch
+     * in the SDK headers or the Huawei API docs, so trusting them as SDL
+     * nanoseconds would be a guess. ohos_Handle* stamps with
+     * SDLOP_MonotonicNS() instead, the fallback touch/mouse always took;
+     * keys were the inconsistent ones. Device check before ever wiring
+     * them: compare raw values against a monotonic clock. */
     SDLOP_OHOS_PushEvent(&ev);
 }
 

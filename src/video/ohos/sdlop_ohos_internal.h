@@ -92,7 +92,8 @@ typedef struct SDLOP_OhosEvent
     float x, y, pressure;
     int32_t data1, data2;
     bool down;
-    Uint64 timestamp_ns;   /* OS-reported, nanoseconds */
+    Uint64 timestamp_ns;   /* always 0: OH timestamps have no documented
+                              unit/epoch (see sdlop_ohos_napi.c) */
     char text[SDLOP_OHOS_TEXT_MAX + 1];
 } SDLOP_OhosEvent;
 
@@ -129,6 +130,7 @@ typedef struct SDLOP_OhosState
     _Atomic bool system_bars_hidden; /* SDL_WINDOW_FULLSCREEN as requested by the
                                         app; written on the app thread, read on
                                         the ArkUI thread by SDLOP_OHOS_SetWindowId */
+    _Atomic bool keep_screen_on_requested; /* SDL_SuspendScreenSaver state, same deal */
 
     SDL_Window *window;   /* the single SDL_Window */
     SDL_DisplayID display_id;
