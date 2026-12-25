@@ -49,6 +49,8 @@ struct WGPUShaderModuleImpl { WgpuObjectHeader hdr; WGPUInstance instance; };
 typedef struct WgpuWriter { uint8_t *data; size_t len, cap; uint8_t local[256]; int failed; } WgpuWriter;
 typedef struct WgpuReader { const uint8_t *data; size_t len, pos; int failed; } WgpuReader;
 static uint64_t g_future_id = 1;
+static SDL_SpinLock g_futures_lock;
+static SDL_SpinLock g_objects_lock;
 
 typedef enum FutureKind { FUTURE_ADAPTER, FUTURE_DEVICE, FUTURE_LOST, FUTURE_MAP, FUTURE_QUEUE, FUTURE_SCOPE, FUTURE_COMPILATION, FUTURE_PIPELINE } FutureKind;
 typedef enum PendingKind { PENDING_NONE, PENDING_OBJECT, PENDING_SCOPE, PENDING_COMPILATION } PendingKind;
@@ -101,18 +103,65 @@ static void instance_unref(WGPUInstance i);
 static uint64_t future_new(WGPUInstance instance, FutureKind kind, WGPUCallbackMode mode, void *ud1, void *ud2) {
     if (mode < WGPUCallbackMode_WaitAnyOnly || mode > WGPUCallbackMode_AllowSpontaneous) return 0;
     WgpuFutureNode *n=(WgpuFutureNode*)wgpu_calloc(1,sizeof(*n)); if(!n)return 0;
-    n->id=g_future_id++; if(!n->id)n->id=g_future_id++; n->instance=instance; instance_ref(instance); n->kind=kind;n->mode=mode;n->ud1=ud1;n->ud2=ud2;
-    n->next=g_futures;g_futures=n;return n->id;
+    SDL_LockSpinlock(&g_futures_lock);
+    n->id=g_future_id++; if(!n->id)n->id=g_future_id++;
+    n->instance=instance; n->kind=kind;n->mode=mode;n->ud1=ud1;n->ud2=ud2;
+    n->next=g_futures;g_futures=n;
+    SDL_UnlockSpinlock(&g_futures_lock);
+    instance_ref(instance);
+    return n->id;
 }
-static WgpuFutureNode *future_find(uint64_t id){for(WgpuFutureNode*n=g_futures;n;n=n->next)if(n->id==id)return n;return NULL;}
-static WgpuFutureNode *future_take(uint64_t id){WgpuFutureNode **p=&g_futures;while(*p){if((*p)->id==id){WgpuFutureNode*n=*p;*p=n->next;n->next=NULL;return n;}p=&(*p)->next;}return NULL;}
+static WgpuFutureNode *future_find(uint64_t id){
+    SDL_LockSpinlock(&g_futures_lock);
+    WgpuFutureNode *found=NULL;
+    for(WgpuFutureNode*n=g_futures;n;n=n->next)if(n->id==id){found=n;break;}
+    SDL_UnlockSpinlock(&g_futures_lock);
+    return found;
+}
+static WgpuFutureNode *future_take(uint64_t id){
+    SDL_LockSpinlock(&g_futures_lock);
+    WgpuFutureNode **p=&g_futures; WgpuFutureNode *found=NULL;
+    while(*p){if((*p)->id==id){found=*p;*p=found->next;found->next=NULL;break;}p=&(*p)->next;}
+    SDL_UnlockSpinlock(&g_futures_lock);
+    return found;
+}
 static void future_dispose(WgpuFutureNode*n){if(n){if(n->pending_kind==PENDING_OBJECT&&n->pending_value)wgpu_release(n->pending_value);if(n->pending_ptr)wgpu_free((void*)(uintptr_t)n->pending_ptr);if(n->buffer)wgpuBufferRelease(n->buffer);instance_unref(n->instance);wgpu_free(n);}}
 static WGPUFuture future_ret(uint64_t id){WGPUFuture f={0};f.id=id;return f;}
 static void instance_ref(WGPUInstance i){if(i)i->hdr.refs++,i->total_refs++;}
 static void instance_unref(WGPUInstance i){if(i&&i->total_refs&&!--i->total_refs)wgpu_free(i);}
-static void *object_new(size_t size,uint32_t kind,uint32_t id){if(id){for(WgpuObjectHeader*h=g_objects;h;h=h->next)if(h->js_id==id&&h->kind==kind){h->refs++;return h;}}WgpuBaseImpl*p=(WgpuBaseImpl*)wgpu_calloc(1,size);if(p){p->hdr.js_id=id;p->hdr.refs=1;p->hdr.kind=kind;if(id){p->hdr.next=g_objects;g_objects=&p->hdr;}}else if(id){if(kind==KIND_DEVICE)wgpu_device_destroy(id);wgpu_release(id);}return p;}
-static void obj_add(void*p){if(p)((WgpuBaseImpl*)p)->hdr.refs++;}
-static int obj_release(void*p){if(!p)return 0;WgpuBaseImpl*b=p;if(!b->hdr.refs||--b->hdr.refs)return 0;if(b->hdr.js_id){WgpuObjectHeader**link=&g_objects;while(*link&&*link!=&b->hdr)link=&(*link)->next;if(*link)*link=b->hdr.next;}if(b->hdr.kind==KIND_ADAPTER)instance_unref(((WGPUAdapter)p)->instance);if(b->hdr.kind==KIND_DEVICE){WGPUDevice d=(WGPUDevice)p;for(WgpuFutureNode*n=g_futures;n;n=n->next)if(n->kind==FUTURE_LOST&&n->owner_device==d)n->owner_device=NULL;for(WgpuObjectHeader*h=g_objects;h;h=h->next)if(h->kind==KIND_SURFACE&&((WGPUSurface)h)->configured_device==d)((WGPUSurface)h)->configured_device=NULL;if(!d->destroyed){wgpu_device_destroy(d->hdr.js_id);d->destroyed=1;}instance_unref(d->instance);}if(b->hdr.kind==KIND_BUFFER){WGPUBuffer buf=(WGPUBuffer)p;WgpuMappedRange*r=buf->ranges;while(r){WgpuMappedRange*n=r->next;wgpu_buffer_drop_mapped_range(r->host_id);wgpu_free(r->allocation);wgpu_free(r);r=n;}instance_unref(buf->instance);}if(b->hdr.kind==KIND_QUEUE)instance_unref(((WGPUQueue)p)->instance);if(b->hdr.kind==KIND_SHADER)instance_unref(((WGPUShaderModule)p)->instance);wgpu_free(p);return 1;}
+static void *object_new(size_t size,uint32_t kind,uint32_t id){
+    SDL_LockSpinlock(&g_objects_lock);
+    if(id){for(WgpuObjectHeader*h=g_objects;h;h=h->next)if(h->js_id==id&&h->kind==kind){h->refs++;SDL_UnlockSpinlock(&g_objects_lock);return h;}}
+    SDL_UnlockSpinlock(&g_objects_lock);
+    WgpuBaseImpl*p=(WgpuBaseImpl*)wgpu_calloc(1,size);
+    if(p){
+        p->hdr.js_id=id;p->hdr.refs=1;p->hdr.kind=kind;
+        if(id){
+            SDL_LockSpinlock(&g_objects_lock);
+            /* Another instance may have wrapped this same host id since the
+             * first lookup. Recheck before publishing into shared C memory. */
+            for(WgpuObjectHeader*h=g_objects;h;h=h->next)if(h->js_id==id&&h->kind==kind){h->refs++;SDL_UnlockSpinlock(&g_objects_lock);wgpu_free(p);return h;}
+            p->hdr.next=g_objects;g_objects=&p->hdr;
+            SDL_UnlockSpinlock(&g_objects_lock);
+        }
+    }else if(id){if(kind==KIND_DEVICE)wgpu_device_destroy(id);wgpu_release(id);}
+    return p;
+}
+static void obj_add(void*p){if(p){SDL_LockSpinlock(&g_objects_lock);((WgpuBaseImpl*)p)->hdr.refs++;SDL_UnlockSpinlock(&g_objects_lock);}}
+static int obj_release(void*p){
+    if(!p)return 0;
+    WgpuBaseImpl*b=p;
+    SDL_LockSpinlock(&g_objects_lock);
+    if(!b->hdr.refs||--b->hdr.refs){SDL_UnlockSpinlock(&g_objects_lock);return 0;}
+    if(b->hdr.js_id){WgpuObjectHeader**link=&g_objects;while(*link&&*link!=&b->hdr)link=&(*link)->next;if(*link)*link=b->hdr.next;}
+    SDL_UnlockSpinlock(&g_objects_lock);
+    if(b->hdr.kind==KIND_ADAPTER)instance_unref(((WGPUAdapter)p)->instance);
+    if(b->hdr.kind==KIND_DEVICE){WGPUDevice d=(WGPUDevice)p;SDL_LockSpinlock(&g_futures_lock);for(WgpuFutureNode*n=g_futures;n;n=n->next)if(n->kind==FUTURE_LOST&&n->owner_device==d)n->owner_device=NULL;SDL_UnlockSpinlock(&g_futures_lock);SDL_LockSpinlock(&g_objects_lock);for(WgpuObjectHeader*h=g_objects;h;h=h->next)if(h->kind==KIND_SURFACE&&((WGPUSurface)h)->configured_device==d)((WGPUSurface)h)->configured_device=NULL;SDL_UnlockSpinlock(&g_objects_lock);if(!d->destroyed){wgpu_device_destroy(d->hdr.js_id);d->destroyed=1;}instance_unref(d->instance);}
+    if(b->hdr.kind==KIND_BUFFER){WGPUBuffer buf=(WGPUBuffer)p;WgpuMappedRange*r=buf->ranges;while(r){WgpuMappedRange*n=r->next;wgpu_buffer_drop_mapped_range(r->host_id);wgpu_free(r->allocation);wgpu_free(r);r=n;}instance_unref(buf->instance);}
+    if(b->hdr.kind==KIND_QUEUE)instance_unref(((WGPUQueue)p)->instance);
+    if(b->hdr.kind==KIND_SHADER)instance_unref(((WGPUShaderModule)p)->instance);
+    wgpu_free(p);return 1;
+}
 static void free_blob(uint32_t p){if(p)wgpu_free((void*)(uintptr_t)p);}
 
 void *SDLOP_WebGPUAlloc(uint32_t size){return wgpu_calloc(size?size:1,1);}

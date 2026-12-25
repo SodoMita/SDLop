@@ -68,7 +68,8 @@ threaded build targets both:
 
 Out of scope (decisions, not limitations): OffscreenCanvas / worker rendering,
 nested `SDL_CreateThread` from inside a worker (rejected with an SDL error),
-and non-Chromium browsers (unverified — see §10).
+and non-Chromium browsers (unverified — see §10). WebGPU compute/device work is
+supported in a worker-local bridge; presenting to a canvas remains main-thread-only.
 
 ## 4. Spawn / join model
 
@@ -206,7 +207,12 @@ feasibility report — `document`/`window` are undefined there):
 * **real**: WASI subset (`fd_write`, `clock_time_get`, `random_get`, …),
   `sdlop_host_futex_*`, `sdlop_host_sleep_*`, `sdlop_host_can_suspend`
   (returns 1 in a worker: a blocking `Atomics.wait` sleep is legal there),
-  `sdlop_host_thread_spawn` (never reached — C rejects spawn-on-worker first);
+  `sdlop_host_thread_spawn` (never reached — C rejects spawn-on-worker first),
+  and `wgpu` imports backed by a worker-local `SDLopWebGPU` bridge when the
+  worker exposes `navigator.gpu`. WebGPU compute/device work and async callbacks
+  run on that worker; canvas surfaces are not available there; finite outstanding
+  WebGPU callbacks are drained before the worker runtime exits; device-lost
+  futures are excluded from that drain;
 * **safe stubs that never throw** (an exception from an import aborts the
   module): `sdlop_host_available -> 0`, `sdlop_host_canvas_* -> 0`,
   `sdlop_host_win_* -> error codes / no-ops`, `sdlop_host_gl_* -> 0 / no-ops`,
@@ -242,7 +248,7 @@ threadless one.
 | test | environment | proves |
 |---|---|---|
 | `test_threads_web.wasm` via `tests/web/run_node_test.mjs` (run from the build directory — it resolves `web/sdlop.mjs` from the cwd) | Node | create/join with exit code, detach + self-free, thread ids, TLS get/set + destructors, mutex/semaphore/condition/once/rwlock, atomics hammer, `SDL_PushEvent` from a worker received by main's pump, `SDL_CreateWindow` from a worker fails with an error, `SDL_PumpEvents` from a worker fails with the named error, `SDL_WaitThread` from main |
-| same module via `run_browser_test.mjs . --module test_threads_web.wasm --threads` (COOP+COEP) | Chromium | the same C assertions in a real page, plus main-thread joins through JSPI |
+| same module via `run_browser_test.mjs . --module test_threads_web.wasm --threads` (COOP+COEP) | Chromium | the same C assertions in a real page, plus main-thread joins through JSPI, worker WebGL context rejection, and actual worker WebGPU adapter/device/compute dispatch with mapped readback |
 | `--no-isolation --expect-error "cross-origin isolated"` against a page **without** isolation headers | Chromium | readable refusal of the threaded artifact |
 | `check_threaded_module.mjs` | node, no browser | mechanism check §9 (item 3 dropped — see §12) |
 | existing `test_web_no_pthread` | node | default build still has zero pthread references (re-run, must pass) |

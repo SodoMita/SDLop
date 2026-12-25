@@ -27,10 +27,12 @@
  *
  * The import object is built here rather than shared with the main runtime
  * on purpose: a worker has no DOM (document/window are undefined - measured
- * in Phase 0), so the DOM/GL host imports are safe stubs that return 0 and
- * never throw (an exception out of a wasm import aborts the module), the
- * futex/sleep imports block with Atomics.wait (legal in any worker), and
- * WASI is a minimal console/clock subset.
+ * in Phase 0), so DOM/GL host imports are safe stubs that return 0 and
+ * never throw (an exception out of a wasm import aborts the module). WebGPU
+ * gets a worker-local bridge to that worker's navigator.gpu; JSPI suspends
+ * WebAssembly while adapter/device/future promises settle. Futex/sleep imports
+ * block with Atomics.wait (legal in any worker), and WASI is a minimal
+ * console/clock subset.
  *
  * Works both as a browser dedicated Worker (classic script: only dynamic
  * import()) and as a Node worker_threads Worker (.mjs).
@@ -99,10 +101,15 @@
         });
     }
 
-    function start(payload) {
+    async function start(payload) {
         activePayload = payload;
         try {
-            run(payload);
+            const workerHost = await run(payload);
+            /* Keep the worker event loop alive long enough to deliver finite
+             * WebGPU callbacks that the C thread requested before returning. */
+            if (workerHost && workerHost.webgpu) {
+                await workerHost.webgpu.waitForPending();
+            }
             post({ type: "done", tid: payload && payload.tid });
         } catch (error) {
             /* completeJoin BEFORE post: the parent may act on the message
@@ -164,14 +171,17 @@
     });
 })();
 
-function run(payload) {
+async function run(payload) {
     const { bytes, memory, tid, startArg, stackTop, tlsBase, tlsImage } = payload;
     if (!(bytes && memory && tid > 0)) {
         throw new Error("thread worker: incomplete payload");
     }
     const module = new WebAssembly.Module(bytes);
-    const instance = new WebAssembly.Instance(module, buildImports(module, memory));
+    const { SDLopWebGPU } = await import("./webgpu.mjs");
+    const workerHost = makeWorkerHost(memory, SDLopWebGPU, tid);
+    const instance = new WebAssembly.Instance(module, buildImports(module, memory, workerHost));
     const exports = instance.exports;
+    workerHost.exports = exports;
     if (typeof exports.__stack_pointer !== "object" ||
         typeof exports.__tls_base !== "object" ||
         typeof exports.sdlop_web_thread_start !== "function") {
@@ -186,10 +196,50 @@ function run(payload) {
     if (tlsImage && tlsImage.length) {
         new Uint8Array(memory.buffer, tlsBase, tlsImage.length).set(tlsImage);
     }
-    exports.sdlop_web_thread_start(tid, startArg);
+    const startThread = typeof WebAssembly.promising === "function"
+        ? WebAssembly.promising(exports.sdlop_web_thread_start)
+        : exports.sdlop_web_thread_start;
+    await startThread(tid, startArg);
+    return workerHost;
 }
 
-function buildImports(module, memory) {
+function makeWorkerHost(memory, WebGPUClass, tid) {
+    const host = {
+        exports: null,
+        /* main instance uses prefix zero; worker tids 2..64 map to disjoint
+         * high-bit ranges while leaving 26 bits for local handles. */
+        wgpuIdPrefix: (((tid - 1) & 0x3f) << 26) >>> 0,
+        jspi: typeof WebAssembly.Suspending === "function" &&
+              typeof WebAssembly.promising === "function",
+        canvases: new Map(),
+        memory: {
+            get u8() { return new Uint8Array(memory.buffer); },
+            bytes(ptr, len) { return new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0); },
+            u32(ptr, count) {
+                const start = (ptr >>> 0) & ~3;
+                const available = (memory.buffer.byteLength - start) >>> 2;
+                return new Uint32Array(memory.buffer, start,
+                                       count === undefined ? available : Math.min(count >>> 0, available));
+            },
+        },
+        emit(message) {
+            if (typeof console === "object" && console && typeof console.warn === "function") {
+                console.warn(String(message).trimEnd());
+            }
+        },
+        doc() { return null; },
+        canvasFor() { return null; },
+        callHandler(name, ...args) {
+            const fn = this.exports && this.exports[name];
+            if (typeof fn === "function") return fn(...args);
+            return undefined;
+        },
+    };
+    host.webgpu = new WebGPUClass(host);
+    return host;
+}
+
+function buildImports(module, memory, workerHost) {
     const out = { env: { memory } };
 
     /* Views must be rebuilt when shared memory grows (identity is stable,
@@ -313,11 +363,15 @@ function buildImports(module, memory) {
 
     out.wasi_snapshot_preview1 = wasi;
     out.sdlop_web = host;
+    out.wgpu = workerHost.webgpu.makeImports();
+    if (workerHost.jspi && typeof WebAssembly.Suspending === "function") {
+        out.wgpu.wgpu_wait_any_suspend = new WebAssembly.Suspending(
+            out.wgpu.wgpu_wait_any_suspend);
+    }
 
-    /* Every other import (gl, wgpu, anything a future section adds): a
-     * function that returns 0 and never throws. An exception out of an import
-     * aborts the whole module, and a worker must fail with an SDL error on
-     * the C side, not with a trap here. */
+    /* Every other import (notably DOM-bound GL, or a future section added to
+     * the ABI): a function that returns 0 and never throws. WebGPU has its own
+     * real worker-local bridge above. */
     for (const entry of WebAssembly.Module.imports(module)) {
         if (entry.module === "env" && entry.name === "memory") {
             continue;

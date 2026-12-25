@@ -18,6 +18,7 @@
 */
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDLop_webgpu.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -115,9 +116,183 @@ typedef struct WorkerProbe
     int create_window_ok;    /* expected 1 in a browser (refused -> 0) */
     int window_error_ok;     /* error text names the worker restriction */
     int pump_error_ok;
+    SDL_Window *gl_window;   /* created on main; worker must not create GL context */
+    int gl_context_rejected;
+    int gl_context_error_ok;
+    SDL_Semaphore *webgpu_done;
+    WGPUInstance webgpu_instance;
+    WGPUAdapter webgpu_adapter;
+    WGPUDevice webgpu_device;
+    WGPUQueue webgpu_queue;
+    WGPUShaderModule webgpu_shader;
+    WGPUBindGroupLayout webgpu_bind_group_layout;
+    WGPUPipelineLayout webgpu_pipeline_layout;
+    WGPUComputePipeline webgpu_pipeline;
+    WGPUBindGroup webgpu_bind_group;
+    WGPUBuffer webgpu_storage;
+    WGPUBuffer webgpu_readback;
+    int webgpu_available;
+    int webgpu_adapter_ok;
+    int webgpu_compute_ok;
     int nested_create_ok;    /* expected 0: refused with an error */
     int nested_error_ok;
 } WorkerProbe;
+
+static void webgpu_worker_finish(WorkerProbe *probe, bool success)
+{
+    probe->webgpu_compute_ok = success ? 1 : -1;
+    if (probe->webgpu_bind_group) wgpuBindGroupRelease(probe->webgpu_bind_group);
+    if (probe->webgpu_storage) wgpuBufferRelease(probe->webgpu_storage);
+    if (probe->webgpu_readback) wgpuBufferRelease(probe->webgpu_readback);
+    if (probe->webgpu_pipeline) wgpuComputePipelineRelease(probe->webgpu_pipeline);
+    if (probe->webgpu_pipeline_layout) wgpuPipelineLayoutRelease(probe->webgpu_pipeline_layout);
+    if (probe->webgpu_bind_group_layout) wgpuBindGroupLayoutRelease(probe->webgpu_bind_group_layout);
+    if (probe->webgpu_shader) wgpuShaderModuleRelease(probe->webgpu_shader);
+    if (probe->webgpu_queue) wgpuQueueRelease(probe->webgpu_queue);
+    if (probe->webgpu_device) wgpuDeviceRelease(probe->webgpu_device);
+    if (probe->webgpu_adapter) wgpuAdapterRelease(probe->webgpu_adapter);
+    if (probe->webgpu_instance) wgpuInstanceRelease(probe->webgpu_instance);
+    probe->webgpu_instance = NULL;
+    SDL_SignalSemaphore(probe->webgpu_done);
+}
+
+static void SDLCALL webgpu_worker_map_callback(WGPUMapAsyncStatus status,
+                                              WGPUStringView message,
+                                              void *userdata1, void *userdata2)
+{
+    (void)message;
+    (void)userdata2;
+    WorkerProbe *probe = (WorkerProbe *)userdata1;
+    bool success = false;
+    if (status == WGPUMapAsyncStatus_Success) {
+        const uint32_t *value = (const uint32_t *)wgpuBufferGetConstMappedRange(
+            probe->webgpu_readback, 0, sizeof(uint32_t));
+        success = value && *value == 0x53444c57u;
+        wgpuBufferUnmap(probe->webgpu_readback);
+    }
+    webgpu_worker_finish(probe, success);
+}
+
+static void SDLCALL webgpu_worker_device_callback(WGPURequestDeviceStatus status,
+                                                  WGPUDevice device,
+                                                  WGPUStringView message,
+                                                  void *userdata1, void *userdata2)
+{
+    (void)message;
+    (void)userdata2;
+    WorkerProbe *probe = (WorkerProbe *)userdata1;
+    if (status != WGPURequestDeviceStatus_Success || !device) {
+        webgpu_worker_finish(probe, false);
+        return;
+    }
+    probe->webgpu_device = device;
+    probe->webgpu_queue = wgpuDeviceGetQueue(device);
+    static const char wgsl_source[] =
+        "@group(0) @binding(0) var<storage, read_write> output: array<u32>;"
+        "@compute @workgroup_size(1) fn main() { output[0] = 0x53444c57u; }";
+    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code = (WGPUStringView){ wgsl_source, sizeof(wgsl_source) - 1 };
+    WGPUShaderModuleDescriptor shader_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    shader_desc.nextInChain = &wgsl.chain;
+    probe->webgpu_shader = wgpuDeviceCreateShaderModule(device, &shader_desc);
+    WGPUBindGroupLayoutEntry layout_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    layout_entry.binding = 0;
+    layout_entry.visibility = WGPUShaderStage_Compute;
+    layout_entry.buffer.type = WGPUBufferBindingType_Storage;
+    layout_entry.buffer.minBindingSize = sizeof(uint32_t);
+    WGPUBindGroupLayoutDescriptor layout_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    layout_desc.entryCount = 1;
+    layout_desc.entries = &layout_entry;
+    probe->webgpu_bind_group_layout = wgpuDeviceCreateBindGroupLayout(device, &layout_desc);
+    WGPUPipelineLayoutDescriptor pipeline_layout_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pipeline_layout_desc.bindGroupLayoutCount = 1;
+    pipeline_layout_desc.bindGroupLayouts = &probe->webgpu_bind_group_layout;
+    probe->webgpu_pipeline_layout = wgpuDeviceCreatePipelineLayout(device, &pipeline_layout_desc);
+    WGPUComputePipelineDescriptor pipeline_desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pipeline_desc.layout = probe->webgpu_pipeline_layout;
+    pipeline_desc.compute.module = probe->webgpu_shader;
+    pipeline_desc.compute.entryPoint = (WGPUStringView){ "main", WGPU_STRLEN };
+    probe->webgpu_pipeline = wgpuDeviceCreateComputePipeline(device, &pipeline_desc);
+    WGPUBufferDescriptor storage_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    storage_desc.size = sizeof(uint32_t);
+    storage_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+    probe->webgpu_storage = wgpuDeviceCreateBuffer(device, &storage_desc);
+    WGPUBufferDescriptor readback_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    readback_desc.size = sizeof(uint32_t);
+    readback_desc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    probe->webgpu_readback = wgpuDeviceCreateBuffer(device, &readback_desc);
+    WGPUBindGroupEntry bind_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    bind_entry.binding = 0;
+    bind_entry.buffer = probe->webgpu_storage;
+    bind_entry.size = sizeof(uint32_t);
+    WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bind_desc.layout = probe->webgpu_bind_group_layout;
+    bind_desc.entryCount = 1;
+    bind_desc.entries = &bind_entry;
+    probe->webgpu_bind_group = wgpuDeviceCreateBindGroup(device, &bind_desc);
+    if (!probe->webgpu_queue || !probe->webgpu_shader || !probe->webgpu_bind_group_layout ||
+        !probe->webgpu_pipeline_layout || !probe->webgpu_pipeline || !probe->webgpu_storage ||
+        !probe->webgpu_readback || !probe->webgpu_bind_group) {
+        webgpu_worker_finish(probe, false);
+        return;
+    }
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+    WGPUComputePassEncoder pass = encoder ? wgpuCommandEncoderBeginComputePass(encoder, NULL) : NULL;
+    if (!encoder || !pass) {
+        if (pass) wgpuComputePassEncoderRelease(pass);
+        if (encoder) wgpuCommandEncoderRelease(encoder);
+        webgpu_worker_finish(probe, false);
+        return;
+    }
+    wgpuComputePassEncoderSetPipeline(pass, probe->webgpu_pipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, probe->webgpu_bind_group, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, probe->webgpu_storage, 0,
+                                         probe->webgpu_readback, 0, sizeof(uint32_t));
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+    wgpuCommandEncoderRelease(encoder);
+    if (!commands) {
+        webgpu_worker_finish(probe, false);
+        return;
+    }
+    wgpuQueueSubmit(probe->webgpu_queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    WGPUBufferMapCallbackInfo map_cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    map_cb.callback = webgpu_worker_map_callback;
+    map_cb.userdata1 = probe;
+    if (!wgpuBufferMapAsync(probe->webgpu_readback, WGPUMapMode_Read, 0,
+                            sizeof(uint32_t), map_cb).id) {
+        webgpu_worker_finish(probe, false);
+    }
+}
+
+static void SDLCALL webgpu_adapter_callback(WGPURequestAdapterStatus status,
+                                            WGPUAdapter adapter,
+                                            WGPUStringView message,
+                                            void *userdata1, void *userdata2)
+{
+    (void)message;
+    (void)userdata2;
+    WorkerProbe *probe = (WorkerProbe *)userdata1;
+    if (status != WGPURequestAdapterStatus_Success || !adapter) {
+        probe->webgpu_adapter_ok = -1;
+        webgpu_worker_finish(probe, false);
+        return;
+    }
+    probe->webgpu_adapter_ok = 1;
+    probe->webgpu_adapter = adapter;
+    WGPUDeviceDescriptor desc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    WGPURequestDeviceCallbackInfo cb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb.callback = webgpu_worker_device_callback;
+    cb.userdata1 = probe;
+    if (!wgpuAdapterRequestDevice(adapter, &desc, cb).id) {
+        webgpu_worker_finish(probe, false);
+    }
+}
 
 static int SDLCALL probe_thread(void *data)
 {
@@ -164,6 +339,45 @@ static int SDLCALL probe_thread(void *data)
             SDL_DestroyWindow(window);
         } else if (SDL_GetError() && strstr(SDL_GetError(), "worker thread") != NULL) {
             probe->window_error_ok = 1;
+        }
+
+        /* WebGL host state is main-thread-only. Even with a window created
+         * by main, a worker must be rejected before touching the GL imports. */
+        if (probe->gl_window) {
+            SDL_ClearError();
+            SDL_GLContext context = SDL_GL_CreateContext(probe->gl_window);
+            if (!context) {
+                probe->gl_context_rejected = 1;
+                if (SDL_GetError() && strstr(SDL_GetError(), "worker thread") != NULL) {
+                    probe->gl_context_error_ok = 1;
+                }
+            }
+        }
+
+        /* Request an adapter asynchronously from the worker-local WebGPU host
+         * bridge. The worker runtime stays alive until this finite callback
+         * has been delivered, even though the SDL thread function returns. */
+        probe->webgpu_available = SDLop_WebGPUAvailable() ? 1 : 0;
+        if (probe->webgpu_available) {
+            probe->webgpu_instance = wgpuCreateInstance(NULL);
+            if (probe->webgpu_instance) {
+                WGPURequestAdapterCallbackInfo cb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+                cb.mode = WGPUCallbackMode_AllowSpontaneous;
+                cb.callback = webgpu_adapter_callback;
+                cb.userdata1 = probe;
+                if (!wgpuInstanceRequestAdapter(probe->webgpu_instance, NULL, cb).id) {
+                    probe->webgpu_adapter_ok = -2;
+                    wgpuInstanceRelease(probe->webgpu_instance);
+                    probe->webgpu_instance = NULL;
+                    SDL_SignalSemaphore(probe->webgpu_done);
+                }
+            } else {
+                probe->webgpu_adapter_ok = -3;
+                SDL_SignalSemaphore(probe->webgpu_done);
+            }
+        } else {
+            probe->webgpu_adapter_ok = -4;
+            SDL_SignalSemaphore(probe->webgpu_done);
         }
     }
     return 0;
@@ -384,11 +598,20 @@ int main(void)
         SDL_zero(probe);
         probe.web_driver = (driver && strcmp(driver, "web") == 0) ? 1 : 0;
         probe.main_id = SDL_GetCurrentThreadID();
+        if (probe.web_driver) {
+            probe.gl_window = SDL_CreateWindow("GL worker guard", 64, 64,
+                                               SDL_WINDOW_OPENGL);
+            probe.webgpu_done = SDL_CreateSemaphore(0);
+            assert(probe.gl_window && probe.webgpu_done);
+        }
         t = SDL_CreateThread(probe_thread, "probe", &probe);
         assert(t);
         int st = -1;
         SDL_WaitThread(t, &st);
         assert(st == 0);
+        if (probe.web_driver) {
+            assert(SDL_WaitSemaphoreTimeout(probe.webgpu_done, 30000));
+        }
 
         assert(probe.event_pushed == 1);
         assert(probe.my_id != 0 && probe.my_id != probe.main_id);
@@ -401,6 +624,13 @@ int main(void)
             assert(probe.pump_error_ok == 1);
             assert(probe.create_window_ok == 0);
             assert(probe.window_error_ok == 1);
+            assert(probe.gl_context_rejected == 1);
+            assert(probe.gl_context_error_ok == 1);
+            assert(probe.webgpu_available == 1);
+            assert(probe.webgpu_adapter_ok == 1);
+            assert(probe.webgpu_compute_ok == 1);
+            SDL_DestroySemaphore(probe.webgpu_done);
+            SDL_DestroyWindow(probe.gl_window);
         }
 
         /* the worker's event arrives on main's next pump/poll */
