@@ -32,6 +32,15 @@ const STR_NULL = 0xFFFFFFFF;
 const decoder = new TextDecoder("utf-8");
 const encoder = new TextEncoder();
 
+function decodeUTF8(bytes) {
+    /* Threaded wasm instances use SharedArrayBuffer-backed memory. TextDecoder
+     * requires an ordinary ArrayBuffer view, so copy only on that path. */
+    if (typeof SharedArrayBuffer !== "undefined" && bytes.buffer instanceof SharedArrayBuffer) {
+        return decoder.decode(new Uint8Array(bytes));
+    }
+    return decoder.decode(bytes);
+}
+
 function asU64(v) {
     return BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
 }
@@ -264,7 +273,7 @@ class BinReader {
         }
         const start = this.base + this.pos;
         this.pos += n;
-        return decoder.decode(this.u8.subarray(start, start + n));
+        return decodeUTF8(this.u8.subarray(start, start + n));
     }
 
     constants() {
@@ -339,8 +348,13 @@ class BinWriter {
 /* ---------- handle table ---------- */
 
 export class WgpuHandles {
-    constructor() {
+    constructor(prefix = 0) {
         this.next = 0;
+        /* Each wasm worker has its own JS WebGPU handle table, while the C
+         * wrapper list lives in shared linear memory. Reserve the high six
+         * bits for the owning instance so equal local counters cannot alias
+         * objects created by the main instance or another worker. */
+        this.prefix = prefix >>> 0;
         this.map = new Map();
     }
 
@@ -348,7 +362,7 @@ export class WgpuHandles {
         if (obj === null || obj === undefined) {
             return 0;
         }
-        const id = ++this.next;
+        const id = (this.prefix + ++this.next) >>> 0;
         this.map.set(id, obj);
         return id;
     }
@@ -377,9 +391,9 @@ export class WgpuHandles {
 export class SDLopWebGPU {
     constructor(host) {
         this.host = host;
-        this.handles = new WgpuHandles();
-        this.external = new WgpuHandles();
-        this.mappedRanges = new WgpuHandles();
+        this.handles = new WgpuHandles(host.wgpuIdPrefix || 0);
+        this.external = new WgpuHandles(host.wgpuIdPrefix || 0);
+        this.mappedRanges = new WgpuHandles(host.wgpuIdPrefix || 0);
         /* futureId (BigInt) -> Promise that settles AFTER the C callback
          * handler has been notified, so Promise.race wakes with state updated. */
         this.pendingFutures = new Map();
@@ -411,7 +425,7 @@ export class SDLopWebGPU {
         if (!ptr || len === 0 || len === STR_NULL) {
             return len === STR_NULL ? undefined : "";
         }
-        return decoder.decode(this.host.memory.bytes(ptr >>> 0, len >>> 0));
+        return decodeUTF8(this.host.memory.bytes(ptr >>> 0, len >>> 0));
     }
 
     allocBytes(bytes) {
@@ -452,14 +466,26 @@ export class SDLopWebGPU {
         return new BinReader(this.host.memory.u8, ptr >>> 0, len >>> 0);
     }
 
-    trackFuture(futureId, promise) {
+    trackFuture(futureId, promise, persistent = false) {
         const key = asU64(futureId);
         const tracked = promise.then(
             () => { this.pendingFutures.delete(key); },
             () => { this.pendingFutures.delete(key); },
         );
-        this.pendingFutures.set(key, tracked);
+        if (!persistent) {
+            this.pendingFutures.set(key, tracked);
+        }
         return tracked;
+    }
+
+    async waitForPending() {
+        /* A worker must not be torn down while finite WebGPU requests are
+         * still waiting to deliver their C callbacks. Device-lost futures are
+         * intentionally excluded: they can remain pending for the lifetime
+         * of a healthy device. */
+        while (this.pendingFutures.size) {
+            await Promise.all([...this.pendingFutures.values()]);
+        }
     }
 
     /* ---------- encoding helpers (JS -> C) ---------- */
@@ -1385,7 +1411,7 @@ export class SDLopWebGPU {
                             host.callHandler("sdlop_webgpu_on_future_obj", lfid,
                                 ENUM_VAL.device_lost_reason.unknown, 0, mp, ml);
                         });
-                        self.trackFuture(lfid, lostPromise);
+                        self.trackFuture(lfid, lostPromise, true);
                     }
                     host.callHandler("sdlop_webgpu_on_future_obj", rfid,
                         ENUM_VAL.request_device_status.success, devId, 0, 0);
