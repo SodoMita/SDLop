@@ -120,6 +120,12 @@ SDL_FunctionPointer SDLOP_lookup_gl_proc(const char *proc)
     if (!sdlop_gl_offload.gl_fallback_tried) {
         sdlop_gl_offload.gl_fallback_tried = true;
         static const char *const candidates[] = {
+#ifdef __OHOS__
+            /* The OHOS NDK's ES library is libGLESv3.so; it ships no
+             * libGLESv2.so at all (upstream SDL3's HarmonyOS build notes the
+             * same thing), so this has to be tried first here. */
+            "libGLESv3.so",
+#endif
             "libGLESv2.so.2",
             "libGLESv2.so",
             "libGL.so.1",

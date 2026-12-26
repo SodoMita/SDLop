@@ -75,6 +75,13 @@ const char *SDL_GetPlatform(void)
     return "Windows";
 #elif defined(SDLOP_WEB)
     return "Web";
+#elif defined(SDL_PLATFORM_OPENHARMONY)
+    /* Stock SDL3 returns "OpenHarmony" here since 3.6.0. Answering "Linux" -
+     * what this did while the platform had no define - is the kind of lie an
+     * app has no way to detect, and it is exactly what SDL_GetPlatform() is for.
+     * HarmonyOS is not Linux from inside an application: no /dev/input, musl
+     * rather than glibc, and on Huawei devices not a Linux kernel either. */
+    return "OpenHarmony";
 #else
     return "Linux";
 #endif
