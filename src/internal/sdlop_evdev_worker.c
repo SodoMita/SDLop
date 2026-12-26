@@ -299,8 +299,9 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
 /* Optional backend: one thread per device doing a plain blocking read() -
  * no epoll, no poll, no per-device wake fd. Shutdown is owned by a supervisor
  * thread that cancels the readers; snapshot queries run on the main thread,
- * so readers never need interruption for control traffic. Only ring
- * publication is serialized across readers. */
+ * so readers never need interruption for control traffic. Each reader
+ * publishes only to its own SPSC rings; readers do not serialize with each
+ * other on the event path. */
  void sdlop_evdev_device_snapshot(SDLOP_RawDevice *dev)
 {
     if (dev->dead_fd) { return; }

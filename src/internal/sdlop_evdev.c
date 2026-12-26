@@ -689,11 +689,17 @@ void SDLOP_RawInputQuit(void)
     sdlop_evdev_raw.quit_poll_head = 0;
     sdlop_evdev_raw.quit_poll_count = 0;
     if (unread > 0) {
-        int cap = unread > SDLOP_POLL_RING_SIZE ? SDLOP_POLL_RING_SIZE : (int)unread;
+        /* Thread-backend rings are per-device, so their combined unread
+         * count can exceed the capacity of any single ring. */
+        int cap = (int)unread;
         sdlop_evdev_raw.quit_poll_buf = (SDLop_RawEvent *)SDL_malloc((size_t)cap * sizeof(SDLop_RawEvent));
         if (sdlop_evdev_raw.quit_poll_buf) {
             unsigned int rem = 0;
             sdlop_evdev_raw.quit_poll_count = poll_merge_devices(sdlop_evdev_raw.quit_poll_buf, cap, unread_mask, &rem);
+        } else {
+            SDL_LogError(SDL_LOG_CATEGORY_INPUT,
+                         "Could not preserve %llu unread raw input events during shutdown",
+                         (unsigned long long)unread);
         }
     }
     atomic_store_explicit(&sdlop_evdev_raw.sdl_dirty_mask, 0, memory_order_relaxed);
