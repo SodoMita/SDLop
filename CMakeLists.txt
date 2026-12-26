@@ -2232,6 +2232,13 @@ if(SDLop_BUILD_TESTS)
     target_compile_options(test_evdev_uinput PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
     add_test(NAME test_evdev_uinput COMMAND test_evdev_uinput)
 
+    add_executable(test_evdev_quit_poll tests/test_evdev_quit_poll.c tests/uinput_synth.c)
+    target_link_libraries(test_evdev_quit_poll PRIVATE sdlop)
+    target_include_directories(test_evdev_quit_poll PRIVATE src tests)
+    target_compile_options(test_evdev_quit_poll PRIVATE $<IF:$<BOOL:${MSVC}>,/UNDEBUG,-UNDEBUG>)
+    add_test(NAME test_evdev_quit_poll COMMAND test_evdev_quit_poll)
+    set_tests_properties(test_evdev_quit_poll PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+
     add_executable(test_sensor_evdev tests/test_sensor_evdev.c tests/uinput_synth.c)
     target_link_libraries(test_sensor_evdev PRIVATE sdlop)
     target_include_directories(test_sensor_evdev PRIVATE src tests)
