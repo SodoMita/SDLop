@@ -553,9 +553,12 @@ static void test_threads(void)
     sem = SDL_CreateSemaphore(0);
     CHECK(mtx && cnd && sem, "create sync objects");
     CHECK(SDL_TryLockMutex(NULL), "NULL mutex trylock");
+    CHECK(SDL_TryLockMutex(mtx), "unlocked mutex trylock");
+    SDL_UnlockMutex(mtx);
     CHECK(!SDL_WaitSemaphoreTimeout(sem, 10), "sem timeout");
     SDL_LockMutex(mtx);
     CHECK(!SDL_WaitConditionTimeout(cnd, mtx, 5), "cond times out");
+    CHECK(!SDL_WaitConditionTimeout(cnd, mtx, 0), "expired cond deadline times out");
     SDL_UnlockMutex(mtx);
 
     SDL_SetAtomicInt(&tls_dtor_calls, 0);
