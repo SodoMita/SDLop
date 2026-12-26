@@ -88,6 +88,20 @@ function parseArgs(argv) {
             options.finish = true;
         } else if (arg === "--jspi") {
             options.jspi = argv[++i] !== "0";
+        } else if (arg === "--threads") {
+            /* Serve with Cross-Origin-Embedder-Policy so the page becomes
+             * cross-origin isolated: a threaded wasm module needs
+             * SharedArrayBuffer, which needs that (measured, Phase 0). */
+            options.threads = true;
+        } else if (arg === "--no-isolation") {
+            /* Serve with neither COOP nor COEP: the page must NOT be
+             * cross-origin isolated. Paired with --expect-error to check the
+             * refusal of a threaded module. */
+            options.noIsolation = true;
+        } else if (arg === "--expect-error") {
+            /* Success is a page error whose text contains this substring
+             * (e.g. a threaded module refused on a non-isolated page). */
+            options.expectError = argv[++i];
         } else if (arg === "--scale") {
             options.scale = parseFloat(argv[++i]);
         } else if (arg === "--forbid-log") {
@@ -112,7 +126,7 @@ function parseArgs(argv) {
     return options;
 }
 
-function serve(root) {
+function serve(root, options) {
     const server = http.createServer((request, response) => {
         const url = new URL(request.url, "http://127.0.0.1");
         let path = decodeURIComponent(url.pathname);
@@ -125,12 +139,21 @@ function serve(root) {
             response.end("not found");
             return;
         }
-        response.writeHead(200, {
-            "content-type": MIME[extname(file)] || "application/octet-stream",
+        const headers = {
             /* wasm streaming compilation is happy without these, but browsers
              * warn; be explicit */
-            "cross-origin-opener-policy": "same-origin",
-        });
+            "content-type": MIME[extname(file)] || "application/octet-stream",
+        };
+        if (!options.noIsolation) {
+            /* COOP is what every test has always been served with */
+            headers["cross-origin-opener-policy"] = "same-origin";
+            if (options.threads) {
+                /* cross-origin isolation (needed for SharedArrayBuffer) is
+                 * COOP + COEP together; --threads adds the missing half */
+                headers["cross-origin-embedder-policy"] = "require-corp";
+            }
+        }
+        response.writeHead(200, headers);
         createReadStream(file).pipe(response);
     });
     return new Promise((resolveServer) => {
@@ -206,7 +229,7 @@ async function main() {
         return 2;
     }
     const puppeteer = await loadPuppeteer();
-    const server = await serve(root);
+    const server = await serve(root, options);
     const port = server.address().port;
     /* --jspi forces the runtime's stack-switching switch either way; unset
      * leaves it at "use it when the browser has WebAssembly.Suspending" */
@@ -547,9 +570,37 @@ async function main() {
         if (pageErrors.length > 0) {
             console.log(`FAIL ${pageErrors.length} uncaught error(s) in the page, first: ${pageErrors[0]}`);
         }
-        code = passed ? 0 : 1;
+        if (options.expectError) {
+            /* The page is *expected* to fail - loadSDLop refused the module
+             * (e.g. a threaded artifact on a page without isolation headers)
+             * and shell.html recorded the message. Success is the message
+             * itself, not a crash: match it and exit 0; anything else fails. */
+            const seen = [result.error || ""].concat(pageErrors).join("\n");
+            const ok = seen.includes(options.expectError);
+            console.log(ok
+                ? `the page failed as expected: ${seen.split("\n").filter(Boolean)[0] || seen}`
+                : `FAIL expected an error containing '${options.expectError}', got: ${seen || "(no error)"}`);
+            code = ok ? 0 : 1;
+        } else {
+            code = passed ? 0 : 1;
+        }
     } catch (error) {
         console.error(`browser test failed: ${error.message}`);
+        /* A timeout usually means the page hung: the console and any uncaught
+         * errors are the only clues about where (a worker that never booted,
+         * a join that never woke, ...). Print them instead of exiting silent. */
+        if (buffered.length) {
+            console.error(`--- page console (${buffered.length} lines) ---`);
+            for (const line of buffered) {
+                console.error(line);
+            }
+        }
+        if (pageErrors.length) {
+            console.error(`--- page errors (${pageErrors.length}) ---`);
+            for (const line of pageErrors) {
+                console.error(line);
+            }
+        }
         code = 1;
     } finally {
         await browser.close();

@@ -290,6 +290,12 @@ void SDLOP_WebGLMapReleaseAll(int context)
 void *SDLOP_WebGLCreateContext(SDLop_VideoDevice *device, SDL_Window *window)
 {
     (void)device;
+#if defined(SDLOP_WEB_THREADS)
+    if (!SDLOP_WebOnMainThread()) {
+        SDL_SetError("SDL_GL_CreateContext cannot be called from a worker thread");
+        return NULL;
+    }
+#endif
     WebWindowData *d = (WebWindowData *)window->driverdata;
     if (!d) {
         SDL_SetError("No window data");
