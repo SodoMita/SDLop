@@ -10,7 +10,10 @@
 # napi_*, EGL/Vulkan entry points resolved through the dlopen loaders,
 # and libc/libm/pthread. Verifying those names against the real NDK
 # sysroot is the cross-build's job (docs/harmonyos-status.md); this
-# check proves the branch is internally complete on any host.
+# check proves the branch is internally complete on any host, and its
+# second half partial-links (ld -r) every object together, which catches
+# duplicate external definitions - e.g. a platform header's file-scope
+# consts (audit finding B7) - that nm diffing cannot see.
 #
 # Usage: tests/run_ohos_symbol_check.sh [CC]
 set -eu
@@ -23,6 +26,10 @@ INC=$(sh "$ROOT/tools/fetch_ohos_headers.sh" --quiet) || {
 }
 command -v nm >/dev/null 2>&1 || {
     echo "ohos symbol check: nm is required but not on PATH" >&2
+    exit 1
+}
+command -v ld >/dev/null 2>&1 || {
+    echo "ohos symbol check: ld is required but not on PATH" >&2
     exit 1
 }
 
@@ -56,6 +63,16 @@ for f in $LIST; do
 done
 [ "$fail" -eq 0 ] || exit 1
 
+# Partial-link every object together: catches duplicate external definitions
+# (e.g. a platform header's file-scope consts, audit finding B7) that the nm
+# diff below cannot see. ld -r needs no undefined-symbol resolution, so the
+# by-design-external OH_*/libc references do not matter here.
+if ! ld -r "$TMP"/*.o -o "$TMP/all.o" 2>"$TMP/ld-err"; then
+    echo "ohos symbol check: conflicting/duplicate definitions across branch objects (the link would fail):"
+    sed 's/^/    /' "$TMP/ld-err"
+    exit 1
+fi
+
 nm -u "$TMP"/*.o | sed -n 's/^ *U //p' | LC_ALL=C sort -u > "$TMP/undef"
 nm --defined-only "$TMP"/*.o | awk '$2 ~ /^[TtDdBbRrWwVv]$/ {print $3}' | LC_ALL=C sort -u > "$TMP/defined"
 comm -23 "$TMP/undef" "$TMP/defined" | grep -E '^SDLOP_|^SDL_' > "$TMP/unresolved" || true
@@ -65,4 +82,4 @@ if [ -s "$TMP/unresolved" ]; then
     sed 's/^/    /' "$TMP/unresolved"
     exit 1
 fi
-echo "ohos symbol check: all $count branch files are internally link-complete (SDLOP_*/SDL_* undefined-minus-defined is empty)"
+echo "ohos symbol check: all $count branch files are internally link-complete (SDLOP_*/SDL_* undefined-minus-defined is empty) and partial-link cleanly"

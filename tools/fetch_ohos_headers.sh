@@ -62,7 +62,7 @@ say() { [ "$QUIET" = "--quiet" ] || printf '%s\n' "$*" >&2; }
 # (like every TU that pulls oh_window.h) must declare it first.
 PROBE_C="#include <ace/xcomponent/native_interface_xcomponent.h>
 #include <ace/xcomponent/native_xcomponent_key_event.h>
-#include <arkui/native/ui_input_event.h>
+#include <arkui/ui_input_event.h>
 #include <native_window/external_window.h>
 #include <native_buffer/native_buffer.h>
 #include <napi/native_api.h>

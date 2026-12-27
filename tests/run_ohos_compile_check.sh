@@ -56,6 +56,8 @@ src/SDLop_core.c
 src/SDL_video.c
 src/SDL_keyboard.c
 src/SDL_thread.c
+src/SDL_timer.c
+src/SDL_qsort.c
 src/SDL_atomic.c
 src/SDL_mutex.c
 src/SDL_surface.c

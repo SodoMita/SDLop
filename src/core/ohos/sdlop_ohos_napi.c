@@ -26,7 +26,8 @@
 */
 #include "../../video/ohos/sdlop_ohos_internal.h"
 
-#include <arkui/native/ui_input_event.h>
+#include <arkui/ui_input_event.h>
+#include <ace/xcomponent/native_interface_xcomponent.h>
 #include <ace/xcomponent/native_xcomponent_key_event.h>
 
 #include <stdio.h>

@@ -17,12 +17,12 @@ what exists, what does not, and what has **not** been run on a device.
 
 | Layer | Status |
 |---|---|
-| All 6 OHOS sources + the raw-input stub (28 files with the affected core) type-check against the platform's own headers | ✅ `tests/run_ohos_compile_check.sh` (host `gcc -c` to objects, `-Wall -Wextra`; OHOS-owned files `-Werror`-clean) |
+| All 6 OHOS sources + the raw-input stub (30 files with the affected core) type-check against the platform's own headers | ✅ `tests/run_ohos_compile_check.sh` (host `gcc -c` to objects, `-Wall -Wextra`; OHOS-owned files `-Werror`-clean) |
 | Host (non-OHOS) build unaffected by the `SDLOP_HAVE_EVDEV` split | ✅ same file list compiled without `__OHOS__` |
 | The gate is CI-usable without the 2 GB SDK, and deterministic | ✅ `tools/fetch_ohos_headers.sh` pulls ~3.7 MB of headers at pinned revisions instead (and prefers an installed NDK when one exists); its probe must compile cleanly, so a wrong same-named header fails loudly instead of passing |
 | Every symbol the OHOS branch references is defined within the branch | ✅ `tests/run_ohos_symbol_check.sh`: all 91 branch files host-compiled to objects, `nm` undefined-minus-defined empty for `SDLOP_*`/`SDL_*` (internal completeness only - the `OH_*` platform and libc symbols are what a real link resolves next) |
-| Cross-compiled `.so` | ❌ not built — no OHOS NDK in this environment |
-| Linked `.so` (soname names, symbol availability) | ❌ not verified |
+| Cross-compiled `.so` | ⚠️ auditor-reported only: a first real cross-build against the official OHOS 6.0.0.47 native SDK (`x86_64-linux-ohos`) compiled the tree after the B5–B8 fixes below; not reproduced here (no NDK in this environment, SDK hosts unreachable from the gate) |
+| Linked `.so` (soname names, symbol availability) | ⚠️ same report: strict-linked (whole-archive, `--no-undefined`) against standard OHOS 6.0 libs into a 2.1 MB `.so`; the soname guesses in `target_link_libraries` still need an in-house reproduction |
 | Anything on a device or emulator | ❌ **nothing** — no surface, no input, no frame, no pasteboard call has ever executed |
 
 What makes the first two rows possible is `tools/fetch_ohos_headers.sh`: it finds
@@ -42,9 +42,38 @@ cleanly and a stale cache that fails it is discarded and rebuilt: self-healing
 instead of a manifest that goes stale, without the nondeterminism.
 
 None of this substitutes for a link: the checks that catch a wrong `.so` name are
-`nm -u` on a cross-built library, which needs the real NDK.
+`nm -u` on a cross-built library, which needs the real NDK. The
+symbol check additionally partial-links all 91 objects (`ld -r`), which
+catches duplicate external definitions such as a platform header's
+file-scope consts (finding B7 below) - a class `nm` diffing cannot see.
+Neither host check substitutes for a real-sysroot compile+link (findings
+B5/B6/B8), which is still missing from CI and is the first step to add
+once a runner can cache the SDK.
 
 ---
+
+## Real-SDK findings (audit addendum: B5–B8)
+
+The first cross-build against the real OHOS 6.0.0.47 SDK found four blockers
+that neither host gate can see; all four are fixed:
+
+* **B5** — `SDL_timer.c` assigned musl's pointer-typed `pthread_t` to
+  `SDL_ThreadID` uncast: a hard compile error. Fixed with an explicit
+  `(SDL_ThreadID)(uintptr_t)` cast (the same shape `SDL_thread.c` already
+  used); `SDL_timer.c` and `SDL_qsort.c` joined the compile gate's file list.
+* **B6** — `sdlop_ohos_napi.c` included `<arkui/native/ui_input_event.h>`, a
+  path that exists only in the header fetcher's private tree; real sysroots
+  ship `<arkui/ui_input_event.h>`. The include is fixed, and the fetcher's
+  probe was changed to the sysroot path so the gate stops masking this class.
+* **B7** — `native_interface_xcomponent.h` defines file-scope `const`s with
+  external linkage; every including TU emitted its own copy and the link
+  failed with duplicates. `sdlop_ohos_internal.h` now forward-declares
+  `OH_NativeXComponent` and only the napi TU includes the full header; the
+  symbol check partial-links (`ld -r`) all branch objects to catch this class.
+* **B8** — OHOS musl has neither `qsort_r` nor `pthread_setcanceltype`. The
+  qsort fallback `SDL_qsort.c` already carried for wasi-libc now also serves
+  `__OHOS__`, and the `pthread_setcanceltype` call is guarded out on
+  `__OHOS__` alongside `__ANDROID__`.
 
 ## Input: the premise conflict, and how this backend handles it
 
@@ -227,8 +256,10 @@ Deliberately NULL, with the reason at each site in the code:
 
 ## Known missing, in order of consequence
 
-1. **A cross-build.** Nothing below this line has been executed. The first real
-   signal is `cmake --toolchain` + `nm -u`, which will settle the `.so` name
+1. **A reproduced cross-build.** An external audit cross-built against the
+   real 6.0.0.47 SDK and found B5–B8 (above); nothing in this environment has
+   reproduced it. The first in-house signal is `cmake --toolchain` + `nm -u`,
+   which will settle the `.so` name
    guesses in the OHOS `target_link_libraries` list (`libnative_window_manager.so`,
    `libpasteboard.so`, `libudmf.so`, `libnative_display_manager.so` are the
    plausible names; the SDK's `sysroot/usr/lib/<abi>/` is the authority).

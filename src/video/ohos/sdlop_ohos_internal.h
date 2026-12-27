@@ -30,7 +30,13 @@
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_ring.h"
 
-#include <ace/xcomponent/native_interface_xcomponent.h>
+/* Forward declaration only: including
+ * <ace/xcomponent/native_interface_xcomponent.h> here would put its two
+ * file-scope const definitions (OH_XCOMPONENT_ID_LEN_MAX,
+ * OH_MAX_TOUCH_POINTS_NUMBER - external linkage in C) into every TU that
+ * includes this header, and the link then fails with duplicate symbols.
+ * Only sdlop_ohos_napi.c includes the full header. */
+typedef struct OH_NativeXComponent OH_NativeXComponent;
 #include <native_window/external_window.h>
 #include <napi/native_api.h>
 #include <node_api.h>
