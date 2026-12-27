@@ -4,6 +4,11 @@
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
+#if defined(SDLOP_KOS) && !defined(SDLOP_WEB)
+/* KolibriOS: single-threaded, no session bus, no dialogs - everything below
+ * that branches on SDLOP_WEB takes the busless/web path. */
+#define SDLOP_WEB 1
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h> /* YieldProcessor */
 #endif
@@ -96,17 +101,17 @@ Uint32 SDL_AddAtomicU32(SDL_AtomicU32 *a, int v)
 bool SDL_CompareAndSwapAtomicPointer(void **a, void *oldval, void *newval)
 {
     void *expected = oldval;
-    return atomic_compare_exchange_strong((_Atomic(void *)*)a, &expected, newval);
+    return atomic_compare_exchange_strong((void **)a, &expected, newval);
 }
 
 void *SDL_SetAtomicPointer(void **a, void *v)
 {
-    return atomic_exchange((_Atomic(void *)*)a, v);
+    return atomic_exchange((void **)a, v);
 }
 
 void *SDL_GetAtomicPointer(void **a)
 {
-    return atomic_load((_Atomic(void *)*)a);
+    return atomic_load((void **)a);
 }
 
 void SDL_MemoryBarrierReleaseFunction(void)

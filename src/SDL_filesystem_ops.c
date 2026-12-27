@@ -441,9 +441,15 @@ bool SDL_GetPathInfo(const char *path, SDL_PathInfo *info)
         info->type = SDL_PATHTYPE_OTHER;
         info->size = (Uint64)st.st_size;
     }
+#if defined(SDLOP_KOS)
+    info->create_time = (SDL_Time)SDL_SECONDS_TO_NS(st.st_ctime);
+    info->modify_time = (SDL_Time)SDL_SECONDS_TO_NS(st.st_mtime);
+    info->access_time = (SDL_Time)SDL_SECONDS_TO_NS(st.st_atime);
+#else
     info->create_time = (SDL_Time)SDL_SECONDS_TO_NS(st.st_ctim.tv_sec) + st.st_ctim.tv_nsec;
     info->modify_time = (SDL_Time)SDL_SECONDS_TO_NS(st.st_mtim.tv_sec) + st.st_mtim.tv_nsec;
     info->access_time = (SDL_Time)SDL_SECONDS_TO_NS(st.st_atim.tv_sec) + st.st_atim.tv_nsec;
+#endif /* SDLOP_KOS */
     return true;
 #endif /* _WIN32 */
 }

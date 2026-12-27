@@ -7,7 +7,7 @@
 
 #include "internal/sdlop_internal.h"
 #include "internal/sdlop_joystick_internal.h"
-#ifndef SDLOP_WEB
+#if !defined(SDLOP_WEB) && !defined(SDLOP_KOS)
 #ifndef _WIN32
 #include <sys/eventfd.h>
 #endif
@@ -294,9 +294,10 @@ bool SDL_Init(SDL_InitFlags flags)
         sdlop.next_user_event = SDL_EVENT_USER;
         sdlop.repeat_delay_ms = 500;
         sdlop.repeat_interval_ms = 33;
-#if defined(SDLOP_WEB) || defined(_WIN32)
-        /* No fd to wake on the web; Windows waits on an auto-reset event
-         * instead, so SDL_WaitEvent can block rather than poll. */
+#if defined(SDLOP_WEB) || defined(_WIN32) || defined(SDLOP_KOS)
+        /* No fd to wake on the web or on KolibriOS; Windows waits on an
+         * auto-reset event instead, so SDL_WaitEvent can block rather than
+         * poll. */
         sdlop.wake_fd = -1;
 #if defined(_WIN32)
         sdlop.wake_handle = CreateEventW(NULL, FALSE, FALSE, NULL);

@@ -1134,7 +1134,8 @@ if(SDLOP_KOS_BUILD)
     src/video/offscreen/sdlop_offscreen.c
     src/video/offscreen/sdlop_offscreen_gl.c
     src/video/kolibri/sdlop_kolibri.c
-    src/video/kolibri/sdlop_kolibri_events.c)
+    src/video/kolibri/sdlop_kolibri_events.c
+    src/video/kolibri/sdlop_kolibri_stubs.c)
 
   add_library(sdlop STATIC ${SDLop_KOS_SOURCES})
   add_library(SDLop::SDLop ALIAS sdlop)
