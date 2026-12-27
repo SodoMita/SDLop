@@ -76,7 +76,7 @@ void SDL_DelayNS(Uint64 ns)
     SDLOP_SLEEP_NS(ns);
 }
 
-#if !defined(SDLOP_WEB)
+#if !defined(SDLOP_WEB) && !defined(SDLOP_KOS)
 /* only the thread-based timer loop waits on a deadline; the web build drives
  * the timers from SDL_PumpEvents() and never needs a timespec */
 static void ns_to_timespec(Uint64 ns, struct timespec *ts)
@@ -130,7 +130,7 @@ static SDLOP_COND_T timer_cond;
 static bool timer_cond_inited;
 #ifdef _WIN32
 static HANDLE timer_thread;
-#elif !defined(SDLOP_WEB)
+#elif !defined(SDLOP_WEB) && !defined(SDLOP_KOS)
 static pthread_t timer_thread;
 static SDL_ThreadID timer_thread_id; /* 0 = none; used to avoid self-join */
 #endif
@@ -224,7 +224,7 @@ static void run_due_timers(void)
     }
 }
 
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB) || defined(SDLOP_KOS)
 /* SDL_PumpEvents() drives the timers in the web build. */
 void SDLOP_WebPumpTimers(void)
 {
@@ -328,7 +328,7 @@ static SDL_TimerID add_timer(Uint64 interval_ns, SDL_TimerCallback cb_ms, SDL_NS
     if (!timer_thread_running) {
         timer_quit = false;
         bool created;
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB) || defined(SDLOP_KOS)
         /* single-threaded: SDLOP_WebPumpTimers() runs the callbacks */
         created = true;
 #elif defined(_WIN32)
@@ -403,7 +403,7 @@ void SDLOP_QuitTimers(void)
     timer_quit = true;
     SDLOP_COND_SIGNAL(&timer_cond);
     SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB) || defined(SDLOP_KOS)
     /* no thread: the pump is not running any callback at this point */
 #elif defined(_WIN32)
     if (SDL_GetCurrentThreadID() != SDLOP_ThreadIDOfHandle(timer_thread)) {
