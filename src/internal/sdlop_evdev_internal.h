@@ -46,7 +46,7 @@
 
 typedef struct SDLOP_RawDevice
 {
-    int fd;
+    _Alignas(SDLOP_CACHELINE) int fd;
     Uint32 index;
     bool is_keyboard;
     bool is_pointer;
@@ -70,6 +70,16 @@ typedef struct SDLOP_RawDevice
 #ifdef SDLOP_THREADS_BACKEND
     pthread_t thread;
     bool thread_started;
+    /* Per-device lock-free SPSC rings: sole writer is this device's read
+     * thread, sole reader is the main thread. Zero mutexes on the hot path. */
+    SDLop_RawEvent *sdl_ring_storage;
+    SDLop_RawEvent *poll_ring_storage;
+    SDLOP_Ring sdl_ring;
+    SDLOP_Ring poll_ring;
+    _Alignas(SDLOP_CACHELINE) atomic_uint_least64_t event_count;
+    _Alignas(SDLOP_CACHELINE) atomic_uint_least64_t sdl_dropped;
+    _Alignas(SDLOP_CACHELINE) atomic_uint_least64_t poll_dropped;
+    uint64_t observed_dropped; /* main thread only */
 #endif
 
     /* Main-thread SDL adapter state (never touched by the worker). */
@@ -128,6 +138,7 @@ typedef struct SDLOP_RawState
     Uint16 delivered_code[SDL_SCANCODE_COUNT]; /* native code owning logical down */
     bool winsys; /* started for X11/Wayland: the only SDL input source there */
 
+#ifndef SDLOP_THREADS_BACKEND
     /* rings: single producer (worker), single consumer (main thread) */
     _Alignas(SDLOP_CACHELINE) SDLop_RawEvent sdl_ring_storage[SDLOP_SDL_RING_SIZE];
     SDLOP_Ring sdl_ring;
@@ -138,33 +149,35 @@ typedef struct SDLOP_RawState
     /* Drop snapshots change only after a lossy batch. Keep these separately
      * cached from the per-event count and from main-thread recovery state. */
     _Alignas(SDLOP_CACHELINE) atomic_uint_least64_t sdl_dropped, poll_dropped;
-    _Alignas(SDLOP_CACHELINE) atomic_uint resync_requests; /* main -> worker */
     _Alignas(SDLOP_CACHELINE) uint64_t observed_dropped; /* main thread */
+#endif
+    _Alignas(SDLOP_CACHELINE) atomic_uint resync_requests; /* main -> worker */
     bool have_sync; /* main-thread slow path active */
 
     /* callbacks (RCU-style snapshot pointer swap) */
     _Alignas(SDLOP_CACHELINE) _Atomic(SDLOP_CallbackSet *) callbacks;
     pthread_mutex_t cb_mutex;
 #ifdef SDLOP_THREADS_BACKEND
-    /* N device threads publish into the same SPSC rings; serialize just the
-     * push + tail-refresh. Callbacks still run outside the lock. */
-    pthread_mutex_t publish_mutex;
+    /* Atomic dirty bitmasks (bit i => devices[i] has unread ring records).
+     * Producers set their bit with release; consumer exchanges to 0 with acquire. */
+    _Alignas(SDLOP_CACHELINE) atomic_uint sdl_dirty_mask;
+    _Alignas(SDLOP_CACHELINE) atomic_uint poll_dirty_mask;
     Uint64 rt_offset_ns; /* sampled once at init, shared by device threads */
     int supervisor_fd;   /* shutdown token for the supervisor thread */
     pthread_t supervisor_thread;
     bool supervisor_started;
+    /* Preserved across SDLOP_RawInputQuit() so SDLop_GetRawEventCount(),
+     * SDLop_GetRawInputStats(), and unread SDLop_PollRawEvents() survive quit. */
+    Uint64 final_event_count;
+    Uint64 final_sdl_dropped;
+    Uint64 final_poll_dropped;
+    SDLop_RawEvent *quit_poll_buf;
+    int quit_poll_head;
+    int quit_poll_count;
 #endif
 } SDLOP_RawState;
 
 extern SDLOP_RawState sdlop_evdev_raw;
-
-#ifdef SDLOP_THREADS_BACKEND
-#define SDLOP_PUBLISH_LOCK()   pthread_mutex_lock(&sdlop_evdev_raw.publish_mutex)
-#define SDLOP_PUBLISH_UNLOCK() pthread_mutex_unlock(&sdlop_evdev_raw.publish_mutex)
-#else
-#define SDLOP_PUBLISH_LOCK()   ((void)0)
-#define SDLOP_PUBLISH_UNLOCK() ((void)0)
-#endif
 
 typedef struct SDLOP_ChordState
 {
@@ -205,6 +218,7 @@ bool sdlop_evdev_test_bit(const unsigned long *bits, unsigned int bit);
 extern SDLop_SensorCallbackSet * _Atomic sdlop_sensor_callbacks;
 extern pthread_mutex_t sdlop_sensor_cb_mutex;
 int sdlop_evdev_open_input_devices(bool sensors_on);
+bool sdlop_evdev_spawn_device_thread(int index);
 void *sdlop_evdev_device_thread_main(void *arg);
 void *sdlop_evdev_supervisor_main(void *arg);
 void *sdlop_evdev_worker_main(void *arg);

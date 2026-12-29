@@ -18,6 +18,11 @@
 */
 
 #include "internal/sdlop_internal.h"
+#if defined(SDLOP_KOS) && !defined(SDLOP_WEB)
+/* KolibriOS: single-threaded, no session bus, no dialogs - everything below
+ * that branches on SDLOP_WEB takes the busless/web path. */
+#define SDLOP_WEB 1
+#endif
 
 #include <errno.h>
 #ifndef _WIN32

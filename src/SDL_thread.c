@@ -20,6 +20,11 @@
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
+#if defined(SDLOP_KOS) && !defined(SDLOP_WEB)
+/* KolibriOS: single-threaded, no session bus, no dialogs - everything below
+ * that branches on SDLOP_WEB takes the busless/web path. */
+#define SDLOP_WEB 1
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h> /* YieldProcessor */
 #endif
@@ -39,10 +44,14 @@
 #include <kernel/OS.h>
 #endif
 #include <sched.h>
+#if !defined(SDLOP_KOS)
 #include <semaphore.h>
+#endif
 #if !defined(SDLOP_WEB)
 #include <signal.h>
+#if !defined(SDLOP_KOS)
 #include <sys/resource.h>
+#endif
 #endif
 #ifdef __linux__
 #include <sys/syscall.h>

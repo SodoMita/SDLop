@@ -40,6 +40,12 @@ static void close_all_devices(void)
         close(sdlop_evdev_raw.devices[i].fd);
         SDL_free(sdlop_evdev_raw.devices[i].sensor_name);
         sdlop_evdev_raw.devices[i].sensor_name = NULL;
+#ifdef SDLOP_THREADS_BACKEND
+        SDL_free(sdlop_evdev_raw.devices[i].sdl_ring_storage);
+        SDL_free(sdlop_evdev_raw.devices[i].poll_ring_storage);
+        sdlop_evdev_raw.devices[i].sdl_ring_storage = NULL;
+        sdlop_evdev_raw.devices[i].poll_ring_storage = NULL;
+#endif
     }
     sdlop_evdev_raw.num_devices = 0;
 }
@@ -255,7 +261,29 @@ static void close_all_devices(void)
         }
 
 #ifdef SDLOP_THREADS_BACKEND
-        /* No readiness registration: the device thread blocks in read(). */
+        /* No readiness registration: the device thread blocks in read().
+         * Allocate per-device lock-free SPSC rings so threads never contend. */
+        dev->sdl_ring_storage = (SDLop_RawEvent *)SDL_calloc(SDLOP_SDL_RING_SIZE, sizeof(SDLop_RawEvent));
+        dev->poll_ring_storage = (SDLop_RawEvent *)SDL_calloc(SDLOP_POLL_RING_SIZE, sizeof(SDLop_RawEvent));
+        if (!dev->sdl_ring_storage || !dev->poll_ring_storage) {
+            SDL_free(dev->sdl_ring_storage);
+            SDL_free(dev->poll_ring_storage);
+            dev->sdl_ring_storage = NULL;
+            dev->poll_ring_storage = NULL;
+            close(fd);
+            if (is_sensor && dev->sensor_name) {
+                SDL_free(dev->sensor_name);
+                dev->sensor_name = NULL;
+                atomic_store_explicit(&dev->is_sensor, false, memory_order_relaxed);
+            }
+            continue;
+        }
+        SDLOP_RingInit(&dev->sdl_ring, dev->sdl_ring_storage, SDLOP_SDL_RING_SIZE, sizeof(SDLop_RawEvent));
+        SDLOP_RingInit(&dev->poll_ring, dev->poll_ring_storage, SDLOP_POLL_RING_SIZE, sizeof(SDLop_RawEvent));
+        atomic_init(&dev->event_count, 0);
+        atomic_init(&dev->sdl_dropped, 0);
+        atomic_init(&dev->poll_dropped, 0);
+        dev->observed_dropped = 0;
 #else
         struct epoll_event ev;
         ev.events = EPOLLIN;
@@ -341,7 +369,7 @@ static bool video_has_window_system_input(void)
 }
 
 #ifdef SDLOP_THREADS_BACKEND
-static bool spawn_device_thread(int index)
+bool sdlop_evdev_spawn_device_thread(int index)
 {
     sdlop_evdev_raw.devices[index].thread_started = false;
     if (pthread_create(&sdlop_evdev_raw.devices[index].thread, NULL, sdlop_evdev_device_thread_main,
@@ -367,15 +395,25 @@ bool sdlop_evdev_raw_input_init(bool sensors_on)
     if (!sdlop_evdev_raw_input_wanted(winsys, sensors_on)) {
         return false;
     }
+#ifdef SDLOP_THREADS_BACKEND
+    SDL_free(sdlop_evdev_raw.quit_poll_buf);
+#endif
     memset(&sdlop_evdev_raw, 0, sizeof(sdlop_evdev_raw));
     sdlop_evdev_raw.sensors_on = sensors_on;
+    sdlop_evdev_raw.epoll_fd = -1;
+    sdlop_evdev_raw.control_fd = -1;
     sdlop_evdev_raw.hotplug_fd = -1;
+#ifdef SDLOP_THREADS_BACKEND
+    sdlop_evdev_raw.supervisor_fd = -1;
+#endif
     atomic_init(&sdlop_evdev_raw.running, false);
     atomic_init(&sdlop_evdev_raw.callbacks, NULL);
     atomic_init(&sdlop_evdev_raw.sensor_rescan_request, false);
+#ifndef SDLOP_THREADS_BACKEND
     atomic_init(&sdlop_evdev_raw.event_count, 0);
     atomic_init(&sdlop_evdev_raw.sdl_dropped, 0);
     atomic_init(&sdlop_evdev_raw.poll_dropped, 0);
+#endif
     atomic_init(&sdlop_evdev_raw.resync_requests, 0);
     sdlop_evdev_raw.winsys = winsys;
     for (unsigned code = 0; code <= SDLOP_EVDEV_KEY_MAX; code++) {
@@ -387,7 +425,8 @@ bool sdlop_evdev_raw_input_init(bool sensors_on)
     }
     pthread_mutex_init(&sdlop_evdev_raw.cb_mutex, NULL);
 #ifdef SDLOP_THREADS_BACKEND
-    pthread_mutex_init(&sdlop_evdev_raw.publish_mutex, NULL);
+    atomic_init(&sdlop_evdev_raw.sdl_dirty_mask, 0);
+    atomic_init(&sdlop_evdev_raw.poll_dirty_mask, 0);
     {
         struct timespec mono, real;
         clock_gettime(CLOCK_MONOTONIC, &mono);
@@ -396,10 +435,10 @@ bool sdlop_evdev_raw_input_init(bool sensors_on)
         Uint64 r = (Uint64)real.tv_sec * 1000000000ull + (Uint64)real.tv_nsec;
         sdlop_evdev_raw.rt_offset_ns = r - m;
     }
-#endif
-
+#else
     SDLOP_RingInit(&sdlop_evdev_raw.sdl_ring, sdlop_evdev_raw.sdl_ring_storage, SDLOP_SDL_RING_SIZE, sizeof(SDLop_RawEvent));
     SDLOP_RingInit(&sdlop_evdev_raw.poll_ring, sdlop_evdev_raw.poll_ring_storage, SDLOP_POLL_RING_SIZE, sizeof(SDLop_RawEvent));
+#endif
 
     if (sdlop.wake_fd < 0) {
         sdlop.wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -487,7 +526,7 @@ bool sdlop_evdev_raw_input_init(bool sensors_on)
     sdlop_evdev_raw.running = true;
 #ifdef SDLOP_THREADS_BACKEND
     for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
-        if (!spawn_device_thread(i)) {
+        if (!sdlop_evdev_spawn_device_thread(i)) {
             sdlop_evdev_raw.running = false;
             for (int j = 0; j < i; ++j) {
                 pthread_cancel(sdlop_evdev_raw.devices[j].thread);
@@ -495,7 +534,6 @@ bool sdlop_evdev_raw_input_init(bool sensors_on)
                 sdlop_evdev_raw.devices[j].thread_started = false;
             }
             close_all_devices();
-            pthread_mutex_destroy(&sdlop_evdev_raw.publish_mutex);
             pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
             return SDL_SetError("Could not start device input threads");
         }
@@ -514,7 +552,6 @@ bool sdlop_evdev_raw_input_init(bool sensors_on)
             sdlop_evdev_raw.supervisor_fd = -1;
         }
         close_all_devices();
-        pthread_mutex_destroy(&sdlop_evdev_raw.publish_mutex);
         pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
         return SDL_SetError("Could not start input supervisor thread");
     }
@@ -545,6 +582,69 @@ bool SDLOP_RawInputInit(void)
     return sdlop_evdev_raw_input_init(sdlop_evdev_raw.sensors_on);
 }
 
+#ifdef SDLOP_THREADS_BACKEND
+/* Drain up to max_events from the devices indicated by mask, merged by
+ * timestamp_ns. Single-device fast path uses SDLOP_RingPopBatch directly. */
+static int poll_merge_devices(SDLop_RawEvent *events, int max_events,
+                              unsigned int mask, unsigned int *remaining_out)
+{
+    unsigned int remaining = 0;
+    /* Single-device fast path: zero merge overhead. */
+    if (mask && (mask & (mask - 1)) == 0) {
+        int i = __builtin_ctz(mask);
+        if (i >= sdlop_evdev_raw.num_devices) {
+            *remaining_out = 0;
+            return 0;
+        }
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+        int got = (int)SDLOP_RingPopBatch(&dev->poll_ring, events, (uint32_t)max_events);
+        if (!SDLOP_RingEmpty(&dev->poll_ring)) {
+            remaining = mask;
+        }
+        *remaining_out = remaining;
+        return got;
+    }
+
+    int active[SDLOP_MAX_DEVICES];
+    SDLop_RawEvent heads[SDLOP_MAX_DEVICES];
+    int n_active = 0;
+    while (mask) {
+        int i = __builtin_ctz(mask);
+        mask &= mask - 1;
+        if (i >= sdlop_evdev_raw.num_devices) {
+            continue;
+        }
+        if (SDLOP_RingPeek(&sdlop_evdev_raw.devices[i].poll_ring, &heads[n_active])) {
+            active[n_active++] = i;
+        }
+    }
+
+    int total = 0;
+    while (total < max_events && n_active > 0) {
+        int best = 0;
+        Uint64 best_ts = heads[0].timestamp_ns;
+        for (int k = 1; k < n_active; ++k) {
+            if (heads[k].timestamp_ns < best_ts) {
+                best_ts = heads[k].timestamp_ns;
+                best = k;
+            }
+        }
+        events[total++] = heads[best];
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[active[best]];
+        SDLOP_RingConsume(&dev->poll_ring);
+        if (!SDLOP_RingPeek(&dev->poll_ring, &heads[best])) {
+            active[best] = active[--n_active];
+            heads[best] = heads[n_active];
+        }
+    }
+    for (int k = 0; k < n_active; ++k) {
+        remaining |= (1u << active[k]);
+    }
+    *remaining_out = remaining;
+    return total;
+}
+#endif
+
 void SDLOP_RawInputQuit(void)
 {
     if (!sdlop_evdev_raw.running) {
@@ -565,6 +665,45 @@ void SDLOP_RawInputQuit(void)
         close(sdlop_evdev_raw.supervisor_fd);
         sdlop_evdev_raw.supervisor_fd = -1;
     }
+    /* Snapshot final stats and any unread poll_ring records before freeing
+     * per-device rings so SDLop_GetRawEventCount() and SDLop_PollRawEvents()
+     * survive SDL_Quit(). */
+    Uint64 events_seen = 0, sdl_dropped = 0, poll_dropped = 0, unread = 0;
+    unsigned int unread_mask = 0;
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+        events_seen += atomic_load_explicit(&dev->event_count, memory_order_relaxed);
+        sdl_dropped += atomic_load_explicit(&dev->sdl_dropped, memory_order_relaxed);
+        poll_dropped += atomic_load_explicit(&dev->poll_dropped, memory_order_relaxed);
+        uint64_t cnt = SDLOP_RingCount(&dev->poll_ring);
+        if (cnt > 0) {
+            unread += cnt;
+            unread_mask |= (1u << i);
+        }
+    }
+    sdlop_evdev_raw.final_event_count = events_seen;
+    sdlop_evdev_raw.final_sdl_dropped = sdl_dropped;
+    sdlop_evdev_raw.final_poll_dropped = poll_dropped;
+    SDL_free(sdlop_evdev_raw.quit_poll_buf);
+    sdlop_evdev_raw.quit_poll_buf = NULL;
+    sdlop_evdev_raw.quit_poll_head = 0;
+    sdlop_evdev_raw.quit_poll_count = 0;
+    if (unread > 0) {
+        /* Thread-backend rings are per-device, so their combined unread
+         * count can exceed the capacity of any single ring. */
+        int cap = (int)unread;
+        sdlop_evdev_raw.quit_poll_buf = (SDLop_RawEvent *)SDL_malloc((size_t)cap * sizeof(SDLop_RawEvent));
+        if (sdlop_evdev_raw.quit_poll_buf) {
+            unsigned int rem = 0;
+            sdlop_evdev_raw.quit_poll_count = poll_merge_devices(sdlop_evdev_raw.quit_poll_buf, cap, unread_mask, &rem);
+        } else {
+            SDL_LogError(SDL_LOG_CATEGORY_INPUT,
+                         "Could not preserve %llu unread raw input events during shutdown",
+                         (unsigned long long)unread);
+        }
+    }
+    atomic_store_explicit(&sdlop_evdev_raw.sdl_dirty_mask, 0, memory_order_relaxed);
+    atomic_store_explicit(&sdlop_evdev_raw.poll_dirty_mask, 0, memory_order_relaxed);
 #else
     /* wake the worker via its control eventfd, then join */
     if (sdlop_evdev_raw.control_fd >= 0) {
@@ -598,9 +737,6 @@ void SDLOP_RawInputQuit(void)
     }
     atomic_store_explicit(&sdlop_evdev_raw.callbacks, NULL, memory_order_relaxed);
     pthread_mutex_destroy(&sdlop_evdev_raw.cb_mutex);
-#ifdef SDLOP_THREADS_BACKEND
-    pthread_mutex_destroy(&sdlop_evdev_raw.publish_mutex);
-#endif
 }
 
 void SDLOP_RawInputAttachConsole(int console_fd)
@@ -774,7 +910,31 @@ int SDLop_PollRawEvents(SDLop_RawEvent *events, int max_events)
     if (!events || max_events <= 0) {
         return -1;
     }
+#ifdef SDLOP_THREADS_BACKEND
+    if (!sdlop_evdev_raw.running) {
+        int avail = sdlop_evdev_raw.quit_poll_count - sdlop_evdev_raw.quit_poll_head;
+        if (avail <= 0 || !sdlop_evdev_raw.quit_poll_buf) {
+            return 0;
+        }
+        int take = avail < max_events ? avail : max_events;
+        memcpy(events, sdlop_evdev_raw.quit_poll_buf + sdlop_evdev_raw.quit_poll_head,
+               (size_t)take * sizeof(SDLop_RawEvent));
+        sdlop_evdev_raw.quit_poll_head += take;
+        return take;
+    }
+    if (!atomic_load_explicit(&sdlop_evdev_raw.poll_dirty_mask, memory_order_acquire)) {
+        return 0;
+    }
+    unsigned int mask = atomic_exchange_explicit(&sdlop_evdev_raw.poll_dirty_mask, 0, memory_order_acquire);
+    unsigned int remaining = 0;
+    int total = poll_merge_devices(events, max_events, mask, &remaining);
+    if (remaining) {
+        atomic_fetch_or_explicit(&sdlop_evdev_raw.poll_dirty_mask, remaining, memory_order_release);
+    }
+    return total;
+#else
     return (int)SDLOP_RingPopBatch(&sdlop_evdev_raw.poll_ring, events, (uint32_t)max_events);
+#endif
 }
 
 bool SDLop_RawInputAvailable(void)
@@ -784,7 +944,18 @@ bool SDLop_RawInputAvailable(void)
 
 Uint64 SDLop_GetRawEventCount(void)
 {
+#ifdef SDLOP_THREADS_BACKEND
+    if (!sdlop_evdev_raw.running) {
+        return sdlop_evdev_raw.final_event_count;
+    }
+    Uint64 total = 0;
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        total += atomic_load_explicit(&sdlop_evdev_raw.devices[i].event_count, memory_order_relaxed);
+    }
+    return total;
+#else
     return atomic_load_explicit(&sdlop_evdev_raw.event_count, memory_order_relaxed);
+#endif
 }
 
 bool SDLop_GetRawInputStats(SDLop_RawInputStats *stats)
@@ -794,9 +965,28 @@ bool SDLop_GetRawInputStats(SDLop_RawInputStats *stats)
     }
     stats->version = SDLOP_RAW_INPUT_STATS_VERSION;
     stats->size = (Uint32)sizeof(*stats);
+#ifdef SDLOP_THREADS_BACKEND
+    if (!sdlop_evdev_raw.running) {
+        stats->events_seen = sdlop_evdev_raw.final_event_count;
+        stats->sdl_ring_dropped = sdlop_evdev_raw.final_sdl_dropped;
+        stats->poll_ring_dropped = sdlop_evdev_raw.final_poll_dropped;
+        return true;
+    }
+    Uint64 events_seen = 0, sdl_dropped = 0, poll_dropped = 0;
+    for (int i = 0; i < sdlop_evdev_raw.num_devices; ++i) {
+        SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[i];
+        events_seen += atomic_load_explicit(&dev->event_count, memory_order_relaxed);
+        sdl_dropped += atomic_load_explicit(&dev->sdl_dropped, memory_order_acquire);
+        poll_dropped += atomic_load_explicit(&dev->poll_dropped, memory_order_relaxed);
+    }
+    stats->events_seen = events_seen;
+    stats->sdl_ring_dropped = sdl_dropped;
+    stats->poll_ring_dropped = poll_dropped;
+#else
     stats->events_seen = atomic_load_explicit(&sdlop_evdev_raw.event_count, memory_order_relaxed);
     stats->sdl_ring_dropped = atomic_load_explicit(&sdlop_evdev_raw.sdl_dropped, memory_order_acquire);
     stats->poll_ring_dropped = atomic_load_explicit(&sdlop_evdev_raw.poll_dropped, memory_order_relaxed);
+#endif
     return true;
 }
 

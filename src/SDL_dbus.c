@@ -22,6 +22,10 @@
 */
 
 #include "internal/sdlop_internal.h"
+#if defined(SDLOP_KOS) && !defined(SDLOP_WEB)
+/* No session bus on KolibriOS: the D-Bus client takes the web path. */
+#define SDLOP_WEB 1
+#endif
 #include "internal/sdlop_dbus_internal.h"
 
 #if defined(SDLOP_WEB)

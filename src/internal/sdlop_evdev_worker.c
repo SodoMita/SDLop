@@ -6,6 +6,7 @@
 /* Worker thread                                                       */
 /* ------------------------------------------------------------------ */
 
+#ifndef SDLOP_THREADS_BACKEND
 static void dispatch_callbacks(const SDLop_RawEvent *event)
 {
     SDLOP_CallbackSet *set = atomic_load_explicit(&sdlop_evdev_raw.callbacks, memory_order_acquire);
@@ -16,6 +17,7 @@ static void dispatch_callbacks(const SDLop_RawEvent *event)
         set->entries[i].cb(event, set->entries[i].userdata);
     }
 }
+#endif
 
 /* Cold error path only: never change native publication/callback behavior.
  * Keep descriptors alive until join, so the main thread never races close/reuse. */
@@ -34,12 +36,56 @@ static void retire_device(SDLOP_RawDevice *dev)
 static void process_batch(SDLOP_RawDevice *dev, const struct input_event *batch, int count,
                           Uint64 mono_now, Uint64 rt_offset_ns, uint64_t *event_count)
 {
-#ifdef SDLOP_THREADS_BACKEND
-    (void)event_count; /* readers use the shared atomic counter */
-#endif
     /* UINT64_MAX disables guessing without adding a clock-mode branch to each
      * event. Clock negotiation is per device. */
     const Uint64 device_rt_offset = dev->clock_monotonic ? UINT64_MAX : rt_offset_ns;
+#ifdef SDLOP_THREADS_BACKEND
+    if (SDLOP_PREDICT_FALSE(atomic_load_explicit(&dev->is_sensor, memory_order_acquire))) {
+        for (int j = 0; j < count; ++j) {
+            const struct input_event *ie = &batch[j];
+            if (ie->type == EV_MSC && ie->code == MSC_SCAN) {
+                continue;
+            }
+            sdlop_sensor_record(dev, ie);
+        }
+        return;
+    }
+    SDLop_RawEvent out[SDLOP_MAX_EVENTS_PER_READ];
+    uint32_t n_out = 0;
+    for (int j = 0; j < count; ++j) {
+        const struct input_event *ie = &batch[j];
+        if (ie->type == EV_MSC && ie->code == MSC_SCAN) {
+            continue; /* redundant */
+        }
+        SDLop_RawEvent *ev2 = &out[n_out++];
+        ev2->device = dev->index;
+        ev2->type = ie->type;
+        ev2->code = ie->code;
+        ev2->value = ie->value;
+        ev2->timestamp_ns = (Uint64)ie->input_event_sec * 1000000000ull + (Uint64)ie->input_event_usec * 1000ull;
+        if (ev2->timestamp_ns > mono_now + 2000000000ull && ev2->timestamp_ns > device_rt_offset) {
+            ev2->timestamp_ns -= device_rt_offset; /* realtime-stamped source */
+        }
+    }
+    if (!n_out) {
+        return;
+    }
+    /* Per-device lock-free SPSC bulk push: one release store per ring. */
+    SDLOP_RingPushBatch(&dev->sdl_ring, out, n_out);
+    SDLOP_RingPushBatch(&dev->poll_ring, out, n_out);
+    SDLOP_CallbackSet *set = atomic_load_explicit(&sdlop_evdev_raw.callbacks, memory_order_acquire);
+    if (SDLOP_PREDICT_FALSE(set && set->count > 0)) {
+        for (uint32_t k = 0; k < n_out; ++k) {
+            for (int c = 0; c < set->count; ++c) {
+                set->entries[c].cb(&out[k], set->entries[c].userdata);
+            }
+            atomic_store_explicit(&dev->event_count, ++(*event_count), memory_order_relaxed);
+        }
+    } else {
+        *event_count += n_out;
+        atomic_store_explicit(&dev->event_count, *event_count, memory_order_relaxed);
+    }
+#else
     for (int j = 0; j < count; ++j) {
         const struct input_event *ie = &batch[j];
         if (ie->type == EV_MSC && ie->code == MSC_SCAN) {
@@ -60,17 +106,12 @@ static void process_batch(SDLOP_RawDevice *dev, const struct input_event *batch,
             ev2.timestamp_ns -= device_rt_offset; /* realtime-stamped source */
         }
 
-        SDLOP_PUBLISH_LOCK();
         SDLOP_RingPush(&sdlop_evdev_raw.sdl_ring, &ev2);
         SDLOP_RingPush(&sdlop_evdev_raw.poll_ring, &ev2);
-        SDLOP_PUBLISH_UNLOCK();
         dispatch_callbacks(&ev2);
-#ifdef SDLOP_THREADS_BACKEND
-        atomic_fetch_add_explicit(&sdlop_evdev_raw.event_count, 1, memory_order_relaxed);
-#else
         atomic_store_explicit(&sdlop_evdev_raw.event_count, ++(*event_count), memory_order_relaxed);
-#endif
     }
+#endif
 }
 
 #ifndef SDLOP_THREADS_BACKEND
@@ -258,8 +299,9 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
 /* Optional backend: one thread per device doing a plain blocking read() -
  * no epoll, no poll, no per-device wake fd. Shutdown is owned by a supervisor
  * thread that cancels the readers; snapshot queries run on the main thread,
- * so readers never need interruption for control traffic. Only ring
- * publication is serialized across readers. */
+ * so readers never need interruption for control traffic. Each reader
+ * publishes only to its own SPSC rings; readers do not serialize with each
+ * other on the event path. */
  void sdlop_evdev_device_snapshot(SDLOP_RawDevice *dev)
 {
     if (dev->dead_fd) { return; }
@@ -280,8 +322,8 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
         }
     }
     dev->snapshot_ok = result >= 0;
-    dev->snapshot_boundary = atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.head, memory_order_relaxed);
-    dev->snapshot_dropped = atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.dropped, memory_order_relaxed);
+    dev->snapshot_boundary = atomic_load_explicit(&dev->sdl_ring.head, memory_order_acquire);
+    dev->snapshot_dropped = atomic_load_explicit(&dev->sdl_ring.dropped, memory_order_relaxed);
     atomic_store_explicit(&dev->snapshot_ready, true, memory_order_release);
     atomic_fetch_and_explicit(&sdlop_evdev_raw.resync_requests, ~(1u << dev->index), memory_order_relaxed);
     if (sdlop.wake_fd >= 0) {
@@ -297,7 +339,8 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
     SDLOP_RawDevice *dev = &sdlop_evdev_raw.devices[index];
     struct input_event batch[SDLOP_MAX_EVENTS_PER_READ];
     uint64_t published_sdl_dropped = 0, published_poll_dropped = 0;
-    uint64_t unused_count = 0;
+    uint64_t event_count = 0;
+    const unsigned int dev_bit = 1u << dev->index;
 
     if (sdlop.vt_signals[0] > 0 || sdlop.vt_signals[1] > 0) {
         sigset_t vt_mask;
@@ -318,20 +361,38 @@ static bool drain_device_events(SDLOP_RawDevice *dev, struct input_event *batch,
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) {
             retire_device(dev);
+            if (sdlop.wake_fd >= 0) {
+                uint64_t one = 1;
+                ssize_t r;
+                do { r = write(sdlop.wake_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);
+            }
             break;
         }
+        uint64_t sdl_head_before = atomic_load_explicit(&dev->sdl_ring.head, memory_order_relaxed);
+        uint64_t poll_head_before = atomic_load_explicit(&dev->poll_ring.head, memory_order_relaxed);
         int count = (int)(got / (ssize_t)sizeof(struct input_event));
-        process_batch(dev, batch, count, SDLOP_MonotonicNS(), sdlop_evdev_raw.rt_offset_ns, &unused_count);
+        Uint64 mono_now = dev->clock_monotonic ? 0 : SDLOP_MonotonicNS();
+        process_batch(dev, batch, count, mono_now, sdlop_evdev_raw.rt_offset_ns, &event_count);
 
-        if (atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.dropped, memory_order_relaxed) != published_sdl_dropped) {
-            published_sdl_dropped = atomic_load_explicit(&sdlop_evdev_raw.sdl_ring.dropped, memory_order_relaxed);
-            atomic_store_explicit(&sdlop_evdev_raw.sdl_dropped, published_sdl_dropped, memory_order_release);
+        uint64_t sdl_dropped = atomic_load_explicit(&dev->sdl_ring.dropped, memory_order_relaxed);
+        if (sdl_dropped != published_sdl_dropped) {
+            published_sdl_dropped = sdl_dropped;
+            atomic_store_explicit(&dev->sdl_dropped, published_sdl_dropped, memory_order_release);
         }
-        if (atomic_load_explicit(&sdlop_evdev_raw.poll_ring.dropped, memory_order_relaxed) != published_poll_dropped) {
-            published_poll_dropped = atomic_load_explicit(&sdlop_evdev_raw.poll_ring.dropped, memory_order_relaxed);
-            atomic_store_explicit(&sdlop_evdev_raw.poll_dropped, published_poll_dropped, memory_order_relaxed);
+        uint64_t poll_dropped = atomic_load_explicit(&dev->poll_ring.dropped, memory_order_relaxed);
+        if (poll_dropped != published_poll_dropped) {
+            published_poll_dropped = poll_dropped;
+            atomic_store_explicit(&dev->poll_dropped, published_poll_dropped, memory_order_relaxed);
         }
-        if (sdlop.wake_fd >= 0) {
+        bool sdl_pushed = atomic_load_explicit(&dev->sdl_ring.head, memory_order_relaxed) != sdl_head_before;
+        bool poll_pushed = atomic_load_explicit(&dev->poll_ring.head, memory_order_relaxed) != poll_head_before;
+        if (sdl_pushed) {
+            atomic_fetch_or_explicit(&sdlop_evdev_raw.sdl_dirty_mask, dev_bit, memory_order_release);
+        }
+        if (poll_pushed) {
+            atomic_fetch_or_explicit(&sdlop_evdev_raw.poll_dirty_mask, dev_bit, memory_order_release);
+        }
+        if (sdl_pushed && !SDLOP_RingEmpty(&dev->sdl_ring) && sdlop.wake_fd >= 0) {
             uint64_t one = 1;
             ssize_t r;
             do { r = write(sdlop.wake_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);

@@ -1,5 +1,9 @@
 /* SDLop - D-Bus wire marshalling (signatures, reading, writing), split from SDL_dbus.c (SDL3 layout). Zlib license, see LICENSE. */
 
+#if defined(SDLOP_KOS) && !defined(SDLOP_WEB)
+/* No session bus on KolibriOS: the D-Bus marshaller takes the web path. */
+#define SDLOP_WEB 1
+#endif
 #include "internal/sdlop_dbus_internal.h"
 
 #if !defined(SDLOP_WEB) && !defined(_WIN32)
