@@ -26,6 +26,26 @@
 #if defined(SDL_PLATFORM_LINUX) || defined(__linux__) || defined(__linux)
 #define SDLOP_PLATFORM_LINUX 1
 #endif
+
+/* evdev availability, used instead of __linux__ everywhere the code needs a
+ * *readable* /dev/input rather than merely a Linux-ish libc.
+ *
+ * HarmonyOS/OpenHarmony defines __linux__ (its toolchain triples are
+ * *-linux-ohos, and musl is the libc), so __linux__ alone is not evidence that
+ * evdev exists: an OHOS app runs in a sandbox with no /dev/input at all, the
+ * multimodal-input service owns the nodes, and reading them is not grantable to
+ * a normal application. Keeping SDLOP_PLATFORM_LINUX defined for OHOS is correct
+ * - the eventfd/pipe2/pthread facilities in the block below really are there -
+ * and gating only the evdev sites on __OHOS__ is what makes the raw-input and
+ * sensor code paths honest. Upstream SDL3 draws the same line by defining
+ * SDL_PLATFORM_OPENHARMONY and #undef-ing SDL_PLATFORM_LINUX; SDLop keeps
+ * SDLOP_PLATFORM_LINUX (POSIX facilities) and splits evdev out instead, because
+ * this header's Linux block is about libc features, not about the kernel ABI. */
+#if defined(__linux__) && !defined(__OHOS__)
+#define SDLOP_HAVE_EVDEV 1
+#else
+#define SDLOP_HAVE_EVDEV 0
+#endif
 #if defined(SDL_PLATFORM_FREEBSD) || defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || \
     defined(__DragonFly__)
 #define SDLOP_PLATFORM_FREEBSD 1
@@ -80,6 +100,11 @@
  * platform made the ANDROID_PLATFORM=24 build fail with four implicit
  * function declaration errors. The API level decides, not the platform name. */
 #if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 28)
+#define SDLOP_HAVE_ICONV 0
+#elif defined(__OHOS__)
+/* The OHOS NDK sysroot ships no <iconv.h>: musl's iconv is not part of the
+ * public C surface there. Same reasoning as the Android API-24 case above - the
+ * library is not linkable, so do not claim it. */
 #define SDLOP_HAVE_ICONV 0
 #else
 #define SDLOP_HAVE_ICONV 1

@@ -22,7 +22,7 @@ void SDL_qsort(void *base, size_t nmemb, size_t size, SDL_CompareCallback compar
     }
 }
 
-#if !defined(SDLOP_WEB)
+#if !defined(SDLOP_WEB) && !defined(__OHOS__)
 typedef struct
 {
     SDL_CompareCallback_r compare;
@@ -35,8 +35,8 @@ static int qsort_r_tramp(const void *a, const void *b, void *arg)
     return ctx->compare(ctx->userdata, a, b);
 }
 #else
-/* wasi-libc has no qsort_r(): an in-place quicksort does the same job (SDL3
- * carries a fallback for the same reason).
+/* wasi-libc and OHOS musl have no qsort_r(): an in-place quicksort does the
+ * same job (SDL3 carries a fallback for the same reason).
  *
  * The partition is three-way - smaller than, equal to and greater than the
  * pivot - and the pivot is a copy of an element rather than one of the
@@ -141,7 +141,7 @@ static void web_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallba
 void SDL_qsort_r(void *base, size_t nmemb, size_t size, SDL_CompareCallback_r compare, void *userdata)
 {
     if (base && compare && size) {
-#if defined(SDLOP_WEB)
+#if defined(SDLOP_WEB) || defined(__OHOS__)
         web_qsort_r(base, nmemb, size, compare, userdata);
 #else
         QsortCtx ctx = { compare, userdata };

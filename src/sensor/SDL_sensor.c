@@ -73,7 +73,7 @@ static SDL_SensorDriver SDL_DUMMY_SensorDriver = {
 /* opening and reading). Main thread only.                             */
 /* ------------------------------------------------------------------ */
 
-#ifdef __linux__
+#if SDLOP_HAVE_EVDEV
 
 static bool SDL_EVDEV_SensorInit(void) { return true; }
 static int SDL_EVDEV_SensorGetCount(void) { return SDLOP_EvdevSensorCount(); }
@@ -112,7 +112,7 @@ static SDL_SensorDriver SDL_EVDEV_SensorDriver = {
     SDL_EVDEV_SensorQuit,
 };
 
-#endif /* __linux__ */
+#endif /* SDLOP_HAVE_EVDEV */
 
 /* ------------------------------------------------------------------ */
 /* The Android backend: a thin read-only view of the one accelerometer    */
@@ -214,7 +214,7 @@ extern SDL_SensorDriver SDL_WINDOWS_SensorDriver;
 extern SDL_SensorDriver SDL_WEB_SensorDriver;
 #endif
 static SDL_SensorDriver *SDL_sensor_drivers[] = {
-#ifdef __linux__
+#if SDLOP_HAVE_EVDEV
     &SDL_EVDEV_SensorDriver,
 #endif
 #ifdef __ANDROID__
@@ -232,9 +232,9 @@ static SDL_SensorDriver *SDL_sensor_drivers[] = {
 static SDL_Sensor *SDL_sensors = NULL;
 static bool SDL_sensors_initialized = false;
 static SDL_Mutex *SDL_sensor_lock = NULL;
-#ifdef __linux__
+#if SDLOP_HAVE_EVDEV
 static SDL_SensorID SDL_next_sensor_instance_id = 1;
-#endif
+#endif /* SDLOP_HAVE_EVDEV */
 
 /* Mirrors SDL_SetEventEnabled(SDL_EVENT_SENSOR_UPDATE) for the evdev
    worker (main thread writes via SDLOP_SetSensorEventsEnabled, the worker
@@ -273,7 +273,7 @@ bool SDLOP_SensorEventsEnabled(void)
 /* Internal helpers (main thread owns the list)                        */
 /* ------------------------------------------------------------------ */
 
-#ifdef __linux__
+#if SDLOP_HAVE_EVDEV
 
 SDL_SensorID SDLOP_AddSensor(const char *name, SDL_SensorType type, int non_portable_type, int device_index)
 {
@@ -332,7 +332,7 @@ void SDLOP_RemoveAllSensors(void)
     }
 }
 
-#endif /* __linux__ */
+#endif /* SDLOP_HAVE_EVDEV */
 
 SDL_Sensor *SDLOP_FindSensorByID(SDL_SensorID instance_id)
 {
@@ -392,7 +392,7 @@ bool SDLOP_InitSensors(void)
         }
     }
     SDL_sensors_initialized = true;
-#ifdef __linux__
+#if SDLOP_HAVE_EVDEV
     SDLOP_EvdevSensorsInit();
 #endif
     return true;
@@ -400,7 +400,7 @@ bool SDLOP_InitSensors(void)
 
 void SDLOP_QuitSensors(void)
 {
-#ifdef __linux__
+#if SDLOP_HAVE_EVDEV
     SDLOP_EvdevSensorsQuit();
 #endif
     if (!SDL_sensors_initialized) {
@@ -723,7 +723,7 @@ void SDLOP_SendSensorUpdate(Uint64 timestamp, SDL_Sensor *sensor, Uint64 sensor_
     }
 }
 
-#ifndef __linux__
+#if !SDLOP_HAVE_EVDEV
 bool SDLop_SetSensorCallback(SDL_SensorID instance_id, SDLop_SensorCallback cb, void *userdata)
 {
     (void)instance_id;

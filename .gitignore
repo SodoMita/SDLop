@@ -86,3 +86,8 @@ Thumbs.db
 # Patch/merge leftovers
 *.orig
 *.rej
+
+# Platform headers are not carried in this repository: tools/fetch_ohos_headers.sh
+# downloads them into external/ on demand (an installed OHOS NDK is preferred
+# when there is one). Everything under external/ is a local build cache.
+external/

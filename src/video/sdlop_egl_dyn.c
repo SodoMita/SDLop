@@ -29,7 +29,15 @@ bool SDLOP_EGL_LoadSymbols(void)
 
     const char *libname = SDL_GetHint("SDLOP_LIB_EGL");
     if (!libname || !libname[0]) {
+#if defined(__OHOS__)
+        /* The OHOS NDK ships an unversioned libEGL.so; there is no libEGL.so.1
+         * in its sysroot, so the desktop default would fail every GL request
+         * with "Could not load libEGL.so.1". Same reasoning as the SDK's
+         * libGLESv3.so (not libGLESv2.so) for the ES entry points. */
+        libname = "libEGL.so";
+#else
         libname = "libEGL.so.1";
+#endif
     }
     /* RTLD_NODELETE: unloading libEGL at shutdown tears Mesa's loader state
      * down before its own atexit/descriptor data is finished with, which shows

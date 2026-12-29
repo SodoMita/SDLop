@@ -18,6 +18,9 @@ static SDLop_VideoDevice *const video_drivers[] = {
 #if SDLop_VIDEO_ANDROID
     &SDLop_android_device,
 #endif
+#if SDLop_VIDEO_OHOS
+    &SDLop_ohos_device,
+#endif
 #if SDLop_VIDEO_WINDOWS
     &SDLop_windows_device,
 #endif

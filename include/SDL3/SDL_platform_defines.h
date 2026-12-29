@@ -116,6 +116,25 @@
 #undef SDL_PLATFORM_LINUX
 #endif
 
+#if defined(__OHOS__)
+
+/**
+ * A preprocessor macro that is only defined if compiling for HarmonyOS or
+ * OpenHarmony.
+ *
+ * SDLop: HarmonyOS is not treated as Linux here even though the toolchain
+ * triples are `*-linux-ohos` and the compiler defines `__linux__`: an OHOS
+ * application has no /dev/input, no glibc, and on Huawei devices not a Linux
+ * kernel. `#undef SDL_PLATFORM_LINUX` is what upstream SDL3 does for the same
+ * reason (SDL 3.6.0), and SDL_platform_defines.h is the only place the
+ * distinction can be drawn.
+ *
+ * \since This macro is available since SDL 3.6.0 (and SDLop 0.2).
+ */
+#define SDL_PLATFORM_OPENHARMONY 1
+#undef SDL_PLATFORM_LINUX
+#endif
+
 #if defined(__unix__) || defined(__unix) || defined(unix)
 
 /**

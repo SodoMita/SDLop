@@ -55,6 +55,7 @@ int main(void) {
 | Web (WebAssembly, wasm32-wasi; **no Emscripten**): canvas windows, DOM input, WebGL1/2, motion sensors | ✅ done, tested in node + headless Chromium |
 | Windows / Win32 (WGL, Vulkan, raw input, IME, file/clipboard, window management) | ✅ done, tested natively on Windows 7 SP1 x64 with MinGW-w64 (Win10-only APIs resolved dynamically; GPU/input tests skip when the driver/desktop is absent) |
 | Android (arm64-v8a, armeabi-v7a, x86, x86_64): single-window Vulkan (`VK_KHR_android_surface`), touch, IME text input, JNI `SensorManager` accelerometer | 🚧 partial — all four ABIs cross-compiled in CI at API 24; only x86_64 has been run, on an API 30 emulator (render + tilt). GL, clipboard and filesystem paths are still stubbed, see [docs/android-status.md](docs/android-status.md) |
+| HarmonyOS / OpenHarmony (`ohos` driver, ArkUI XComponent): single window, touch, mouse + wheel, physical keyboard, IME text, clipboard, Vulkan (`VK_OHOS_surface`) and GLES via EGL | 🚧 implemented, **not yet run on a device** — type-checked against the platform's own public headers in CI-style gate `tests/run_ohos_compile_check.sh`; no cross-build, no emulator. Raw input is not available here by design (no `/dev/input` in the app sandbox), see [docs/harmonyos-status.md](docs/harmonyos-status.md) and [docs/harmonyos-research.md](docs/harmonyos-research.md) |
 | macOS / Cocoa | 🔜 next platform |
 
 ## Architecture

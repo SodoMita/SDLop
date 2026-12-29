@@ -1,10 +1,12 @@
 /*
-  SDLop: Android stubs for the D-Bus session-bus layer.
+  SDLop: Android/OpenHarmony stubs for the D-Bus session-bus layer.
 
   D-Bus is how a Linux desktop exposes the system theme, portal file
-  choosers and progress reporting. Android has no session bus and none of
-  those consumers exist there, so every entry point reports "not connected"
-  and the callers fall back to their non-portal paths.
+  choosers and progress reporting. Neither Android nor OpenHarmony has a
+  session bus and none of those consumers exist on either, so every entry
+  point reports "not connected" and the callers fall back to their
+  non-portal paths. The OHOS branch links this same file: the refusals
+  are platform-neutral, so a second copy would only drift.
 
   The message encoder/decoder half of SDL_dbus.c is portable C, but it is
   only reachable through a live connection, so it is not compiled here.
@@ -16,7 +18,7 @@
 */
 #include "internal/sdlop_internal.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
 
 /* --- connection ------------------------------------------------------ */
 
@@ -121,6 +123,7 @@ int SDLOP_DBus_Parse(const Uint8 *buf, size_t len, SDLop_DBusMsg **out, size_t *
 void SDLOP_DBus_PutByte(SDLop_DBusMsg *m, Uint8 v) { (void)m; (void)v; }
 void SDLOP_DBus_PutBool(SDLop_DBusMsg *m, bool v) { (void)m; (void)v; }
 void SDLOP_DBus_PutU32(SDLop_DBusMsg *m, Uint32 v) { (void)m; (void)v; }
+void SDLOP_DBus_PutU64(SDLop_DBusMsg *m, Uint64 v) { (void)m; (void)v; }
 void SDLOP_DBus_PutDouble(SDLop_DBusMsg *m, double v) { (void)m; (void)v; }
 void SDLOP_DBus_PutString(SDLop_DBusMsg *m, const char *s) { (void)m; (void)s; }
 void SDLOP_DBus_PutSignature(SDLop_DBusMsg *m, const char *sig) { (void)m; (void)sig; }
@@ -160,4 +163,4 @@ bool SDLOP_DBus_IterGetI32(const SDLop_DBusIter *it, Sint32 *v) { (void)it; (voi
 bool SDLOP_DBus_IterGetDouble(const SDLop_DBusIter *it, double *v) { (void)it; (void)v; return false; }
 bool SDLOP_DBus_IterGetString(const SDLop_DBusIter *it, const char **v) { (void)it; (void)v; return false; }
 
-#endif /* __ANDROID__ */
+#endif /* __ANDROID__ || __OHOS__ */

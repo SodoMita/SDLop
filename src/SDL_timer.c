@@ -336,7 +336,7 @@ static SDL_TimerID add_timer(Uint64 interval_ns, SDL_TimerCallback cb_ms, SDL_NS
         created = (timer_thread != NULL);
 #else
         created = (pthread_create(&timer_thread, NULL, timer_thread_main, NULL) == 0);
-        timer_thread_id = timer_thread;
+        timer_thread_id = (SDL_ThreadID)(uintptr_t)timer_thread; /* pthread_t is a pointer on musl, an integer on glibc */
 #endif
         if (!created) {
             SDLOP_MUTEX_UNLOCK(SDLOP_SM(&timer_lock));
