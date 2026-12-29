@@ -7,6 +7,7 @@
 */
 
 #include "internal/sdlop_internal.h"
+#include <errno.h>
 #if defined(SDLOP_KOS)
 #include "internal/sdlop_kolibri_syscalls.h"
 #endif
