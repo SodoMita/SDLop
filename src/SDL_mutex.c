@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
+#include <errno.h>
 #if defined(SDLOP_KOS) && !defined(SDLOP_WEB)
 /* KolibriOS: single-threaded, no session bus, no dialogs - everything below
  * that branches on SDLOP_WEB takes the busless/web path. */
