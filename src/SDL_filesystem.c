@@ -20,6 +20,7 @@
 #define SDL_MAIN_NOIMPL
 
 #include "internal/sdlop_internal.h"
+#include <errno.h>
 
 #include <SDL3/SDL_filesystem.h>
 

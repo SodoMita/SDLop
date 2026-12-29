@@ -9,6 +9,7 @@
 #define SDL_MAIN_NOIMPL
 
 #include "internal/sdlop_internal.h"
+#include <errno.h>
 #include "internal/sdlop_filesystem.h"
 
 #include <SDL3/SDL_filesystem.h>
