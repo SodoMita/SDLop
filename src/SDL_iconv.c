@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "internal/sdlop_internal.h"
+#include <errno.h>
 
 #ifndef SDLOP_HAVE_ICONV
 #  if !defined(_WIN32) && defined(__has_include)

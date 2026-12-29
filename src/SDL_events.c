@@ -13,6 +13,7 @@
 
 #include "internal/sdlop_events_internal.h"
 #include "internal/sdlop_joystick_internal.h"
+#include <errno.h>
 #ifndef _WIN32
 #include <poll.h>
 #include <unistd.h>
